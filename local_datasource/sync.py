@@ -1,0 +1,575 @@
+# -*- coding: utf-8 -*-
+"""采集入库器：vipdoc 离线文件直读（优先） + tdx_down 裸协议 7709 直连（补充）→ DuckDB。
+
+用法：
+    python sync.py --full            # instruments + vipdoc 全历史日线 + vipdoc 财务包
+    python sync.py --daily           # vipdoc 变化文件增量 + 协议补最近缺口 + 除权因子 + 快照
+    python sync.py --realtime        # 只刷 realtime_snapshot
+    python sync.py --minute          # vipdoc .lc5 批量入库（5m，可选大件）
+    python sync.py --minute-live --symbols 600519.SH,000001.SZ   # 协议拉 1m 入库
+    python sync.py --adj --symbols 600519.SH
+    python sync.py --loop            # 常驻：盘中定时刷快照，每日一次增量
+
+多源同表合并按优先级 vipdoc > tdx_down > ths > wind（见 DESIGN §4）。上游取不到只记 sync_log，不造数。
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import sources as src                                    # noqa: E402
+from dscore import (infer_exchange, log_sync, load_config, normalize_symbol,  # noqa: E402
+                    parse_date_arg, symbol_parts)
+
+STRPTIME = "strptime(CAST({col} AS VARCHAR), '%Y%m%d')::DATE"
+
+
+def q(name: str) -> str:
+    return '"%s"' % name
+
+
+def upsert(conn, stage: pd.DataFrame, table: str, keys: list[str], exprs: list[tuple[str, str]], source: str) -> int:
+    """暂存 -> 优先级条件删除 -> 插入。exprs = [(目标列, stage 上的 SQL 表达式)]。"""
+    if stage is None or stage.empty:
+        return 0
+    conn.register("stage_raw", stage)
+    names = [n for n, _ in exprs]
+    select = ", ".join(f"{expr} AS {q(n)}" for n, expr in exprs)
+    try:
+        conn.execute(f"CREATE OR REPLACE TEMP TABLE stage AS SELECT {select}, ? AS source FROM stage_raw", [source])
+        if keys:
+            on = " AND ".join(f"t.{q(k)}=s.{q(k)}" for k in keys)
+            conn.execute(f"DELETE FROM {table} t USING stage s WHERE {on} AND src_prio(t.source) <= src_prio(s.source)")
+        cols = names + ["source"]
+        conn.execute(f"INSERT INTO {table} ({', '.join(q(c) for c in cols)}, synced_at) "
+                     f"SELECT {', '.join(q(c) for c in cols)}, now() FROM stage")
+        return int(conn.execute("SELECT count(*) FROM stage").fetchone()[0])
+    finally:
+        conn.execute("DROP TABLE IF EXISTS stage")
+        conn.unregister("stage_raw")
+
+
+def replace_rows(conn, stage: pd.DataFrame, table: str, cols: list[str], source: str) -> int:
+    """无优先级冲突的表（realtime_snapshot）：INSERT OR REPLACE。"""
+    if stage is None or stage.empty:
+        return 0
+    conn.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(q(c) for c in cols)}, source) "
+                 f"SELECT {', '.join(q(c) for c in cols)}, ? FROM stage", [source])
+    return len(stage)
+
+
+# ---------------------------------------------------------------- instruments
+
+def sync_instruments(conn, cfg) -> dict:
+    t0 = time.time()
+    files = src.list_files(cfg, "lday", "day")
+    if not files:
+        log_sync(conn, "instruments", "vipdoc", "failed", 0, time.time() - t0, "vipdoc lday 目录无 .day 文件")
+        return {"vipdoc": 0, "tdx_names": 0}
+    rows = []
+    for sym, _path in files:
+        code, _, ex = sym.partition(".")
+        market, _ = symbol_parts(sym)
+        atype = classify(code, ex)
+        rows.append((sym, code, ex, market, atype))
+    df = pd.DataFrame(rows, columns=["symbol", "code", "exchange", "market", "asset_type"])
+    df["name"] = None
+    df["source"] = "vipdoc"
+    conn.register("stage_raw", df)
+    conn.execute("CREATE OR REPLACE TEMP TABLE stage AS SELECT "
+                 "symbol, code, name, exchange, market, asset_type, source, now() AS updated_at FROM stage_raw")
+    conn.execute("INSERT INTO instruments SELECT * FROM stage "
+                 "ON CONFLICT(symbol) DO NOTHING")     # 只补新代码，名称由协议侧回填
+    vip_n = len(df)
+    conn.execute("DROP TABLE IF EXISTS stage")
+    conn.unregister("stage_raw")
+
+    names_n = 0
+    try:
+        names = src.tdx_names(cfg, markets=(0, 1, 2))
+        if names:
+            nd = pd.DataFrame(
+                [{"symbol": f"{code}.{ex}", "name": name}
+                 for (market, code), name in names.items()
+                 for ex in [{0: "SZ", 1: "SH", 2: "BJ"}.get(market, infer_exchange(code))]])
+            conn.register("nm", nd)
+            conn.execute("UPDATE instruments t SET name = s.name, updated_at = now() "
+                         "FROM (SELECT DISTINCT symbol, name FROM nm WHERE name IS NOT NULL AND name <> '') s "
+                         "WHERE t.symbol = s.symbol")
+            conn.unregister("nm")
+            names_n = int(conn.execute("SELECT count(*) FROM instruments WHERE name IS NOT NULL").fetchone()[0])
+    except Exception as e:  # noqa: BLE000
+        log_sync(conn, "instruments", "tdx_down", "failed", 0, time.time() - t0, f"名称表失败: {e}")
+        names_n = -1
+    log_sync(conn, "instruments", "vipdoc", "ok", vip_n, time.time() - t0, f"协议名称补充 {names_n}")
+    return {"vipdoc": vip_n, "tdx_names": names_n}
+
+
+def classify(code: str, ex: str) -> str:
+    """粗分类：股票 / 指数 / 其他（ETF、债券）。"""
+    if ex == "BJ":
+        return "stock" if code.startswith(("43", "83", "87", "88", "92")) else "other"
+    if ex == "SH":
+        if code.startswith(("60", "68", "69")):
+            return "stock"
+        if code.startswith("000"):
+            return "index"
+        return "etf" if code.startswith(("5", "6")) else "other"
+    if code.startswith(("00", "30")):
+        return "stock"
+    if code.startswith("399"):
+        return "index"
+    return "etf" if code.startswith(("15", "16", "18")) else "other"
+
+
+# ---------------------------------------------------------------- daily
+
+def sync_daily_vipdoc(conn, cfg, files=None, label="vipdoc_daily") -> int:
+    t0 = time.time()
+    start = parse_date_arg(cfg.get("daily", {}).get("start_date"))
+    all_files = files if files is not None else src.list_files(cfg, "lday", "day")
+    batch = int(cfg.get("daily", {}).get("file_batch", 200))
+    total, dirty = 0, [0]
+    for i in range(0, len(all_files), batch):
+        frames = []
+        for sym, path in all_files[i:i + batch]:
+            arr = src.read_day_file(path)
+            if not arr.size:
+                continue
+            st = src.day_to_stage(sym, arr)
+            keep_d = valid_ymd(st["d"])
+            if not keep_d.all():
+                dirty[0] += int((~keep_d).sum())
+                st = {k: (v[keep_d] if isinstance(v, np.ndarray) else v) for k, v in st.items()}
+            if start:
+                keep = st["d"] >= int(start.strftime("%Y%m%d"))
+                st = {k: (v[keep] if isinstance(v, np.ndarray) else v) for k, v in st.items()}
+            if len(st["d"]):
+                frames.append(pd.DataFrame(st))
+        if not frames:
+            continue
+        stage = pd.concat(frames, ignore_index=True)
+        total += upsert(conn, stage, "kline_daily",
+                        ["symbol", "trade_date"],
+                        [("symbol", "symbol"), ("trade_date", STRPTIME.format(col="d")),
+                         ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                         ("volume", "volume"), ("amount", "amount")], "vipdoc")
+    log_sync(conn, "daily", "vipdoc", "ok" if total else "skipped", total, time.time() - t0,
+             f"文件 {len(all_files)} 个，脏日期丢弃 {dirty[0]} 条")
+    return total
+
+
+def valid_ymd(ymd):
+    """日期合法性掩码：上游脏记录（实测协议侧出现过 year=6421 之类）一律丢弃，不入库。"""
+    a = np.asarray(ymd, dtype=np.int64)
+    y, md = a // 10000, a % 10000
+    return (a > 0) & (y >= 1900) & (y <= 2100) & (md // 100 >= 1) & (md // 100 <= 12) & (md % 100 >= 1) & (md % 100 <= 31)
+
+
+def changed_files(cfg, since_ts: float) -> list[tuple[str, str]]:
+    """mtime 晚于 since_ts 的 .day 文件（增量同步用）。"""
+    return [(sym, path) for sym, path in src.list_files(cfg, "lday", "day")
+            if os.path.getmtime(path) >= since_ts]
+
+
+def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
+    """协议补齐：落后于库内最新交易日（且不超过窗口）的标的，取最近 gap_bars 根后只插缺口日期。"""
+    t0 = time.time()
+    window = int(cfg.get("daily", {}).get("lag_window_days", 30))
+    gap_bars = int(cfg.get("daily", {}).get("gap_bars", 15))
+    newest = conn.execute("SELECT max(trade_date) FROM kline_daily").fetchone()[0]
+    if newest is None:
+        log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0, "kline_daily 为空，先跑 --full")
+        return 0
+    # 只补「落后不超过 window 天」的标的：更久的通常是停牌/退市，留给 --full 处理
+    sql = ("SELECT symbol, max(trade_date) FROM kline_daily GROUP BY symbol "
+           "HAVING max(trade_date) < ? AND max(trade_date) >= ? - INTERVAL %d DAY ORDER BY 2" % window)
+    lag = conn.execute(sql, [newest, newest]).fetchall()   # [(symbol, 该标的最后一条日线日期)]
+    if not lag:
+        log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0, "所有标的已到库内最新交易日")
+        return 0
+    if limit:
+        lag = lag[: int(limit)]                 # 落后标的太多时按上限截断，剩下的下次再补
+    floor = {sym: int(str(last).replace("-", "")) for sym, last in lag}
+    api = src.tdx_connect(cfg)
+    rows, done, bad = [], 0, 0
+    try:
+        for sym, _last in lag:
+            try:
+                bars = src.tdx_bars(cfg, sym, "day", gap_bars, api=api)
+            except Exception:  # noqa: BLE000
+                continue
+            for b in bars:
+                if not str(b["date"]).isdigit() or not valid_ymd(int(b["date"])):
+                    bad += 1
+                    continue
+                d = int(b["date"])
+                if d > floor[sym]:                            # 只补该标的自己的缺口，不重复写
+                    rows.append((sym, d, b["open"], b["high"], b["low"], b["close"],
+                                 b["vol"], b["amount"]))     # 协议 vol 已是手，不换算
+            done += 1
+    finally:
+        api.disconnect()
+    if not rows:
+        log_sync(conn, "daily", "tdx_down", "failed", 0, time.time() - t0, "协议未返回任何日线")
+        return 0
+    stage = pd.DataFrame(rows, columns=["symbol", "d", "open", "high", "low", "close", "volume", "amount"])
+    n = upsert(conn, stage, "kline_daily", ["symbol", "trade_date"],
+               [("symbol", "symbol"), ("trade_date", STRPTIME.format(col="d")),
+                ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                ("volume", "volume"), ("amount", "amount")], "tdx_down")
+    log_sync(conn, "daily", "tdx_down", "ok", n, time.time() - t0,
+             f"补齐 {done}/{len(lag)} 只落后标的（库内最新 {max(floor.values())}），脏日期丢弃 {bad} 条")
+    return n
+
+
+# ---------------------------------------------------------------- minute
+
+def sync_minute_vipdoc(conn, cfg) -> int:
+    t0 = time.time()
+    cfg_min = cfg.get("minute", {})
+    only_stock = bool(cfg_min.get("stock_only", True))
+    floor = int(str(cfg_min.get("start_date", "")).replace("-", "")) if cfg_min.get("start_date") else 0
+    files = src.list_files(cfg, "fzline", "lc5",
+                           symbols=_stock_symbols(conn) if only_stock else None)
+    batch = int(cfg_min.get("file_batch", 100))
+    total = 0
+    for i in range(0, len(files), batch):
+        frames = []
+        for sym, path in files[i:i + batch]:
+            arr = np.fromfile(path, dtype=src.LC_DTYPE, count=os.path.getsize(path) // 32)
+            if arr.size and floor:
+                arr = arr[_keep_lc(arr, floor)]
+            if arr.size:
+                frames.append(pd.DataFrame(src.lc5_to_stage(sym, arr)))
+        if not frames:
+            continue
+        stage = pd.concat(frames, ignore_index=True)
+        total += upsert(conn, stage, "kline_minute", ["symbol", "period", "bar_time"],
+                        [("symbol", "symbol"), ("period", "'5m'"),
+                         ("bar_time", "strptime(ts, '%Y-%m-%d %H:%M:%S')::TIMESTAMP"),
+                         ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                         ("volume", "volume"), ("amount", "amount")], "vipdoc")
+    log_sync(conn, "minute", "vipdoc", "ok" if total else "skipped", total, time.time() - t0,
+             f"lc5 文件 {len(files)} 个，start_date={cfg_min.get('start_date')}，stock_only={only_stock}")
+    return total
+
+
+def _keep_lc(arr, floor: int) -> np.ndarray:
+    """lc5 日期编码 -> YYYYMMDD 整数，用于按 start_date 截窗。"""
+    dh = arr["d"].astype(np.int64)
+    ymd = (2004 + (dh >> 11)) * 10000 + ((dh & 0x7FF) // 100) * 100 + ((dh & 0x7FF) % 100)
+    return ymd >= floor
+
+
+def _stock_symbols(conn) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT symbol FROM instruments WHERE asset_type = 'stock'").fetchall()}
+
+
+def sync_minute_live(conn, cfg, symbols: list[str]) -> int:
+    t0 = time.time()
+    cfg_min = cfg.get("minute", {})
+    period, count = str(cfg_min.get("live_period", "1min")), int(cfg_min.get("live_count", 480))
+    label = "1m" if period.startswith("1") else "5m"
+    api = src.tdx_connect(cfg)
+    rows = []
+    try:
+        for sym in symbols:
+            try:
+                for b in src.tdx_bars(cfg, sym, period, count, api=api):
+                    # 实测标定（DESIGN 0）：分钟协议 vol 单位=股（amount/vol ~= close），
+                    # 与日线协议（单位=手）不同；入库统一到「手」，与 vipdoc .lc5 / 日线一致。
+                    rows.append((sym, "%s %s:00" % (b["date"], b["time"]), b["open"], b["high"],
+                                 b["low"], b["close"], (b["vol"] or 0) / 100.0, b["amount"]))
+            except Exception:  # noqa: BLE000
+                continue
+    finally:
+        api.disconnect()
+    if not rows:
+        log_sync(conn, "minute", "tdx_down", "failed", 0, time.time() - t0, "协议 1m 无返回")
+        return 0
+    stage = pd.DataFrame(rows, columns=["symbol", "ts", "open", "high", "low", "close", "volume", "amount"])
+    stage["period"] = label
+    n = upsert(conn, stage, "kline_minute", ["symbol", "period", "bar_time"],
+               [("symbol", "symbol"), ("period", "period"),
+                ("bar_time", "strptime(ts, '%Y%m%d %H:%M:%S')::TIMESTAMP"),
+                ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                ("volume", "volume"), ("amount", "amount")], "tdx_down")
+    log_sync(conn, "minute", "tdx_down", "ok", n, time.time() - t0, f"{label} × {len(symbols)} 只")
+    return n
+
+
+# ---------------------------------------------------------------- adj_factor
+
+def sync_adj_factor(conn, cfg, symbols: list[str] | None) -> int:
+    """除权因子 ex_factor = 除权前收盘 / 除权价（个股级、非累积，见 DESIGN §3）。
+
+    默认只处理库里还没有因子的标的（首次全量回填，之后每天只碰新上市/未覆盖的），
+    显式传 symbols（--adj --symbols ...）则强制重算。
+    """
+    t0 = time.time()
+    if symbols:
+        todo = list(symbols)
+    else:
+        limit = int(cfg.get("adj", {}).get("max_symbols", 5000))
+        todo = [r[0] for r in conn.execute(
+            "SELECT i.symbol FROM instruments i LEFT JOIN (SELECT DISTINCT symbol FROM adj_factor) a "
+            "ON i.symbol = a.symbol WHERE i.asset_type = 'stock' AND a.symbol IS NULL ORDER BY i.symbol LIMIT ?",
+            [limit]).fetchall()]
+    if not todo:
+        log_sync(conn, "adj_factor", "tdx_down", "skipped", 0, time.time() - t0, "所有股票标的已有因子")
+        return 0
+
+    closes: dict[str, list] = {}
+    conn.register("adj_syms", pd.DataFrame({"symbol": todo}))
+    for sym, d, c in conn.execute(
+            "SELECT k.symbol, k.trade_date, k.close FROM kline_daily k JOIN adj_syms s USING(symbol) "
+            "ORDER BY k.symbol, k.trade_date").fetchall():
+        closes.setdefault(sym, []).append((str(d), c))
+    conn.unregister("adj_syms")
+
+    api = src.tdx_connect(cfg)
+    rows, errs, no_prev = [], 0, 0
+    try:
+        for sym in todo:
+            series = closes.get(sym)
+            if not series:
+                continue
+            try:
+                events = src.tdx_xdxr_events(cfg, sym, api=api)
+            except Exception:  # noqa: BLE000
+                errs += 1
+                continue
+            for ev in events:
+                prev = None
+                for d, c in series:
+                    if d < ev["date"]:
+                        prev = c
+                    else:
+                        break
+                if not prev:
+                    no_prev += 1
+                    continue
+                cash = ev["fenhong"] / 10.0
+                bonus = ev["songzhuangu"] / 10.0
+                rights = ev["peigu"] / 10.0
+                p_ex = (prev - cash + rights * ev["peigujia"]) / (1.0 + bonus + rights)
+                if p_ex > 0:
+                    rows.append((sym, ev["date"], round(prev / p_ex, 8)))
+    finally:
+        api.disconnect()
+    if not rows:
+        log_sync(conn, "adj_factor", "tdx_down", "failed", 0, time.time() - t0,
+                 f"无因子（扫描 {len(todo)} 只，协议失败 {errs}，缺前收盘 {no_prev}）")
+        return 0
+    stage = pd.DataFrame(rows, columns=["symbol", "trade_date", "ex_factor"])
+    n = upsert(conn, stage, "adj_factor", ["symbol", "trade_date"],
+               [("symbol", "symbol"), ("trade_date", "trade_date"), ("ex_factor", "ex_factor")], "tdx_down")
+    log_sync(conn, "adj_factor", "tdx_down", "ok", n, time.time() - t0,
+             f"扫描 {len(todo)} 只，协议失败 {errs}，缺前收盘 {no_prev}")
+    return n
+
+
+# ---------------------------------------------------------------- financial
+
+def code_to_symbol_map(conn) -> dict[str, str]:
+    try:
+        return {r[1]: r[0] for r in conn.execute("SELECT symbol, code FROM instruments").fetchall()}
+    except Exception:  # noqa: BLE000
+        return {}
+
+
+def sync_financial(conn, cfg) -> int:
+    """vipdoc/cw/gpcw*.dat 最新 keep_periods 期入库（财务 + 股本两张表）。"""
+    t0 = time.time()
+    periods = src.gpcw_periods(cfg)
+    keep = int(cfg.get("financial", {}).get("keep_periods", 8))
+    periods = periods[-keep:] if keep else periods
+    if not periods:
+        log_sync(conn, "financial", "vipdoc", "failed", 0, time.time() - t0, "cw 目录无可用 gpcw 包")
+        return 0
+    have = {str(r[0]).replace("-", "") for r in conn.execute("SELECT DISTINCT report_date FROM financial_report").fetchall()}
+    cmap = code_to_symbol_map(conn)
+    fin_cols = list(src.FINANCIAL_FIELDS)
+    total = 0
+    for rdate, path in periods:
+        if rdate in have:
+            continue
+        report_date, codes, columns = src.read_gpcw(path)
+        data = {"symbol": [cmap.get(c) or f"{c}.{infer_exchange(c)}" for c in codes], "d": int(report_date)}
+        for name in fin_cols + list(src.SHARE_FIELDS):
+            data[name] = columns.get(name)
+        stage = pd.DataFrame(data).drop_duplicates(subset=["symbol"], keep="first")
+        exprs = [("symbol", "symbol"), ("report_date", STRPTIME.format(col="d"))]
+        total += upsert(conn, stage, "financial_report", ["symbol", "report_date"],
+                        exprs + [(c, c) for c in fin_cols], "vipdoc")
+        upsert(conn, stage, "share_capital", ["symbol", "report_date"],
+               exprs + [(c, c) for c in src.SHARE_FIELDS], "vipdoc")
+    log_sync(conn, "financial", "vipdoc", "ok" if total else "skipped", total, time.time() - t0,
+             f"处理 {len(periods)} 期（已有 {len(have)} 期跳过）")
+    return total
+
+
+# ---------------------------------------------------------------- realtime
+
+def sync_realtime(conn, cfg, universe_limit: int | None = None) -> tuple[int, str | None]:
+    t0 = time.time()
+    sql = "SELECT symbol, name, market FROM instruments WHERE asset_type = 'stock'"
+    if universe_limit:
+        sql += f" LIMIT {int(universe_limit)}"
+    inst = conn.execute(sql).fetchall()
+    if not inst:
+        log_sync(conn, "realtime", "tdx_down", "failed", 0, time.time() - t0, "instruments 为空，无 universe")
+        return 0, "instruments 为空"
+    sym_by_code = {(m, s.split(".")[0]): s for s, _n, m in inst}
+    sym_names = {s: n for s, n, _m in inst}
+    codes = [(int(m), s.split(".")[0]) for s, _n, m in inst]
+    try:
+        quotes, partial = src.tdx_quotes_batched(cfg, codes)
+    except Exception as e:  # noqa: BLE000
+        log_sync(conn, "realtime", "tdx_down", "failed", 0, time.time() - t0, str(e))
+        return 0, str(e)
+    fl = {r[0]: r[1] for r in conn.execute(
+        "SELECT symbol, float_share FROM share_capital WHERE report_date = (SELECT max(report_date) FROM share_capital)"
+    ).fetchall()}
+    rows = []
+    for q_ in quotes:
+        sym = sym_by_code.get((q_.get("market"), q_.get("code")))
+        if not sym:
+            continue
+        f = src.derive_snapshot_fields(q_, sym_names.get(sym), fl.get(sym))
+        rows.append({"symbol": sym, "snap_time": dt.datetime.now(), "market": q_.get("market"), **f})
+    if not rows:
+        log_sync(conn, "realtime", "tdx_down", "failed", 0, time.time() - t0, "报价返回 0 行")
+        return 0, partial or "报价返回 0 行"
+    stage = pd.DataFrame(rows)
+    cols = ["symbol", "snap_time", "market", "name", "last_price", "prev_close", "open", "high", "low",
+            "volume", "amount", "change_pct", "change_amount", "amplitude", "turnover_rate"]
+    n = replace_rows(conn, stage[cols], "realtime_snapshot", cols, "tdx_down")
+    log_sync(conn, "realtime", "tdx_down", "ok", n, time.time() - t0, partial or f"universe {len(codes)}")
+    return n, partial
+
+
+# ---------------------------------------------------------------- 探活 / 编排
+
+def probe_optional(conn, cfg) -> None:
+    for name in ("ths", "wind"):
+        status, msg = src.probe_optional(cfg, name)
+        log_sync(conn, "daily", name, status, 0, 0.0, msg)
+
+
+def last_sync_ts(conn, dataset: str, source: str) -> dt.datetime | None:
+    row = conn.execute("SELECT max(ts) FROM sync_log WHERE dataset=? AND source=?", [dataset, source]).fetchone()
+    return row[0] if row and row[0] else None
+
+
+def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
+    import dscore
+
+    conn = dscore.connect_write(cfg)
+    out = {}
+    try:
+        def say(*a):
+            if not quiet:
+                print("·", *a, flush=True)
+
+        if mode in ("full", "daily"):
+            out["instruments"] = sync_instruments(conn, cfg)
+            if mode == "full":
+                out["daily_vipdoc"] = sync_daily_vipdoc(conn, cfg)
+            else:
+                since = last_sync_ts(conn, "daily", "vipdoc")
+                files = changed_files(cfg, (since or dt.datetime.fromtimestamp(0)).timestamp() - 1)
+                out["daily_vipdoc"] = sync_daily_vipdoc(conn, cfg, files=files) if files else 0
+                out["daily_tdx"] = sync_daily_tdx_gaps(conn, cfg, None, cfg["daily"].get("gap_limit"))
+                out["adj_factor"] = sync_adj_factor(conn, cfg, symbols)
+            out["financial"] = sync_financial(conn, cfg)
+            n, err = sync_realtime(conn, cfg)
+            out["realtime"] = {"rows": n, "error": err}
+            probe_optional(conn, cfg)
+        elif mode == "realtime":
+            n, err = sync_realtime(conn, cfg)
+            out["realtime"] = {"rows": n, "error": err}
+        elif mode == "minute":
+            out["minute_vipdoc"] = sync_minute_vipdoc(conn, cfg)
+        elif mode == "minute_live":
+            out["minute_live"] = sync_minute_live(conn, cfg, symbols or [])
+        elif mode == "adj":
+            out["adj_factor"] = sync_adj_factor(conn, cfg, symbols)
+        else:
+            raise SystemExit(f"未知模式: {mode}")
+        for key, val in out.items():
+            say(key, val)
+    finally:
+        conn.close()
+    return out
+
+
+def loop(cfg) -> None:
+    import dscore
+
+    interval = int(cfg.get("loop", {}).get("realtime_interval_sec", 30))
+    daily_at = str(cfg.get("loop", {}).get("daily_at", "15:10"))
+    hh, mm = (int(x) for x in daily_at.split(":"))
+    done_day = None
+    print(f"[sync] loop 常驻：快照每 {interval}s，每日增量 {daily_at}（Ctrl+C 退出）", flush=True)
+    while True:
+        now = dt.datetime.now()
+        if now.weekday() < 5 and (now.hour, now.minute) >= (hh, mm) and done_day != now.date():
+            try:
+                run("daily", cfg)
+                done_day = now.date()
+            except Exception as e:  # noqa: BLE000
+                print("[sync] 增量失败:", e, flush=True)
+        try:
+            conn = dscore.connect_write(cfg)
+            try:
+                n, err = sync_realtime(conn, cfg)
+            finally:
+                conn.close()
+            print(f"[{now:%H:%M:%S}] 快照 {n} 行 {err or ''}", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print(f"[{now:%H:%M:%S}] 快照失败: {e}", flush=True)
+        time.sleep(interval)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="local_datasource 采集入库器")
+    ap.add_argument("--full", action="store_true", help="instruments + vipdoc 全历史日线 + 财务 + 快照")
+    ap.add_argument("--daily", action="store_true", help="增量：变化文件 + 协议补缺口 + 除权因子 + 快照")
+    ap.add_argument("--realtime", action="store_true", help="只刷 realtime_snapshot")
+    ap.add_argument("--minute", action="store_true", help="vipdoc .lc5 批量入库（5m）")
+    ap.add_argument("--minute-live", action="store_true", help="协议拉 1m 入库（需 --symbols）")
+    ap.add_argument("--adj", action="store_true", help="只算除权因子")
+    ap.add_argument("--loop", action="store_true", help="常驻模式")
+    ap.add_argument("--symbols", default="", help="逗号分隔，如 600519.SH,000001.SZ")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    cfg = load_config()
+    symbols = [s for s in (normalize_symbol(x) for x in args.symbols.split(",") if x.strip()) if s]
+    if args.loop:
+        loop(cfg)
+        return 0
+    mode = ("full" if args.full else "daily" if args.daily else "realtime" if args.realtime
+            else "minute" if args.minute else "minute_live" if args.minute_live
+            else "adj" if args.adj else "")
+    if not mode:
+        ap.print_help()
+        return 2
+    if mode == "minute_live" and not symbols:
+        print("需 --symbols", file=sys.stderr)
+        return 2
+    run(mode, cfg, symbols, quiet=args.quiet)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

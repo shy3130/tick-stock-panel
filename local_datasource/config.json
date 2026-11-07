@@ -1,0 +1,60 @@
+{
+  "host": "127.0.0.1",
+  "port": 3021,
+  "data_dir": "D:/developer/apps/tickflow-stock-panel/local_datasource/data",
+  "db_file": "local.duckdb",
+  "vipdoc_dir": "D:/new_tdx_mock/vipdoc",
+  "tdx_down_path": "D:/developer/apps/tdx_down",
+  "tdx": {
+    "enabled": true,
+    "hq_servers": [],
+    "quote_batch": 80,
+    "connect_timeout_sec": 10
+  },
+  "daily": {
+    "start_date": null,
+    "file_batch": 200,
+    "gap_limit": 12000,
+    "gap_bars": 15,
+    "lag_window_days": 30
+  },
+  "minute": {
+    "file_batch": 100,
+    "live_period": "1min",
+    "live_count": 480,
+    "start_date": "2026-08-01",
+    "stock_only": true
+  },
+  "adj": {
+    "max_symbols": 5000
+  },
+  "realtime": {
+    "max_age_sec": 60,
+    "live_fallback": true
+  },
+  "financial": {
+    "keep_periods": 8,
+    "min_size": 1000000
+  },
+  "optional_sources": {
+    "ths": {
+      "enabled": false,
+      "probe_url": "",
+      "timeout_sec": 5
+    },
+    "wind": {
+      "enabled": false,
+      "probe_url": "",
+      "timeout_sec": 5
+    }
+  },
+  "request": {
+    "db_retry": 3,
+    "max_symbols": 2000,
+    "max_rows": 200000
+  },
+  "loop": {
+    "realtime_interval_sec": 30,
+    "daily_at": "15:10"
+  }
+}

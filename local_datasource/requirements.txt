@@ -1,0 +1,3 @@
+# local_datasource 依赖（装进 tickflow backend/.venv，不改 backend/pyproject.toml）
+# fastapi / uvicorn / duckdb / pandas / pyarrow 已由 backend 提供，这里只补协议层。
+pytdx>=1.72

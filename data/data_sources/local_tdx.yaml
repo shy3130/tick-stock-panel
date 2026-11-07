@@ -1,0 +1,117 @@
+# 本地通达信数据源（local_datasource 服务，127.0.0.1:3021）
+# 上游全部无客户端：vipdoc 离线文件直读 + tdx_down 裸协议 7709 直连 → DuckDB。
+# 契约见 docs/custom-data-source.md；服务侧字段与内部字段同名（identity 映射）。
+name: local_tdx
+display_name: "本地通达信 (local_datasource)"
+auth:
+  type: none
+
+datasets:
+  daily:
+    url: http://127.0.0.1:3021/daily
+    method: POST
+    batch: 100
+    rpm: 200
+    timeout: 60
+    response_path: data
+    field_map:
+      symbol: symbol
+      date: date
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+    transforms:
+      date: "parse_date(value, '%Y-%m-%d')"
+
+  adj_factor:
+    url: http://127.0.0.1:3021/adj_factor
+    method: POST
+    batch: 100
+    rpm: 200
+    timeout: 60
+    response_path: data
+    field_map:
+      symbol: symbol
+      trade_date: trade_date
+      ex_factor: ex_factor
+    transforms:
+      trade_date: "parse_date(value, '%Y-%m-%d')"
+
+  realtime:
+    url: http://127.0.0.1:3021/realtime
+    method: GET
+    batch: 100
+    rpm: 200
+    timeout: 120
+    response_path: data
+    field_map:
+      symbol: symbol
+      name: name
+      last_price: last_price
+      prev_close: prev_close
+      open: open
+      high: high
+      low: low
+      volume: volume
+      amount: amount
+      change_pct: change_pct
+      change_amount: change_amount
+      amplitude: amplitude
+      turnover_rate: turnover_rate
+
+  minute:
+    url: http://127.0.0.1:3021/minute
+    method: POST
+    batch: 100
+    rpm: 200
+    timeout: 120
+    response_path: data
+    asset_type_param: asset_type
+    freq_param: period
+    field_map:
+      symbol: symbol
+      datetime: datetime
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+    transforms:
+      datetime: "parse_datetime(value, '%Y-%m-%d %H:%M:%S')"
+
+  financial:
+    url: http://127.0.0.1:3021/financial
+    method: POST
+    batch: 100
+    rpm: 200
+    timeout: 60
+    response_path: data
+    field_map:
+      symbol: symbol
+      report_date: report_date
+      eps: eps
+      eps_deducted: eps_deducted
+      retained_per_share: retained_per_share
+      bvps: bvps
+      cap_reserve_per_share: cap_reserve_per_share
+      roe: roe
+      ocf_per_share: ocf_per_share
+      revenue: revenue
+      operating_cost: operating_cost
+      net_profit: net_profit
+      net_profit_attrib: net_profit_attrib
+      cash: cash
+      total_assets: total_assets
+      total_liab: total_liab
+      equity: equity
+      ocf_net: ocf_net
+      icf_net: icf_net
+      fcf_net: fcf_net
+      total_share: total_share
+      float_share: float_share
+    transforms:
+      report_date: "parse_date(value, '%Y-%m-%d')"
