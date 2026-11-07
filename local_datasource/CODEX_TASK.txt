@@ -1,0 +1,14 @@
+你是本项目的开发者。先完整阅读 local_datasource/REQUIREMENTS.md（需求+架构+铁律+验收标准），严格按其执行：
+
+1) 先产出 local_datasource/DESIGN.md（接口表/字段映射表/取数链路/DuckDB表结构DDL/多源合并去重策略/失败回退策略）
+2) 然后实现 local_datasource/ 服务：FastAPI :3021 五端点（只读DuckDB）+ sync.py 采集入库器（vipdoc文件直读优先+tdx_down裸协议补充）+ selfcheck.py 自检脚本 + config.json + README.md
+3) 写 tickflow 侧 data/data_sources/local_tdx.yaml 配置
+4) 跑通 selfcheck.py 留下证据
+
+铁律：
+- 全部无客户端（vipdoc直读+tdx_down裸协议7709直连），禁TQ/禁17709/禁任何需打开客户端的通道
+- 上游取不到就返回空+error，禁止编造数据
+- 所有路径D盘；先DESIGN后代码
+- Python 用 backend/.venv（fastapi/uvicorn 已装），如需 pandas/duckdb 先 uv add
+
+完成后 git add 相关新文件并 commit（single commit，message: feat: local_datasource 服务+DuckDB统一库+tickflow YAML）
