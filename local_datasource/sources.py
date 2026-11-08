@@ -1,22 +1,28 @@
 # -*- coding: utf-8 -*-
-"""取数层：vipdoc 离线文件直读（优先） + tdx_down 裸协议 7709 直连（补充） + THS/Wind 探活。
+"""取数层：vipdoc 离线文件直读（优先） + tdx_down 裸协议 7709 直连（补充） + 同花顺/万得无客户端通道。
 
 - 不重写协议：行情/代码表/除权事件全部 import tdx_down（config.tdx_down_path 注入 sys.path）。
-- 铁律：只用 vipdoc 文件 + 7709 裸协议，不涉及任何客户端 / TQ / 17709。
+- 铁律：只用 vipdoc 文件 + 7709 裸协议 + 无客户端 HTTP/TCP 通道，不涉及任何客户端 / TQ / 17709。
+- 同花顺/万得的登录与会话铸造**不在本仓库实现**：只引用兄弟仓库已验证的纯协议脚本
+  （ths-data `mint_session.py`、wind-data `cosmos_client.py`），凭据留在本机 secrets，不打印、不入库。
 """
 from __future__ import annotations
 
 import glob
+import hashlib
+import json
 import os
 import re
 import struct
 import sys
+import subprocess
+import threading
 import time
 import datetime as dt
 
 import numpy as np
 
-from dscore import symbol_parts
+from dscore import infer_exchange, normalize_symbol, symbol_parts
 
 DAY_DTYPE = np.dtype([("d", "<u4"), ("o", "<u4"), ("h", "<u4"), ("l", "<u4"), ("c", "<u4"),
                       ("amt", "<f4"), ("vol", "<u4"), ("r", "<u4")])
@@ -274,24 +280,558 @@ def derive_snapshot_fields(q: dict, name: str | None, float_share: float | None)
     }
 
 
-# ================================================================ THS / Wind（只探活）
+# ================================================================ 同花顺（无客户端 HTTP）
+# 实测链路（勿重新逆向）：session.json(纯协议 RSA 登录产物) → docookie2.php 换全域 SSO cookie
+# → d.10jqka.com.cn / basic.10jqka.com.cn 各数据域，UA=Mozilla/4.0 + Referer=www.10jqka.com.cn。
 
-def probe_optional(cfg: dict, name: str) -> tuple[str, str]:
-    """无客户端 THS/Wind 通道探活 -> (status, message)。不可用即 skipped，不阻塞、不产数。"""
-    entry = (cfg.get("optional_sources") or {}).get(name) or {}
-    if not entry.get("enabled"):
-        return "skipped", "%s 未在 config.optional_sources 启用" % name
-    url = str(entry.get("probe_url") or "").strip()
-    if not url:
-        return "skipped", "%s 未配置 probe_url" % name
+
+class SourceUnavailable(RuntimeError):
+    """上游凭据/会话不可用：调用方记 sync_log=skipped，不阻塞其它源，不造数。"""
+
+
+THS_HEADERS = {"User-Agent": "Mozilla/4.0", "Referer": "http://www.10jqka.com.cn/", "Accept": "*/*"}
+# 交易所判定：marketid 17=沪 33=深 151=北（实测），marketType 后缀作二级回退，最后回退本地前缀规则。
+THS_MARKET_ID = {"17": "SH", "33": "SZ", "151": "BJ"}
+THS_MARKET_TYPE = {"sh": "SH", "sz": "SZ", "gem": "SZ", "bj": "BJ"}
+# realhead 字段号（实测 600519/000001/300750/920000 与 tdx_down 快照逐项对齐）
+THS_FIELD = {"last": "10", "prev_close": "6", "open": "7", "high": "8", "low": "9",
+             "volume": "13", "amount": "19", "limit_up": "69", "limit_down": "70"}
+_THS_COOKIE_CACHE: dict = {}
+_THS_LOCK = threading.Lock()
+
+
+def opt(cfg: dict, name: str) -> dict:
+    return (cfg.get("optional_sources") or {}).get(name) or {}
+
+
+def ths_to_code(symbol: str) -> str:
+    """'600519.SH' -> 'hs_600519'（沪深北统一 hs_ 前缀，实测）。"""
+    code = str(symbol or "").split(".")[0].strip()
+    if len(code) != 6 or not code.isdigit():
+        raise ValueError("symbol 无法转同花顺代码: %r" % symbol)
+    return "hs_" + code
+
+
+def ths_to_symbol(code: str, market_type: str = "", market_id: str = "") -> str | None:
+    """'hs_600519' + 'HS_stock_sh' / marketid -> '600519.SH'；识别不了返回 None。"""
+    raw = re.sub(r"^(hs|HS)_", "", str(code or "").strip())
+    digits = re.sub(r"\D", "", raw)
+    if len(digits) != 6:
+        return None
+    ex = THS_MARKET_ID.get(str(market_id or "").strip())
+    if not ex:
+        suffix = str(market_type or "").rsplit("_", 1)[-1].lower()
+        if suffix in ("sh", "sz", "gem", "bj"):
+            ex = THS_MARKET_TYPE[suffix]
+    return f"{digits}.{ex or infer_exchange(digits)}"
+
+
+def _ths_num(value):
+    """同花顺数值字段 -> float；空串与占位 '-1' 一律 None（不猜 0）。"""
+    text = str(value if value is not None else "").strip().replace(",", "")
+    if not text or text in ("-1", "-1.0", "-1.00"):
+        return None
     try:
-        import httpx
+        out = float(text)
+    except ValueError:
+        return None
+    return None if out != out or out in (float("inf"), float("-inf")) else out
 
-        resp = httpx.get(url, timeout=float(entry.get("timeout_sec", 5)))
-        return ("ok", "%s 探活 %s" % (name, resp.status_code)) if resp.status_code < 400 \
-            else ("skipped", "%s 探活 HTTP %s" % (name, resp.status_code))
+
+def _ths_parse_time(text):
+    """'2026-11-08 10:33:33 北京时间' / '2026-11-06 15:30' -> datetime；失败 None。"""
+    m = re.search(r"(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}(?::\d{2})?))?", str(text or ""))
+    if not m:
+        return None
+    hm = m.group(2) or "00:00:00"
+    if len(hm) == 5:                                  # '15:30' -> '15:30:00'
+        hm += ":00"
+    try:
+        return dt.datetime.strptime(f"{m.group(1)} {hm}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _ths_session(entry: dict) -> dict | None:
+    path = os.path.abspath(str(entry.get("session_file") or ""))
+    if not entry.get("session_file") or not os.path.exists(path):
+        return None
+    try:
+        sess = json.loads(open(path, encoding="utf-8").read())
+    except Exception:  # noqa: BLE000
+        return None
+    return sess if sess.get("sessionid") and sess.get("userid") else None
+
+
+def _ths_hours_left(sess: dict) -> float:
+    stamp = _ths_parse_time(sess.get("expires"))
+    return ((stamp - dt.datetime.now()).total_seconds() / 3600.0) if stamp else -1.0
+
+
+def _ths_mint(entry: dict) -> dict | None:
+    """续票：引用 ths-data 的纯协议 RSA 登录脚本（子进程，不 import 其客户端、不复制代码）。"""
+    script = str(entry.get("mint_script") or "")
+    if not script or not os.path.exists(script):
+        raise SourceUnavailable("未配置/未找到同花顺出票脚本 mint_session.py")
+    proc = subprocess.run([sys.executable, script], cwd=os.path.dirname(script),
+                          capture_output=True, text=True,
+                          timeout=float(entry.get("mint_timeout_sec", 120)))
+    sess = _ths_session(entry)
+    if sess and _ths_hours_left(sess) > 0:
+        return sess
+    # 脚本只打印长度/前缀，不含凭据全文；仍截断后再写日志
+    tail = ((proc.stdout or "") + (proc.stderr or "")).strip().replace("\n", " ")[-180:]
+    raise SourceUnavailable("同花顺续票失败(exit=%s): %s" % (proc.returncode, tail or "无输出"))
+
+
+def ths_cookie(cfg: dict, force: bool = False) -> str:
+    """sessionid → docookie2.php 全域 SSO cookie（仿写 ths_data.get_auth_cookie()）。"""
+    entry = opt(cfg, "ths")
+    if not entry.get("enabled"):
+        raise SourceUnavailable("config.optional_sources.ths.enabled=false")
+    with _THS_LOCK:
+        sess = _ths_session(entry)
+        if sess is None:
+            sess = _ths_mint(entry)
+        elif force or _ths_hours_left(sess) < float(entry.get("refresh_hours", 2)):
+            sess = _ths_mint(entry) or sess
+        if not sess:
+            raise SourceUnavailable("同花顺 session.json 不可用（出票失败）")
+        sid, uid = str(sess["sessionid"]), str(sess["userid"])
+        ttl = float(entry.get("cookie_ttl_sec", 600))
+        cache = _THS_COOKIE_CACHE
+        if not force and cache.get("sid") == sid and time.time() - cache.get("ts", 0) < ttl:
+            return cache["value"]
+        base = "@#!rsa_version!#@=default_5; @#!sessionid!#@=%s; @#!userid!#@=%s" % (sid, uid)
+        try:
+            import httpx
+
+            resp = httpx.get(entry.get("sso_url", "http://upass.10jqka.com.cn/docookie2.php"),
+                             params={"userid": uid, "sessionid": sid,
+                                     "signvalid": entry.get("signvalid", "")},
+                             headers={"Cookie": base, **THS_HEADERS},
+                             timeout=float(entry.get("timeout_sec", 15)), follow_redirects=True)
+        except Exception as e:  # noqa: BLE000
+            raise SourceUnavailable("docookie2.php 请求失败: %r" % (e,)) from e
+        if resp.status_code != 200:
+            raise SourceUnavailable("docookie2.php HTTP %d" % resp.status_code)
+        extra = "; ".join(v.split(";")[0] for k, v in resp.headers.items() if k.lower() == "set-cookie")
+        value = base + ("; " + extra if extra else "")
+        cache.update({"sid": sid, "value": value, "ts": time.time()})
+        return value
+
+
+def _ths_jsonpx(text: str) -> dict:
+    """'quotebridge_v2_realhead_hs_600519_last(({...}))' -> dict。"""
+    m = re.search(r"\((\{.*\})\)?\s*;?\s*$", text or "", re.S)
+    if not m:
+        raise SourceUnavailable("非 JSONP 响应: %s" % (text or "")[:120])
+    return json.loads(m.group(1))
+
+
+def _ths_get(cfg: dict, url: str, cookie: str | None, client=None):
+    """单发 GET（401/403 → 强刷 cookie 重试一次）。批量调用请传同一个 client 复用连接。"""
+    import httpx
+
+    own = client is None
+    client = client or httpx.Client(headers=THS_HEADERS, follow_redirects=True,
+                                    timeout=float(opt(cfg, "ths").get("timeout_sec", 15)))
+    try:
+        resp = client.get(url, headers={"Cookie": cookie or ""})
+        if resp.status_code in (401, 403):
+            resp = client.get(url, headers={"Cookie": ths_cookie(cfg, force=True)})
+        return resp
+    finally:
+        if own:
+            client.close()
+
+
+def ths_snapshot(cfg: dict, symbols: list[str]) -> tuple[list[dict], str]:
+    """realhead 快照。单只失败只计数跳过，不补数（返回 (rows, note)）。"""
+    entry = opt(cfg, "ths")
+    tpl = entry.get("snapshot_url", "https://d.10jqka.com.cn/v2/realhead/{code}/last.js")
+    cookie = ths_cookie(cfg)
+    rows, failed = [], 0
+    import httpx
+
+    with httpx.Client(headers=THS_HEADERS, follow_redirects=True,
+                      timeout=float(entry.get("timeout_sec", 15))) as client:      # 连接复用，200 只 ≈1 分钟
+        for sym in symbols:
+            try:
+                resp = _ths_get(cfg, tpl.format(code=ths_to_code(sym)), cookie, client)
+                if resp.status_code != 200:
+                    raise SourceUnavailable("HTTP %d" % resp.status_code)
+                items = _ths_jsonpx(resp.text).get("items") or {}
+                last, prev = _ths_num(items.get(THS_FIELD["last"])), _ths_num(items.get(THS_FIELD["prev_close"]))
+                vol = _ths_num(items.get(THS_FIELD["volume"]))
+                rows.append({
+                    "symbol": ths_to_symbol(items.get("5") or ths_to_code(sym), items.get("marketType"),
+                                            items.get("marketid")) or sym,
+                    "ths_code": ths_to_code(sym),
+                    "name": (items.get("name") or "").strip() or None,
+                    # updateTime = 行情时刻（闭市时是最后成交时刻）；time = 回包生成时刻，只作兜底。
+                    "snap_time": _ths_parse_time(items.get("updateTime")) or _ths_parse_time(items.get("time")),
+                    "last_price": last, "prev_close": prev,
+                    "open": _ths_num(items.get(THS_FIELD["open"])), "high": _ths_num(items.get(THS_FIELD["high"])),
+                    "low": _ths_num(items.get(THS_FIELD["low"])),
+                    "volume": None if vol is None else vol / 100.0,      # 实测单位=股 → 手
+                    "amount": _ths_num(items.get(THS_FIELD["amount"])),   # 元
+                    "change_pct": round((last - prev) / prev, 6) if last is not None and prev else None,
+                    "limit_up": _ths_num(items.get(THS_FIELD["limit_up"])),
+                    "limit_down": _ths_num(items.get(THS_FIELD["limit_down"])),
+                })
+            except Exception:  # noqa: BLE000
+                failed += 1
+    note = "%d/%d 只请求失败已跳过" % (failed, len(symbols)) if failed else "universe %d" % len(symbols)
+    if not rows and failed:
+        raise SourceUnavailable("同花顺快照全部失败（%d 只）" % failed)
+    return rows, note
+
+
+def ths_concepts(cfg: dict) -> tuple[list[dict], str]:
+    """概念板块树（total_list）展平：{concept_code, concept_name, parent_code, depth, ...}。"""
+    entry = opt(cfg, "ths")
+    resp = _ths_get(cfg, entry.get("concept_url", ""), ths_cookie(cfg))
+    if resp.status_code != 200:
+        raise SourceUnavailable("概念板块 HTTP %d" % resp.status_code)
+    body = json.loads(resp.text)
+    if int(body.get("status_code", -1)) != 0:
+        raise SourceUnavailable("概念板块 status_code=%s %s" % (body.get("status_code"), body.get("status_msg")))
+    out: list[dict] = []
+
+    def walk(nodes, depth: int, parent: str):
+        for node in nodes or []:
+            code = str(node.get("index_code") or "").strip()
+            if not code:
+                continue
+            out.append({"concept_code": code, "concept_name": node.get("concept_name"),
+                        "parent_code": parent, "depth": depth, "degree": node.get("degree"),
+                        "concept_degree": node.get("concept_degree"),
+                        "market_id": str(node.get("market_id") or "")})
+            walk(node.get("children_concepts"), depth + 1, code)
+
+    walk(body.get("data"), 0, "")
+    if not out:
+        raise SourceUnavailable("概念板块返回 0 条")
+    return out, "概念 %d 个（含子概念）" % len(out)
+
+# ================================================================ 万得（无客户端 REST）
+# 实测模板（wmstock_api.md §8.1 / §9.1）：会话头 windsessionid=<Sky sessionId>，
+# POST {strategyservice|conversionservice}/app/expoHttp(.htm|/{cmd})，信封 resultCode∈{"0","200"}。
+# 0102001 资金流 = 账号权益死锁，代码里不发（表留位，见 DESIGN §8-9）。
+
+WIND_CLIENT_INFO = {"appType": "210", "clientType": "210", "appVersion": "8.2.0", "channelCode": "0"}
+WIND_SID_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def wind_check_key(wind_code: str, trade_date: str, user_id, seed: str) -> str:
+    """checkKey = MD5(windCode + tradeDate + userId + seed) 大写十六进制（§9.1 实锤）。
+
+    目前只被 0102001（权益死锁、禁止再试）使用；公式留此并由 selfcheck 用实测向量守住。
+    """
+    raw = "%s%s%s%s" % (wind_code, trade_date, user_id, seed)
+    return hashlib.md5(raw.encode()).hexdigest().upper()
+
+
+def _wind_headers(entry: dict, sid: str) -> dict:
+    return {"User-Agent": entry.get("user_agent", "okhttp/4.9.3"),
+            "windsessionid": sid, "Cookie": "windsessionid=" + sid}
+
+
+def _wind_enabled(cfg: dict) -> dict:
+    entry = opt(cfg, "wind")
+    if not entry.get("enabled"):
+        raise SourceUnavailable("config.optional_sources.wind.enabled=false")
+    return entry
+
+
+def _wind_sid_files(entry: dict) -> list[str]:
+    files = entry.get("session_files") or ([entry.get("session_file")] if entry.get("session_file") else [])
+    out: list[str] = []
+    for pattern in files:
+        out.extend(sorted(glob.glob(str(pattern))))
+    return out
+
+
+def _read_json(path: str) -> dict | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE000
+        return None
+
+
+def wind_cached_sids(cfg: dict) -> list[str]:
+    """从 runtime 会话文件里取候选 sid（不打印值）。"""
+    entry = _wind_enabled(cfg)
+    out = []
+    for path in _wind_sid_files(entry):
+        data = _read_json(path)
+        if not data:
+            continue
+        for value in data.values():
+            if isinstance(value, str) and WIND_SID_RE.fullmatch(value) and value not in out:
+                out.append(value)
+    return out
+
+
+def wind_request(cfg: dict, sid: str, service: str, cmd: str, param: dict,
+                 form_extra: dict | None = None, with_client_info: bool = True) -> dict:
+    """expoHttp 一发。401/403=会话问题(SourceUnavailable)，其它错误抛 RuntimeError。"""
+    import httpx
+
+    entry = _wind_enabled(cfg)
+    base = entry.get("base_url", "https://wmstock.wind.com.cn").rstrip("/")
+    if service == "conversionservice":
+        url = base + entry.get("conversion_path", "/conversionservice/app/expoHttp.htm")
+    else:
+        url = base + entry.get("strategy_path", "/strategyservice/app/expoHttp") + "/" + cmd
+    form = {"cmdCode": cmd, "param": json.dumps(param, ensure_ascii=False)}
+    if with_client_info:
+        form["clientInfo"] = json.dumps(entry.get("client_info", WIND_CLIENT_INFO), ensure_ascii=False)
+    form.update(form_extra or {})
+    resp = httpx.post(url, headers=_wind_headers(entry, sid), data=form,
+                      timeout=float(entry.get("timeout_sec", 25)))
+    if resp.status_code in (401, 403):
+        raise SourceUnavailable("wind 会话拒绝 HTTP %d %s" % (resp.status_code, resp.text[:120]))
+    if resp.status_code != 200:
+        raise RuntimeError("wind %s HTTP %d %s" % (cmd, resp.status_code, resp.text[:160]))
+    body = json.loads(resp.text)
+    if str(body.get("resultCode")) not in ("0", "200"):
+        raise RuntimeError("wind %s resultCode=%s %s" % (cmd, body.get("resultCode"),
+                                                         str(body.get("resultMessage"))[:120]))
+    return body
+
+
+def wind_alive(cfg: dict, sid: str) -> bool:
+    """0501001 会话活性（只判 HTTP 层，200=会话有效）。"""
+    try:
+        wind_request(cfg, sid, "strategyservice", "0501001",
+                     {"stockCode": "600519.SH", "version": 7},
+                     form_extra={"sessionId": sid}, with_client_info=False)
+    except SourceUnavailable:
+        return False
+    except Exception:  # noqa: BLE000  业务层报错但会话已通过 = 活性可用
+        return True
+    return True
+
+
+def wind_mint(cfg: dict) -> str | None:
+    """重铸会话：引用 wind-data 的 cosmos_client.py（纯协议 TCP 握手），从 run log 取 SESSION ID。
+
+    带冷却（mint_cooldown_sec）：铸造失败时不每次同步都重打上游。
+    """
+    entry = _wind_enabled(cfg)
+    script = str(entry.get("mint_script") or "")
+    if not script or not os.path.exists(script):
+        raise SourceUnavailable("未配置/未找到 wind 会话铸造脚本 cosmos_client.py")
+    script = os.path.abspath(script)
+    # cosmos_client.py 把 run log 写在 <wind 仓库根>/runtime/logs/cosmos_client_run1（src/scripts 上两级）
+    logs = str(entry.get("mint_log_dir") or
+                os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(script))),
+                             "runtime", "logs", "cosmos_client_run1"))
+    state_path = os.path.join(cfg["data_dir"], "wind_mint_state.json")
+    cooldown = float(entry.get("mint_cooldown_sec", 1800))
+    if os.path.exists(state_path) and time.time() - os.path.getmtime(state_path) < cooldown:
+        prev = _read_json(state_path) or {}
+        raise SourceUnavailable("%ds 冷却内不重铸（上次 %s：%s）"
+                                % (cooldown, prev.get("ts"), prev.get("reason")))
+    py = str(entry.get("mint_python") or sys.executable)
+    try:
+        proc = subprocess.run([py, script], cwd=os.path.dirname(script),
+                              capture_output=True, text=True,
+                              timeout=float(entry.get("mint_timeout_sec", 120)))
+        rc, err = proc.returncode, (proc.stderr or proc.stdout or "")
+    except OSError as e:
+        rc, err = -1, repr(e)
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    files = sorted(glob.glob(os.path.join(logs, "run_*.log")), key=os.path.getmtime, reverse=True)
+    sid, reason = None, "exit=%s %s" % (rc, err.strip().replace("\n", " ")[-160:])
+    if files:
+        text = open(files[0], encoding="utf-8", errors="replace").read()
+        hit = re.search(r"SESSION ID = ([0-9a-f]{32})", text)
+        sid = hit.group(1) if hit else None
+        if not sid:
+            why = re.search(r"(Session Auth fail[^\n]*|Auth.{0,4}Fail|login failed[^\n]*)", text)
+            if why:
+                reason = why.group(1)[:160]
+    if not sid:
+        os.makedirs(cfg["data_dir"], exist_ok=True)
+        json.dump({"ts": stamp, "reason": reason}, open(state_path, "w", encoding="utf-8"))
+        raise SourceUnavailable("cosmos_client 重铸未得会话：%s" % reason)
+    cache = str(entry.get("session_file") or "")
+    if cache:
+        os.makedirs(os.path.dirname(os.path.abspath(cache)), exist_ok=True)
+        json.dump({"windsessionid": sid, "minted_at": stamp},
+                  open(cache, "w", encoding="utf-8"))
+    return sid
+
+
+def wind_session(cfg: dict, force_mint: bool = False) -> tuple[str | None, str]:
+    """可用 sid 或 (None, 原因)。缓存会话逐个活性校验，全失效才重铸一次。"""
+    try:
+        sids = wind_cached_sids(cfg)
+    except SourceUnavailable as e:
+        return None, str(e)
+    if not force_mint:
+        for sid in sids:
+            if wind_alive(cfg, sid):
+                return sid, "复用 runtime 缓存会话（候选 %d 个）" % len(sids)
+    if sids:
+        reason = "runtime 缓存会话全部失效（403 SessionId 无效或已过期，候选 %d 个）" % len(sids)
+    else:
+        reason = "runtime 无会话文件"
+    try:
+        sid = wind_mint(cfg)
+    except SourceUnavailable as e:
+        return None, "%s；重铸未成功：%s" % (reason, e)
     except Exception as e:  # noqa: BLE000
-        return "skipped", "%s 探活失败: %s" % (name, e)
+        return None, "%s；重铸异常：%r" % (reason, e)
+    if sid and wind_alive(cfg, sid):
+        return sid, "重铸会话有效"
+    return None, "%s；重铸会话未通过网关校验" % reason
+
+
+def _wind_trade_date(body: dict, param_date: str | None = None) -> str:
+    stamp = body.get("returnTime")
+    if stamp:
+        try:
+            return dt.datetime.fromtimestamp(int(stamp) / 1000.0).strftime("%Y%m%d")
+        except (TypeError, ValueError, OSError):
+            pass
+    return param_date or ""
+
+
+def _ymd(value) -> str:
+    """'2026-10-24' / '20260930' / None -> 'YYYYMMDD'（入库前统一成 strptime 可用的整数串）。"""
+    digits = re.sub(r"\D", "", str(value or ""))
+    return digits[:8] if len(digits) >= 8 else ""
+
+
+def parse_lhb(body: dict) -> tuple[list[dict], str]:
+    """0101001 龙虎榜：resultObject=["YYYYMMDD", [{windCode,name,chg,seats,onBillNum}]]。"""
+    obj = body.get("resultObject")
+    if not isinstance(obj, list) or len(obj) < 2 or not isinstance(obj[1], list):
+        raise SourceUnavailable("0101001 resultObject 结构异常: %s" % str(obj)[:80])
+    trade_date = str(obj[0] or _wind_trade_date(body))
+    rows = []
+    for item in obj[1]:
+        chg = _ths_num(item.get("chg"))                      # 上游给百分数：-0.68 = -0.68%
+        rows.append({"trade_date": trade_date,
+                     "symbol": normalize_symbol(item.get("windCode")) or str(item.get("windCode") or ""),
+                     "name": item.get("name"),
+                     "chg_pct": None if chg is None else round(chg / 100.0, 8),
+                     "seats": item.get("seats"), "on_bill_num": item.get("onBillNum")})
+    return rows, "榜单日 %s，席位标的 %d 条" % (trade_date, len(rows))
+
+
+def parse_calendar(body: dict) -> tuple[list[dict], str]:
+    """0100001 复盘日历：resultObject=["YYYYMMDD", ...]（新→旧）。"""
+    obj = body.get("resultObject")
+    if not isinstance(obj, list) or not obj:
+        raise SourceUnavailable("0100001 resultObject 非日期数组: %s" % str(obj)[:80])
+    rows = [{"trade_date": str(d)} for d in obj if re.fullmatch(r"\d{8}", str(d))]
+    if not rows:
+        raise SourceUnavailable("0100001 无可解析交易日")
+    return rows, "交易日 %d 天（最新 %s）" % (len(rows), obj[0])
+
+
+def parse_forecast(body: dict) -> tuple[list[dict], str]:
+    """0246001 业绩预告列表。"""
+    obj = body.get("resultObject")
+    if not isinstance(obj, list):
+        raise SourceUnavailable("0246001 resultObject 结构异常: %s" % str(obj)[:80])
+    trade_date = _wind_trade_date(body)                      # 分区基准 = 网关返回日
+    rows = []
+    for item in obj:
+        low, high = _ths_num(item.get("growthLowerLimit")), _ths_num(item.get("growthUpperLimit"))
+        rows.append({"trade_date": trade_date,
+                     "symbol": normalize_symbol(item.get("windCode")) or str(item.get("windCode") or ""),
+                     "name": item.get("windName"),
+                     "report_year": str(item.get("year") or ""), "report_period": str(item.get("period") or ""),
+                     "pre_alert_type": item.get("preAlertType"),
+                     "net_profit_range": item.get("foretellingNetProfit"),
+                     "net_profit_changing": item.get("foretellingNetProfitChanging"),
+                     "growth_lower_pct": None if low is None else round(low / 100.0, 8),
+                     "growth_upper_pct": None if high is None else round(high / 100.0, 8),
+                     "alert_date": _ymd(item.get("recentAlertDate")),
+                     "prepare_date": _ymd(item.get("prepareDaylightDate"))})
+    return rows, "预告 %d 条" % len(rows)
+
+
+def parse_stock_check(body: dict, symbol: str) -> tuple[list[dict], str]:
+    """0501001 个股体检/扫雷：resultObject 是单个 dict，整体存 payload JSON（字段太多且不固定）。"""
+    obj = body.get("resultObject")
+    if not isinstance(obj, dict) or not obj:
+        raise SourceUnavailable("0501001 resultObject 结构异常: %s" % str(obj)[:80])
+    return [{"trade_date": _wind_trade_date(body), "symbol": symbol,
+             "report_date": _ymd(obj.get("achievementTime")),
+             "payload": json.dumps(obj, ensure_ascii=False)}], "体检 %s" % symbol
+
+
+def wind_lhb(cfg: dict, sid: str, label_code: str) -> tuple[list[dict], str]:
+    return parse_lhb(wind_request(cfg, sid, "strategyservice", "0101001", {"labelCode": label_code}))
+
+
+def wind_calendar(cfg: dict, sid: str) -> tuple[list[dict], str]:
+    entry = opt(cfg, "wind")
+    return parse_calendar(wind_request(cfg, sid, "conversionservice", "0100001",
+                                       {"userId": entry.get("user_id")}))
+
+
+def wind_forecast(cfg: dict, sid: str, label_code: str) -> tuple[list[dict], str]:
+    return parse_forecast(wind_request(cfg, sid, "strategyservice", "0246001", {"labelCode": label_code}))
+
+
+def wind_stock_check(cfg: dict, sid: str, symbols: list[str]) -> tuple[list[dict], str]:
+    """逐个标的发 0501001（param + sessionId 同 body，F5MineBusiness 原样复刻）。"""
+    rows, failed = [], 0
+    for sym in symbols:
+        try:
+            body = wind_request(cfg, sid, "strategyservice", "0501001",
+                                {"stockCode": sym, "version": 7},
+                                form_extra={"sessionId": sid}, with_client_info=False)
+            got, _ = parse_stock_check(body, sym)
+            rows.extend(got)
+        except SourceUnavailable:
+            raise
+        except Exception:  # noqa: BLE000
+            failed += 1
+    note = "体检 %d/%d 只" % (len(rows), len(symbols)) + ("，失败 %d" % failed if failed else "")
+    if not rows:
+        raise SourceUnavailable("0501001 未返回任何个股体检数据")
+    return rows, note
+
+
+# ---- 离线回放：会话不可用时用 wind-data 存档的真实响应喂解析器（selfcheck 用，不产库数据）
+
+WIND_CMD_CODE = {"0101001": "wind_lhb", "0100001": "wind_calendar",
+                 "0501001": "wind_stockcheck", "0246001": "wind_forecast"}
+WIND_PARSERS = {"0101001": parse_lhb, "0100001": parse_calendar,
+                "0246001": parse_forecast, "0501001": None}   # 0501001 需从请求里取 symbol
+
+def wind_replay(cfg: dict, evidence_dir: str) -> dict[str, tuple[list[dict], str, str]]:
+    """{dataset: (rows, note, 响应日期)}，来自已存档的真实响应（不联网）。文件缺失即该项缺席。"""
+    out: dict[str, tuple[list[dict], str, str]] = {}
+    for path in sorted(glob.glob(os.path.join(evidence_dir, "*.json"))):
+        rec = _read_json(path) or {}
+        cmd = str(rec.get("cmdCode") or "") or next(
+            (c for c in WIND_CMD_CODE
+             if c in str(rec.get("name") or "") or c in os.path.basename(path)), "")
+        parser, dataset = WIND_PARSERS.get(cmd), WIND_CMD_CODE.get(cmd, "")
+        if not dataset or not rec.get("body"):
+            continue
+        try:
+            body = json.loads(rec["body"])
+            if cmd == "0501001":
+                param = json.loads((rec.get("form") or {}).get("param") or "{}")
+                parser = lambda b, s=normalize_symbol(param.get("stockCode")) or "": parse_stock_check(b, s)
+            rows, note = parser(body)
+        except (SourceUnavailable, ValueError, TypeError):
+            continue
+        out[WIND_CMD_CODE[cmd]] = (rows, note, str(rec.get("resp_headers", {}).get("Date", ""))[:29])
+    return out
 
 
 def elapsed(t0: float) -> float:

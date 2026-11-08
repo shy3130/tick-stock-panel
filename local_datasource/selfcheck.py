@@ -19,6 +19,9 @@ from pathlib import Path
 import httpx
 
 BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE))
+
+import sources as src                                                 # noqa: E402
 PY = sys.executable
 SYMBOLS = ("600519.SH", "000001.SZ")
 DAILY_FIELDS = {"symbol", "date", "open", "high", "low", "close", "volume", "amount"}
@@ -61,6 +64,7 @@ def ensure_data(mode: str) -> None:
     sh([PY, "sync.py", "--realtime"])
     sh([PY, "sync.py", "--minute-live", "--symbols", ",".join(SYMBOLS)])
     sh([PY, "sync.py", "--adj", "--symbols", ",".join(SYMBOLS)])
+    sh([PY, "sync.py", "--extra"])   # 同花顺 + 万得旁路源（universe 走 config）
     if mode == "daily":
         sh([PY, "sync.py", "--daily"])
 
@@ -196,6 +200,97 @@ def run_checks() -> None:
     check("未知 symbol → 空数组", ghost.get("data") == [], json.dumps(ghost)[:200])
 
 
+# ---------------------------------------------------------------- 旁路源（同花顺 / 万得）
+
+def db_rows(sql: str, params: tuple = ()) -> list[dict]:
+    """自检直接查库（旁路源不占 tickflow 五端点，见 DESIGN §2）。只读短连接，与服务层互不阻塞。"""
+    from dscore import connect_read, load_config  # noqa: PLC0415
+
+    conn = connect_read(load_config())
+    try:
+        cur = conn.execute(sql, list(params))
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def last_sync(dataset: str) -> dict | None:
+    rows = db_rows("SELECT status, rows, message FROM sync_log WHERE dataset=? ORDER BY seq DESC LIMIT 1",
+                   (dataset,))
+    return rows[0] if rows else None
+
+
+def check_ths() -> None:
+    print("\n[selfcheck] 8) 同花顺无客户端源（ths_snapshot / ths_concept）")
+    try:
+        ths = db_rows("SELECT * FROM ths_snapshot WHERE symbol IN (?, ?)", tuple(SYMBOLS))
+    except Exception as e:  # noqa: BLE000
+        check("ths_snapshot 可读", False, repr(e)[:200])
+        return
+    log = last_sync("ths_snapshot")
+    check("ths_snapshot 有行", len(ths) > 0, json.dumps(log, ensure_ascii=False)[:260])
+    check("ths 覆盖 600519.SH/000001.SZ", {r["symbol"] for r in ths} >= set(SYMBOLS),
+          str(sorted(r["symbol"] for r in ths)))
+    tdx = {r["symbol"]: r for r in
+           db_rows("SELECT symbol, last_price, volume, amount FROM realtime_snapshot WHERE symbol IN (?, ?)",
+                   tuple(SYMBOLS))}
+    ths_by = {r["symbol"]: r for r in ths}
+    pairs = [(sym, ths_by[sym], tdx[sym]) for sym in sorted(tdx) if sym in ths_by]
+    check("ths 快照可与 tdx_down 快照配对", len(pairs) == len(SYMBOLS), str([p[0] for p in pairs]))
+    diffs = [(s, a["last_price"], b["last_price"]) for s, a, b in pairs
+             if a["last_price"] and b["last_price"] and abs(a["last_price"] - b["last_price"]) / b["last_price"] > 0.02]
+    check("ths 现价与 tdx_down 一致（相对差 ≤2%）", bool(pairs) and not diffs, json.dumps(diffs, default=str)[:240])
+    ratios = [(s, round(a["volume"] / b["volume"], 4)) for s, a, b in pairs if a["volume"] and b["volume"]]
+    check("ths volume 单位=手（与 tdx_down 同日比值 ≈1）", bool(ratios) and all(0.95 < r < 1.05 for _, r in ratios),
+          json.dumps(ratios)[:240])
+    concepts = db_rows("SELECT count(*) n FROM ths_concept")[0]["n"]
+    clog = last_sync("ths_concept")
+    check("ths_concept 有行或有明确 skipped 原因",
+          concepts > 0 or (clog and clog["status"] == "skipped" and len(str(clog["message"])) > 4),
+          json.dumps({"rows": concepts, "log": clog}, ensure_ascii=False)[:260])
+    conv = [(src.ths_to_code("600519.SH"), src.ths_to_symbol("hs_920000", "", "151"),
+             src.ths_to_symbol("hs_300750", "HS_stock_gem"))]
+    check("ths 代码互转（hs_ ↔ CODE.EX，沪/深/北）",
+          conv[0][0] == "hs_600519" and conv[0][1] == "920000.BJ" and conv[0][2] == "300750.SZ", str(conv))
+
+
+def check_wind() -> None:
+    print("[selfcheck] 9) 万得无客户端 REST（wind_lhb / wind_calendar / wind_stockcheck / wind_forecast）")
+    try:
+        tables = {r["table_name"] for r in db_rows(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'wind_%'")}
+    except Exception as e:  # noqa: BLE000
+        check("wind 表可读", False, repr(e)[:200])
+        return
+    check("wind 五表建表（含 0102001 留位表）",
+          {"wind_lhb", "wind_calendar", "wind_stockcheck", "wind_forecast", "wind_moneyflow"} <= tables,
+          str(sorted(tables)))
+    for table in ("wind_lhb", "wind_calendar", "wind_stockcheck", "wind_forecast"):
+        n = db_rows(f"SELECT count(*) n FROM {table}")[0]["n"]          # noqa: B950, S608 名字来自白名单
+        log = last_sync(table)
+        ok = n > 0 or (log and log["status"] in ("skipped", "failed") and len(str(log["message"])) > 4)
+        check(f"{table} 行数>0 或有明确 skipped/failed 原因", ok,
+              json.dumps({"rows": n, "log": log}, ensure_ascii=False)[:300])
+    parsed = db_rows("SELECT dataset, rows, message FROM sync_log WHERE dataset LIKE 'wind_%.parser' "
+                     "AND status = 'ok' ORDER BY seq DESC LIMIT 4")
+    check("wind 解析器对真实响应用例通过（离线自检，会话不可用时仍守映射）", len(parsed) == 4,
+          json.dumps(parsed, ensure_ascii=False)[:300])
+    known = "81265723D521548DA3460E223E502F60"      # §9.1 实测 200 请求里的 checkKey
+    got = src.wind_check_key("600519.SH", "20261106", 100820805, "test")
+    check("wind checkKey 公式（MD5 大写，seed=test）", got == known, "%s != %s" % (got, known))
+    mf = last_sync("wind_moneyflow")
+    check("0102001 资金流按约定不再请求（表留位）",
+          "wind_moneyflow" in tables and not (mf and mf["status"] == "ok"),
+          json.dumps(mf, ensure_ascii=False)[:200])
+
+
+def run_extra_checks() -> None:
+    """旁路源：同花顺 / 万得不占 tickflow 五端点，直接查库并与 tdx_down 交叉校验。"""
+    check_ths()
+    check_wind()
+
+
 ROOT = ""
 
 
@@ -214,6 +309,7 @@ def main() -> int:
     code = 1
     try:
         run_checks()
+        run_extra_checks()
     finally:
         proc.terminate()
         try:

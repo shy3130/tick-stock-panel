@@ -8,9 +8,13 @@
     python sync.py --minute          # vipdoc .lc5 批量入库（5m，可选大件）
     python sync.py --minute-live --symbols 600519.SH,000001.SZ   # 协议拉 1m 入库
     python sync.py --adj --symbols 600519.SH
+    python sync.py --ths              # 同花顺无客户端：realhead 快照 + 概念板块 → ths_snapshot / ths_concept
+    python sync.py --wind             # 万得 REST：龙虎榜/日历/体检/预告 → wind_* 四表
+    python sync.py --extra            # 以上两源一起
     python sync.py --loop            # 常驻：盘中定时刷快照，每日一次增量
 
-多源同表合并按优先级 vipdoc > tdx_down > ths > wind（见 DESIGN §4）。上游取不到只记 sync_log，不造数。
+多源同表合并按优先级 vipdoc > tdx_down > ths > wind（见 DESIGN §4）。上游取不到只记 sync_log（skipped/failed），不造数。
+同花顺/万得是**旁路源**：各自的表不进 tickflow 五端点，下游直接查库；任一源挂了不影响主链路。
 """
 from __future__ import annotations
 
@@ -458,13 +462,134 @@ def sync_realtime(conn, cfg, universe_limit: int | None = None) -> tuple[int, st
     return n, partial
 
 
-# ---------------------------------------------------------------- 探活 / 编排
+# ---------------------------------------------------------------- 同花顺（无客户端）
 
-def probe_optional(conn, cfg) -> None:
-    for name in ("ths", "wind"):
-        status, msg = src.probe_optional(cfg, name)
-        log_sync(conn, "daily", name, status, 0, 0.0, msg)
+THS_SNAPSHOT_COLS = ["symbol", "ths_code", "name", "snap_time", "last_price", "prev_close", "open",
+                     "high", "low", "volume", "amount", "change_pct", "limit_up", "limit_down"]
+THS_CONCEPT_COLS = ["concept_code", "concept_name", "parent_code", "depth", "degree",
+                    "concept_degree", "market_id"]
 
+def ths_universe(conn, cfg, limit: int | None = None) -> list[str]:
+    """universe = 库内 realtime_snapshot 成交额 top N（与 tickflow 覆盖面同源），--symbols 覆盖。"""
+    n = int(cfg.get("optional_sources", {}).get("ths", {}).get("snapshot_limit", 200)) if limit is None else int(limit)
+    if n <= 0:
+        return []
+    return [r[0] for r in conn.execute(
+        "SELECT symbol FROM realtime_snapshot ORDER BY amount DESC NULLS LAST LIMIT ?", [n]).fetchall()]
+
+def _log_extra(conn, dataset: str, source: str, status: str, seconds: float, message: str) -> int:
+    """上游不可用(skipped)/出错(failed)：只记 sync_log，一律不产数。"""
+    log_sync(conn, dataset, source, status, 0, seconds, str(message)[:400])
+    return 0
+
+def sync_ths_snapshot(conn, cfg, symbols: list[str] | None = None) -> int:
+    t0 = time.time()
+    universe = symbols or ths_universe(conn, cfg)
+    if not universe:
+        return _log_extra(conn, "ths_snapshot", "ths", "skipped", time.time() - t0,
+                          "realtime_snapshot 无 universe（先跑 sync.py --realtime 或给 --symbols）")
+    try:
+        rows, note = src.ths_snapshot(cfg, universe)
+    except src.SourceUnavailable as e:
+        return _log_extra(conn, "ths_snapshot", "ths", "skipped", time.time() - t0, e)
+    except Exception as e:  # noqa: BLE000
+        return _log_extra(conn, "ths_snapshot", "ths", "failed", time.time() - t0, repr(e))
+    if not rows:
+        return _log_extra(conn, "ths_snapshot", "ths", "skipped", time.time() - t0, note or "同花顺返回 0 行")
+    stage = pd.DataFrame(rows)
+    cols = [c for c in THS_SNAPSHOT_COLS if c in stage.columns]
+    n = replace_rows(conn, stage[cols], "ths_snapshot", cols, "ths")
+    log_sync(conn, "ths_snapshot", "ths", "ok", n, time.time() - t0, note)
+    return n
+
+def sync_ths_concept(conn, cfg) -> int:
+    """概念板块树入 ths_concept。实测 total_list 只给概念层级（无成分股清单），
+    ponytail: 上游补出成分接口时再加 ths_concept_member 表，不在这里猜接口。"""
+    t0 = time.time()
+    try:
+        rows, note = src.ths_concepts(cfg)
+    except src.SourceUnavailable as e:
+        return _log_extra(conn, "ths_concept", "ths", "skipped", time.time() - t0, e)
+    except Exception as e:  # noqa: BLE000
+        return _log_extra(conn, "ths_concept", "ths", "failed", time.time() - t0, repr(e))
+    n = upsert(conn, pd.DataFrame(rows)[THS_CONCEPT_COLS], "ths_concept", ["concept_code"],
+               [(c, c) for c in THS_CONCEPT_COLS], "ths")
+    log_sync(conn, "ths_concept", "ths", "ok" if n else "skipped", n, time.time() - t0, note)
+    return n
+
+def sync_ths(conn, cfg, symbols: list[str] | None = None) -> dict:
+    return {"ths_snapshot": sync_ths_snapshot(conn, cfg, symbols),
+            "ths_concept": sync_ths_concept(conn, cfg)}
+
+# ---------------------------------------------------------------- 万得（无客户端 REST）
+
+WIND_DATASETS = ("wind_lhb", "wind_calendar", "wind_stockcheck", "wind_forecast")
+WIND_STEPS = [
+    ("wind_lhb", "label", ["trade_date", "symbol"],
+     ["trade_date", "symbol", "name", "chg_pct", "seats", "on_bill_num"], ("trade_date",)),
+    ("wind_calendar", None, ["trade_date"], ["trade_date"], ("trade_date",)),
+    ("wind_stockcheck", "symbols", ["trade_date", "symbol"],
+     ["trade_date", "symbol", "report_date", "payload"], ("trade_date", "report_date")),
+    ("wind_forecast", "label", ["trade_date", "symbol"],
+     ["trade_date", "symbol", "name", "report_year", "report_period", "pre_alert_type",
+      "net_profit_range", "net_profit_changing", "growth_lower_pct", "growth_upper_pct",
+      "alert_date", "prepare_date"], ("trade_date", "alert_date", "prepare_date")),
+]
+
+def sync_wind(conn, cfg, symbols: list[str] | None = None) -> dict:
+    out: dict[str, object] = {}
+    entry = cfg.get("optional_sources", {}).get("wind", {})
+    t0 = time.time()
+    # 0102001 资金流：账号权益死锁，按约定不再请求，只留表位 + 一条 skipped 说明
+    out["wind_moneyflow"] = _log_extra(conn, "wind_moneyflow", "wind", "skipped", 0.0,
+                                       "0102001 账号权益死锁，不再请求；表留位")
+    sid, why = src.wind_session(cfg)
+    if not sid:
+        # 会话不可用：只跳过 + 记原因；顺带用已落盘的**真实响应**验一遍解析映射（不入库，证明代码可用）
+        for dataset in WIND_DATASETS:
+            _log_extra(conn, dataset, "wind", "skipped", time.time() - t0, why)
+        for dataset, (rows, note, stamp) in sorted(src.wind_replay(cfg, str(entry.get("evidence_dir") or "")).items()):
+            log_sync(conn, dataset + ".parser", "wind", "ok" if rows else "failed", len(rows), 0.0,
+                     "离线真实响应解析自检（响应 %s）：%s" % (stamp, note))
+        out["session"] = "skipped: " + why
+        return out
+    out["session"] = why
+    label_code = str(entry.get("label_code", "600519"))
+    check_symbols = symbols or [s for s in (normalize_symbol(x) for x in entry.get("check_symbols", [])) if s]
+    fetchers = {"wind_lhb": lambda: src.wind_lhb(cfg, sid, label_code),
+                "wind_calendar": lambda: src.wind_calendar(cfg, sid),
+                "wind_stockcheck": lambda: src.wind_stock_check(cfg, sid, check_symbols),
+                "wind_forecast": lambda: src.wind_forecast(cfg, sid, label_code)}
+    for dataset, arg, keys, cols, date_cols in WIND_STEPS:
+        step_t0 = time.time()
+        if arg == "symbols" and not check_symbols:
+            out[dataset] = _log_extra(conn, dataset, "wind", "skipped", step_t0,
+                                      "wind.check_symbols 未配置且无 --symbols")
+            continue
+        try:
+            rows, note = fetchers[dataset]()
+            if not rows:
+                out[dataset] = _log_extra(conn, dataset, "wind", "skipped", time.time() - step_t0,
+                                          note or "上游返回 0 行")
+                continue
+            stage = pd.DataFrame(rows)
+            exprs = [(c, STRPTIME.format(col=c) if c in date_cols else c) for c in cols]
+            out[dataset] = upsert(conn, stage, dataset, keys, exprs, "wind")
+            log_sync(conn, dataset, "wind", "ok", out[dataset], time.time() - step_t0, note)
+        except src.SourceUnavailable as e:
+            out[dataset] = _log_extra(conn, dataset, "wind", "skipped", time.time() - step_t0, e)
+        except Exception as e:  # noqa: BLE000
+            out[dataset] = _log_extra(conn, dataset, "wind", "failed", time.time() - step_t0, repr(e))
+    return out
+
+def sync_extra(conn, cfg, symbols: list[str] | None = None) -> dict:
+    """两个无客户端补充源。任一失败只影响自己那条 sync_log，不阻塞 tdx/vipdoc 主链路。"""
+    out = {}
+    out.update(sync_ths(conn, cfg, symbols))
+    out.update(sync_wind(conn, cfg, symbols))
+    return out
+
+# ---------------------------------------------------------------- 编排
 
 def last_sync_ts(conn, dataset: str, source: str) -> dt.datetime | None:
     row = conn.execute("SELECT max(ts) FROM sync_log WHERE dataset=? AND source=?", [dataset, source]).fetchone()
@@ -494,7 +619,7 @@ def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
             out["financial"] = sync_financial(conn, cfg)
             n, err = sync_realtime(conn, cfg)
             out["realtime"] = {"rows": n, "error": err}
-            probe_optional(conn, cfg)
+            out.update(sync_extra(conn, cfg, symbols))
         elif mode == "realtime":
             n, err = sync_realtime(conn, cfg)
             out["realtime"] = {"rows": n, "error": err}
@@ -504,6 +629,13 @@ def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
             out["minute_live"] = sync_minute_live(conn, cfg, symbols or [])
         elif mode == "adj":
             out["adj_factor"] = sync_adj_factor(conn, cfg, symbols)
+        elif mode in ("ths", "wind", "extra"):
+            if mode == "ths":
+                out.update(sync_ths(conn, cfg, symbols))
+            elif mode == "wind":
+                out.update(sync_wind(conn, cfg, symbols))
+            else:
+                out.update(sync_extra(conn, cfg, symbols))
         else:
             raise SystemExit(f"未知模式: {mode}")
         for key, val in out.items():
@@ -550,6 +682,9 @@ def main() -> int:
     ap.add_argument("--minute-live", action="store_true", help="协议拉 1m 入库（需 --symbols）")
     ap.add_argument("--adj", action="store_true", help="只算除权因子")
     ap.add_argument("--loop", action="store_true", help="常驻模式")
+    ap.add_argument("--ths", action="store_true", help="同花顺无客户端：快照 + 概念板块入库")
+    ap.add_argument("--wind", action="store_true", help="万得无客户端 REST：龙虎榜/日历/体检/预告入库")
+    ap.add_argument("--extra", action="store_true", help="--ths + --wind 一起跑")
     ap.add_argument("--symbols", default="", help="逗号分隔，如 600519.SH,000001.SZ")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args()
@@ -560,7 +695,8 @@ def main() -> int:
         return 0
     mode = ("full" if args.full else "daily" if args.daily else "realtime" if args.realtime
             else "minute" if args.minute else "minute_live" if args.minute_live
-            else "adj" if args.adj else "")
+            else "adj" if args.adj else "extra" if args.extra
+            else "ths" if args.ths else "wind" if args.wind else "")
     if not mode:
         ap.print_help()
         return 2

@@ -38,14 +38,34 @@
   },
   "optional_sources": {
     "ths": {
-      "enabled": false,
-      "probe_url": "",
-      "timeout_sec": 5
+      "enabled": true,
+      "timeout_sec": 15,
+      "snapshot_limit": 200,
+      "cookie_ttl_sec": 600,
+      "refresh_hours": 2,
+      "mint_timeout_sec": 120,
+      "session_file": "D:/developer/apps/ths-data/runtime/session.json",
+      "mint_script": "D:/developer/apps/ths-data/src/scripts/mint_session.py",
+      "sso_url": "http://upass.10jqka.com.cn/docookie2.php",
+      "signvalid": "2026121516",
+      "snapshot_url": "https://d.10jqka.com.cn/v2/realhead/{code}/last.js",
+      "concept_url": "http://basic.10jqka.com.cn/concept/v2/open/api/pc_concept/subordinate/v1/total_list"
     },
     "wind": {
-      "enabled": false,
-      "probe_url": "",
-      "timeout_sec": 5
+      "enabled": true,
+      "timeout_sec": 25,
+      "base_url": "https://wmstock.wind.com.cn",
+      "user_agent": "okhttp/4.9.3",
+      "user_id": 100820805,
+      "label_code": "600519",
+      "check_symbols": ["600519.SH", "000001.SZ"],
+      "session_file": "D:/developer/apps/wind-data/runtime/session/wind_session.json",
+      "session_files": ["D:/developer/apps/wind-data/runtime/session/*.json"],
+      "mint_script": "D:/developer/apps/wind-data/src/scripts/cosmos_client.py",
+      "mint_python": "C:/Python314/python.exe",
+      "mint_timeout_sec": 120,
+      "mint_cooldown_sec": 1800,
+      "evidence_dir": "D:/developer/apps/wind-data/runtime/logs/wmstock_e2e"
     }
   },
   "request": {

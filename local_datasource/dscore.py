@@ -147,6 +147,41 @@ CREATE SEQUENCE IF NOT EXISTS sync_log_seq START 1;
 
 CREATE MACRO IF NOT EXISTS src_prio(s) AS CASE s
   WHEN 'vipdoc' THEN 4 WHEN 'tdx_down' THEN 3 WHEN 'ths' THEN 2 WHEN 'wind' THEN 1 ELSE 0 END;
+
+-- 同花顺快照：独立表。/realtime 契约仍只读 realtime_snapshot（tdx_down 全市场，唯一实时源），
+-- ths 侧作为备源/交叉校验入独立表，避免部分失败的 ths 行污染 tickflow 契约（DESIGN §3）。
+CREATE TABLE IF NOT EXISTS ths_snapshot(
+  symbol VARCHAR PRIMARY KEY, ths_code VARCHAR, name VARCHAR, snap_time TIMESTAMP,
+  last_price DOUBLE, prev_close DOUBLE, open DOUBLE, high DOUBLE, low DOUBLE,
+  volume DOUBLE, amount DOUBLE, change_pct DOUBLE, limit_up DOUBLE, limit_down DOUBLE,
+  source VARCHAR, synced_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS ths_concept(
+  concept_code VARCHAR PRIMARY KEY, concept_name VARCHAR, parent_code VARCHAR, depth TINYINT,
+  degree VARCHAR, concept_degree VARCHAR, market_id VARCHAR, source VARCHAR, synced_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS wind_lhb(
+  trade_date DATE, symbol VARCHAR, name VARCHAR, chg_pct DOUBLE, seats VARCHAR,
+  on_bill_num INTEGER, source VARCHAR, synced_at TIMESTAMP,
+  PRIMARY KEY(trade_date, symbol));
+
+CREATE TABLE IF NOT EXISTS wind_calendar(
+  trade_date DATE PRIMARY KEY, source VARCHAR, synced_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS wind_stockcheck(
+  trade_date DATE, symbol VARCHAR, report_date DATE, payload JSON,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol));
+
+CREATE TABLE IF NOT EXISTS wind_forecast(
+  trade_date DATE, symbol VARCHAR, name VARCHAR, report_year VARCHAR, report_period VARCHAR,
+  pre_alert_type VARCHAR, net_profit_range VARCHAR, net_profit_changing VARCHAR,
+  growth_lower_pct DOUBLE, growth_upper_pct DOUBLE, alert_date DATE, prepare_date DATE,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol));
+
+-- 留位表：0102001 复盘/资金流 = 账号权益死锁（wmstock_api.md §9.6/§9.8 终审），不写取数代码。
+CREATE TABLE IF NOT EXISTS wind_moneyflow(
+  trade_date DATE, symbol VARCHAR, money_type VARCHAR, net_inflow DOUBLE,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol, money_type));
 """
 
 

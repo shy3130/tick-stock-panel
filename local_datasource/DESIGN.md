@@ -17,6 +17,13 @@
 | 日线新鲜度 | 多数文件到 2026-11-06，但 sz000001.day 停在 2026-11-03 → 逐文件不齐，增量必须用协议补 |
 | 7709 直连 | `_hq_api()` 连接 0.13s；`code_list(markets=(0,1),kind="stock")` 7.9s/5225 只；全市场逐 80 只批量报价 3.1s/5200 条（周日仍返回上一交易日快照） |
 | 市场号 | 0=深 1=沪 **2=北**（`920000` 在 market 0 返回空、market 2 有数据；`get_security_count(2)=393`，但 `get_security_list(2)` 无返回 → BJ 代码表只能从 vipdoc bj 目录拿） |
+| 同花顺 realhead 量纲 | `hs_600519` 实测 `10`=现价 1453.00、`6`=昨收 1452.00、`7`/`8`/`9`=开/高/低、`13`=成交量 **4284772 股**、`19`=成交额 6199528300 元、`69`/`70`=涨/跌停；与 tdx_down 同日快照逐项对齐（÷100 后 volume 42847.72 手 vs 协议 42847 手，比值 1.0000，201 只全市场 top 成交额样本 max_rel_diff=0） |
+| 同花顺代码↔symbol | 沪深北统一 `hs_` 前缀；`marketid` 17=SH 33=SZ **151=BJ**（`marketType` 只有 HS_stock_sh/sz/gem，BJ 为空）→ 交易所判据 marketid 优先，其次 marketType 后缀，最后回落本地前缀规则 |
+| 同花顺会话 | `runtime/session.json` 的 `expires` 由纯协议 RSA 登录脚本维护（实测余量 24h）；`docookie2.php` 返回 Set-Cookie 与 base cookie 合并后可访问 d./basic. 数据域；无 cookie 时 realhead 也返回 200（不依赖鉴权，仍带 cookie 以走已验证链路） |
+| 同花顺概念 | `pc_concept/subordinate/v1/total_list` 实测 200：`data[]` 是**概念树**（8 个一级 + children，展平 47 个，字段 index_code/concept_name/degree/market_id），**不含成分股清单**；已试 6 个猜测的"成分"子路径全部 404（`.../stock_list`、`.../list`、`.../detail`、`member/v1/list`、`constituent`、`sub_stock`）→ 不编造接口，只落概念层级表 |
+| 万得 REST | `wmstock.wind.com.cn` 会话头只认 `windsessionid`（实测缺头 401/10010、无效 403/10011）；四个 cmdCode 的真实响应结构取自 wind-data 落盘证据（0101001 `resultObject=[YYYYMMDD,[{windCode,name,chg,seats,onBillNum}]]`、0100001 `["20261106",...]` 65 天、0246001 10 条预告、0501001 单个 dict）；`chg`/`growth*` 是百分数 → 入库 ÷100 |
+| 万得会话现状（2026-11-08 实测） | 三条历史 sid 全部 403/10011；`cosmos_client.py` 纯协议 TCP 重铸 P81 回包解密明文 `Session Auth fail.`（`runtime/logs/cosmos_client_run1/run_20261108_1035*.log`）→ **拿不到会话**，四个数据集 `status=skipped` 记原委；解析器改用 wind-data 存档真实响应做离线自检（`sync_log` 的 `wind_*.parser` 行，1/62/65/10 行） |
+| 万得 checkKey | `MD5(windCode+tradeDate+userId+seed)` 大写；实测向量 `600519.SH|20261106|100820805|test` → `81265723D521548DA3460E223E502F60`（取自 wind-data `wmstock_e2e6a` 200 响应请求），selfcheck 守住该公式 |
 | 报价量纲 | `get_security_quotes`：600519 vol=42847、amount=6,199,528,448、price=1453 → 42847×100×1453≈amount → 报价 vol 单位=**手**，amount=**元** |
 | K线量纲(日线) | `get_security_bars(9,1,"600519")` vol=42847、amount=6,199,528,448、close=1453 → amount/(vol×100×close)=1.000 → 协议**日线** vol 单位=**手**，入库不换算 |
 | K线量纲(分钟) | `get_security_bars(8,...)` 600519 2026-11-05 09:31 vol=224900、amount=327,090,112、close=1455.99 → amount/(vol×close)=1.001 → 协议**分钟线** vol 单位=**股**（与日线不同！）；入库 ÷100 换「手」 |
@@ -57,7 +64,15 @@
 | adj_factor | – | tdx_down `get_xdxr_info` + 库内日线收盘价算 ex_factor | – | 离线文件无除权表 |
 | realtime_snapshot | – | tdx_down 批量 `get_security_quotes`（全市场） | – | 唯一在请求路径允许打协议的端点 |
 | financial / share_capital | **vipdoc cw/gpcwYYYYMMDD.dat** | tdx_down `financial`（GP 服务器，按需） | – | 默认离线包解析 |
-| ths / wind | – | – | 探活 | `config.optional_sources` 无 URL/探活失败 → `sync_log.status=skipped`，不阻塞 |
+| ths_snapshot | **同花顺 realhead**（无客户端 HTTP） | – | – | 旁路表，不进 tickflow `/realtime`；universe=`realtime_snapshot` 成交额 top `ths.snapshot_limit`(200)；单只失败只计数跳过 |
+| ths_concept | **同花顺概念树 total_list** | – | – | 只有概念层级，无成分股（实测 6 个成分接口路径 404，不编造） |
+| wind_lhb / wind_calendar / wind_stockcheck / wind_forecast | **万得 wmstock REST expoHttp** | – | – | 会话可用才写；会话死 → skipped + 离线真实响应解析自检；`trade_date` 做分区键 |
+| wind_moneyflow | – | – | – | 0102001 账号权益死锁（wmstock_api.md §9.6/§9.8 两次终审）→ **不请求**，仅建表留位 |
+
+> 同花顺/万得是**旁路源**：只进自己的表，tickflow 五端点与 `local_tdx.yaml` 不变，下游直接查库。
+> 两者的登录/会话铸造都不在本仓库实现、不依赖任何客户端：同花顺引用 `ths-data/src/scripts/mint_session.py`
+> （纯协议 RSA，剩余有效期 < `ths.refresh_hours`(2h) 时续票），万得引用 `wind-data/src/scripts/cosmos_client.py`
+> （纯协议 TCP 握手，失败即 skipped 且带 `mint_cooldown_sec`(1800s) 冷却，不每次同步都重打上游）。
 
 realtime 的超龄策略：`snap_time` 距今 > `realtime.max_age_sec`(60s) → 服务端进程内直接走一次协议刷新（结果缓存在内存 60s，不回写 DB，保持「服务层只读」）；协议失败 → 返回库里旧快照 + `error`；库也空 → `{"data": [], "error": "..."}`。
 
@@ -139,6 +154,59 @@ financial 列族 ↔ gpcw 中文列名索引（约定：名称表第 k 项 = 记
 tickflow `table` 取值 → 列族的分发：`metrics`→每股指标+roe；`income`→利润 4 列；`balance_sheet`→资产负债 4 列；
 `cash_flow`→现金流 3 列；`shares`→`share_capital`。都带 `symbol, report_date`。
 
+### 3b. 旁路源表（同花顺 / 万得）
+
+```sql
+CREATE TABLE IF NOT EXISTS ths_snapshot(
+  symbol VARCHAR PRIMARY KEY, ths_code VARCHAR, name VARCHAR, snap_time TIMESTAMP,
+  last_price DOUBLE, prev_close DOUBLE, open DOUBLE, high DOUBLE, low DOUBLE,
+  volume DOUBLE, amount DOUBLE, change_pct DOUBLE, limit_up DOUBLE, limit_down DOUBLE,
+  source VARCHAR, synced_at TIMESTAMP);          -- 独立表：/realtime 契约仍只有 tdx_down 一个源
+
+CREATE TABLE IF NOT EXISTS ths_concept(
+  concept_code VARCHAR PRIMARY KEY, concept_name VARCHAR, parent_code VARCHAR, depth TINYINT,
+  degree VARCHAR, concept_degree VARCHAR, market_id VARCHAR, source VARCHAR, synced_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS wind_lhb(
+  trade_date DATE, symbol VARCHAR, name VARCHAR, chg_pct DOUBLE, seats VARCHAR,
+  on_bill_num INTEGER, source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol));
+
+CREATE TABLE IF NOT EXISTS wind_calendar(
+  trade_date DATE PRIMARY KEY, source VARCHAR, synced_at TIMESTAMP);   -- 0100001 复盘日历（交易日清单）
+
+CREATE TABLE IF NOT EXISTS wind_stockcheck(
+  trade_date DATE, symbol VARCHAR, report_date DATE, payload JSON,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol));
+
+CREATE TABLE IF NOT EXISTS wind_forecast(
+  trade_date DATE, symbol VARCHAR, name VARCHAR, report_year VARCHAR, report_period VARCHAR,
+  pre_alert_type VARCHAR, net_profit_range VARCHAR, net_profit_changing VARCHAR,
+  growth_lower_pct DOUBLE, growth_upper_pct DOUBLE, alert_date DATE, prepare_date DATE,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol));
+
+CREATE TABLE IF NOT EXISTS wind_moneyflow(      -- 留位：0102001 不请求
+  trade_date DATE, symbol VARCHAR, money_type VARCHAR, net_inflow DOUBLE,
+  source VARCHAR, synced_at TIMESTAMP, PRIMARY KEY(trade_date, symbol, money_type));
+```
+
+字段映射（ths realhead / wind expoHttp → 库列；价格元、volume 手、ratio 小数制、wind `trade_date` 为分区键）：
+
+| 上游 | 上游键 | 库列 | 换算 |
+| --- | --- | --- | --- |
+| ths | `items["10"]/["6"]/["7"]/["8"]/["9"]` | last_price / prev_close / open / high / low | 原值（元） |
+| ths | `items["13"]` | volume | **÷100**（股→手，实测与协议同日一致） |
+| ths | `items["19"]` | amount | 原值（元） |
+| ths | `items["69"]/["70"]` | limit_up / limit_down | 原值；占位 `-1`/空串 → NULL |
+| ths | `items.updateTime` | snap_time | 行情时刻（闭市=最后成交时刻）；`items.time` 仅兜底 |
+| ths total_list | `data[].index_code / concept_name / children_concepts` | concept_code / concept_name / parent_code+depth | 树展平，实测 47 节点 |
+| wind 0101001 | `resultObject[0]` / `[].windCode/name/chg/seats/onBillNum` | trade_date / symbol / name / chg_pct / seats / on_bill_num | chg **÷100** |
+| wind 0100001 | `resultObject[]` | wind_calendar.trade_date | YYYYMMDD → DATE |
+| wind 0501001 | `resultObject`（整体） | payload JSON + report_date=achievementTime | 字段不固定，原样存 JSON |
+| wind 0246001 | `resultObject[].windCode/windName/preAlertType/…Limit/recentAlertDate/prepareDaylightDate` | symbol/name/pre_alert_type/growth_lower_pct·upper_pct/alert_date/prepare_date | growth ÷100 |
+
+单位与判重：`ths_snapshot` 用 `INSERT OR REPLACE`（同源重复跑幂等覆盖）；`wind_*` 走 §4 的
+「暂存 + 优先级条件删除 + 插入」，`src_prio('wind')=1`，不会覆盖任何 tdx/vipdoc 行。
+
 ## 4. 多源合并去重策略
 
 优先级：`vipdoc(4) > tdx_down(3) > ths(2) > wind(1)`，数值列存列 + `source` 列。
@@ -157,6 +225,9 @@ INSERT INTO kline_daily SELECT * FROM stage;
 - 低优先级源不得覆盖高优先级源（协议补的 11-06 日线不会被 vipdoc 的 11-03 数据回退；反之一旦 vipdoc 更新到 11-06，vipdoc 覆盖协议行）。
 - `realtime_snapshot` 只有 tdx_down 一个源，直接 `INSERT OR REPLACE`。
 - `instruments` 名称：协议有名称就用协议，vipdoc-only 代码（BJ）名称留空由协议补，主键 symbol 去重。
+ - `ths_snapshot` 同理走 `INSERT OR REPLACE`（自己一张表，不与 `realtime_snapshot` 抢优先级）；
+   `ths_concept` / `wind_*` 用「暂存 + 优先级条件删除 + 插入」，`source` 恒为 `ths`/`wind`，
+   因此**永远覆盖不到** vipdoc/tdx_down 的行（`src_prio` 2/1 < 3/4）。
 - 每个数据集每次写入落一行 `sync_log(dataset, source, status, rows, seconds, message)`，冲突/降级信息写在 message。
 
 ## 5. 失败回退策略
@@ -173,6 +244,10 @@ INSERT INTO kline_daily SELECT * FROM stage;
 | 参数为空 / 表名未知 | 400 + `{"data": [], "error": "..."}` |
 | symbol 无法识别 | 忽略该 symbol 并在 error 列出 `unresolved` |
 | 上游整体无数据 | 一律空数组 + error，**不做任何插值/填充/借价** |
+| 同花顺 `session.json` 缺失/过期 | 调 `mint_session.py` 续票一次；仍失败 → `sync_log(ths_snapshot/ths_concept, ths, skipped)` 记原因，其它源照跑；单只 realhead 失败只计数跳过（note 里写 `%d/%d 只失败`） |
+| 同花顺 cookie 被拒（401/403） | 强制重做一次 `docookie2.php` 后重试该只；再失败计入失败数 |
+| 万得无会话（缓存 sid 403 / 重铸 `Session Auth fail.`） | 四个 `wind_*` 全部 `skipped` + 原因；重铸带 1800s 冷却；**不写任何行**，改用存档真实响应跑 `wind_*.parser` 自检行证明映射可用 |
+| 万得 `resultObject` 缺失/结构异常（含 0102001 那类"200 但空"） | 视为该数据集无数据：`skipped`/`failed` 记 resultCode/resultMessage 摘要，绝不用空值或旧值补 |
 
 ## 6. 命令行与运行
 
@@ -182,6 +257,9 @@ python sync.py --daily           # 协议补最近 N 天日线缺口 + adj_facto
 python sync.py --realtime        # 只刷 realtime_snapshot
 python sync.py --minute          # vipdoc .lc5 批量入库（5m，约 120M 行，可选）
 python sync.py --minute-live --symbols 600519.SH,000001.SZ   # 协议拉 1m 入库
+python sync.py --ths                 # 同花顺无客户端：ths_snapshot(成交额 top N) + ths_concept
+python sync.py --wind                # 万得 REST：wind_lhb/calendar/stockcheck/forecast（会话不可用→skipped）
+python sync.py --extra               # 上面两个一起（--full/--daily 末尾也会自动带一次）
 python sync.py --loop            # 常驻：盘中 30s 刷快照，收盘后跑一次 --daily
 python server.py                 # FastAPI 127.0.0.1:3021
 python selfcheck.py              # 起服务 → 实调五端点 → 断言字段/量纲/单位 → 打印证据
@@ -189,6 +267,10 @@ python selfcheck.py              # 起服务 → 实调五端点 → 断言字�
 
 依赖：`backend/.venv`（fastapi/uvicorn/duckdb/pandas/pyarrow 已有）+ `pytdx`（tdx_down 底层，`uv pip install pytdx` 装进同一 venv，见 requirements.txt）。
 `tdx_down` 通过 `config.tdx_down_path` 加入 `sys.path` 直接 import 复用，不重写协议层。
+`sync.py --wind` 的会话铸造子进程需要 `pycryptodome`+`cryptography`，backend/.venv 只有后者 → 用
+`config.optional_sources.wind.mint_python` 指定解释器（本机实测 `C:/Python314/python.exe`）。
+凭据/会话一律留在本机 secrets（`ths-data/runtime/session.json`、`wind-data/runtime/session/`），
+代码不写死、日志只记长度与前缀、不进 git。
 
 ## 7. tickflow 侧
 
@@ -204,5 +286,9 @@ python selfcheck.py              # 起服务 → 实调五端点 → 断言字�
 3. `.day` 价格固定 ÷100；可转债/部分债券的 3 位小数品种会有 0.001 级误差。
 4. ETF 报价价量在 pytdx 上有量纲异常（实测 510300 price 41.24 / amount 5.2e9 / vol 1.26e7 手 → 反推 4.13 元）→ realtime 仅对股票可靠，ETF/指数行保留原始值并可用 `asset_type` 过滤。
 5. 北交所代码表协议侧 `get_security_list(2)` 不返回 → universe 只覆盖 vipdoc bj 目录里的 358 只。
-6. ths / wind 通道本机无可用的无客户端实现 → 标 `skipped`，不产生数据。
+6. 同花顺：realhead 无批量端点（实测逗号多码 404）→ 逐只请求，`ths.snapshot_limit`(200) 只 ≈55s，全市场 5000+ 只不做；
+   概念接口只有概念树、无成分股清单（猜的 6 个路径全 404）。万得：`windsessionid` 已过期且 `cosmos_client.py`
+   重铸返回 `Session Auth fail.`（sid 由 Sky 账号登录下发，非纯协议可自造，wmstock_api.md §9.8 终审）→
+   `wind_*` 四表 0 行、状态 skipped；0102001 资金流是账号权益死锁（第 2 次终审坐实），**代码里不发**，只留表位。
+   会话一旦可用：`python sync.py --wind` 即入库，无需改代码。
 7. DuckDB 单文件写入与读取互斥（独占锁）→ 高频读时段跑 `--full` 会有 db busy 窗口，建议收盘后同步。
