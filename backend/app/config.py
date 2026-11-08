@@ -232,6 +232,10 @@ class Settings(BaseSettings):
     # 公网服务器部署时免去 SSH 端口转发设密码的麻烦。写入 auth.json(哈希)后即不再读取。
     auth_password: str = ""
 
+    # 本地数据源 — local_datasource DuckDB 只读服务 (:3021), local 插件源后端地址
+    local_datasource_url: str = Field(default="http://127.0.0.1:3021",
+                                      description="本地数据服务地址, 环境变量 LOCAL_DATASOURCE_URL 可覆盖")
+
     # Data — 桌面版按平台约定；源码使用项目根 data/；Docker 使用 /app/data。
     # (均可被环境变量 DATA_DIR 覆盖, pydantic-settings 自动注入)
     data_dir: Path = _user_data_root()

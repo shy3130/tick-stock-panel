@@ -286,6 +286,38 @@ def financial(body: BatchBody):
     return {"data": rows, "error": _empty_note(errs, rows, f"financial table '{table}' has no rows for these symbols")}
 
 
+# ---------------------------------------------------------------- 同花顺板块 (新增, 只读)
+
+_THS_SNAPSHOT_SELECT = ("symbol, ths_code, name, snap_time, last_price, prev_close, open, high, low, "
+                        "volume, amount, change_pct, limit_up, limit_down, source, synced_at")
+_THS_CONCEPT_SELECT = ("concept_code, concept_name, parent_code, depth, degree, "
+                       "concept_degree, market_id, source, synced_at")
+
+
+@app.get("/concepts")
+def concepts():
+    """ths_concept 全量。"""
+    rows, err = _query(f"SELECT {_THS_CONCEPT_SELECT} FROM ths_concept ORDER BY concept_code", [],
+                       datetime_keys=("synced_at",))
+    return {"data": rows, "error": _empty_note([err], rows, "ths_concept empty (run sync.py --ths)")}
+
+
+@app.get("/ths_snapshot")
+def ths_snapshot(date: str | None = None):
+    """ths_snapshot 按日查询 (snap_time 所在日), 缺省取库内最新一日。"""
+    d = parse_date_arg(date) if date else None
+    if date and d is None:
+        return {"data": [], "error": "bad date %r; expect YYYY-MM-DD" % date}
+    if d:
+        where, params = "WHERE CAST(snap_time AS DATE) = ?", [d.isoformat()]
+    else:
+        where = "WHERE CAST(snap_time AS DATE) = (SELECT max(CAST(snap_time AS DATE)) FROM ths_snapshot)"
+        params = []
+    rows, err = _query(f"SELECT {_THS_SNAPSHOT_SELECT} FROM ths_snapshot {where} ORDER BY symbol", params,
+                       datetime_keys=("snap_time", "synced_at"))
+    return {"data": rows, "error": _empty_note([err], rows, "ths_snapshot empty (run sync.py --ths)")}
+
+
 def main() -> None:
     import uvicorn
 
