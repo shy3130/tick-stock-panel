@@ -1,0 +1,29 @@
+你是本项目开发者。任务：把「同花顺」「万得」两个已验证的无客户端数据源接进 local_datasource 的 DuckDB 统一库。先读 local_datasource/REQUIREMENTS.md 和 DESIGN.md 了解现有架构（sources.py / sync.py / server.py / selfcheck.py）。
+
+## 源1：同花顺（已实测打通，勿重新逆向）
+- 客户端链（D:/developer/apps/ths-data/）只准**引用**，不准复制大段代码也不准依赖其客户端：
+  - 出票/续票：`python D:/developer/apps/ths-data/src/scripts/mint_session.py`（纯协议 RSA 登录，写 session.json，含 expires）——session 剩余<2h 时调用续票
+  - 取数：直接仿写 `ths_data.py` 的 `get_auth_cookie()`（sessionid→docookie2.php 换 SSO cookie），fetch 带 Cookie 访问
+- 已实测 200 的接口（均带 `hs_` 前缀）：
+  - 全域 SSO cookie：`upass.10jqka.com.cn/docookie2.php?userid=&sessionid=&signvalid=2026121516`
+  - 快照：`https://d.10jqka.com.cn/v2/realhead/hs_{code}/last.js`（JSONP 包裹，字段号键如 10=现价 19=成交额 13=成交量）
+  - 日K：`https://d.10jqka.com.cn/v6/line/hs_{code}/01/last.js`（01=日 61=1分钟 等）
+  - 概念板块：`basic.10jqka.com.cn/concept/v2/open/api/pc_concept/subordinate/v1/total_list`
+  - UA=Mozilla/4.0，Referer=http://www.10jqka.com.cn/
+- 落库表：ths_snapshot（复用 realtime_snapshot 加 source 列或独立表，看现架构哪个干净）、ths_concept（概念成分，加分项）
+- ths 代码格式 hs_600519 ↔ 库内 600519.SH 转换函数要写
+
+## 源2：万得（REST 部分接口已验证，缺的标 skipped）
+- 参考 D:/developer/apps/wind-data/docs/wmstock_api.md §8.1 成功模板（实测 200+真数据）：0101001 龙虎榜、0100001 复盘日历、0501001 个股体检、0246001 业绩预告；鉴权头规格 §2、checkKey 公式 §9.1（MD5 大写）
+- 参考 src/scripts/wmstock_e2e6a_real.py 的 post()/ck() 实现（D:/developer/apps/wind-data/src/scripts/）
+- 会话：runtime 会话文件若过期用 cosmos_client.py 重铸（纯协议 TCP），失败则标 skipped 不阻塞
+- 0102001 资金流=账号权益死锁，**禁止再试**，表留位即可
+- 落库表：wind_lhb（龙虎榜）、wind_calendar（复盘日历）、wind_stockcheck（个股体检）、wind_forecast（业绩预告），都带 trade_date 分区
+
+## 通用要求
+- sync.py 加 `--ths` / `--wind` / `--extra` 模式；server.py 不必为 ths/wind 加新端点（tickflow 五端点不变），数据进库即可（下游直接查库）
+- selfcheck.py 加对应节（同花顺快照价 vs tdx_down 快照价一致性、wind 表行数>0 或明确 skipped 原因）
+- 上游任何一步失败：跳过+记 sync_log，禁止编造；凭据已在本机 secrets，禁止打印全文、禁止提交进 git
+- 全部完成后：跑 selfcheck.py（记录通过数）→ git add+commit（message: feat: 接入同花顺+万得无客户端源）
+
+报告格式：改了哪些文件/表、selfcheck 结果、ths/wind 各自成功与 skipped 项清单。
