@@ -42,6 +42,11 @@ export const QK = {
   quoteInterval:  ['quote-interval'] as const,
   overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
   indexQuotes:    ['index-quotes'] as const,
+  // data-hub 看板卡 (:3022 代理): 事件类数据, 不进 SSE 失效清单, 由 staleTime/轮询自管
+  hubMoneyflow:   (code: string) => ['hub-moneyflow', code] as const,
+  hubUpdown:      (code: string) => ['hub-updown', code] as const,
+  hubLhb:         ['hub-lhb'] as const,
+  hubConcepts:    (code: string) => ['hub-concepts', code] as const,
 
   // Watchlist
   watchlist:            ['watchlist'] as const,

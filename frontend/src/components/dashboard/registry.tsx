@@ -8,7 +8,7 @@ import type { CSSProperties } from 'react'
 import type { ReactNode } from 'react'
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
-import { ArrowUpRight, BarChart3, BellRing, Flame, Gauge, LineChart, Link2, Sparkles, Target, TrendingUp, TrendingDown, Coins, Repeat } from 'lucide-react'
+import { Activity, ArrowUpRight, BarChart3, BellRing, Flame, Gauge, Landmark, LineChart, Link2, Sparkles, Tags, Target, TrendingUp, TrendingDown, Coins, Repeat, Waves } from 'lucide-react'
 import type { AlertEvent, OverviewMarket } from '@/lib/api'
 import { fmtBigNum } from '@/lib/format'
 import type { DimensionMembersTarget } from '@/components/DimensionMembersDialog'
@@ -21,6 +21,7 @@ import {
 } from './widgets'
 import type { DashboardItem, WidgetType } from './layout'
 import { ExternalLinkWidget } from './ExternalLinkWidget'
+import { HubConceptsBody, HubLhbBody, HubMoneyflowBody, HubUpdownBody } from './hubWidgets'
 
 /** 渲染上下文: 数据切片与交互回调(由 Dashboard 页提供, 组件不自取数据) */
 export interface WidgetCtx {
@@ -263,6 +264,24 @@ export const WIDGET_DEFS: WidgetDef[] = [
     id: 'ext-link', label: '外部链接', icon: Link2, minW: 2, minH: 5, defW: 6, defH: 10,
     render: (_ctx, item) => <ExternalLinkWidget title={item.p?.title ?? '外部链接'} url={item.p?.url ?? 'about:blank'} />,
   },
+  {
+    id: 'hub-moneyflow', label: '四档资金流', icon: Waves, minW: 3, minH: 6, defW: 6, defH: 8,
+    render: () => sectionCard(<HubMoneyflowBody />),
+  },
+  {
+    id: 'hub-updown', label: '涨停跌停情绪', icon: Activity, minW: 3, minH: 6, defW: 6, defH: 8,
+    render: () => sectionCard(<HubUpdownBody />),
+  },
+  {
+    id: 'hub-lhb', label: '龙虎榜', icon: Landmark, minW: 3, minH: 6, defW: 6, defH: 10,
+    render: ctx => sectionCard(
+      <HubLhbBody onStock={(symbol, name, navList) => ctx.openStock('lhb', symbol, name, navList)} />
+    ),
+  },
+  {
+    id: 'hub-concepts', label: '自选概念标签', icon: Tags, minW: 3, minH: 6, defW: 6, defH: 10,
+    render: () => sectionCard(<HubConceptsBody />),
+  },
 ]
 
 const _DEF_INDEX = new Map(WIDGET_DEFS.map(d => [d.id, d]))
@@ -297,4 +316,9 @@ export const DEFAULT_LAYOUT: DashboardItem[] = [
   { i: 'losers', t: 'losers', x: 2, y: 21, w: 2, h: 13 },
   { i: 'turnover', t: 'turnover', x: 4, y: 21, w: 2, h: 13 },
   { i: 'activity', t: 'activity', x: 6, y: 21, w: 2, h: 13 },
+  // data-hub 卡 (:3022): 四档资金流 / 涨停情绪 / 龙虎榜 / 自选概念标签
+  { i: 'hub-moneyflow', t: 'hub-moneyflow', x: 0, y: 34, w: 6, h: 8 },
+  { i: 'hub-updown', t: 'hub-updown', x: 6, y: 34, w: 6, h: 8 },
+  { i: 'hub-lhb', t: 'hub-lhb', x: 0, y: 42, w: 6, h: 10 },
+  { i: 'hub-concepts', t: 'hub-concepts', x: 6, y: 42, w: 6, h: 10 },
 ]

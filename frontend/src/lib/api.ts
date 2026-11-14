@@ -2744,6 +2744,63 @@ export interface LabReport {
   }
 }
 
+// ===== data-hub (:3022 代理) — 在线事件类数据 (Wind 资金流/涨跌统计、东财龙虎榜/概念) =====
+/** data_hub 统一 schema: 取不到时 data=[] + error 说明, 调用方降级不造数。 */
+export interface HubResult<T> {
+  data: T
+  error: string | null
+  meta?: { source?: string | null; dual_ok?: boolean | null; cached?: boolean; ts?: string } | null
+}
+/** func77 四档资金流分钟点; time=int hhmmss; 单位推测元 (待与手机端对拍)。 */
+export interface HubMoneyflowPoint {
+  time: number
+  super_net: number
+  large_net: number
+  mid_net: number
+  small_net: number
+}
+export interface HubMoneyflowData {
+  points: HubMoneyflowPoint[]
+  summary?: Record<string, unknown>
+}
+/** func76 涨跌统计分钟点 (协议只给最近交易日)。 */
+export interface HubUpdownPoint {
+  time: number
+  limit_up: number
+  limit_down: number
+  open_limit: number
+  c667?: number
+  c872?: number
+}
+export interface HubUpdownData {
+  points: HubUpdownPoint[]
+  summary?: Record<string, unknown>
+}
+export interface HubLhbMarket {
+  date: string
+  total_records: number
+  stocks: HubLhbStock[]
+  note?: string
+}
+export interface HubLhbStock {
+  code: string
+  name: string
+  reason: string
+  close: number
+  change_pct: number
+  net_buy_wan: number
+  buy_wan: number
+  sell_wan: number
+  turnover_pct: number
+}
+/** 东财单票概念: data={code: [{name, bk, chg, lead}]}。 */
+export interface HubConceptItem {
+  name?: string
+  bk?: string
+  chg?: number
+  lead?: string
+}
+
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
@@ -3627,6 +3684,16 @@ export const api = {
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),
   overviewMarket: (asOf?: string) => request<OverviewMarket>(`/api/overview/market${asOf ? `?as_of=${asOf}` : ''}`),
+
+  // ===== data-hub :3022 代理 — 看板新卡; 失败/空数据由卡片降级显示「数据暂不可用」, 不弹错 =====
+  hubMarketMoneyflow: (code: string) =>
+    request<HubResult<HubMoneyflowData>>(`/api/hub/market_moneyflow?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
+  hubUpdownStat: (code: string) =>
+    request<HubResult<HubUpdownData>>(`/api/hub/updown_stat?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
+  hubLhb: () =>
+    request<HubResult<HubLhbMarket>>('/api/hub/lhb', { timeoutMs: 15_000, quiet: true }),
+  hubConcepts: (code: string) =>
+    request<HubResult<Record<string, HubConceptItem[]>>>(`/api/hub/concepts?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
 
   // 概念涨幅轮动矩阵: 每列(日期)各自把所有概念按当天涨幅从高到低排序
   rpsRotation: (days: number, kind?: 'concept' | 'industry', level?: number) =>
