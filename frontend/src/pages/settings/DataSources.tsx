@@ -576,7 +576,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const prefs = usePreferences()
   const sources = useQuery({ queryKey: QK.dataSources, queryFn: api.dataSources })
   const matrix = useQuery({ queryKey: QK.capabilityMatrix, queryFn: api.capabilityMatrix })
-  const [selected, setSelected] = useState<string>('tickflow') // 当前在下方配置的源 name
+  const [selected, setSelected] = useState<string>('local_tdx') // 江龙版: 默认选中本地源(tickflow 卡片已移除)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
   const builtin: DataSourceItem[] = sources.data?.builtin ?? []
@@ -585,12 +585,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const errors = sources.data?.errors ?? []
   const activeName = prefs.data?.daily_data_provider || 'tickflow'
 
-  const pluginItems: DataSourceItem[] = pluginList.map(p => ({
-    name: p.name, display_name: p.display_name, datasets: p.datasets,
-  }))
+  // 江龙版: 第三方插件(fuyao 等)不进卡片列表, pluginList 仅保留给 pluginMap 状态查询
   const allItems = [
-    ...builtin,
-    ...pluginItems,
+    ...builtin.filter(b => b.name !== 'tickflow'),
     ...customList,
   ]
   const customNames = new Set(customList.map(c => c.name))
@@ -637,7 +634,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
     mutationFn: (name: string) => api.deleteDataSource(name),
     onSuccess: () => {
       invalidateSources()
-      setSelected('tickflow')
+      setSelected('local_tdx')
       setConfirmDelete(null)
       toast('数据源已删除', 'success')
     },
@@ -924,10 +921,10 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                 key={selected}
                 initial={null}
                 existingName={undefined}
-                onCancel={() => setSelected('tickflow')}
+                onCancel={() => setSelected('local_tdx')}
                 onSaved={() => {
                   invalidateSources()
-                  setSelected('tickflow')
+                  setSelected('local_tdx')
                 }}
                 activeName={activeName}
                 onActivate={(name) => switchProvider.mutate(name)}
