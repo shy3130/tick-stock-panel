@@ -1,0 +1,16 @@
+# 本地数据源 — local_datasource DuckDB 只读服务 (:3021) 内置插件。
+# 后端不直连 DuckDB/TDX 协议, 一律 HTTP 调本机服务 (LOCAL_DATASOURCE_URL 可覆盖);
+# 服务未启动时 check 失败, 插件灰显不注册, 各能力自动回退 TickFlow (fail-closed)。
+
+name: local
+display_name: "本地数据源 (DuckDB :3021)"
+runtime: none
+entry: app.plugins.local.provider:LocalDatasourceProvider
+check: app.plugins.local.provider:availability
+datasets: [daily, adj_factor, minute, realtime, financial]
+description: |
+  本地 DuckDB 统一库 (local_datasource 服务, 127.0.0.1:3021) 提供的离线数据源:
+  日K / 除权因子 / 分钟K / 全市场实时快照 / 财务五表。TDX 数据由本地同步脚本落库,
+  后端只读不写库; 未提供 instruments 维表, 标的维表仍走 TickFlow。
+  实时快照仅覆盖 A 股股票, 指数行情自动降级为日线推导。
+install_hint: "先启动本地数据服务 (python local_datasource/server.py, 端口 3021), 再到设置页重载数据源"
