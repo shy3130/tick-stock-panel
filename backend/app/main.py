@@ -25,6 +25,7 @@ from app.api import (
     factors,
     financials,
     guardian,
+    hub,
     import_center,
     indices,
     intraday,
@@ -698,6 +699,7 @@ app.include_router(factors.router)
 app.include_router(definitions.router)
 app.include_router(mining.router)
 app.include_router(guardian.router)
+app.include_router(hub.router)
 app.include_router(lab.router)
 app.include_router(intraday.router)
 app.include_router(indices.router)
