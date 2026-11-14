@@ -54,7 +54,7 @@ def _financial_is_custom() -> bool:
 
 
 def _financial_capability_label() -> str:
-    """门禁日志标签: "财务数据 ← fuyao" / "…(档位不足)", 便于判断该切哪个源。"""
+    """门禁日志标签: "财务数据 ← 自定义源" / "…(档位不足)", 便于判断该切哪个源。"""
     from app.data_providers.capabilities import capability_gate
     _, label = capability_gate("financial")
     return label
@@ -166,7 +166,7 @@ def _merge_report_history(*frames: pl.DataFrame) -> pl.DataFrame:
     """按 (symbol, period_end) 合并各报告期, 同期多行逐列取最新非空值。
 
     语义(区分"覆盖"与"填空"): 每列独立取 announce_date 最新的非空值 —
-    新同步行有值则覆盖旧值, 新行缺的列(如 fuyao 不提供的字段)由旧行补齐,
+    新同步行有值则覆盖旧值, 新行缺的列(如数据源不提供的字段)由旧行补齐,
     实现多数据源并集共存。历史报告期不可变, 合并不会引入过期数据。
     无 announce_date 的帧按输入顺序, 后写优先(与旧行为 keep="last" 一致);
     公告日为空视为最旧, 不得压过带公告日的行。

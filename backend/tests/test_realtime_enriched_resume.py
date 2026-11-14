@@ -237,7 +237,7 @@ def test_realtime_enriched_keeps_rows_without_history_and_limits_technical_field
 
 
 def test_realtime_enriched_missing_quote_extra_fields_fall_back_to_recompute():
-    """quote_extra 未提供换手/振幅 (fuyao 等源) 时, 当日值必须从 float_shares/价格回退计算。
+    """quote_extra 未提供换手/振幅 (自定义源) 时, 当日值必须从 float_shares/价格回退计算。
 
     实时链路 _build_quote_extra 丢弃全空列后, today_ohlcv 不带这两列,
     _compute_limit_signals_today 从 float_shares 算换手、compute_enriched_today

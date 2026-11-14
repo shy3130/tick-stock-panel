@@ -1,4 +1,4 @@
-"""实时行情开关的 HTTP 契约: fuyao 独立于 TickFlow 档位, 数据门禁仍生效。"""
+"""实时行情开关的 HTTP 契约: 自定义实时源独立于 TickFlow 档位, 数据门禁仍生效。"""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
@@ -19,10 +19,10 @@ ENDPOINT = "/api/settings/preferences/realtime-quotes"
 
 @pytest.fixture()
 def quote_api(monkeypatch, tmp_path):
-    saved = {"realtime_data_provider": "fuyao", "realtime_quotes_enabled": False}
+    saved = {"realtime_data_provider": "myhttp", "realtime_quotes_enabled": False}
     monkeypatch.setattr(preferences, "load", lambda: saved.copy())
     monkeypatch.setattr(preferences, "save", lambda updates: saved.update(updates))
-    monkeypatch.setattr(custom, "names", lambda: {"fuyao"})
+    monkeypatch.setattr(custom, "names", lambda: {"myhttp"})
     service = QuoteService()
     # 真实运行 enable/disable 与持久化流程, 隔离后台网络和交易日探测。
     monkeypatch.setattr(service, "_poll_loop", lambda: None)
@@ -42,7 +42,7 @@ def quote_api(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("tier", ["none", "free"])
-def test_fuyao_enables_without_tickflow_paid_key(quote_api, monkeypatch, tier):
+def test_custom_source_enables_without_tickflow_paid_key(quote_api, monkeypatch, tier):
     client, service, saved, _ = quote_api
     monkeypatch.setattr(QuoteService, "_current_tier", staticmethod(lambda: tier))
 
@@ -61,7 +61,7 @@ def test_fuyao_enables_without_tickflow_paid_key(quote_api, monkeypatch, tier):
     assert saved["realtime_quotes_enabled"] is False
 
 
-def test_fuyao_still_requires_local_data(quote_api):
+def test_custom_source_still_requires_local_data(quote_api):
     client, service, saved, repo = quote_api
     repo.latest_daily_date = lambda: None
 
@@ -73,7 +73,7 @@ def test_fuyao_still_requires_local_data(quote_api):
     assert saved["realtime_quotes_enabled"] is False
 
 
-def test_fuyao_waits_for_history_repair(quote_api, monkeypatch):
+def test_custom_source_waits_for_history_repair(quote_api, monkeypatch):
     client, service, saved, _ = quote_api
     day = datetime.now(CN_TZ).date() - timedelta(days=1)
     monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda root: [

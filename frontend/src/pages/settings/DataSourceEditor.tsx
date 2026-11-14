@@ -22,7 +22,7 @@ const DATASET_LABEL: Record<DatasetKey, string> = {
   financial: '财务数据',
 }
 
-// 财务 canonical 全列 (与前端财务页 FIELD_DEFS / fuyao provider 映射对齐)。
+// 财务 canonical 全列 (与前端财务页 FIELD_DEFS / 数据源 provider 映射对齐)。
 // 一个 financial 配置覆盖全部五表 (metrics/income/balance_sheet/cash_flow/shares),
 // 上游每个外部字段分别映射到其所属表的 canonical 列。
 const FINANCIAL_ALL_FIELDS = [

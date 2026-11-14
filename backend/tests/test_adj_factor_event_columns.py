@@ -1,7 +1,7 @@
 """adj_factor 事件明细扩列: 归一化透传 / 存量三列 schema 合并兼容 / 消费方不受影响。
 
 新增列 dividend/bonus/allot/allot_price/prev_close 全部可选可空:
-- fuyao 等提供明细的源 → 落库供等差显示投影与全精度因子链重建;
+- 提供事件明细的数据源 → 落库供等差显示投影与全精度因子链重建;
 - 存量 all.parquet 只有规范三列 → diagonal 合并自动补 null, 读取方零改动;
 - 重跑一次同步即完成存量数据明细回填 (unique keep="last")。
 """

@@ -13,7 +13,7 @@ const layoutMocks = vi.hoisted(() => ({ desktop: true, prefs: {} as Partial<Pref
 
 vi.mock('@/lib/api', () => ({ api: {
   dataSources: vi.fn(async () => ({
-    builtin: [], custom: [], plugins: [{ name: 'fuyao', display_name: 'fuyao' }],
+    builtin: [], custom: [], plugins: [{ name: 'tdxquant', display_name: 'TdxQuant' }],
   })),
   analysisMenus: vi.fn(async () => ({ items: [] })),
   indexQuotes: vi.fn(async () => ({ rows: [] })),
@@ -59,7 +59,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.clearAllMocks()
   layoutMocks.desktop = true
-  layoutMocks.prefs = { realtime_data_provider: 'fuyao', realtime_quotes_enabled: false }
+  layoutMocks.prefs = { realtime_data_provider: 'tdxquant', realtime_quotes_enabled: false }
   vi.mocked(api.quoteStatus).mockResolvedValue({ enabled: false, running: false, paused: false,
     is_trading_hours: false, mode: 'none', realtime_allowed: false } as Awaited<ReturnType<typeof api.quoteStatus>>)
   localStorage.clear()
@@ -212,7 +212,7 @@ async function toggleWithCachedPermission(cachedAllowed: boolean, currentAllowed
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
 }
 
-it('切到 fuyao 后开启时重新校验权限, 不复用 TickFlow 的旧不可用状态', async () => {
+it('切到自定义源后开启时重新校验权限, 不复用 TickFlow 的旧不可用状态', async () => {
   await toggleWithCachedPermission(false, true)
   expect(api.quoteStatus).toHaveBeenCalled()
   expect(api.updateRealtimeQuotes).toHaveBeenCalledWith(true)

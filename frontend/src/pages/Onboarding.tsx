@@ -109,7 +109,7 @@ export function Onboarding() {
             className="shrink-0"
             style={{ color: BRAND }}
           />
-          <span className="text-sm font-semibold tracking-tight">Tick Stock Panel</span>
+          <span className="text-sm font-semibold tracking-tight">龙行 2027 版</span>
         </div>
         <ol aria-label="初始设置进度" className="order-last flex w-full items-center gap-2 md:order-none md:w-auto md:gap-3">
           {STEPS.map((label, i) => (
@@ -369,7 +369,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
   const builtin = sources.data?.builtin ?? []
   const customCount = (sources.data?.custom ?? []).length
   const tfItem = builtin.find(b => b.name === 'tickflow')
-  const fyPlugin = plugins.find(p => p.name === 'fuyao')
   const tdxPlugin = plugins.find(p => p.name === 'tdxquant')
 
   // 内联 Key 配置 (先探后存): 验证通过才落盘
@@ -393,10 +392,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
         setError(null)
         if (vars.name === 'tickflow') {
           setSaved(`TickFlow Key 已保存${data.tier_label ? `,当前档位:${data.tier_label}` : ''}`)
-        } else if (vars.name === 'fuyao' && data.plugin_available) {
-          // fuyao 定位为增强源: 仅实时行情 + 除权因子路由过去, 其余数据集保持 TickFlow
-          routeFuyaoEnhanced.mutate()
-          setSaved('fuyao Key 已保存:实时行情与除权因子已切换到 fuyao,其余数据集保持 TickFlow')
         } else if (vars.name === 'tdxquant' && data.plugin_available) {
           // 积分计费源不自动切路由: 消耗积分的选择权留给用户
           setSaved('TdxQuant Key 已保存。该源按积分计费,请在「设置 → 数据源」按需启用')
@@ -408,18 +403,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
       }
     },
     onError: (e: Error, vars) => setErrors(s => ({ ...s, [vars.name]: `保存失败: ${e.message}` })),
-  })
-
-  // fuyao 增强路由: 只切实时行情 + 除权因子两个字段 (updateDataProviders 部分更新, 其余不动)
-  const routeFuyaoEnhanced = useMutation({
-    mutationFn: () => api.updateDataProviders({
-      realtime_data_provider: 'fuyao',
-      adj_factor_provider: 'fuyao',
-    }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: QK.preferences })
-      qc.invalidateQueries({ queryKey: QK.quoteStatus })
-    },
   })
 
   const rows: SourceRow[] = [
@@ -434,17 +417,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
       desc: '不填 Key 即免费档(历史日K可用);填写后按订阅档位解锁实时、分钟、盘口、财务等能力。',
       link: { label: '注册获取 Key', url: 'https://tickflow.org/auth/register?ref=V3KDKGXPEA' },
       autoFocus: !settings.data?.has_tickflow_key,
-    },
-    {
-      name: 'fuyao',
-      display: fyPlugin?.display_name || 'fuyao',
-      env: fyPlugin?.api_key_env || 'FUYAO_API_KEY',
-      datasets: fyPlugin?.datasets ?? [],
-      icon: { Comp: Landmark, cls: 'bg-bear/10 text-bear' },
-      configured: !!fyPlugin?.api_key_masked,
-      masked: fyPlugin?.api_key_masked ?? '',
-      desc: '同花顺金融数据 API。保存后实时行情与除权因子自动切换到 fuyao,其余能力保持 TickFlow。',
-      link: { label: '前往官网申请 Key', url: 'https://fuyao.aicubes.cn' },
     },
     {
       name: 'tdxquant',
@@ -678,7 +650,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
 // 自动路由的默认优先级 (前者可用的能力优先归前者)
 const ROUTE_PRIORITY = [
   { name: 'tickflow', display: 'TickFlow' },
-  { name: 'fuyao', display: 'fuyao' },
 ]
 
 function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
@@ -742,7 +713,7 @@ function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void
       </div>
       <p className="mt-2.5 text-sm text-secondary leading-relaxed">
         进入本步时已按默认优先级
-        <span className="text-foreground font-medium"> TickFlow → fuyao </span>
+        <span className="text-foreground font-medium"> TickFlow </span>
         自动设置各数据集的路由:前者可用的能力归前者,没有则顺延下一个可用源。后续可随时在
         <span className="text-foreground font-medium"> 设置 → 数据源 </span>按数据集改选。
       </p>

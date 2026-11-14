@@ -235,8 +235,8 @@ def _apply_auth(config_id: str, auth: dict | None, url: str, headers: dict[str, 
     不落 config.json; 配置了鉴权但未设置 Key 时 fail-closed 直接报错,
     避免不带凭据请求被服务端记成无效调用。返回 (可能追加了参数的) url。
 
-    auth.key_ref: 复用已有凭据而非本表专属 Key。值为 secrets.json 的字段名
-    (如 "fuyao_api_key"), 环境变量兜底取该名的大写形式。同一数据源被行情插件
+    auth.key_ref: 复用已有凭据而非本表专属 Key。值为 secrets.json 的字段名,
+    环境变量兜底取该名的大写形式。同一数据源被行情插件
     与扩展表共用时, 用户只需在一处填 Key。
     """
     from urllib.parse import quote
@@ -554,7 +554,7 @@ async def _backfill_history(
                 fetched += 1
         except httpx.HTTPStatusError as e:
             if _status_code(e) == 404:
-                # 接口契约 (tickflow-hub /exports、/fuyao-rank): 该日无快照
+                # 接口契约 (tickflow-hub /exports): 该日无快照
                 # 返回 404 —— 视为该日无数据跳过, 不计入失败
                 empty += 1
             elif _status_code(e) != 429:

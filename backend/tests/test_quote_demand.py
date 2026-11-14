@@ -228,7 +228,7 @@ def test_last_fetch_persistence_does_not_change_source_version(monkeypatch, tmp_
     first = preferences.data_source_stamp()
     monkeypatch.setattr(preferences, "load", lambda: {"daily_data_provider": "tickflow", "last_fetch_ms": 200})
     assert preferences.data_source_stamp() == first
-    monkeypatch.setattr(preferences, "load", lambda: {"daily_data_provider": "fuyao", "last_fetch_ms": 200})
+    monkeypatch.setattr(preferences, "load", lambda: {"daily_data_provider": "myhttp", "last_fetch_ms": 200})
     assert preferences.data_source_stamp() != first
 
 

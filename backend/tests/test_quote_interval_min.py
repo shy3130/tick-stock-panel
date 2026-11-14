@@ -23,13 +23,13 @@ def _bare() -> QuoteService:
 
 def test_custom_provider_min_interval_1s(monkeypatch):
     """插件/自定义源: 不受 TickFlow 档位保护, 下限放宽到 1s。"""
-    _route(monkeypatch, "fuyao", "none")
+    _route(monkeypatch, "myhttp", "none")
     assert _bare().get_min_interval() == 1.0
 
 
 def test_custom_provider_clamp_allows_1s(monkeypatch):
-    """fuyao 路由下设置 1s 不再被抬到 6s; 超过上限仍被压回。"""
-    _route(monkeypatch, "fuyao", "none")
+    """自定义源路由下设置 1s 不再被抬到 6s; 超过上限仍被压回。"""
+    _route(monkeypatch, "myhttp", "none")
     qs = _bare()
     assert qs._clamp_interval(1.0) == 1.0
     assert qs._clamp_interval(0.5) == 1.0

@@ -1,0 +1,53 @@
+# 任务：全系统根除第三方数据依赖（fuyao/TickFlow 外部接口），只留本地数据栈
+
+## 背景
+用户拍板：本项目（D:/developer/apps/tickflow-stock-panel，江龙版）不要任何第三方付费数据接口。
+本地数据栈已齐：local_tdx（通达信离线库，7/7 能力）+ local_datasource :3021（自建服务，含 /concepts 单票概念、/depth5 五档、/full_minute、DuckDB 历史库）。
+要求：**全系统、全项目根除 fuyao 依赖**——不是藏配置，是代码级移除/换本地实现。能本地等价替代的功能换掉，没有本地等价物的功能整个砍掉。
+
+## 第一部分：根除（删干净）
+1. 整个删除 `backend/app/plugins/fuyao/`（client.py/provider.py/plugin.yaml/__init__.py）。
+2. 全项目 grep 清零（最终验收标准：`grep -rni "fuyao\|扶摇" backend frontend/src data docs` 返回 0 行）：
+   - backend/app/services/: auction_benchmark.py, data_integrity.py, depth_service.py, dragon_tiger.py, ext_presets.py, ext_pull.py, financial_sync.py, index_const.py, index_sync.py, kline_sync.py, market_recap.py, preferences.py, quote_service.py, trading_day.py
+   - backend/app/api/: data.py, market_recap.py, settings.py
+   - backend/app/data_providers/: capabilities.py, custom/mapper.py, plugins/local/provider.py（内含 fuyao 字样）
+   - frontend/src/: DataSources.tsx, DataSourceEditor.tsx, Onboarding.tsx, Dashboard.tsx, api.ts, custom/review/Page.tsx, custom/abnormal/Page.tsx, Layout.tsx, analysis-shared.tsx 及相关测试
+   - docs/: plugin-development.md, features.md, custom-data-source.md, configuration.md
+3. 涉及函数签名/配置键（FUYAO_API_KEY、fuyao_api_key key_ref）一并清除，secrets.json 里如有 fuyao 残留条目运行时忽略不报错。
+
+## 第二部分：换本地（有等价物的功能重接线）
+### 2.1 概念板块/行业板块拉取（用户主诉：点「获取数据」报"已配置健全但未找到凭据"）
+- 现状：`ext_presets.py` 出厂配方直连 fuyao 同花顺指数接口（catalog `?tag=cn_concept`/`?tag=industry` + constituents）。
+- 改法：出厂配方换**东财匿名板块协议**（免费、无鉴权）：
+  - 板块目录（概念）：`https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=500&po=1&np=1&fltt=2&invt=2&fid=f3&fs=m:90+t:3&fields=f12,f14`（f12=板块代码 BKxxxx，f14=板块名；t:3=概念板块）
+  - 板块目录（行业）：同上 `fs=m:90+t:2`
+  - 成分股：`https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=200&po=1&np=1&fltt=2&invt=2&fid=f12&fs=b:{BK代码}&fields=f12,f14`（f12=股票代码，f14=名称）
+  - 必带头：`Referer: https://quote.eastmoney.com/`、`User-Agent` 常规 UA
+  - **限流铁律：串行 + 每请求间隔 ≥1.2s（板块数 ~500，成分股逐板块拉），禁止并发**（东财 IP 风控实测）
+  - 解析进现有 ext_pull 引擎的 parse/维度字段机制，产物 parquet 落 ext_data/{config_id}/，字段映射照旧（概念名/代码/成分股）
+  - 分页处理：pz 上限 100/页时按 pn 翻页拉全
+  - 旧配方指纹 _RETIRED_FACTORY_PULLS：fuyao URL 加入 retired 列表（用户已存的旧配置点击时明确提示"已换本地源，重新拉取即可"）
+- 用户点「获取数据」必须从东财匿名接口拉通全市场概念归属，零凭据零 key。
+### 2.2 交易日历（trading_day.py / data_integrity.py）
+- fuyao 近一年日历 → 本地：优先从 :3021 DuckDB 日K 的实际日期集合取交易日（local_datasource 已有数据）；service 里加个 HTTP 查询或直接读 DuckDB 文件（local_datasource/data/*.duckdb，平台后端只读访问）。取不到回退周几近似（现状保留）。
+### 2.3 depth_service.py / quote_service.py / financial_sync.py / kline_sync.py / index_*.py
+- 逐个检查 fuyao 是不是 fallback 链里的一环：是 → 删该分支（本地源 local_tdx/:3021 已在主链），日志里不再出现 fuyao 字样。
+### 2.4 无本地等价物 → 砍功能
+- **盘前风向标 auction_benchmark**（集合竞价撮合数据本地无源）：整个功能删除——service/api/前端卡片/复盘页引用/AI 复盘上下文注入点。
+- **龙虎榜三榜 dragon_tiger + market_recap 龙虎榜卡**：本地暂无龙虎榜源，功能删除（service/api/前端 custom/review/Page.tsx 卡片），页面其余部分保留。后续接东财 lhb 再说，本次不做。
+- 删除后前端不再渲染对应卡片，API 返回 404 或移除路由均可（选移除路由+前端删引用，不留死代码）。
+
+## 第三部分：验收（全部满足才算完）
+1. `grep -rni "fuyao\|扶摇" backend frontend/src data docs` → **0 行**（docs 里允许 1 处"已移除"历史说明？不允许，直接 0 行）。
+2. `backend/.venv/Scripts/python.exe -m pytest backend/tests -x -q` 全绿（相关 fuyao 测试文件删除或改写：test_trading_day.py 等）。
+3. 后端可启动：`uvicorn app.main:app`（backend/.venv）无 import 错误；curl /api/settings/capability-matrix 200。
+4. **概念板块拉取实测**：重启后端后，POST 拉取概念 preset（或调用对应 service 函数直跑），确认拉到 ≥300 个概念板块、抽 3 个板块成分股非空、parquet 落盘、全程无凭据无 key。
+5. ext_pull 引擎若需加 headers/限流支持，改动保持向后兼容（旧自定义配置不崩）。
+6. DECISIONS.md 追加一条：第三方依赖根除决策 + 概念/行业换东财匿名 + 风向标/龙虎榜砍除。
+
+## 红线
+- 不造数：拉不到就是报错/空，禁止编造板块/成分。
+- 东财限流 1.2s/请求，全链路串行。
+- 不改 local_datasource/（:3021 已验收 64/64，本次不动）。
+- 不改能力路由矩阵语义（7/7 local_tdx 保持）。
+- 提交规范：分逻辑 commit（根除/换本地/砍功能/文档），git user 用 -c user.email=lijilong@local -c user.name=lijilong。

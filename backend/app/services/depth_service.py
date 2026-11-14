@@ -642,7 +642,7 @@ class DepthService:
         return ok
 
     def _capability_label(self) -> str:
-        """门禁日志标签: "五档盘口 ← fuyao" / "…(档位不足)", 便于判断该切哪个源。"""
+        """门禁日志标签: "五档盘口 ← 自定义源" / "…(档位不足)", 便于判断该切哪个源。"""
         from app.data_providers.capabilities import capability_gate
         _, label = capability_gate("depth5")
         return label

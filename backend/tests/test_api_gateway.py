@@ -53,11 +53,11 @@ def test_required_scope_mapping():
     assert f("GET", "/api/kline/daily/latest") == "read:market"
     assert f("GET", "/api/kline/minute-range") == "read:market"
     assert f("POST", "/api/kline/daily-batch") is None          # 管理面
-    assert f("GET", "/api/ext-data/ext_fuyao_hot/rows") == "read:ext"
-    assert f("GET", "/api/ext-data/ext_fuyao_hot/api-key") is None  # Key 状态不外露
-    assert f("POST", "/api/ext-data/ext_fuyao_hot/ingest") == "write:ext"  # 程序化写入
-    assert f("POST", "/api/ext-data/ext_fuyao_hot/upload") is None   # 文件上传仍属管理面
-    assert f("POST", "/api/ext-data/ext_fuyao_hot/pull/test") is None
+    assert f("GET", "/api/ext-data/ext_demo_hot/rows") == "read:ext"
+    assert f("GET", "/api/ext-data/ext_demo_hot/api-key") is None  # Key 状态不外露
+    assert f("POST", "/api/ext-data/ext_demo_hot/ingest") == "write:ext"  # 程序化写入
+    assert f("POST", "/api/ext-data/ext_demo_hot/upload") is None   # 文件上传仍属管理面
+    assert f("POST", "/api/ext-data/ext_demo_hot/pull/test") is None
     assert f("POST", "/api/ext-data") is None                       # 建表不开放
     assert f("PUT", "/api/ext-data/x/ingest") is None               # 仅 POST
     assert f("GET", "/api/events/ticket") == "*"                    # 票据签发: 任意有效 Token

@@ -99,7 +99,7 @@ def test_financial_sparse_column_survives_schema_inference(monkeypatch):
     """稀疏列回归: batch=100 时前 100 行全 null 的列不得被采样推断成 Null 列。
 
     旧行为: pl.DataFrame(rows) 默认 100 行采样 → Null dtype → 第 101 行数值
-    append ComputeError → 整表拉空 (fuyao 插件同因踩坑)。
+    append ComputeError → 整表拉空 (同类源踩坑)。
     """
     provider = _provider()
     rows = [

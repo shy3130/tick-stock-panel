@@ -585,7 +585,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const errors = sources.data?.errors ?? []
   const activeName = prefs.data?.daily_data_provider || 'tickflow'
 
-  // 江龙版: 第三方插件(fuyao 等)不进卡片列表, pluginList 仅保留给 pluginMap 状态查询
+  // 江龙版: 第三方付费插件不进卡片列表, pluginList 仅保留给 pluginMap 状态查询
   const allItems = [
     ...builtin.filter(b => b.name !== 'tickflow'),
     ...customList,

@@ -15,7 +15,7 @@ v0.3.36 适配 (原 local/master 1b6a315f 的 data_providers/local_provider.py �
 - 分钟 datetime 北京墙钟 naive。
 
 失败语义:
-- realtime 软失败返回 [] (不阻断轮询线程, 契约同 fuyao);
+- realtime 软失败返回 [] (不阻断轮询线程);
 - 其余数据集请求失败抛 ProviderRequestError (调用方记录, 不转换成成功空数据);
 - :3021 返回空数组且 error 以 "no data:" 开头视为合法空结果, 其余 error 视为
   请求失败 (:3021 铁律: 取不到 = 空数组 + error, 区分"无数据"与"库打不开")。

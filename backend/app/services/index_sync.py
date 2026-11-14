@@ -192,7 +192,7 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
 def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_time, on_chunk_done):
     """自定义源日K帧迭代器: iter_daily 流式优先, 仅实现 get_daily 的源包装为单帧。
 
-    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (fuyao/tdxquant/amber
+    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (tdxquant/amber
     对 asset_type≠stock 一律空手而归) 由此自然表达「不支持」, 由调用方回退。"""
     yield from kline_sync.iter_custom_daily_frames(
         provider, symbols, asset_type=asset_type, start_time=start_time,

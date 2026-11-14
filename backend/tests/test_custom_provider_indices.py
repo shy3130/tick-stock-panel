@@ -3,7 +3,7 @@
 契约 (CONTRIBUTING §4 能力路由矩阵): 实时源路由到自定义 provider 时,
 quote_service 在 get_realtime() 之外鸭子类型调用可选方法
 get_realtime_indices(symbols) 补拉指数 — A 股快照普遍不含指数
-(fuyao 实测无指数, 指数在其独立端点)。
+(多数股票快照源不含指数, 指数在独立端点)。
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ def _service_with_provider(
     service = qs.QuoteService()
     captured: list[list[dict]] = []
     index_cache_replacements: list[bool] = []
-    monkeypatch.setattr(prefs_mod, "get_realtime_data_provider", lambda: "fuyao")
+    monkeypatch.setattr(prefs_mod, "get_realtime_data_provider", lambda: "myhttp")
     import app.data_providers.custom as custom_mod
 
     monkeypatch.setattr(custom_mod, "provider_has_dataset", lambda name, dataset: dataset == "realtime")

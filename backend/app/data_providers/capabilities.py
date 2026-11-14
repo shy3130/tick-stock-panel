@@ -268,7 +268,7 @@ def resolve_capability_sources(tickflow_tier: str = "none") -> list[dict]:
 def capability_gate(cap_id: str, tickflow_tier: str | None = None) -> tuple[bool, str]:
     """单个能力的门禁: (是否可用, 日志标签)。
 
-    标签形如 "日K ← fuyao" / "财务数据 ← TickFlow(档位不足)", 让「为什么没跑」
+    标签形如 "日K ← tdxquant" / "财务数据 ← TickFlow(档位不足)", 让「为什么没跑」
     在日志里一眼可读, 而不必回设置页对照路由。
 
     可用性以生效源为准 (与设置页 usable 同口径): 路由到已声明的插件即可用,

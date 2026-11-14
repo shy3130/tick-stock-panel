@@ -657,7 +657,7 @@ export function Layout() {
     const fresh = await qc.fetchQuery({
       queryKey: QK.quoteStatus,
       queryFn: api.quoteStatus,
-      // 刚切换到 fuyao 等源时, 全局 staleTime 内仍可能缓存旧源的权限。
+      // 刚切换数据源时, 全局 staleTime 内仍可能缓存旧源的权限。
       staleTime: 0,
     })
     if (!fresh.realtime_allowed) {
@@ -891,7 +891,7 @@ export function Layout() {
             />
             {!railMode && (
               <div className="font-semibold text-[11px] uppercase tracking-[0.12em] text-foreground/90 whitespace-nowrap">
-                Tick Stock Panel
+                龙行 2027 版
               </div>
             )}
             {/* 收起/展开 按钮 (桌面三态循环) / 移动端抽屉关闭按钮 */}

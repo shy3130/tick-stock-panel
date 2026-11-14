@@ -93,7 +93,7 @@ def test_exact_date_still_wins_over_range(tmp_path: Path) -> None:
 def test_read_range_tolerates_schema_drift(tmp_path: Path) -> None:
     """分区 schema 不一致 (配置中途加字段 → 早期分区少列): diagonal 合并, 缺列补 null。
 
-    真实场景: ext_fuyao_hot 早期 4 列、后期 7 列, vertical concat 直接 ShapeError。
+    真实场景: 自定义表早期 4 列、后期 7 列, vertical concat 直接 ShapeError。
     """
     data_dir = _layout(tmp_path)
     # 给最后一天追加一列新字段 (模拟中途加列)

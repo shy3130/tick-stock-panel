@@ -139,13 +139,13 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
             assert asset_type == "etf"
             return empty
 
-    monkeypatch.setattr(kline_sync.preferences, "get_adj_factor_provider", lambda: "fuyao")
+    monkeypatch.setattr(kline_sync.preferences, "get_adj_factor_provider", lambda: "myhttp")
     from app.data_providers import custom as custom_sources
 
     monkeypatch.setattr(
         custom_sources,
         "provider_has_dataset",
-        lambda name, dataset: name == "fuyao" and dataset == "adj_factor",
+        lambda name, dataset: name == "myhttp" and dataset == "adj_factor",
     )
     monkeypatch.setattr(custom_sources, "get_provider", lambda name: _EmptyETF())
 

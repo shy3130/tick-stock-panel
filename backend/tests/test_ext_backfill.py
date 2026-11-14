@@ -389,7 +389,7 @@ def _err_404(url: str) -> httpx.HTTPStatusError:
 
 
 async def test_backfill_404_counts_as_empty_not_failed(tmp_path, fake_http, monkeypatch):
-    """hub /exports、/fuyao-rank 契约: 该日无快照返回 404 → empty 跳过, 不进失败清单。"""
+    """hub /exports 契约: 该日无快照返回 404 → empty 跳过, 不进失败清单。"""
     monkeypatch.setattr(ext_pull, "_BACKFILL_DAY_INTERVAL_S", 0)
     _seed_trading_days(tmp_path, "2026-01-05", "2026-01-06", "2026-01-07")
     u5, u6, u7 = (f"https://example.test/rank?date={d}" for d in ("2026-01-05", "2026-01-06", "2026-01-07"))

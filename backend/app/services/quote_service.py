@@ -613,9 +613,9 @@ class QuoteService:
     def realtime_mode(cls) -> str:
         """当前实时行情模式: none / full_market。
 
-        TickFlow 免费档不再提供"自选前 5 只"降级实时(自定义源 fuyao 的全市场
+        TickFlow 免费档不再提供"自选前 5 只"降级实时(自定义源的全市场
         快照已全面覆盖且免费); TickFlow 免费档 = 无实时, 接入自定义实时源
-        (如 fuyao)或升级 TickFlow 后恢复全市场模式。
+        或升级 TickFlow 后恢复全市场模式。
         """
         from app.services import preferences
         if preferences.get_realtime_data_provider() != "tickflow":
@@ -890,7 +890,7 @@ class QuoteService:
                                 except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
                                     logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
                     # 指数补充: A 股快照通常不含指数。插件可选实现
-                    # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
+                    # get_realtime_indices(symbols) 用独立端点补拉 (如自定义源指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。
                     replace_index_cache = True
                     fetch_indices = getattr(provider, "get_realtime_indices", None)
@@ -1282,7 +1282,7 @@ class QuoteService:
         ] if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
-        # 整列 null = 数据源未提供该字段 (如 fuyao 的 turnover_rate/amplitude 显式置 None),
+        # 整列 null = 数据源未提供该字段 (如自定义源的 turnover_rate/amplitude 显式置 None),
         # 必须丢弃: 下游 compute_enriched_today 对这些列是「列存在即直接采用」,
         # 转发全空列会跳过回退计算, 当日换手/振幅将永远为空且每轮实时覆写自锁
         keep = [c for c in keep if c == "symbol" or df[c].null_count() < len(df)]
@@ -1382,7 +1382,7 @@ class QuoteService:
     def _holiday_gate(self) -> bool:
         """交易日探针门控: 确定休市 → False (停止轮询, 含 final 定版)。
 
-        探针未知 (None, 未配置 fuyao 且 tickflow 不可用/开盘缓冲窗内) → True,
+        探针未知 (None, 日历不可用且 tickflow 不可用/开盘缓冲窗内) → True,
         维持周几近似现状行为。探针是纯读, 不落盘; 休市结论带 TTL 定期复探,
         误判自愈。首次判定变化打一条日志, 避免每拍刷屏。
         """

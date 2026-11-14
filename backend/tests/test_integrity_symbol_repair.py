@@ -197,7 +197,7 @@ def test_etf_repair_fills_missing_days_before_latest_enriched(
         "pipeline_pull_a_share": False,
         "pipeline_pull_index": False,
         "pipeline_pull_etf": True,
-        "daily_data_provider": "fuyao",
+        "daily_data_provider": "myhttp",
         "adj_factor_provider": "tickflow",
         "minute_sync_enabled": False,
         "pipeline_regime_enabled": False,

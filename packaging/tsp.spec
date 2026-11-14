@@ -80,14 +80,11 @@ hiddenimports += collect_submodules("polars")
 # entry 又是 importlib 字符串动态导入 — 两条链路静态分析都看不见, 必须双声明:
 # datas 把清单 yaml 落盘 (frozen 下 plugins_dir() 恰好解析到 _internal/app/plugins),
 # hiddenimports 把 provider/client 塞进 PYZ。
-# 注: 其他内置插件如需进桌面包, 仿照 fuyao 双声明添加。
+# 注: 其他内置插件如需进桌面包, 仿照 local 双声明添加。
 datas += [
-    (str(ROOT / "backend" / "app" / "plugins" / "fuyao" / "plugin.yaml"), "app/plugins/fuyao"),
     (str(ROOT / "backend" / "app" / "plugins" / "tdxquant" / "plugin.yaml"), "app/plugins/tdxquant"),
 ]
 hiddenimports += [
-    "app.plugins.fuyao.provider",
-    "app.plugins.fuyao.client",
     "app.plugins.tdxquant.provider",
     "app.plugins.tdxquant.client",
     "app.plugins.tdxquant.probe",

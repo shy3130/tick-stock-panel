@@ -1,6 +1,6 @@
-"""quote_extra 全空列过滤 (issue 反馈: fuyao 实时链路当日换手/振幅全空)。
+"""quote_extra 全空列过滤 (issue 反馈: 自定义实时源当日换手/振幅全空)。
 
-数据源 (如 fuyao) 对未提供的字段显式给出值为 None 的键; 若 _build_quote_extra
+数据源对未提供的字段显式给出值为 None 的键; 若 _build_quote_extra
 原样转发全空列, 下游 compute_enriched_today 对这些列是「列存在即直接采用」,
 会跳过从 float_shares/价格 的回退计算, 当日指标永远为空且每轮实时覆写自锁。
 """
@@ -19,8 +19,8 @@ def test_all_null_columns_are_dropped():
             "prev_close": 10.0,
             "change_pct": 0.05,
             "change_amount": 0.5,
-            "amplitude": None,       # fuyao: 快照未提供
-            "turnover_rate": None,   # fuyao: 需股本口径, 交给 enriched 管道
+            "amplitude": None,       # 快照未提供
+            "turnover_rate": None,   # 需股本口径, 交给 enriched 管道
         },
         {
             "symbol": "000820.SZ",

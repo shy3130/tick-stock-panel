@@ -42,10 +42,10 @@ class _Provider:
 
 
 def _route_provider(monkeypatch, provider):
-    monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "fuyao")
+    monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "myhttp")
     from app.data_providers import custom
     monkeypatch.setattr(
-        custom, "provider_has_dataset", lambda name, dataset: name == "fuyao" and dataset == "daily"
+        custom, "provider_has_dataset", lambda name, dataset: name == "myhttp" and dataset == "daily"
     )
     monkeypatch.setattr(custom, "get_provider", lambda name: provider)
 

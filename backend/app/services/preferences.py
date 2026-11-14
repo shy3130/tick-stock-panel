@@ -367,7 +367,7 @@ def _allowed_data_providers() -> set[str]:
 def _validated_provider(raw: str, pref_key: str) -> str:
     """数据源偏好白名单校验。非法/已卸载的源回退 tickflow 并告警。
 
-    静默回退曾让「配了 fuyao 却全程走免费档」无从排查 (fuyao 事件的
+    静默回退曾让「配了数据源却全程走免费档」无从排查 (第三方源事件的
     定位难点之一): 回退必须留痕。
     """
     if raw in _allowed_data_providers():

@@ -5387,9 +5387,8 @@ export interface ExtPullAuth {
   header?: string
   param?: string
   /**
-   * 复用已有凭据而非本表专属 Key: 值为 secrets.json 的字段名
-   * (如 "fuyao_api_key")。UI 不暴露, 但保存时必须原样带回, 否则会把
-   * 出厂配方里的凭据引用抹掉。
+   * 复用已有凭据而非本表专属 Key: 值为 secrets.json 的字段名。
+   * UI 不暴露, 但保存时必须原样带回, 否则会把出厂配方里的凭据引用抹掉。
    */
   key_ref?: string
 }
