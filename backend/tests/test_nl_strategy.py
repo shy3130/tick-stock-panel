@@ -63,6 +63,11 @@ def test_strategy_code_is_safe_python(tmp_path):
     code = service.strategy_code({"market_cap_yi": {"max": 100}, "volume_ratio": {"direction": "up"}}, "市值小于100亿放量")
     assert code and "import polars as pl" in code
     ast.parse(code)
+    from app.strategy.ai_generator import AIStrategyGenerator
+
+    meta = AIStrategyGenerator._extract_meta(code)
+    AIStrategyGenerator._validate_safety(code)
+    AIStrategyGenerator._validate_meta_semantics(code, meta)
     assert service.strategy_code({"pe_ttm": {"max": 30}}, "PE") is None
 
 

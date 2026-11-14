@@ -408,7 +408,7 @@ def strategy_code(conditions: dict[str, Any], text: str) -> str | None:
     if len(expr_lines) == 1 and not has_basic_filter:
         return None
 
-    basic_repr = json.dumps(basic, ensure_ascii=False, indent=2)
+    basic_repr = repr(basic)
     description = text.replace('"', "'")[:180]
     return f'''"""自然语言条件策略 — {description}"""
 
