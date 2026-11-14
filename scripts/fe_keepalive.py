@@ -13,6 +13,7 @@ proc = subprocess.Popen(
     [NODE, VITE, "--host", "0.0.0.0", "--port", PORT],
     cwd=FE_DIR,
     stdin=subprocess.PIPE,
+    creationflags=0x08000000,  # CREATE_NO_WINDOW: pythonw 无控制台, node 子进程否则自开命令窗
 )
 try:
     proc.wait()
