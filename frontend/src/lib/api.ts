@@ -451,6 +451,22 @@ export interface ScreenerResult {
   elapsed_ms: number
 }
 
+export interface NaturalStrategyResult {
+  engine: 'local' | 'wencai'
+  text: string
+  conditions: Record<string, any>
+  parsed_fields: string[]
+  sql_conditions: string[]
+  pool: string[]
+  rows: any[]
+  total: number
+  as_of: string | null
+  elapsed_ms: number | null
+  warnings: string[]
+  message: string
+  strategy_code?: string | null
+}
+
 export interface ScreenerResultSummary {
   total: number
   as_of: string
@@ -3662,6 +3678,12 @@ export const api = {
       method: 'POST',
       timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
       body: JSON.stringify({ conditions, order_by: orderBy, limit, pool, ext_columns: extColumns || null, asset_type: assetType }),
+    }),
+  strategyNatural: (payload: { text?: string; engine?: 'local' | 'wencai'; conditions?: Record<string, any>; limit?: number }) =>
+    request<NaturalStrategyResult>('/api/strategy/nl', {
+      method: 'POST',
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+      body: JSON.stringify(payload),
     }),
   screenerRunAll: (asOf?: string, strategyIds?: string[], assetType: 'stock' | 'etf' = 'stock', timeframe: '1d' | '1m' = '1d', ensure = false) =>
     request<ScreenerRunAllSummary>(

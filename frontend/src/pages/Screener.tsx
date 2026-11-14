@@ -27,6 +27,7 @@ import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDi
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { ResourceTransferButton } from '@/components/ResourceTransferDialog'
 import { StrategyPoolDialog } from '@/components/screener/StrategyPoolDialog'
+import { NaturalStrategyPanel } from '@/components/screener/NaturalStrategyPanel'
 import { cn } from '@/lib/cn'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
 import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
@@ -1107,6 +1108,8 @@ export function Screener() {
       />
 
       <div className="px-8 py-4 space-y-3">
+        <NaturalStrategyPanel onSaved={() => qc.invalidateQueries({ queryKey: ['screener-strategies'] })} />
+
         {/* 策略卡片 */}
         {cardSize !== 'hidden' && (
         <section>
