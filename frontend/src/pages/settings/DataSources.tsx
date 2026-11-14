@@ -1203,11 +1203,15 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
                     </div>
                     <TierReqChip tier={cap.tf_tier} currentLabel={tier} />
                     {cap.tf_available ? (
-                      <span className="w-[52px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
-                        <Check className="h-2.5 w-2.5" />可用
+                      <span className="w-[92px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
+                        <Check className="h-2.5 w-2.5" />TickFlow 可用
+                      </span>
+                    ) : cap.effective && cap.effective !== 'tickflow' ? (
+                      <span className="w-[92px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
+                        <Check className="h-2.5 w-2.5" />已由本地源覆盖
                       </span>
                     ) : (
-                      <span className="w-[52px] text-right text-[10px] text-warning/80 shrink-0">未解锁</span>
+                      <span className="w-[92px] text-right text-[10px] text-warning/80 shrink-0">未解锁 · 本地未覆盖</span>
                     )}
                   </div>
                 )
