@@ -6,7 +6,7 @@ app/extensions/loader.py 用 importlib.import_module + pkgutil.iter_modules 在
 锁定双声明契约: 
   - hiddenimports(collect_submodules) 进 PYZ —— 保 import_module 可导入; 
   - datas 落盘到 app/custom —— frozen 下 app.__path__ 解析到 _internal/app, 
-    保 pkgutil.iter_modules 可枚举(与 fuyao 插件同一处理方式)。
+    保 pkgutil.iter_modules 可枚举(与内置插件同一处理方式)。
 """
 
 import re
@@ -31,14 +31,9 @@ def test_spec_carries_strategy_prompts_as_files():
     assert '(str(ROOT / "backend" / "app" / "strategy" / "prompts"), "app/strategy/prompts")' in SPEC_CODE
 
 
-def test_spec_declares_builtin_plugin_fuyao():
-    """fuyao 插件双声明不被回归 (同类动态发现问题, 见 spec 内注释)。"""
-    assert "app.plugins.fuyao.provider" in SPEC_CODE
-    assert "app/plugins/fuyao" in SPEC_CODE
-
 
 def test_spec_declares_builtin_plugin_tdx():
-    """tdx 插件双声明不被回归 (与 fuyao 同一处理方式; probe 子进程入口也要可导入)。"""
+    """tdx 插件双声明不被回归 (与内置插件同一处理方式; probe 子进程入口也要可导入)。"""
     assert "app.plugins.tdxquant.provider" in SPEC_CODE
     assert "app.plugins.tdxquant.client" in SPEC_CODE
     assert "app.plugins.tdxquant.probe" in SPEC_CODE

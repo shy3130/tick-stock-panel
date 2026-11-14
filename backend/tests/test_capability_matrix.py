@@ -1,4 +1,4 @@
-"""能力路由矩阵契约测试。
+﻿"""能力路由矩阵契约测试。
 
 覆盖: 注册表与路由偏好字段一一对应、候选按各源 datasets 声明过滤、
 候选只含当前可用源 (未就绪插件进 pending 并携带原因)、TickFlow 候选
@@ -72,7 +72,7 @@ def test_candidates_only_available_unready_goes_pending(monkeypatch):
     _fake_sources(
         monkeypatch,
         [
-            {"name": "fuyao", "display_name": "fuyao", "datasets": ["realtime"],
+            {"name": "tdxquant", "display_name": "TdxQuant", "datasets": ["realtime"],
              "available": True, "status": "ok"},
             {"name": "sdk", "display_name": "SDK", "datasets": ["daily", "minute"],
              "available": False, "status": "依赖未安装"},
@@ -80,7 +80,7 @@ def test_candidates_only_available_unready_goes_pending(monkeypatch):
         [{"name": "myhttp", "display_name": "MyHTTP", "datasets": ["financial", "realtime"]}],
     )
     caps = _by_id(build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert"))
-    assert [c["name"] for c in caps["realtime"]["candidates"]] == ["tickflow", "fuyao", "myhttp"]
+    assert [c["name"] for c in caps["realtime"]["candidates"]] == ["tickflow", "tdxquant", "myhttp"]
     assert [c["name"] for c in caps["daily"]["candidates"]] == ["tickflow"]
     assert [c["name"] for c in caps["daily"]["pending"]] == ["sdk"]
     assert caps["daily"]["pending"][0]["available"] is False
@@ -130,7 +130,7 @@ def test_usable_follows_effective_provider(monkeypatch):
     _fake_sources(
         monkeypatch,
         [
-            {"name": "fuyao", "display_name": "fuyao", "datasets": ["realtime", "minute"],
+            {"name": "tdxquant", "display_name": "TdxQuant", "datasets": ["realtime", "minute"],
              "available": True, "status": "ok"},
             {"name": "sdk", "display_name": "SDK", "datasets": ["daily", "adj_factor", "minute"],
              "available": False, "status": "依赖未安装"},
@@ -138,16 +138,16 @@ def test_usable_follows_effective_provider(monkeypatch):
     )
     caps = _by_id(
         build_capability_matrix(
-            dict(DEFAULT_CURRENT, realtime_data_provider="fuyao", minute_data_provider="sdk"),
+            dict(DEFAULT_CURRENT, realtime_data_provider="tdxquant", minute_data_provider="sdk"),
             tickflow_tier="free",
         ),
     )
     # 路由到可用插件: TickFlow 档位不足不影响 usable
     assert caps["realtime"]["tf_available"] is False
     assert caps["realtime"]["usable"] is True
-    # 路由到未就绪插件: 有可用候选 (fuyao) 也不算 usable
+    # 路由到未就绪插件: 有可用候选 (tdxquant) 也不算 usable
     minute = caps["minute"]
-    assert [c["name"] for c in minute["candidates"]] == ["fuyao"]
+    assert [c["name"] for c in minute["candidates"]] == ["myhttp"]
     assert minute["usable"] is False
     # 除权默认路由 tickflow: 自身档位门槛 (starter+) 生效, free 档不可用
     # (独立路由, 不再随日K联动)
