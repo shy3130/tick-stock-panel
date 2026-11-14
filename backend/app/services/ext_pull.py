@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import threading
+import weakref
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -469,19 +470,37 @@ async def fetch_and_ingest(
     Returns:
         (rows_written, date_str)
     """
-    # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
-    day = target_date or cn_today()
-    rows = await fetch_rows_for_date(config, day, data_dir)
-    if not rows:
-        raise ValueError("提取到的行数为 0")
-    n = await run_ext_data_io(
-        rows_to_parquet, rows, config, data_dir, snapshot_date=day,
-        keep_strategy_cache=keep_strategy_cache,
-    )
-    return n, day.isoformat()
+    async with _chain_lock():
+        # 同上: 落盘分区按北京日期, 否则 UTC 容器在北京时间 08:00 之前写的是前一天。
+        day = target_date or cn_today()
+        rows = await fetch_rows_for_date(config, day, data_dir)
+        if not rows:
+            raise ValueError("提取到的行数为 0")
+        n = await run_ext_data_io(
+            rows_to_parquet, rows, config, data_dir, snapshot_date=day,
+            keep_strategy_cache=keep_strategy_cache,
+        )
+        return n, day.isoformat()
 
 
 MAX_BACKFILL_DAYS = 120  # 单次回补上限: 同步端点, 控制请求时长
+
+# 拉取链全局串行锁 (按事件循环区分, 多次 asyncio.run 安全): 限流型数据源
+# (如东财按 IP 风控, 串行 ≥1.2s/请求) 的「全链路串行」在跨配置维度同样成立 —
+# 调度器自动拉取与用户手动「执行」、两张内置预设同时触发时排队而非并发打源。
+_CHAIN_LOCKS: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _chain_lock() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _CHAIN_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _CHAIN_LOCKS[loop] = lock
+    return lock
+
 _BACKFILL_DAY_INTERVAL_S = 0.3   # 相邻请求间隔 (对数据源限速)
 _BACKFILL_429_WAIT_S = 30.0      # 429 限流退避时长 (服务端按分钟配额)
 _BACKFILL_MAX_CONSECUTIVE_429 = 3  # 连续 429 天数达到阈值 → 中止本次回补

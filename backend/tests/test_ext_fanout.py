@@ -452,3 +452,36 @@ def test_fanout_min_interval_paces_requests_serially(mock_http, monkeypatch) -> 
     assert len(stamps) >= 2
     for prev, cur in zip(stamps, stamps[1:], strict=False):
         assert cur - prev >= 0.045, "相邻成分股请求间隔必须 ≥ min_interval_s"
+
+
+def test_fetch_and_ingest_serializes_across_configs(monkeypatch, tmp_path) -> None:
+    """拉取链跨配置串行: 两张表同时触发时排队 (东财 IP 风控铁律)。"""
+    import app.services.ext_pull as ext_pull
+
+    active = {"n": 0, "max_concurrent": 0}
+
+    async def fake_fetch(config, day, data_dir=None):
+        active["n"] += 1
+        active["max_concurrent"] = max(active["max_concurrent"], active["n"])
+        await asyncio.sleep(0.02)
+        active["n"] -= 1
+        return [{
+            "股票代码": "600519.SH", "股票简称": "贵州茅台",
+            config.pull.fanout["value_col"]: "白酒概念",
+        }]
+
+    def fake_parquet(rows, config, data_dir, **kwargs):
+        return len(rows)
+
+    monkeypatch.setattr(ext_pull, "fetch_rows_for_date", fake_fetch)
+    monkeypatch.setattr(ext_pull, "rows_to_parquet", fake_parquet)
+
+    async def run_two():
+        return await asyncio.gather(
+            ext_pull.fetch_and_ingest(_concept_config(), tmp_path),
+            ext_pull.fetch_and_ingest(_concept_config(), tmp_path),
+        )
+
+    results = asyncio.run(run_two())
+    assert [r[0] for r in results] == [1, 1]
+    assert active["max_concurrent"] == 1, "两张表的拉取必须排队串行, 不并发打源"
