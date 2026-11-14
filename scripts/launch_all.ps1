@@ -2,8 +2,14 @@
 $ErrorActionPreference = 'SilentlyContinue'
 $root = 'D:\developer\apps\tickflow-stock-panel'
 $be   = Join-Path $root 'backend\.venv\Scripts\python.exe'
+$dhpy = 'D:\hermes\venv019\Scripts\python.exe'
 
 function Test-Port($p) { [bool](Get-NetTCPConnection -LocalPort $p -State Listen -ErrorAction SilentlyContinue) }
+
+# 0. data-hub 统一数据接口 :3022 (venv019; 平台后端 py3.14 不能 import data_hub)
+if (-not (Test-Port 3022)) {
+  Start-Process -WindowStyle Hidden $dhpy -ArgumentList 'D:\developer\apps\data-hub\server.py' -WorkingDirectory 'D:\developer\apps\data-hub'
+}
 
 # 1. backend :3018
 if (-not (Test-Port 3018)) {
