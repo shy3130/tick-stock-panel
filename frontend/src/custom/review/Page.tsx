@@ -22,7 +22,6 @@ import { api, type OverviewMarket, type AiReviewReport } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cn } from '@/lib/cn'
 import { priceColorClass } from '@/lib/format'
-import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { fmtBigNum } from '@/lib/format'
 import { PageHeader } from '@/components/PageHeader'
 import { MarkdownRenderer } from '@/components/financials/MarkdownRenderer'
@@ -259,7 +258,6 @@ export function ReviewPage() {
 
   const isGenerating = phase === 'loading' || phase === 'streaming'
   const displayDate = viewing?.as_of ?? meta?.as_of ?? marketQuery.data?.as_of ?? asOf ?? '最新'
-  const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const data = marketQuery.data
   // 主区域显示的内容:viewing(查看历史)优先于 store 的生成 content,
   // 这样点历史报告不会覆盖后台生成中的流。
@@ -692,12 +690,6 @@ export function ReviewPage() {
         )}
       </AnimatePresence>
 
-      {/* 个股日 K 详情 (龙虎榜单点击打开) */}
-      <StockPreviewDialog
-        symbol={previewSymbol}
-        triggerInfo={null}
-        onClose={() => setPreviewSymbol(null)}
-      />
     </>
   )
 }
