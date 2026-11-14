@@ -782,65 +782,6 @@ export interface AiReviewReport {
   created_at: string
 }
 
-// ===== 龙虎榜 (fuyao 专有, 复盘页) =====
-export interface DragonTigerStockItem {
-  /** 后端已归一 (缺失时由 ticker 推导); 旧缓存/异常数据源可能为 null, 消费方需兜底 */
-  thscode: string | null
-  ticker?: string | null
-  name?: string | null
-  change?: number | null      // 当日涨跌幅 (小数制)
-  net_value?: number | null   // 龙虎榜净买入 (元)
-  net_rate?: number | null    // 净买占比 (小数制)
-  buy_value?: number | null   // 买入额 (元)
-  sell_value?: number | null  // 卖出额 (元)
-  hot_rank?: number | null    // 同花顺人气排名 (小=靠前)
-  range_days?: number | null  // 1=当日榜 3=3日榜
-  hot_money_net_value?: number | null
-  hot_money_item_net_value?: number | null  // 游资榜 rows 专用: 该席位在该股的净买入
-  org_net_value?: number | null
-  org_net_rate?: number | null
-  org_buy_num?: number | null
-  org_sell_num?: number | null
-  concept_list?: { name?: string }[] | null
-}
-
-export interface DragonTigerHotMoney {
-  name?: string | null
-  buying?: number | null                    // 席位合计净买入 (元)
-  rows?: DragonTigerStockItem[] | null      // 关联股票 (字段同 stock item)
-}
-
-export interface DragonTigerPayload {
-  state: 'ok' | 'fallback_prev' | 'source_unavailable' | 'no_data'
-  requested_date?: string | null
-  trade_date?: string | null
-  message?: string
-  all?: { trade_date?: string | null; stock_count?: number | null; count?: number | null; stock_items?: DragonTigerStockItem[] }
-  org?: { trade_date?: string | null; stock_count?: number | null; count?: number | null; stock_items?: DragonTigerStockItem[] }
-  hot_money?: { trade_date?: string | null; count?: number | null; hot_money_items?: DragonTigerHotMoney[] }
-}
-
-// ===== 盘前风向标 (fuyao 专有, 复盘页) =====
-export interface AuctionBenchmarkItem {
-  thscode: string
-  ticker?: string | null
-  name?: string | null
-  auction_pct?: number | null   // 竞价涨跌幅 (百分数原值, 如 9.97 = +9.97%)
-  tags?: string[]               // 同花顺概念标签
-  day0_oc?: number | null       // 当日开盘买→收盘卖 (小数制, 服务端由本地日K enrich)
-  day0_pct?: number | null      // 当日全天涨跌幅 (小数制)
-  d1_pct?: number | null        // 次日收盘→收盘 (小数制; 最新交易日无次日为 null)
-}
-
-export interface AuctionBenchmarkPayload {
-  state: 'ok' | 'fallback_prev' | 'source_unavailable' | 'no_data'
-  requested_date?: string | null
-  trade_date?: string | null
-  count?: number
-  message?: string
-  items?: AuctionBenchmarkItem[]
-}
-
 // ===== Strategy Engine =====
 /** 参数级联显隐条件 (UI 元数据, 后端原样透传)。三种形态可递归组合:
  *  { param, in } — values[param] ∈ in;  { all: [...] } — 全部成立;  { any: [...] } — 任一成立 */
@@ -4636,18 +4577,6 @@ export const api = {
   reviewReportsList: () =>
     request<{ reports: AiReviewReport[] }>('/api/market-recap/reports'),
 
-  /** 龙虎榜三榜 (fuyao 专有; 历史日按服务端缓存, 当日未发布自动回退上一期) */
-  dragonTiger: (date?: string) =>
-    request<DragonTigerPayload>(
-      `/api/market-recap/dragon-tiger${date ? `?date=${encodeURIComponent(date)}` : ''}`,
-    ),
-
-  /** 盘前风向标 (fuyao 专有; 同花顺竞价筛选名单, 含当日/次日真实收益) */
-  auctionBenchmark: (date?: string) =>
-    request<AuctionBenchmarkPayload>(
-      `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
-    ),
-
   reviewReportSave: (r: {
     as_of: string; focus?: string; content: string
     summary?: string; emotion_score?: number | null; emotion_label?: string
@@ -5442,6 +5371,10 @@ export interface PullConfig {
   page_start?: number
   /** 分页安全上限, 默认 20 (防接口永远返回数据拖死循环) */
   max_pages?: number
+  /** 响应里总条数的 dot-path (如 "data.total"): 分页拉够 total 即停 */
+  total_path?: string | null
+  /** 相邻请求最小间隔 (秒, 串行限流; >0 时两级拉取强制串行) */
+  min_interval_s?: number
   /**
    * 两级拉取配方 (目录 → 逐条目明细): 数据源只给「类别清单」+「单类别成员」,
    * 需要扇出请求再反转行方向时使用 (如同花顺概念/行业)。配置后通用拉取
@@ -5475,6 +5408,16 @@ export interface PullFanout {
   separator?: string
   concurrency?: number
   retries?: number
+  /** 第二级翻页页码参数名 (可选; 配置后成分股按页拉全) */
+  page_param?: string | null
+  /** 第二级每页条数参数名 (可选, 与 page_size 一起发送) */
+  page_size_param?: string | null
+  /** 第二级每页条数值 (>0 时同时用作短页判停) */
+  page_size?: number
+  /** 第二级单条目翻页安全阀 */
+  max_pages?: number
+  /** 第二级响应里总条数的 dot-path (如 "data.total"): 拉够即停 */
+  total_path?: string | null
 }
 
 export interface ExtDataBackfillResult {

@@ -1,0 +1,34 @@
+# 任务：自然语言→选股策略（本地编译为主 + 问财兜底）
+
+## 需求
+用户拍板：策略页新增「自然语言生成策略」。中文描述 → 结构化筛选条件 → 现有 screener 出股池 → 可保存为策略。**不许破坏/重构现有 screener/策略档/回测模块**——只做增量：新端点+新输入框，老功能零改动。
+
+## 架构（两条路）
+### A 路（主，免费）：本地 NL→条件编译
+1. 后端新模块 backend/app/services/nl_strategy.py + 新端点 POST /api/strategy/nl {text} → {conditions: {...}, parsed_fields: [...], engine: "local"} 
+2. LLM 解析：调 9router http://localhost:20128（模型 dsnew 或当前主模型，OPENAI 兼容 chat completions；key 从环境变量 NROUTER_API_KEY 读，缺失则直接走 B 路并提示）。
+   Prompt 要点：系统提示词给出条件 schema 全字段表+示例 few-shot 5 条，要求只输出 JSON，禁止编造字段。
+3. 支持的条件字段（对照 screener 现有字段，务必先读 screener 真实字段名做映射表，别发明）：
+   价格区间/市值区间/PE-TTM/涨跌幅/量比/换手率/均线关系(站上MA20等)/量能(放量缩量)/概念归属(:3021 /concepts)/上市板块(主板创业板)/ST剔除/名称关键词
+   解析不到的字段丢弃并在 parsed_fields 标注；解析整体失败 → engine:"fallback" 转问财。
+4. 产物 conditions 直接喂现有 screener 执行函数（import 调用，不复制逻辑），返回股池+条件卡。
+5. 前端策略页新增输入框+条件卡（可手调再筛）+「保存为策略」（走现有保存接口）。
+
+### B 路（兜底）：问财
+- data-hub/问财链路：iwencai query2data，key 在 D:/hermes/.hermes/.env 的 IWENCAI_API_KEY（平台后端读自身 .env，把该 key 复制进 backend/.env 或环境变量，不要硬编码）。
+- 限流：daily_budget=20 本地账本（backend/app/services/wencai_budget.json，日期滚动），超限返回明确提示「今日问财额度已用完(20)，请用本地条件」。
+- POST /api/strategy/nl 请求带 {"engine":"wencai"} 可强制走问财。
+
+## 验收
+1. 5 条真实 NL 实测（打日志）：
+   「市盈率低于30的低价题材股」「市值小于100亿且放量突破20日线」「近5日涨幅超10%换手率大于5%的创业板」「茅台概念相关的股票」「属于新能源汽车概念且价格低于10元」
+   → 每条返回非空股池（问财兜底算合格）+ 条件卡正确回显
+2. 现有 screener/策略档/回测/walkforward 端点复测 200（回归零破坏）
+3. pytest 全绿（新模块加测试）
+4. 无 key/问财超限时优雅降级不崩
+
+## 红线
+- 不改 screener 内核、不改策略保存格式、不动能力路由
+- LLM 输出必须 JSON 校验后使用，非法直接 fallback 问财
+- key 不写进代码/文档
+- git 分逻辑 commit；user -c user.email=lijilong@local -c user.name=lijilong

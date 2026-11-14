@@ -1,0 +1,48 @@
+# 任务：看板四张新卡 + data-hub 服务化前置（:3022）
+
+## 背景
+项目 D:/developer/apps/tickflow-stock-panel（龙行 2027 版）。前置任务已完成：fuyao 全系统根除（commit ddf2d4d4 及其后续 commit）。
+用户拍板：看板新增 4 张卡，数据全部来自本地统一接口 data-hub（D:/developer/apps/data-hub，venv019，库形态，**平台后端 backend/.venv 是 python 3.14 不能 import data_hub**——所以必须先服务化）。
+
+## 前置 P0：data-hub HTTP 服务化（:3022）
+1. 新建 D:/developer/apps/data-hub/server.py：FastAPI（跑在 venv019）包一层 HTTP：
+   - 端点（统一 schema {data, error, meta{source, dual_ok, cached, ts}}，与 data_hub 域函数一致）：
+     - GET /market_moneyflow?code=885431.WI&date=YYYYMMDD → wind_market_moneyflow（super/large/mid/small_net 四档分钟序列）
+     - GET /moneyflow_ratio_daily?code=xxx → wind_moneyflow_ratio_daily
+     - GET /updown_stat?date=YYYYMMDD → wind 涨停/跌停/开板统计（确认真实域函数名，以 src/data_hub/domains/ 为准）
+     - GET /lhb?date=YYYYMMDD → lhb 域（东财龙虎榜）
+     - GET /concepts?code=000711 → concept 域单票概念
+     - GET /health → {ok, version}
+   - 复用 data_hub 现有限流（wind 单连接串行+0.3s、东财 1.2s/票串行）、cache.duckdb 落地、双源 dual_ok——直接调域函数，不重写逻辑
+   - uvicorn 127.0.0.1:3022
+2. 启动链接入：scripts/launch_silent.py（pythonw）除拉起 launch_all.ps1 外加起 :3022（subprocess，CREATE_NO_WINDOW 0x08000000，venv019 python 路径 D:/hermes/venv019/Scripts/python.exe）；launch_all.ps1 里同样补（幂等：端口已 LISTEN 则跳过）。
+3. 自检：curl /health、/market_moneyflow、/lhb 各一条真数据（不造数），写进 data-hub/selfcheck_server.py 或并入 handover.py 的说明。
+
+## 看板四张卡（前端 frontend/src + 后端 backend/app 代理）
+后端 3018 加代理端点（转发 :3022，超时 8s，失败返回 {error} 不崩页），前端看板 Dashboard 新增：
+
+### 卡1 大盘四档资金流（主卡）
+- 数据 /market_moneyflow?code=885431.WI（全A 或沪深300 板块码，卡内可切换）
+- 四档：机构=super_net、主力=large_net、大户=mid_net、散户=small_net（单位元，标注"待对拍"角标——单位尚未与手机端对拍）
+- 展示：四档当日累计净流入（最新点）+ 盘中分钟曲线（可切 档位/时间）
+- 配色沿用现有 bull/bear 红涨绿跌
+
+### 卡2 涨停梯队/情绪
+- 数据 updown_stat：涨停数/跌停数/开板数，日内曲线
+- 顶部大数字：涨停-跌停差 + 炸板数
+
+### 卡3 龙虎榜
+- 数据 /lhb?date=最近交易日：三栏 净买额榜TOP5 / 机构席位榜 / 游资席位（data-hub lhb 域返回结构为准）
+- 点击行跳个股页
+
+### 卡4 自选股概念标签
+- 数据 /concepts?code=：看板自选股列表每行/每卡展示概念标签（THS/东财归属）
+- 已有 :3021 /concepts 单票端点（local_datasource），**优先直接用 :3021**（不必绕 :3022），卡内失败降级隐藏标签不报红
+
+## 红线
+- 数据不造数：:3022 拉不到就显示「数据暂不可用」，禁止占位数
+- 不动 local_datasource/（:3021 已验收 64/64）
+- 不动能力路由矩阵（7/7 local_tdx）
+- 前端样式沿用现有 design system（ticker-tape.css/index.css 变量），新卡与现有卡片视觉一致
+- git 分逻辑 commit：①:3022 服务化+启动链 ②后端代理 ③四张卡前端；user -c user.email=lijilong@local -c user.name=lijilong
+- 验收：①curl /health 真 200 ②curl 三数据端点各返回真实数据片段（打印进日志）③3011 看板页 HTML/资源 200 ④restart 后端+前端无 import 错误

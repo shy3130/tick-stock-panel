@@ -79,13 +79,6 @@ async def test_stream_passes_custom_prompt_to_llm(monkeypatch, tmp_path):
         "limit": {"limit_up": 50},
     }
     monkeypatch.setattr(market_recap, "build_market_overview", lambda *a, **k: overview)
-    monkeypatch.setattr(
-        "app.services.dragon_tiger.build_recap_context", lambda data_dir: "",
-    )
-    monkeypatch.setattr(
-        "app.services.auction_benchmark.build_recap_context", lambda data_dir: "",
-    )
-
     captured: list[list[dict]] = []
 
     async def _fake_stream(messages, **kwargs):

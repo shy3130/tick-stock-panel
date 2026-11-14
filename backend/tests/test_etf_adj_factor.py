@@ -122,7 +122,7 @@ def test_etf_adj_window_with_file_continues_from_last_event(tmp_path):
 
 
 def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monkeypatch):
-    """扶摇等自定义源对 ETF 空返回时, 有 TickFlow 除权能力则回退, 不能当成无事件。"""
+    """自定义源对 ETF 空返回时, 有 TickFlow 除权能力则回退, 不能当成无事件。"""
     repo = KlineRepository(DataStore(tmp_path))
     empty = pl.DataFrame(
         schema={
