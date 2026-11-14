@@ -182,6 +182,7 @@ class PullConfig:
         "next_run", "time_window_start", "time_window_end", "date_param",
         "date_format", "time_field", "auth", "timeout_seconds",
         "page_param", "page_size_param", "page_size", "page_start", "max_pages",
+        "total_path", "min_interval_s",
         "fanout", "schedule_time", "schedule_period", "schedule_day",
         "schedule_trading_only", "since_param", "granularity",
     )
@@ -214,6 +215,8 @@ class PullConfig:
         page_size: int = 0,
         page_start: int = 1,
         max_pages: int = 20,
+        total_path: str | None = None,
+        min_interval_s: float = 0.0,
         fanout: dict | None = None,
         schedule_time: str | None = None,
         schedule_period: str | None = None,
@@ -290,6 +293,17 @@ class PullConfig:
             int(max_pages) if isinstance(max_pages, (int, float))
             and 1 <= max_pages <= 200 else 20
         )
+        # total_path: 响应里「总条数」的 dot-path (如 "data.total")。分页拉取
+        # 时拉够 total 即停 — 末页恰好满页时免去一次空页请求, 也防服务端
+        # 对越界页返回缺路径结构。空 = 不启用 (短页/空页判停兜底)。
+        self.total_path = (total_path or "").strip() or None
+        # 相邻两次请求的最小间隔 (秒): 串行限流用 (如东财匿名接口 1.2s/请求)。
+        # 仅约束同一拉取内的连续请求, 不影响全局; >0 时两级拉取强制串行。
+        # 手改非法值归一 0 (fail-closed, 回退不限速)。
+        self.min_interval_s = (
+            float(min_interval_s) if isinstance(min_interval_s, (int, float))
+            and 0 < min_interval_s <= 60 else 0.0
+        )
         # 每日固定拉取时刻 "HH:MM" (北京时间): 间隔制锁相在启用时刻, 表达不了
         # 「每天 09:30 拉一次」; 配置后调度器按墙钟对齐到该时刻每天拉一次,
         # schedule_minutes 被忽略。config.json 手改写入非法值时归一 None
@@ -349,6 +363,8 @@ class PullConfig:
             "page_size": self.page_size,
             "page_start": self.page_start,
             "max_pages": self.max_pages,
+            "total_path": self.total_path,
+            "min_interval_s": self.min_interval_s,
             "fanout": self.fanout,
             "schedule_time": self.schedule_time,
             "schedule_period": self.schedule_period,
@@ -389,6 +405,8 @@ class PullConfig:
             page_size=d.get("page_size", 0),
             page_start=d.get("page_start", 1),
             max_pages=d.get("max_pages", 20),
+            total_path=d.get("total_path"),
+            min_interval_s=d.get("min_interval_s", 0),
             fanout=d.get("fanout"),
             schedule_time=d.get("schedule_time"),
             schedule_period=d.get("schedule_period"),

@@ -10,8 +10,8 @@
 - d < 今天 且 时刻 ≥ d 15:30 → 完整 (仅理论可能: 盘后管道 15:35 前的极晚写入)
 - batch 权威行中仅夹杂少量零成交实时行 → 停牌残留 → 忽略
 - d == 今天         → 实时更新中, 属正常, 不校验
-- 分区缺失的候选日  → 缺口 (配置了 fuyao apikey → 按真实交易日检测;
-  未配置 → 直接降级工作日近似; 节假日误报对修复只是空拉取, 但对
+- 分区缺失的候选日  → 缺口 (本地交易日历可用 → 按真实交易日检测;
+  不可用 → 直接降级工作日近似; 节假日误报对修复只是空拉取, 但对
   realtime_gate 是 409 死锁 — 休市日永远无数据, 门禁循环放行不了)
 
 自动检查优先读取 parquet 元数据; 显式 deep 自检额外按有界批次验证日K字段和数值。
@@ -21,7 +21,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -363,58 +362,41 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
 def _candidate_days(today: date, lookback_days: int) -> list[date]:
     """最近 lookback_days 自然日内、严格早于今天的交易日。
 
-    fuyao 交易日历可用时按真实日历过滤 (休市日不进候选, 消除节假日误报 —
-    2026 中秋 09-25 休市日曾被当缺失日, realtime_gate 409 死锁);
-    从未取到日历时回退工作日近似 (历史行为)。
+    本地交易日历可用时按真实日历过滤 (休市日不进候选, 消除节假日误报 —
+    2026 中秋 09-25 休市日曾被当缺失日, realtime_gate 409 死锁)。
+    日历覆盖范围内的日期权威判定; 日历落后于该日 (本地日K未同步到) 或
+    从未取到日历 → 回退工作日近似 (历史行为)。
     """
     calendar = _trading_calendar()
+    cal_max = max(calendar) if calendar else None
     days: list[date] = []
     for offset in range(1, lookback_days + 1):
         d = today - timedelta(days=offset)
         if calendar is not None:
             if d in calendar:
                 days.append(d)
+            elif cal_max is not None and d > cal_max and d.weekday() < 5:
+                days.append(d)   # 日历落后于该日 (本地日K未同步到): 工作日近似
         elif d.weekday() < 5:
             days.append(d)
     return sorted(days)
 
-
 # ---------------------------------------------------------------------------
-# 交易日历 (fuyao) — 「工作日近似」在节假日误报 missing; 修复任务对休市日
-# 永远拉不到数据, realtime_gate 因此循环 409 (2026-09-25 中秋实证)。
-# 取数失败时沿用上一次成功结果 (stale-while-error): 节假日表近乎不变,
-# 陈旧日历仍远好于退回工作日近似 (长假期内误报会让门禁反复死锁)。
+# 交易日历 (本地 DuckDB) — 「工作日近似」在节假日误报 missing; 修复任务对
+# 休市日永远拉不到数据, realtime_gate 因此循环 409 (2026-09-25 中秋实证)。
+# 取数失败时沿用上一次成功结果 (stale-while-error, 见 trading_calendar):
+# 节假日表近乎不变, 陈旧日历仍远好于退回工作日近似。
 # ---------------------------------------------------------------------------
-_CAL_TTL_S = 1800.0  # 成功/失败结论统一 30 分钟复取 (日历变化极稀疏)
-_CAL_LOCK = threading.Lock()
-_CAL: tuple[float, set[date] | None] = (0.0, None)  # (取数时刻, 交易日集合)
-
 
 def _trading_calendar() -> set[date] | None:
-    """A 股交易日集合 (fuyao 近一年); 从未取到过 → None (调用方回退周几近似)。
+    """A 股交易日集合 (本地 DuckDB 日K实际日期); 从未取到过 → None。
 
     与 trading_day.is_trading_day 探测链第 1 环同源; 这里需要**任意历史日**
-    的判定, 故直接消费整年集合。线程安全 (gate / boot / 修复管道共用)。
+    的判定, 故直接消费全量集合。线程安全 (gate / boot / 修复管道共用)。
     """
-    now = time.monotonic()
-    global _CAL
-    with _CAL_LOCK:
-        fetched_at, cached = _CAL
-        if fetched_at and now - fetched_at < _CAL_TTL_S:
-            return cached
-    fetched: set[date] | None = None
-    try:
-        from app.data_providers import custom as custom_sources
+    from app.services.trading_calendar import duckdb_trading_days
 
-        if custom_sources.is_custom_provider("fuyao"):
-            raw = custom_sources.get_provider("fuyao").trading_days()
-            if raw:
-                fetched = set(raw)
-    except Exception:  # noqa: BLE001 — 日历不可用不上抛, 回退 stale/近似
-        fetched = None
-    with _CAL_LOCK:
-        _CAL = (now, fetched if fetched is not None else cached)
-        return _CAL[1]
+    return duckdb_trading_days()
 
 
 def scan_recent_integrity(

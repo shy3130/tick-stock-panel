@@ -126,7 +126,7 @@ async def test_backfill_reuses_client_across_days(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(ext_pull.httpx, "AsyncClient", client_factory)
     monkeypatch.setattr(
-        "app.services.dragon_tiger._local_trading_days",
+        "app.services.trading_calendar.partition_trading_days",
         lambda _: [date(2026, 9, 17), date(2026, 9, 18)],
     )
 

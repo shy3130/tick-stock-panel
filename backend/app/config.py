@@ -235,6 +235,12 @@ class Settings(BaseSettings):
     # 本地数据源 — local_datasource DuckDB 只读服务 (:3021), local 插件源后端地址
     local_datasource_url: str = Field(default="http://127.0.0.1:3021",
                                       description="本地数据服务地址, 环境变量 LOCAL_DATASOURCE_URL 可覆盖")
+    # local_datasource DuckDB 文件路径 — 交易日历等只读查询直接访问同库
+    # (:3021 每请求短连接, 允许多只读进程并发); 环境变量 LOCAL_DATASOURCE_DB 可覆盖
+    local_datasource_db: Path = Field(
+        default=_PROJECT_ROOT / "local_datasource" / "data" / "local.duckdb",
+        description="本地 DuckDB 文件路径 (只读), 环境变量 LOCAL_DATASOURCE_DB 可覆盖",
+    )
 
     # Data — 桌面版按平台约定；源码使用项目根 data/；Docker 使用 /app/data。
     # (均可被环境变量 DATA_DIR 覆盖, pydantic-settings 自动注入)

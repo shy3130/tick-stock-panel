@@ -5,8 +5,9 @@
 维持现状行为 (周几近似 + 快照新鲜度判据兜底), 不引入新依赖。
 
 探测链 (按确定性排序, 先到先得):
-  1. fuyao 交易日历 (已配置 fuyao 时): GET /api/a-share/calendar/trading-days,
-     今天在近一年交易日列表内 ⇔ 交易日。权威日历, 无时段依赖, 无开盘缓冲问题。
+  1. 本地交易日历 (local_datasource DuckDB 日K实际日期集合, 只读直连):
+     今天在集合内 ⇔ 交易日。权威日历, 无时段依赖, 无开盘缓冲问题。
+     日历落后于今天 (本地日K未同步到当天) → 未知, 不据其判休市。
   2. tickflow 实时行情时间戳: 拉一篮流动性票快照 (单请求), max(timestamp)
      日期 == 今天 ⇔ 交易日。非交易日全市场戳停在上一交易日 (2026-08-29 周六
      实测 5551/5551, 含停牌股 — 戳是快照定版时刻, 非最后成交时刻);
@@ -16,7 +17,7 @@
 
 安全约束:
   - 周末直接返回 False (周几判断零成本, 不打任何请求)。
-  - 探针是纯读: 只产出一个布尔判定, 不落盘、不进行情管道、不碰归属链路。
+  - 探针是纯读: 只产出一个布尔判定, 不进行情管道、不碰归属链路。
   - 只用于「降档」(休市不轮询); 休市结论 TTL 较短 (30 分钟) 定期复探,
     探针误判最坏损失一段快照且可自愈; 未知结论短 TTL (5 分钟) 防止
     轮询循环每拍重打失败的探测。
@@ -82,16 +83,23 @@ def reset_cache() -> None:
         _CACHE.probed_at = 0.0
 
 
-def _probe_fuyao(now: datetime) -> bool | None:
-    """fuyao 交易日历: 今天在列表内 ⇔ 交易日。未配置 fuyao / 失败 → None。"""
-    try:
-        from app.data_providers import custom as custom_sources
+def _probe_local_calendar(now: datetime) -> bool | None:
+    """本地 DuckDB 交易日历: 今天在集合内 ⇔ 交易日。
 
-        if not custom_sources.is_custom_provider("fuyao"):
+    日历落后于今天 (本地日K未同步到当天) → None (未知, 回退下一探测环节);
+    今天 ≤ 日历最大日但不在集合内 → 确定休市。库打不开 / 无数据 → None。
+    """
+    try:
+        from app.services.trading_calendar import duckdb_trading_days
+
+        days = duckdb_trading_days()
+        if not days:
             return None
-        provider = custom_sources.get_provider("fuyao")
-        days = provider.trading_days()
-        return now.date() in days if days else None
+        if now.date() in days:
+            return True
+        if max(days) >= now.date():
+            return False
+        return None   # 日历未覆盖今天: 本地日K尚未同步, 不下休市结论
     except Exception:  # noqa: BLE001 — 探针失败按未知处理, 不上抛
         return None
 
@@ -123,7 +131,7 @@ def _probe_tickflow(now: datetime) -> bool | None:
 def is_trading_day(now: datetime | None = None) -> bool | None:
     """今天是否 A 股交易日。True=交易日, False=确定休市, None=未知 (维持周几近似)。
 
-    周末零成本直判; 工作日走探测链 (fuyao 日历 → tickflow 时间戳),
+    周末零成本直判; 工作日走探测链 (本地日历 → tickflow 时间戳),
     结论按 TTL 缓存。线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
@@ -133,7 +141,7 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
     with _CACHE_LOCK:
         epoch = _CACHE_EPOCH
         # 「未知」(None) 也是一个结论, 同样按 TTL 缓存 —— 它正是 _TTL_UNKNOWN_S 要
-        # 挡住的场景 (未配 fuyao 且 tickflow 不可用时, 轮询每拍都会重打一次探测)。
+        # 挡住的场景 (日历不可用且 tickflow 不可用时, 轮询每拍都会重打一次探测)。
         # _CACHE.day 只在探测写回时设置, 因此「当天已探过」用它判定即可。
         if (
             _CACHE.day == now.date()
@@ -147,7 +155,7 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
             if (_CACHE.day == now.date()
                     and time.monotonic() - _CACHE.probed_at < _ttl_of(_CACHE.verdict)):
                 return _CACHE.verdict
-        verdict = _probe_fuyao(now)
+        verdict = _probe_local_calendar(now)
         if verdict is None:
             verdict = _probe_tickflow(now)
 

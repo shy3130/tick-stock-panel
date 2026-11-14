@@ -707,7 +707,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                 on_chunk_done=on_chunk_done,
             )
             if new_data.is_empty():
-                # 扶摇等自定义源对 ETF 直接空返回, 与「该 ETF 无除权」无法区分;
+                # 部分自定义源对 ETF 直接空返回, 与「该 ETF 无除权」无法区分;
                 # 有 TickFlow 除权能力时回退, 否则 ETF 日K永远不复权。
                 if asset_type == "etf":
                     logger.info(

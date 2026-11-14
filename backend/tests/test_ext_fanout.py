@@ -71,7 +71,7 @@ _CONSTITUENTS_BY_CODE = {
 def _concept_config(url_tag: str = "cn_concept", **fanout_overrides) -> ExtConfig:
     """测试用概念表配置: 结构与出厂预设同构, 便于断言 schema。"""
     fanout = {
-        "url": f"https://fuyao.aicubes.cn{_CONSTITUENTS}",
+        "url": f"https://boards.example.com{_CONSTITUENTS}",
         "param": "thscode",
         "id_field": "thscode",
         "label_field": "name",
@@ -100,7 +100,7 @@ def _concept_config(url_tag: str = "cn_concept", **fanout_overrides) -> ExtConfi
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=PullConfig(
-            url=f"https://fuyao.aicubes.cn{_CATALOG}?tag={url_tag}",
+            url=f"https://boards.example.com{_CATALOG}?tag={url_tag}",
             response_path="data.item",
             auth={"type": "header", "header": "X-api-key"},
             fanout=fanout,
@@ -368,3 +368,87 @@ def test_fanout_429_uses_quota_window_backoff(mock_http, monkeypatch: pytest.Mon
 
     assert any("新能源汽车" in r["所属概念"] for r in rows)
     assert sleeps and max(sleeps) >= 30.0
+
+
+# ---- 分页拉全 (东财形态: 单页上限 100, 按 pn 翻页) ----
+
+def _em_page(items: list[dict], page: int, page_size: int) -> dict:
+    """东财 clist 形态响应: data.total + data.diff 分页。"""
+    start = (page - 1) * page_size
+    return {"rc": 0, "data": {"total": len(items), "diff": items[start:start + page_size]}}
+
+def test_fanout_members_paginate_until_total(mock_http) -> None:
+    """成分股 pz 被钳到 100/页: 按 pn 翻页拉全 (total 判停), 数据完整。"""
+    members = [{"thscode": f"6{i:05d}.SH", "name": f"股{i}"} for i in range(250)]
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CONSTITUENTS:
+            calls.append(str(request.url.params.get("pn")))
+            if request.url.params.get("thscode") != "B1.TI":
+                return httpx.Response(200, json=_em_page([], 1, 100))  # B2 空板块
+            return httpx.Response(
+                200, json=_em_page(members, int(request.url.params.get("pn", "1")), 100)
+            )
+        return _ok(_CATALOG_CN_CONCEPT)
+
+    mock_http(httpx.MockTransport(handler))
+    config = _concept_config(
+        page_param="pn", page_size_param="pz", page_size=100,
+        max_pages=10, total_path="data.total", items_path="data.diff",
+    )
+    rows = asyncio.run(fetch_fanout_rows(config))
+    assert len(rows) == 250, "翻页拉全后成员数应与 total 一致"
+    assert calls == ["1", "2", "3", "1"], "B1 三页拉全 (短页判停), B2 空板块一页即停"
+
+def test_fanout_catalog_paginates(mock_http) -> None:
+    """目录单页钳 1 条: 按 pn 翻页拉全, 拉够 total 即停。"""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CATALOG:
+            page = int(request.url.params.get("pn", "1"))
+            calls.append(str(page))
+            return httpx.Response(200, json=_em_page(_CATALOG_CN_CONCEPT, page, 1))
+        return _ok(_CONSTITUENTS_BY_CODE.get(request.url.params.get("thscode", ""), []))
+
+    mock_http(httpx.MockTransport(handler))
+    config = _concept_config()
+    config.pull.response_path = "data.diff"   # 与东财分页响应形态一致
+    config.pull.page_param = "pn"
+    config.pull.page_size_param = "pz"
+    config.pull.page_size = 1
+    config.pull.max_pages = 10
+    config.pull.total_path = "data.total"
+
+    rows = asyncio.run(fetch_fanout_rows(config))
+    assert len(rows) == 3
+    assert calls == ["1", "2"], "拉够 total=2 即停, 不发第 3 页请求"
+
+def test_fanout_min_interval_paces_requests_serially(mock_http, monkeypatch) -> None:
+    """min_interval_s > 0: 串行 + 相邻请求间隔 ≥ 间隔值 (东财 IP 风控铁律)。"""
+    import time as _time
+    import app.services.ext_fanout as fanout
+
+    stamps: list[float] = []
+
+    async def real_sleep(seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+    monkeypatch.setattr(fanout, "_sleep", real_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CONSTITUENTS:
+            stamps.append(_time.monotonic())
+            return _ok(_CONSTITUENTS_BY_CODE.get(request.url.params.get("thscode", ""), []))
+        return _ok(_CATALOG_CN_CONCEPT)
+
+    mock_http(httpx.MockTransport(handler))
+    config = _concept_config(concurrency=8)  # 声明并发 8: 限流间隔下仍强制串行
+    config.pull.min_interval_s = 0.05
+
+    rows = asyncio.run(fetch_fanout_rows(config))
+    assert len(rows) == 3
+    assert len(stamps) >= 2
+    for prev, cur in zip(stamps, stamps[1:], strict=False):
+        assert cur - prev >= 0.045, "相邻成分股请求间隔必须 ≥ min_interval_s"

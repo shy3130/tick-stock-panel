@@ -1,7 +1,7 @@
 """交易日探针 (trading_day oracle) 与两个消费方接入的测试。
 
-不依赖真实网络: 探测函数 (_probe_fuyao / _probe_tickflow) 全部 monkeypatch。
-覆盖: 周末零成本直判、探测链优先级 (fuyao 日历权威, 无开盘缓冲问题)、
+不依赖真实网络: 探测函数 (_probe_local_calendar / _probe_tickflow) 全部 monkeypatch。
+覆盖: 周末零成本直判、探测链优先级 (本地日历权威, 无开盘缓冲问题)、
 tickflow 戳的 OR 语义与开盘缓冲窗、失败/无权限 → None、TTL 缓存、
 实时行情门控与分钟增量 gate_reason 的 holiday 分支。
 """
@@ -27,7 +27,7 @@ def _clean_cache():
 
 def _no_probes(monkeypatch):
     """探测函数替换为爆炸 — 用于验证未被打到。"""
-    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: (_ for _ in ()).throw(AssertionError("不应探测")))
 
 
@@ -43,27 +43,27 @@ def test_weekend_returns_false_without_probing(monkeypatch):
 
 # ---- 探测链优先级 ----
 
-def test_fuyao_calendar_is_authoritative_even_before_open(monkeypatch):
-    """fuyao 日历结论无时段依赖: 开盘缓冲窗内也直接生效。"""
+def test_local_calendar_is_authoritative_even_before_open(monkeypatch):
+    """本地日历结论无时段依赖: 开盘缓冲窗内也直接生效。"""
     holiday_mon = datetime(2026, 9, 7, 9, 31, tzinfo=CN)  # 周一 (缓冲窗内)
-    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: False)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", lambda now: False)
     monkeypatch.setattr(
         trading_day, "_probe_tickflow",
-        lambda now: (_ for _ in ()).throw(AssertionError("fuyao 已有结论不应继续探测")),
+        lambda now: (_ for _ in ()).throw(AssertionError("本地日历已有结论不应继续探测")),
     )
     assert is_trading_day(holiday_mon) is False
 
 
-def test_chain_falls_through_to_tickflow_when_fuyao_unknown(monkeypatch):
+def test_chain_falls_through_to_tickflow_when_calendar_unknown(monkeypatch):
     monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
-    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: None)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", lambda now: None)
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: True)
     assert is_trading_day(monday) is True
 
 
 def test_all_probes_unknown_returns_none(monkeypatch):
     monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
-    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: None)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", lambda now: None)
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: None)
     assert is_trading_day(monday) is None
 
@@ -82,7 +82,7 @@ def test_concurrent_cold_oracle_requests_share_one_upstream_probe(monkeypatch):
         time.sleep(0.05)
         return False
 
-    monkeypatch.setattr(trading_day, "_probe_fuyao", probe)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", probe)
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: None)
 
     def request(_):
@@ -108,7 +108,7 @@ def test_slow_oracle_followers_degrade_to_unknown_without_duplicate_probes(monke
         assert release.wait(3)
         return False
 
-    monkeypatch.setattr(trading_day, "_probe_fuyao", probe)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", probe)
     with ThreadPoolExecutor(1) as pool:
         owner = pool.submit(is_trading_day, monday)
         assert entered.wait(1)
@@ -137,7 +137,7 @@ def test_tickflow_stale_stamp_before_buffer_is_unknown(monkeypatch):
         quotes = _FakeQuotes()
 
     monkeypatch.setattr(tf_client_mod, "get_client", lambda: _FakeClient())
-    monkeypatch.setattr(trading_day, "_probe_fuyao", lambda now: None)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", lambda now: None)
     assert trading_day._probe_tickflow(monday_935) is None
 
 
@@ -198,7 +198,7 @@ def test_verdict_cached_within_ttl(monkeypatch):
         calls["n"] += 1
         return True
 
-    monkeypatch.setattr(trading_day, "_probe_fuyao", _counting_probe)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", _counting_probe)
     assert is_trading_day(monday) is True
     assert is_trading_day(monday) is True
     assert is_trading_day(monday) is True
@@ -213,7 +213,7 @@ def test_unknown_verdict_retries_after_short_ttl(monkeypatch):
         calls["n"] += 1
         return None
 
-    monkeypatch.setattr(trading_day, "_probe_fuyao", _counting_probe)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", _counting_probe)
     monkeypatch.setattr(trading_day, "_probe_tickflow", lambda now: None)  # 隔离真实网络
     assert is_trading_day(monday) is None
     # 手动把缓存时间拨回 10 分钟前 (超过 unknown TTL 300s) → 重探
@@ -282,50 +282,107 @@ def test_minute_refresh_gate_passes_when_trading(monkeypatch):
     assert svc._gate_reason() is None
 
 
-# ---- fuyao 日历解析 ----
+# ---- 本地日历解析 (trading_calendar) ----
 
-def test_fuyao_provider_trading_days_conversion(monkeypatch):
-    from app.plugins.fuyao.provider import FuyaoProvider
-    from app.plugins.fuyao import provider as fp
+def test_duckdb_trading_days_reads_kline_daily_dates(tmp_path, monkeypatch):
+    """本地日历 = DuckDB kline_daily 的 distinct trade_date; 空库 → None。
 
-    class _CalClient:
-        def trading_days(self):
-            # 上海零点戳按 provider 的 _ms_of_date 口径构造
-            def _midnight_ms(d):
-                import calendar
-                return (calendar.timegm(d.timetuple()) - 28800) * 1000
+    临时 DuckDB 文件 + settings 覆盖路径, 不碰真实 :3021 库。
+    """
+    import duckdb
+    from app.services import trading_calendar
 
-            d4, d7 = date(2026, 9, 4), date(2026, 9, 7)
-            return [
-                {"date": "20260904", "date_ms": _midnight_ms(d4)},
-                {"date": "20260907", "date_ms": _midnight_ms(d7)},
-            ]
-
-    monkeypatch.setattr(
-        fp, "fuyao_client", type("M", (), {"FuyaoClient": lambda **kw: _CalClient()})
+    db = tmp_path / "local.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE kline_daily (symbol VARCHAR, trade_date DATE)")
+    con.executemany(
+        "INSERT INTO kline_daily VALUES (?, ?)",
+        [("600519.SH", date(2026, 9, 4)), ("600519.SH", date(2026, 9, 7)),
+         ("000001.SZ", date(2026, 9, 4))],
     )
-    monkeypatch.setattr(fp, "get_api_key", lambda: "test-key")
-    days = FuyaoProvider().trading_days()
-    assert days == {date(2026, 9, 4), date(2026, 9, 7)}
+    con.close()
+
+    from app.config import settings as app_settings
+    monkeypatch.setattr(app_settings, "local_datasource_db", db)
+    trading_calendar.reset_cache()
+    try:
+        assert trading_calendar.duckdb_trading_days() == {date(2026, 9, 4), date(2026, 9, 7)}
+    finally:
+        trading_calendar.reset_cache()
+
+def test_duckdb_trading_days_missing_db_returns_none(tmp_path, monkeypatch):
+    """库文件不存在 → None (调用方回退周几近似), 不抛异常。"""
+    from app.services import trading_calendar
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "local_datasource_db", tmp_path / "absent.duckdb")
+    trading_calendar.reset_cache()
+    try:
+        assert trading_calendar.duckdb_trading_days() is None
+    finally:
+        trading_calendar.reset_cache()
+
+def test_duckdb_trading_days_stale_when_library_behind_today(tmp_path, monkeypatch):
+    """日历落后于今天 (本地日K未同步到当天) → 探针返回 None, 不误判休市。"""
+    import duckdb
+    from app.services import trading_calendar
+    from app.config import settings as app_settings
+
+    db = tmp_path / "local.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE kline_daily (symbol VARCHAR, trade_date DATE)")
+    con.executemany("INSERT INTO kline_daily VALUES (?, ?)",
+                    [("600519.SH", date(2026, 9, 4))])
+    con.close()
+    monkeypatch.setattr(app_settings, "local_datasource_db", db)
+    trading_calendar.reset_cache()
+    try:
+        monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+        assert trading_day._probe_local_calendar(monday) is None   # 9-7 不在库内
+        friday = datetime(2026, 9, 4, 10, 0, tzinfo=CN)
+        assert trading_day._probe_local_calendar(friday) is True   # 在库内
+    finally:
+        trading_calendar.reset_cache()
+
+def test_duckdb_trading_days_holiday_is_authoritative(tmp_path, monkeypatch):
+    """今天 ≤ 日历最大日但不在集合内 → 确定休市 (节假日误报修复的根)。"""
+    import duckdb
+    from app.services import trading_calendar
+    from app.config import settings as app_settings
+
+    db = tmp_path / "local.duckdb"
+    con = duckdb.connect(str(db))
+    con.execute("CREATE TABLE kline_daily (symbol VARCHAR, trade_date DATE)")
+    # 9-4 (周五) 与 9-8 (周二) 有数据, 9-7 (周一) 缺失 → 权威休市日
+    con.executemany("INSERT INTO kline_daily VALUES (?, ?)",
+                    [("600519.SH", date(2026, 9, 4)), ("600519.SH", date(2026, 9, 8))])
+    con.close()
+    monkeypatch.setattr(app_settings, "local_datasource_db", db)
+    trading_calendar.reset_cache()
+    try:
+        holiday_mon = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
+        assert trading_day._probe_local_calendar(holiday_mon) is False
+    finally:
+        trading_calendar.reset_cache()
 
 
 def test_unknown_verdict_is_cached_within_short_ttl(monkeypatch):
     """未知结论也要按 _TTL_UNKNOWN_S 缓存: 轮询每拍重探会重复打 tickflow 请求。"""
     monday = datetime(2026, 9, 7, 10, 0, tzinfo=CN)
-    calls = {"fuyao": 0, "tickflow": 0}
+    calls = {"calendar": 0, "tickflow": 0}
 
-    def _fuyao(now):
-        calls["fuyao"] += 1
+    def _calendar(now):
+        calls["calendar"] += 1
         return None
 
     def _tickflow(now):
         calls["tickflow"] += 1
         return None
 
-    monkeypatch.setattr(trading_day, "_probe_fuyao", _fuyao)
+    monkeypatch.setattr(trading_day, "_probe_local_calendar", _calendar)
     monkeypatch.setattr(trading_day, "_probe_tickflow", _tickflow)
 
     assert is_trading_day(monday) is None
     assert is_trading_day(monday) is None
     assert is_trading_day(monday) is None
-    assert calls == {"fuyao": 1, "tickflow": 1}
+    assert calls == {"calendar": 1, "tickflow": 1}

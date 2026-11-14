@@ -198,7 +198,7 @@ class ScreenerService:
 
         枚举分区目录而不是按自然日回看固定天数: 春节长假连着调休周末,
         相邻两个交易日能隔 10~11 个自然日 (如 2024-02-08 → 2024-02-19),
-        固定窗口会整段落空。与 auction_benchmark._prev_trading_day
+        与 trading_calendar.partition_trading_days
         「本地日K分区日期 = 已知交易日集合」同口径。
         """
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname

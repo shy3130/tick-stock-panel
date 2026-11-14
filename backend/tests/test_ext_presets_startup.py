@@ -1,6 +1,6 @@
 """内置概念/行业 preset 启动契约。
 
-出厂即带【完整可用的拉取配方】(URL / 鉴权 / 两级请求 fanout), 不是空壳 —
+出厂即带【完整可用的拉取配方】(URL / 两级请求 fanout), 不是空壳 —
 「数据」页展开表 → 拉取 就能看到一份真实可跑的配方, 供接入自有源照抄。
 
 ensure_builtin_presets 的契约:
@@ -27,19 +27,25 @@ _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
 
 
 def test_builtin_presets_ship_with_complete_pull() -> None:
-    """出厂 preset 自带完整拉取配方: URL / 鉴权 / 两级请求一应俱全。"""
+    """出厂 preset 自带完整拉取配方: 东财匿名接口, 零凭据零 Key。"""
     for preset in (_concept_preset(), _industry_preset()):
         pull = preset.pull
         assert pull is not None, f"{preset.id} 出厂未带拉取配方"
-        assert pull.url.startswith("https://"), f"{preset.id} 缺少第一级 URL"
+        assert pull.url.startswith("https://push2.eastmoney.com/"), f"{preset.id} 第一级 URL 非东财匿名接口"
         assert pull.response_path, f"{preset.id} 缺少响应路径"
-        assert pull.auth and pull.auth.get("type") == "header", f"{preset.id} 缺少鉴权配置"
-        # 凭据复用 fuyao 行情插件, 用户只需在一处填 Key
-        assert pull.auth.get("key_ref") == "fuyao_api_key", f"{preset.id} 未复用 fuyao 凭据"
+        # 东财匿名协议: 无鉴权无凭据; 必带头 (Referer) 与串行限流必须配置
+        assert not pull.auth or pull.auth.get("type") == "none", f"{preset.id} 不应带鉴权配置"
+        assert (pull.headers or {}).get("Referer") == "https://quote.eastmoney.com/", \
+            f"{preset.id} 缺少东财必带头 Referer"
+        assert pull.min_interval_s >= 1.2, f"{preset.id} 缺少串行限流间隔"
+        assert pull.page_param == "pn" and pull.page_size == 100, f"{preset.id} 缺少目录翻页配方"
+        assert pull.total_path == "data.total", f"{preset.id} 缺少翻页终止判据"
 
         fanout = pull.fanout
         assert fanout, f"{preset.id} 缺少两级拉取配方"
         assert fanout["url"].startswith("https://"), f"{preset.id} fanout 缺少第二级 URL"
+        assert fanout.get("concurrency") == 1, f"{preset.id} 成分股拉取必须串行"
+        assert fanout.get("page_param") == "pn", f"{preset.id} 成分股缺翻页配方"
         for key in ("param", "id_field", "member_id_field",
                     "symbol_col", "name_col", "value_col"):
             assert fanout.get(key), f"{preset.id} fanout 缺少 {key}"
@@ -136,7 +142,7 @@ def test_ensure_builtin_presets_keeps_custom_user_pull(tmp_path: Path) -> None:
 
 
 def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -> None:
-    """pull.url 命中历代废弃出厂值 → 替换为带 fanout 的当前配方。"""
+    """pull.url 命中历代废弃出厂值 (含旧付费代理 host 指纹) → 替换为当前配方。"""
     asyncio.run(ensure_builtin_presets(tmp_path))
     store = ExtConfigStore(tmp_path)
 
@@ -144,7 +150,8 @@ def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -
         config = store.get(cid)
         assert config is not None
         for retired in _RETIRED_FACTORY_PULLS[cid]:
-            config.pull = PullConfig(url=retired["url"], enabled=True)
+            url = retired.get("url") or f"https://{retired['url_host']}/legacy/api"
+            config.pull = PullConfig(url=url, enabled=True)
             store.upsert(config)
 
             asyncio.run(ensure_builtin_presets(tmp_path))
@@ -152,8 +159,38 @@ def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -
             refreshed = ExtConfigStore(tmp_path).get(cid)
             assert refreshed is not None and refreshed.pull is not None
             assert refreshed.pull.fanout, (
-                f"{cid} 旧出厂配方 {retired['url']} 未替换为带 fanout 的当前配方"
+                f"{cid} 旧出厂配方 {url} 未替换为当前配方"
             )
+
+def test_ensure_builtin_presets_migrates_legacy_paid_proxy_fanout(tmp_path: Path) -> None:
+    """旧付费代理的带 fanout 完整配方 → 启动整体迁移到东财匿名源。
+
+    老用户已按旧配方拉过数据: 迁移后无需任何 Key, 重新拉取即可换源。
+    """
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    config = store.get("ext_gn_ths")
+    assert config is not None
+    config.pull = PullConfig(
+        url="https://legacy-proxy.aicubes.cn/api/catalog?tag=cn_concept",
+        response_path="data.item",
+        auth={"type": "header", "header": "X-api-key", "key_ref": "legacy_key"},
+        fanout={
+            "url": "https://legacy-proxy.aicubes.cn/api/constituents",
+            "param": "thscode", "id_field": "thscode", "items_path": "data.item",
+            "member_id_field": "thscode", "symbol_col": "股票代码",
+            "name_col": "股票简称", "value_col": "所属概念",
+        },
+        enabled=True,
+    )
+    store.upsert(config)
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+
+    refreshed = ExtConfigStore(tmp_path).get("ext_gn_ths")
+    assert refreshed is not None and refreshed.pull is not None
+    assert refreshed.pull.url.startswith("https://push2.eastmoney.com/"), "旧付费代理配方未迁移到东财匿名源"
+    assert not refreshed.pull.auth or refreshed.pull.auth.get("type") == "none", "迁移后仍残留鉴权配置"
 
 
 def test_ensure_builtin_presets_syncs_retired_factory_description(tmp_path: Path) -> None:

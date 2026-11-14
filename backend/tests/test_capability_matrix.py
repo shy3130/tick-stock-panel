@@ -147,7 +147,7 @@ def test_usable_follows_effective_provider(monkeypatch):
     assert caps["realtime"]["usable"] is True
     # 路由到未就绪插件: 有可用候选 (tdxquant) 也不算 usable
     minute = caps["minute"]
-    assert [c["name"] for c in minute["candidates"]] == ["myhttp"]
+    assert [c["name"] for c in minute["candidates"]] == ["tdxquant"]
     assert minute["usable"] is False
     # 除权默认路由 tickflow: 自身档位门槛 (starter+) 生效, free 档不可用
     # (独立路由, 不再随日K联动)

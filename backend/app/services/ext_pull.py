@@ -415,6 +415,9 @@ async def _fetch_rows_for_date(config: ExtConfig, target_date: date, data_dir=No
             extra: dict[str, str] = {**(since_extra or {}), pull.page_param: str(page)}
             if pull.page_size_param and pull.page_size > 0:
                 extra[pull.page_size_param] = str(pull.page_size)
+            # 串行限流: 相邻页请求间隔 ≥ min_interval_s (部分匿名源按 IP 风控)
+            if pull.min_interval_s > 0:
+                await asyncio.sleep(pull.min_interval_s)
             data = await _request_json(pull, config.id, day=target_date, extra_params=extra)
             page_rows = _parse_rows_payload(config, pull, data)
             if not page_rows:
@@ -529,9 +532,9 @@ async def _backfill_history(
     if (end - start).days + 1 > MAX_BACKFILL_DAYS:
         raise ValueError(f"单次回补上限 {MAX_BACKFILL_DAYS} 天, 请分段执行")
 
-    from app.services.dragon_tiger import _local_trading_days
+    from app.services.trading_calendar import partition_trading_days
 
-    days = [d for d in await run_ext_data_io(_local_trading_days, data_dir) if start <= d <= end]
+    days = [d for d in await run_ext_data_io(partition_trading_days, data_dir) if start <= d <= end]
     if not days:
         raise ValueError("范围内无本地交易日 (需先同步日K以确定交易日历)")
 
