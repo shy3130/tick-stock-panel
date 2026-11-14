@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import time
+import datetime as dt
 from pathlib import Path
 
 import httpx
@@ -178,6 +179,61 @@ def run_checks() -> None:
     check("minute volume 单位=手（sum(1m) 与日线 volume 同日一致，容差 30%）",
           bool(ratios) and all(0.7 < rt < 1.3 for _, rt in ratios),
           json.dumps([(d, round(rt, 4)) for d, rt in ratios], ensure_ascii=False)[:200])
+
+    print("[selfcheck] 5b) /depth5 五档盘口（盘中实时数据；休市回最后快照，允许空）")
+    d5_resp = httpx.post(f"{ROOT}/depth5", json={"symbols": list(SYMBOLS) + ["920000.BJ"]}, timeout=60)
+    check("depth5 HTTP 200", d5_resp.status_code == 200, str(d5_resp.status_code) + " " + d5_resp.text[:200])
+    d5 = d5_resp.json()
+    drows = d5.get("data") or []
+    if drows:
+        check("depth5 行含契约字段 symbol/asks/bids", all({"symbol", "asks", "bids"} <= set(r) for r in drows),
+              str(sorted(set(drows[0]) - {"symbol", "asks", "bids"})))
+        ok_shape = all(isinstance(r["asks"], list) and isinstance(r["bids"], list)
+                       and 0 < len(r["asks"]) <= 5 and 0 < len(r["bids"]) <= 5
+                       and all(len(lv) == 2 and lv[0] > 0 and lv[1] >= 0 for lv in r["asks"] + r["bids"])
+                       for r in drows)
+        check("depth5 asks/bids 为 [[价,量]×≤5] 且价>0 量≥0（手）", ok_shape,
+              json.dumps(drows[0], ensure_ascii=False)[:220])
+        check("depth5 平铺列 bid_price1/ask_vol1 存在", all("bid_price1" in r and "ask_vol1" in r for r in drows),
+              str(sorted(drows[0])[:14]))
+        mo = next((r for r in drows if r["symbol"] == "600519.SH"), None)
+        check("depth5 600519 价纲正确（千元级）", bool(mo) and any(500 < lv[0] < 5000 for lv in mo["bids"] + mo["asks"]),
+              json.dumps(mo, ensure_ascii=False)[:200] if mo else "no row")
+        check("depth5 买一 ≤ 卖一（同一快照）",
+              bool(mo) and (not mo["bids"] or not mo["asks"] or mo["bids"][0][0] <= mo["asks"][0][0]),
+              json.dumps(mo, ensure_ascii=False)[:200] if mo else "no row")
+    else:
+        check("depth5 休市空数据 PASS（error 说明存在）", bool(d5.get("error")), json.dumps(d5, ensure_ascii=False)[:200])
+
+    print("[selfcheck] 5c) /full_minute 全量分钟修复轮 + 落盘（近 6 个自然日窗口）")
+    today = dt.date.today()
+    win = {"symbols": list(SYMBOLS),
+           "start_time": (today - dt.timedelta(days=6)).isoformat(),
+           "end_time": today.isoformat()}
+    fm_resp = httpx.post(f"{ROOT}/full_minute", json=win, timeout=150)
+    check("full_minute HTTP 200", fm_resp.status_code == 200, str(fm_resp.status_code) + " " + fm_resp.text[:200])
+    fm = fm_resp.json()
+    frows = fm.get("data") or []
+    if frows:
+        check("full_minute 字段同 minute（+period）", MIN_FIELDS <= set(frows[0]),
+              str(sorted(set(frows[0]) - MIN_FIELDS)))
+        check("full_minute datetime 北京墙钟格式",
+              all(len(str(r["datetime"])) == 19 and str(r["datetime"])[10] == " " for r in frows[:50]),
+              str(frows[0]["datetime"]))
+        check("full_minute period ∈ {1m,5m}（协议=1m / lc5=5m）",
+              all(r.get("period") in ("1m", "5m") for r in frows),
+              str(sorted({r.get("period") for r in frows})))
+        check("full_minute 量额非负", all((r["volume"] or 0) >= 0 and (r["amount"] or 0) >= 0 for r in frows))
+        check("full_minute 覆盖两只标的", {r["symbol"] for r in frows} >= set(SYMBOLS),
+              str(sorted({r["symbol"] for r in frows})))
+        fm2 = httpx.post(f"{ROOT}/full_minute", json=win, timeout=150).json()
+        check("full_minute 二次调用幂等（行数不减少，历史日不重算）",
+              len(fm2.get("data") or []) >= len(frows), f"{len(frows)} -> {len(fm2.get('data') or [])}")
+        dup = db_rows("SELECT count(*) n FROM (SELECT symbol, period, bar_time, count(*) c "
+                      "FROM kline_minute_full GROUP BY symbol, period, bar_time HAVING c > 1) t")
+        check("full_minute 落盘 PK 幂等无重复", dup and dup[0]["n"] == 0, json.dumps(dup))
+    else:
+        check("full_minute 空数据 PASS（error 说明存在）", bool(fm.get("error")), json.dumps(fm, ensure_ascii=False)[:200])
 
     print("[selfcheck] 6) /financial")
     f = httpx.post(f"{ROOT}/financial", json={"table": "metrics", "symbols": list(SYMBOLS), "latest": True}, timeout=60).json()

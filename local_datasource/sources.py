@@ -21,8 +21,10 @@ import time
 import datetime as dt
 
 import numpy as np
+import pandas as pd
 
-from dscore import infer_exchange, normalize_symbol, symbol_parts
+from dscore import (connect_read, connect_write, infer_exchange, log_sync,
+                    normalize_symbol, parse_date_arg, symbol_parts)
 
 DAY_DTYPE = np.dtype([("d", "<u4"), ("o", "<u4"), ("h", "<u4"), ("l", "<u4"), ("c", "<u4"),
                       ("amt", "<f4"), ("vol", "<u4"), ("r", "<u4")])
@@ -179,19 +181,25 @@ def tdx_code_list(cfg: dict, markets=(0, 1)) -> list[tuple[int, str]]:
 
 
 def tdx_quotes_batched(cfg: dict, codes: list[tuple[int, str]]) -> tuple[list[dict], str | None]:
-    """全市场批量报价。单批失败只跳过该批并在 error 说明，不做任何补数。"""
+    """全市场批量报价。单批失败只跳过该批并在 error 说明，不做任何补数。
+
+    实测（2026-11-14）：北交 (market 2) 代码与沪深混批会整批失败（坏码毒化），
+    曾导致每轮 ~400 只沪深标的永远刷不上 → 沪深 / 北交分组各自分批。
+    """
     mod = tdx(cfg)
     if not mod:
         raise RuntimeError("tdx_down 不可用")
     api = tdx_connect(cfg)
     batch = int(cfg.get("tdx", {}).get("quote_batch", 80))
+    groups = ([c for c in codes if c[0] != 2], [c for c in codes if c[0] == 2])
     rows, failed = [], 0
     try:
-        for i in range(0, len(codes), batch):
-            try:
-                rows.extend(api.get_security_quotes(codes[i:i + batch]) or [])
-            except Exception:  # noqa: BLE000
-                failed += 1
+        for group in groups:
+            for i in range(0, len(group), batch):
+                try:
+                    rows.extend(api.get_security_quotes(group[i:i + batch]) or [])
+                except Exception:  # noqa: BLE000
+                    failed += 1
     finally:
         api.disconnect()
     return rows, ("%d 个报价批次失败已跳过" % failed if failed else None)
@@ -278,6 +286,242 @@ def derive_snapshot_fields(q: dict, name: str | None, float_share: float | None)
         "change_pct": change_pct, "change_amount": change_amount,
         "amplitude": amplitude, "turnover_rate": turnover,
     }
+
+
+# ================================================================ 五档盘口（7709 裸协议同族）
+# 实测（2026-11-13/14，hermes data_client.get_depth 同族参考）：get_security_quotes
+# 回 bid1-5/ask1-5 价量；沪深 market 0/1 混批稳定；北交所走 market 2 但部分服务器/
+# 代码不回，且一个坏码会毒化整批 → BJ 单独分批 + 退单票隔离。休市时段主站回最后一笔
+# 快照（周六仍回周五收盘五档，与 realtime 行为一致），无盘口的代码整行跳过不造 0。
+
+def tdx_depth5(cfg: dict, symbols: list[str]) -> tuple[list[dict], str | None]:
+    """五档盘口批量。行 = {symbol, datetime, servertime, asks, bids, bid_price1..5,
+    bid_vol1..5, ask_price1..5, ask_vol1..5}；asks/bids = [[价,量(手)]×≤5]，
+    卖一至卖五 / 买一至买五（契约 docs/custom-data-source.md §depth5），平铺列附加。
+    盘口是盘中实时数据无历史，没有可给即整行跳过；源不可用抛异常由路由层转 error。
+    """
+    mod = tdx(cfg)
+    if not mod:
+        raise SourceUnavailable("tdx_down 不可用")
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    main, bj = [], []                       # 沪深混批 / 北交单批（实测混 market2 整批失败）
+    for sym in symbols:
+        market, code = symbol_parts(sym)
+        (bj if market == 2 else main).append((market, code, sym))
+    api = tdx_connect(cfg)
+    rows: list[dict] = []
+    stats = {"failed": 0, "skipped": 0}
+    batch = int(cfg.get("tdx", {}).get("quote_batch", 80))
+
+    def _levels(raw) -> list[list[float]]:
+        return [[float(p), float(v)] for p, v in raw if p is not None and v is not None and p > 0]
+
+    def _collect(quotes, chunk) -> None:
+        by_code = {(q.get("market"), q.get("code")): q for q in quotes}
+        for m, c, sym in chunk:
+            qq = by_code.get((m, c))
+            if not qq:
+                continue
+            bids = [(qq.get(f"bid{k}"), qq.get(f"bid_vol{k}")) for k in range(1, 6)]
+            asks = [(qq.get(f"ask{k}"), qq.get(f"ask_vol{k}")) for k in range(1, 6)]
+            lv_b, lv_a = _levels(bids), _levels(asks)
+            if not lv_b and not lv_a:       # 停牌/无盘口：无五档可给，不编 0
+                stats["skipped"] += 1
+                continue
+            row = {"symbol": sym, "datetime": now, "servertime": qq.get("servertime"),
+                   "bids": lv_b, "asks": lv_a}
+            for k, (p, v) in enumerate(bids, 1):
+                ok = p is not None and v is not None and p > 0
+                row[f"bid_price{k}"] = float(p) if ok else None
+                row[f"bid_vol{k}"] = float(v) if ok else None
+            for k, (p, v) in enumerate(asks, 1):
+                ok = p is not None and v is not None and p > 0
+                row[f"ask_price{k}"] = float(p) if ok else None
+                row[f"ask_vol{k}"] = float(v) if ok else None
+            rows.append(row)
+
+    try:
+        for i in range(0, len(main), batch):
+            try:
+                _collect(api.get_security_quotes([(m, c) for m, c, _ in main[i:i + batch]]) or [],
+                         main[i:i + batch])
+            except Exception:               # noqa: BLE001 单批失败只跳过
+                stats["failed"] += 1
+        for i in range(0, len(bj), batch):
+            chunk = bj[i:i + batch]
+            try:
+                quotes = api.get_security_quotes([(m, c) for m, c, _ in chunk]) or []
+            except Exception:               # noqa: BLE001
+                quotes = []
+                stats["failed"] += 1
+            if quotes:
+                _collect(quotes, chunk)
+                continue
+            for m, c, sym in chunk:         # BJ 坏码毒化整批（实测）→ 退单票隔离
+                time.sleep(0.05)
+                try:
+                    _collect(api.get_security_quotes([(m, c)]) or [], [(m, c, sym)])
+                except Exception:           # noqa: BLE001
+                    stats["failed"] += 1
+    finally:
+        api.disconnect()
+    notes = []
+    if stats["failed"]:
+        notes.append("%d 个盘口批次失败已跳过" % stats["failed"])
+    if stats["skipped"]:
+        notes.append("%d 只无盘口已跳过" % stats["skipped"])
+    return rows, ("; ".join(notes) or None)
+
+
+# ================================================================ 全量分钟（落盘 kline_minute_full）
+# /full_minute 修复轮：DB 已落盘的历史日不重算（按日增量）；当日（工作日）走 7709
+# 协议 1min 全天重拉（PK 幂等 upsert）；历史日 vipdoc .lc5 直读优先（文件覆盖该日
+# 才用，5m 真数据，period='5m'），协议兜底。窗口按本地工作日枚举，节假日源返回空
+# 不落库不造数；单请求预算内拉不完的缺口留待下一轮（不阻塞分批返回）。
+
+def _fm_lc5_day(cfg: dict, symbol: str, day: dt.date) -> list[dict]:
+    """vipdoc .lc5 单日直读；文件不存在或未覆盖该日返回 []。"""
+    ex, code = symbol.split(".")
+    path = os.path.join(vipdoc_dir(cfg), ex.lower(), "fzline", "%s%s.lc5" % (ex.lower(), code))
+    if not os.path.exists(path):
+        return []
+    n = os.path.getsize(path) // 32
+    if n <= 0:
+        return []
+    arr = np.fromfile(path, dtype=LC_DTYPE, count=n)
+    dh = arr["d"].astype(np.int64)
+    ymd = (2004 + (dh >> 11)) * 10000 + ((dh & 0x7FF) // 100) * 100 + ((dh & 0x7FF) % 100)
+    arr = arr[ymd == int(day.strftime("%Y%m%d"))]
+    if not arr.size:
+        return []
+    stage = lc5_to_stage(symbol, arr)
+    return [{"symbol": symbol, "period": "5m",
+             "bar_time": dt.datetime.strptime(ts, "%Y-%m-%d %H:%M:%S"),
+             "trade_date": day,
+             "open": float(stage["open"][i]), "high": float(stage["high"][i]),
+             "low": float(stage["low"][i]), "close": float(stage["close"][i]),
+             "volume": float(stage["volume"][i]), "amount": float(stage["amount"][i])}
+            for i, ts in enumerate(stage["ts"])]
+
+
+def rows_of_full_minute(cfg: dict, symbols: list[str], start, end) -> list[dict]:
+    """kline_minute_full 窗口读回（JSON 行，datetime 北京墙钟字符串，同 /minute 形状+period）。"""
+    conn = connect_read(cfg)
+    try:
+        try:
+            ph = ", ".join("?" * len(symbols))
+            max_rows = int(cfg.get("request", {}).get("max_rows", 200000))
+            cur = conn.execute(
+                f"SELECT symbol, period, bar_time, open, high, low, close, volume, amount FROM kline_minute_full "
+                f"WHERE symbol IN ({ph}) AND bar_time >= ? AND bar_time <= ? ORDER BY symbol, bar_time LIMIT {max_rows + 1}",
+                list(symbols) + [f"{start} 00:00:00", f"{end} 23:59:59"])
+            out = []
+            for sym, per, bt, o, h, l, c, v, a in cur.fetchall():
+                out.append({"symbol": sym, "period": per, "datetime": bt.strftime("%Y-%m-%d %H:%M:%S"),
+                            "open": clean_num(o), "high": clean_num(h), "low": clean_num(l),
+                            "close": clean_num(c), "volume": clean_num(v), "amount": clean_num(a)})
+            return out[:max_rows]
+        except Exception:                   # noqa: BLE001 表未建 = 无数据（DDL 随首次写创建）
+            return []
+    finally:
+        conn.close()
+
+
+def clean_num(value):
+    """float NaN/Inf -> None（不编 0），其余原样。"""
+    if isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+        return None
+    return value
+
+
+def full_minute_universe(cfg: dict, symbols: list[str], start, end,
+                         period: str = "1m") -> tuple[list[dict], str | None]:
+    """全市场分钟K修复轮 + 落盘。返回 (rows, note)，rows 字段同 /minute（+period）。"""
+    today = dt.date.today()
+    start = parse_date_arg(start) or today
+    end = parse_date_arg(end) or today
+    max_span = int(cfg.get("full_minute", {}).get("max_span_days", 30))
+    if end < start or (end - start).days > max_span:
+        return [], "window %s~%s 不合法或超过 %d 天" % (start, end, max_span)
+    days = [start + dt.timedelta(days=i) for i in range((end - start).days + 1)]
+    days = [d for d in days if d.weekday() < 5]     # 工作日历：节假日源回空不落库
+    if not days:
+        return [], "window %s~%s 无工作日（休市）" % (start, end)
+    proto = "5min" if str(period or "").lower() == "5m" else "1min"
+    label = "5m" if proto == "5min" else "1m"
+    have: set[tuple[str, dt.date]] = set()
+    conn = connect_read(cfg)
+    try:
+        try:
+            ph = ", ".join("?" * len(symbols))
+            have = {(s, d) for s, d in conn.execute(
+                f"SELECT symbol, CAST(bar_time AS DATE) FROM kline_minute_full WHERE symbol IN ({ph})",
+                list(symbols)).fetchall()}
+        except Exception:                   # noqa: BLE001 表未建 = 全部缺口（首次冷启动）
+            have = set()
+    finally:
+        conn.close()
+    # 当日盘中增长 → 工作日当天始终重拉（幂等）；历史日只补缺口（增量按日追加不重算）
+    missing = [(s, d) for d in days for s in symbols if (s, d) not in have or d == today]
+    budget = float(cfg.get("full_minute", {}).get("fetch_budget_sec", 90))
+    pause_every = int(cfg.get("full_minute", {}).get("pause_every", 50))
+    pause_sec = float(cfg.get("full_minute", {}).get("pause_sec", 0.25))
+    deadline, api, fetched, pending = time.time() + budget, None, [], 0
+    t0 = time.time()
+    try:
+        for i, (sym, day) in enumerate(missing):
+            if time.time() >= deadline:
+                pending = len(missing) - i
+                break
+            rows_day: list[dict] = []
+            source = "vipdoc"
+            if day < today:
+                rows_day = _fm_lc5_day(cfg, sym, day)   # 已归一（价/手），直接落
+            if not rows_day:
+                source = "tdx_down"
+                if api is None:
+                    api = tdx_connect(cfg)
+                bars: list[dict] = []
+                try:
+                    bars = tdx_bars(cfg, sym, proto, 300, start=day.strftime("%Y%m%d"),
+                                    end=day.strftime("%Y%m%d"), api=api)
+                except Exception:           # noqa: BLE001 单只失败只跳过，不拖垮整批
+                    bars = []
+                ymd = day.strftime("%Y%m%d")
+                for b in bars:
+                    if str(b.get("date")) != ymd:   # 协议窗过滤兜底（只落窗口内真数据）
+                        continue
+                    rows_day.append({"symbol": sym, "period": label,
+                                     "bar_time": dt.datetime.strptime(f"{b['date']} {b['time']}", "%Y%m%d %H:%M"),
+                                     "trade_date": day,
+                                     "open": b["open"], "high": b["high"], "low": b["low"], "close": b["close"],
+                                     # 实测标定（DESIGN 0）：分钟协议 vol 单位=股 → 统一手
+                                     "volume": (b["vol"] or 0) / 100.0,
+                                     "amount": b["amount"], "source": source})
+            fetched.extend(rows_day)
+            if (i + 1) % pause_every == 0:
+                time.sleep(pause_sec)
+    finally:
+        if api is not None:
+            api.disconnect()
+    if fetched:
+        stage = pd.DataFrame(fetched)
+        wconn = connect_write(cfg)
+        try:
+            wconn.register("fm_stage", stage)
+            wconn.execute("INSERT OR REPLACE INTO kline_minute_full "
+                          "(symbol, period, bar_time, trade_date, open, high, low, close, volume, amount, source, synced_at) "
+                          "SELECT symbol, period, bar_time, trade_date, open, high, low, close, volume, amount, source, now() "
+                          "FROM fm_stage")
+            wconn.unregister("fm_stage")
+            log_sync(wconn, "full_minute", source, "partial" if pending else "ok",
+                     len(fetched), time.time() - t0,
+                     "%d 组 (symbol, day)，period=%s%s" % (len(missing), label,
+                                                           f"，budget 剩 {pending} 组留待下轮" if pending else ""))
+        finally:
+            wconn.close()
+    notes = [f"fetch budget {budget:.0f}s 已到，{pending} 组 (symbol, day) 留待下一轮"] if pending else []
+    return rows_of_full_minute(cfg, symbols, start, end), ("; ".join(notes) or None)
 
 
 # ================================================================ 同花顺（无客户端 HTTP）

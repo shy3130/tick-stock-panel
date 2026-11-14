@@ -1,0 +1,328 @@
+{
+  "time": "2026-11-14 21:12:27",
+  "root": "http://127.0.0.1:3021",
+  "passed": 64,
+  "total": 64,
+  "checks": [
+    {
+      "name": "healthz ok",
+      "ok": true,
+      "detail": "{\"ok\": true, \"db\": \"D:\\\\developer\\\\apps\\\\tickflow-stock-panel\\\\local_datasource\\\\data\\\\local.duckdb\", \"error\": null, \"snapshot_age_sec\": 17.9, \"live_cache_age_sec\": null, \"instruments\": 9579, \"kline_daily_rows\": 18368455, \"kline_minute_rows\": 13221906, \"adj_factor_rows\": 39082, \"financial_rows\": 440"
+    },
+    {
+      "name": "healthz 报告日线行数",
+      "ok": true,
+      "detail": "18368455"
+    },
+    {
+      "name": "daily 返回非空",
+      "ok": true,
+      "detail": "None"
+    },
+    {
+      "name": "daily 字段齐全",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "daily symbol 标准化为 CODE.EX",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "daily 覆盖两只标的",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "daily 日期在窗口内",
+      "ok": true,
+      "detail": "2026-01-05~2026-11-06"
+    },
+    {
+      "name": "daily OHLC 关系成立",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "daily 不复权价纲正确（茅台千元级、平银十元级）",
+      "ok": true,
+      "detail": "moutai max close=1555.0"
+    },
+    {
+      "name": "daily 量额非负且成交额为元量级",
+      "ok": true,
+      "detail": "{'symbol': '000001.SZ', 'date': '2026-01-05', 'open': 11.42, 'high': 11.51, 'low': 11.41, 'close': 11.5, 'volume': 875491.2, 'amount': 1003479232.0}"
+    },
+    {
+      "name": "daily volume 单位=手（amount/close/100 与 volume 同量级）",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"date\": \"2026-01-05\", \"open\": 1385.0, \"high\": 1431.88, \"low\": 1385.0, \"close\": 1426.0, \"volume\": 70949.42, \"amount\": 10018085888.0}"
+    },
+    {
+      "name": "daily 无数据窗口 → 空数组 + error（不造数）",
+      "ok": true,
+      "detail": "{\"data\": [], \"error\": \"no data: kline_daily empty for these symbols/window\"}"
+    },
+    {
+      "name": "adj_factor 返回非空",
+      "ok": true,
+      "detail": "None"
+    },
+    {
+      "name": "adj_factor 字段齐全",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "adj_factor ex_factor>0 且 trade_date 规范",
+      "ok": true,
+      "detail": "[{\"symbol\": \"000001.SZ\", \"trade_date\": \"2020-05-28\", \"ex_factor\": 1.017055}, {\"symbol\": \"000001.SZ\", \"trade_date\": \"2021-05-14\", \"ex_factor\": 1.007864}]"
+    },
+    {
+      "name": "adj_factor 为个股级单次比值（1~3 之间为主）",
+      "ok": true,
+      "detail": "21 条"
+    },
+    {
+      "name": "realtime 全市场行数 > 1000",
+      "ok": true,
+      "detail": "5376 行; error=None"
+    },
+    {
+      "name": "realtime 字段齐全",
+      "ok": true,
+      "detail": "['amount', 'amplitude', 'change_amount', 'change_pct', 'snap_time', 'turnover_rate']"
+    },
+    {
+      "name": "realtime 含 600519.SH / 000001.SZ",
+      "ok": true,
+      "detail": "['688652.SH', '301408.SZ', '688175.SH', '600340.SH', '301067.SZ']"
+    },
+    {
+      "name": "realtime 600519 有价量",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"name\": \"贵州茅台\", \"snap_time\": \"2026-11-14 21:12:03\", \"last_price\": 1435.26, \"prev_close\": 1410.27, \"open\": 1404.0, \"high\": 1437.69, \"low\": 1394.0, \"volume\": 41779.0, \"amount\": 5954833920.0, \"change"
+    },
+    {
+      "name": "realtime change_pct 小数制（|值|<0.35）",
+      "ok": true,
+      "detail": "[0.023749, -0.025478, -0.066343, -0.017699, -0.018605]"
+    },
+    {
+      "name": "realtime symbol 标准化",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "minute 返回非空",
+      "ok": true,
+      "detail": "None"
+    },
+    {
+      "name": "minute 字段齐全",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "minute datetime 格式 YYYY-MM-DD HH:MM:SS",
+      "ok": true,
+      "detail": "2026-11-05 09:31:00"
+    },
+    {
+      "name": "minute 是 1m 粒度（出现非 5 分钟整数倍的分钟）",
+      "ok": true,
+      "detail": "minutes=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]"
+    },
+    {
+      "name": "minute 覆盖两只标的",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "minute volume 单位=手（sum(1m) 与日线 volume 同日一致，容差 30%）",
+      "ok": true,
+      "detail": "[[\"2026-11-05\", 1.0], [\"2026-11-06\", 1.0]]"
+    },
+    {
+      "name": "depth5 HTTP 200",
+      "ok": true,
+      "detail": "200 {\"data\":[{\"symbol\":\"600519.SH\",\"datetime\":\"2026-11-14 21:12:23\",\"servertime\":\"15:15:40.050\",\"bids\":[[1435.0,1.0],[1434.8,1.0],[1434.68,1.0],[1434.6,1.0],[1434.55,1.0]],\"asks\":[[1435.26,2.0],[1435.27,3"
+    },
+    {
+      "name": "depth5 行含契约字段 symbol/asks/bids",
+      "ok": true,
+      "detail": "['ask_price1', 'ask_price2', 'ask_price3', 'ask_price4', 'ask_price5', 'ask_vol1', 'ask_vol2', 'ask_vol3', 'ask_vol4', 'ask_vol5', 'bid_price1', 'bid_price2', 'bid_price3', 'bid_price4', 'bid_price5', 'bid_vol1', 'bid_vol2', 'bid_vol3', 'bid_vol4', 'bid_vol5', 'datetime', 'servertime']"
+    },
+    {
+      "name": "depth5 asks/bids 为 [[价,量]×≤5] 且价>0 量≥0（手）",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"datetime\": \"2026-11-14 21:12:23\", \"servertime\": \"15:15:40.050\", \"bids\": [[1435.0, 1.0], [1434.8, 1.0], [1434.68, 1.0], [1434.6, 1.0], [1434.55, 1.0]], \"asks\": [[1435.26, 2.0], [1435.27, 3.0], [14"
+    },
+    {
+      "name": "depth5 平铺列 bid_price1/ask_vol1 存在",
+      "ok": true,
+      "detail": "['ask_price1', 'ask_price2', 'ask_price3', 'ask_price4', 'ask_price5', 'ask_vol1', 'ask_vol2', 'ask_vol3', 'ask_vol4', 'ask_vol5', 'asks', 'bid_price1', 'bid_price2', 'bid_price3']"
+    },
+    {
+      "name": "depth5 600519 价纲正确（千元级）",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"datetime\": \"2026-11-14 21:12:23\", \"servertime\": \"15:15:40.050\", \"bids\": [[1435.0, 1.0], [1434.8, 1.0], [1434.68, 1.0], [1434.6, 1.0], [1434.55, 1.0]], \"asks\": [[1435.26, 2.0],"
+    },
+    {
+      "name": "depth5 买一 ≤ 卖一（同一快照）",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"datetime\": \"2026-11-14 21:12:23\", \"servertime\": \"15:15:40.050\", \"bids\": [[1435.0, 1.0], [1434.8, 1.0], [1434.68, 1.0], [1434.6, 1.0], [1434.55, 1.0]], \"asks\": [[1435.26, 2.0],"
+    },
+    {
+      "name": "full_minute HTTP 200",
+      "ok": true,
+      "detail": "200 {\"data\":[{\"symbol\":\"000001.SZ\",\"period\":\"1m\",\"datetime\":\"2026-11-09 09:31:00\",\"open\":11.78,\"high\":11.81,\"low\":11.76,\"close\":11.79,\"volume\":41016.0,\"amount\":48305140.0},{\"symbol\":\"000001.SZ\",\"period\":\""
+    },
+    {
+      "name": "full_minute 字段同 minute（+period）",
+      "ok": true,
+      "detail": "['period']"
+    },
+    {
+      "name": "full_minute datetime 北京墙钟格式",
+      "ok": true,
+      "detail": "2026-11-09 09:31:00"
+    },
+    {
+      "name": "full_minute period ∈ {1m,5m}（协议=1m / lc5=5m）",
+      "ok": true,
+      "detail": "['1m']"
+    },
+    {
+      "name": "full_minute 量额非负",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "full_minute 覆盖两只标的",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "full_minute 二次调用幂等（行数不减少，历史日不重算）",
+      "ok": true,
+      "detail": "2400 -> 2400"
+    },
+    {
+      "name": "full_minute 落盘 PK 幂等无重复",
+      "ok": true,
+      "detail": "[{\"n\": 0}]"
+    },
+    {
+      "name": "financial metrics 非空",
+      "ok": true,
+      "detail": "None"
+    },
+    {
+      "name": "financial 映射出 symbol",
+      "ok": true,
+      "detail": ""
+    },
+    {
+      "name": "financial 含 report_date 与 eps/bvps/roe",
+      "ok": true,
+      "detail": "['bvps', 'cap_reserve_per_share', 'eps', 'eps_deducted', 'ocf_per_share', 'report_date', 'retained_per_share', 'roe', 'symbol']"
+    },
+    {
+      "name": "financial 600519 eps>0 且量纲合理",
+      "ok": true,
+      "detail": "{\"symbol\": \"600519.SH\", \"report_date\": \"2026-06-30\", \"eps\": 35.57, \"eps_deducted\": 35.529999, \"retained_per_share\": 159.736099, \"bvps\": 200.989807, \"cap_reserve_per_share\": 0.0013, \"roe\": 17.718, \"ocf"
+    },
+    {
+      "name": "financial shares 股本 1e8~1e11",
+      "ok": true,
+      "detail": "[{\"symbol\": \"600519.SH\", \"report_date\": \"2026-06-30\", \"total_share\": 1250081664.0, \"float_share\": 1250081664.0}]"
+    },
+    {
+      "name": "financial 未知表名 → 空数组 + error",
+      "ok": true,
+      "detail": "{\"data\": [], \"error\": \"unknown table 'nope'; expect one of ['balance_sheet', 'cash_flow', 'income', 'metrics', 'shares']\"}"
+    },
+    {
+      "name": "未知 symbol → 空数组",
+      "ok": true,
+      "detail": "{\"data\": [], \"error\": \"no data: kline_daily empty for these symbols/window\"}"
+    },
+    {
+      "name": "ths_snapshot 有行",
+      "ok": true,
+      "detail": "{\"status\": \"ok\", \"rows\": 200, \"message\": \"universe 200\"}"
+    },
+    {
+      "name": "ths 覆盖 600519.SH/000001.SZ",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "ths 快照可与 tdx_down 快照配对",
+      "ok": true,
+      "detail": "['000001.SZ', '600519.SH']"
+    },
+    {
+      "name": "ths 现价与 tdx_down 一致（相对差 ≤2%）",
+      "ok": true,
+      "detail": "[]"
+    },
+    {
+      "name": "ths volume 单位=手（与 tdx_down 同日比值 ≈1）",
+      "ok": true,
+      "detail": "[[\"000001.SZ\", 1.0], [\"600519.SH\", 1.0]]"
+    },
+    {
+      "name": "ths_concept 有行或有明确 skipped 原因",
+      "ok": true,
+      "detail": "{\"rows\": 47, \"log\": {\"status\": \"ok\", \"rows\": 47, \"message\": \"概念 47 个（含子概念）\"}}"
+    },
+    {
+      "name": "ths 代码互转（hs_ ↔ CODE.EX，沪/深/北）",
+      "ok": true,
+      "detail": "[('hs_600519', '920000.BJ', '300750.SZ')]"
+    },
+    {
+      "name": "wind 五表建表（含 0102001 留位表）",
+      "ok": true,
+      "detail": "['wind_calendar', 'wind_forecast', 'wind_lhb', 'wind_moneyflow', 'wind_stockcheck']"
+    },
+    {
+      "name": "wind_lhb 行数>0 或有明确 skipped/failed 原因",
+      "ok": true,
+      "detail": "{\"rows\": 0, \"log\": {\"status\": \"skipped\", \"rows\": 0, \"message\": \"runtime 无会话文件；重铸未成功：未配置/未找到 wind 会话铸造脚本 cosmos_client.py\"}}"
+    },
+    {
+      "name": "wind_calendar 行数>0 或有明确 skipped/failed 原因",
+      "ok": true,
+      "detail": "{\"rows\": 0, \"log\": {\"status\": \"skipped\", \"rows\": 0, \"message\": \"runtime 无会话文件；重铸未成功：未配置/未找到 wind 会话铸造脚本 cosmos_client.py\"}}"
+    },
+    {
+      "name": "wind_stockcheck 行数>0 或有明确 skipped/failed 原因",
+      "ok": true,
+      "detail": "{\"rows\": 0, \"log\": {\"status\": \"skipped\", \"rows\": 0, \"message\": \"runtime 无会话文件；重铸未成功：未配置/未找到 wind 会话铸造脚本 cosmos_client.py\"}}"
+    },
+    {
+      "name": "wind_forecast 行数>0 或有明确 skipped/failed 原因",
+      "ok": true,
+      "detail": "{\"rows\": 0, \"log\": {\"status\": \"skipped\", \"rows\": 0, \"message\": \"runtime 无会话文件；重铸未成功：未配置/未找到 wind 会话铸造脚本 cosmos_client.py\"}}"
+    },
+    {
+      "name": "wind 解析器对真实响应用例通过（离线自检，会话不可用时仍守映射）",
+      "ok": true,
+      "detail": "[{\"dataset\": \"wind_stockcheck.parser\", \"rows\": 1, \"message\": \"离线真实响应解析自检（响应 Sat, 07 Nov 2026 13:39:58 GMT）：体检 600519.SH\"}, {\"dataset\": \"wind_lhb.parser\", \"rows\": 62, \"message\": \"离线真实响应解析自检（响应 Sat, 07 Nov 2026 13:40:00 GMT）：榜单日 20261106，席位标的 62 条\"}, {\"dataset\": \"wind_forecast.parser\", \"rows\": 10, \"me"
+    },
+    {
+      "name": "wind checkKey 公式（MD5 大写，seed=test）",
+      "ok": true,
+      "detail": "81265723D521548DA3460E223E502F60 != 81265723D521548DA3460E223E502F60"
+    },
+    {
+      "name": "0102001 资金流按约定不再请求（表留位）",
+      "ok": true,
+      "detail": "{\"status\": \"skipped\", \"rows\": 0, \"message\": \"0102001 账号权益死锁，不再请求；表留位\"}"
+    }
+  ]
+}

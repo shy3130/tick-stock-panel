@@ -209,6 +209,27 @@ def minute(body: BatchBody):
     return {"data": rows, "error": _empty_note(errs, rows, "kline_minute empty (run sync.py --minute 或 --minute-live)")}
 
 
+@app.post("/depth5")
+def depth5(body: BatchBody):
+    """五档盘口批量快照（7709 裸协议，字段契约 docs/custom-data-source.md §depth5）。"""
+    symbols, unresolved = _symbols(body)
+    if not symbols:
+        return {"data": [], "error": "no recognizable symbols"}
+    rows, err = src.tdx_depth5(CFG, symbols)
+    return {"data": rows, "error": _empty_note([err], rows, "depth5 snapshot empty (无盘口/休市且主站无快照)")}
+
+
+@app.post("/full_minute")
+def full_minute(body: BatchBody):
+    """全市场分钟K修复轮 + 落盘（kline_minute_full，按日增量；字段同 /minute +period）。"""
+    symbols, unresolved = _symbols(body)
+    if not symbols:
+        return {"data": [], "error": "no recognizable symbols"}
+    rows, err = src.full_minute_universe(CFG, symbols, body.start_time, body.end_time,
+                                         (body.period or "1m").lower())
+    return {"data": rows, "error": _empty_note([err], rows, "kline_minute_full empty (休市或缺口待下一轮补齐)")}
+
+
 @app.get("/realtime")
 def realtime(symbols: str | None = None):  # noqa: ARG001 契约要求全市场快照，symbols 忽略
     max_age = float(CFG.get("realtime", {}).get("max_age_sec", 60))

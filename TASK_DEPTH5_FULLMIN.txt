@@ -1,0 +1,37 @@
+# 任务：tickflow-stock-panel 补齐 depth5 + full_minute 两个本地数据能力
+
+## 背景
+平台 D:/developer/apps/tickflow-stock-panel（v0.3.36 源码版）。数据能力路由矩阵现状（/api/settings/capability-matrix 实测）：
+- daily/adj_factor/realtime/minute/financial 五类已切 local_tdx（自定义 YAML 源 → local_datasource 服务 :3021），usable=True ✅
+- **depth5（五档盘口，tf_tier=pro）**：current=tickflow，usable=False，candidates=[] —— 本地无实现
+- **full_minute（全量分钟落盘，tf_tier=expert）**：current=tickflow，usable=False，candidates=[] —— 本地无实现
+目标：让这两个能力也出现 local_tdx 候选且可用，彻底摆脱 TickFlow 订阅档位。
+
+## 交付物 1：depth5（五档盘口）
+1. `local_datasource/server.py` 新增 `POST /depth5`（BatchBody 同 /daily 契约，见 docs/custom-data-source.md）。
+   返回行字段（identity 映射，参考契约文档）：symbol / datetime / bid_price1..5 / bid_vol1..5 / ask_price1..5 / ask_vol1..5。
+2. 数据源实现（二选一，先探通再写死，禁止裸猜端点）：
+   - 优先：同花顺五档链路 —— 参考实现 `D:/hermes/.hermes/scripts/data_client.py` 的 get_depth（THS 会话 mint_session.py 机制，会话票存 data_hub cache）；THS 会话过期必须报错不重试（认证红线）。
+   - 备选：tdx_down 扩展协议五档（`D:/developer/apps/tdx_down/tdx_down/market_ex.py` 同族裸协议）。
+   - 实现放 `local_datasource/sources.py`，server.py 只做路由。
+3. `data/data_sources/local_tdx.yaml` 增加 depth5 dataset 声明（url/method/field_map 照现有五类格式）。
+4. 五档是**盘中实时**数据，无历史——休市时段端点返回空列表不报错（与 realtime 行为一致）。
+
+## 交付物 2：full_minute（全市场分钟落盘）
+1. server.py 新增 `POST /full_minute`：返回**当日全市场**分钟K（或冷启动时全天逐日），行字段同 minute 端点。
+2. 数据源：tdx_down 分钟批量拉取（参考 `D:/hermes/.hermes/scripts/tdx_down_5m.py` 的下载逻辑；vipdoc lc5 离线文件直读优先，7709/7727 裸协议兜底）。全市场 ≈5300 只，注意批量节奏（0.3s/批限流参考 market_ex.py），单请求超时 120s 内必须能分批返回。
+3. YAML 增加 full_minute dataset 声明。
+4. 落盘行为：数据写入 DuckDB（local_datasource/data/*.duckdb 现有机制），表名/分区自定，要求冷启动后增量按日追加不重算。
+
+## 硬性约束
+- 契约文档是权威：docs/custom-data-source.md 与 backend/app/data_providers/custom/ 的 loader/字段映射逻辑必须读，字段名 identity 映射不许发明新名。
+- 不造数：源取不到 → 空列表 + 明确 error，禁止编造价格。
+- 认证红线：THS 会话过期一次即报错，严禁自动重试/变体重试。
+- 改完必须跑 `local_datasource/selfcheck.py` 并在其中补 depth5/full_minute 两项自检（休市日 depth5 允许空数据 PASS，但端点必须 200）。
+- 禁改：backend/（平台侧零改动——YAML 声明后平台自动发现）、data/data_sources/ 其他文件、现有五类端点行为。
+
+## 验收
+1. `local_datasource/selfcheck.py` 全绿（含新增两项）。
+2. 平台能力矩阵：depth5/full_minute 出现 local_tdx 候选（重启 local_datasource + 后端后 curl /api/settings/capability-matrix 验证）。
+3. 盘中验证留到下个交易日：depth5 返回真实五档、full_minute 全市场行数 ≈5300×分钟数。
+4. DECISIONS.md 追加决策记录（沿用现有格式）。

@@ -1,0 +1,39 @@
+# tickstock-v0336 源码同步任务（老H派发 → Codex 开发）
+
+## 背景
+- 旧安装 D:/developer/apps/tickflow-stock-panel（上游 v0.2.1 快照 + 6 个本地定制 commit，remote 别名 `local` 已挂好），**正在生产运行，绝对不许碰**。
+- 本目录 D:/developer/apps/tickstock-v0336 = 上游 shy3130/tick-stock-panel 完整克隆。目标：checkout v0.3.36，把 `local/main` 的 6 个本地 commit 移植上来，跑通验证。
+- 6 个本地 commit（git log local/main）：
+  1b6a315 feat: backend 接入本地数据源 local provider + :3021 补 /concepts /ths_snapshot
+  4164149 feat: 接入同花顺+万得无客户端源
+  3c91ff8 task: codex task2 ths+wind sources
+  28a6dbc feat: local_datasource 服务+DuckDB统一库+tickflow YAML
+  f49a3da task: codex task file
+  5544442 requirements: 三段式架构+DuckDB统一库+多源合并
+  （6ca87f6/7e2690f 是需求文档，历史无关）
+
+## 任务步骤
+1. `git checkout v0.3.36 -b upgrade-v0336`
+2. 逐个 cherry-pick 5544442 → 28a6dbc → 4164149 → 1b6a315（需求/task 文档类 commit 如冲突可直接跳过，核心是 28a6dbc/4164149/1b6a315 三个代码 commit）
+3. **预期冲突点（重点）**：上游把数据源注册表重写成了「能力路由矩阵」（docs 里叫 capability routing，6 类数据集按源能力独立路由，插件源需声明能力）。本地 1b6a315 的 local provider 注册方式是旧 API——需要按 v0.3.36 的插件源规范（参考上游 README「数据源插件」章节和现有内置插件源实现，如 fuyao/TdxQuant 插件源目录结构）重写注册，而不是硬保留旧代码。目标=本地 :3021 数据源作为插件源接进路由矩阵，声明它能提供的能力（daily/adj_factor/realtime/minute/financial）
+4. local_datasource/ 目录（DuckDB 统一库 + FastAPI :3021 server）整目录照搬，与上游无冲突
+5. 冲突解决原则：上游架构优先，本地功能按新架构重接；不确定的设计决策记到 DECISIONS.md 待老H裁决，不要瞎选
+6. 跑通验证（全在本目录做）：
+   - backend 依赖：`python -m venv .venv && .venv/Scripts/pip install -e backend[dev]`（参考上游 README/CLAUDE.md 的安装命令）
+   - 后端最小测试子集（不跑全量 4600 项，跑 src 相关模块 + local provider 相关 pytest）
+   - 前端 `npm install && npm run build` 通过即可（不需要起 dev server）
+   - uvicorn 起 3019 端口（**避开旧版 3018**）冒烟：启动日志无 ERROR、/docs 200
+7. git commit 每完成一步提交一次，消息写清 cherry-pick/适配细节
+
+## 红线
+- 禁止碰 D:/developer/apps/tickflow-stock-panel（旧安装，生产运行中）
+- 禁止起 3011/3018 端口（旧版占用中）
+- 禁止改旧版数据 D:/developer/apps/tickflow-stock-panel/data
+- 上游 LICENSE/说明文件不删；上游代码架构不合意的地方一律「适配」不「推翻」
+- 万得相关本地 commit 内容（4164149 里的 wind 源）照搬即可，不新增万得功能（项目已终止）
+
+## 验收
+- upgrade-v0336 分支上：v0.3.36 基线 + 3 个核心功能 commit（local_datasource/THS源/local provider 插件化）全部在
+- backend 冒烟 :3019 起来、/docs 200、日志无 ERROR
+- DECISIONS.md 列出所有做过的适配决策（老H要复核）
+- 冲突无法安全解决的，列出清单+你的建议方案，不要硬编

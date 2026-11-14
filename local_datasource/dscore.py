@@ -114,6 +114,15 @@ CREATE TABLE IF NOT EXISTS kline_minute(
   source VARCHAR, synced_at TIMESTAMP,
   PRIMARY KEY(symbol, period, bar_time));
 
+-- 全量分钟落盘（/full_minute 修复轮 + 冷启动逐日）：与 kline_minute 隔离，
+-- 五端点契约零影响；PK(symbol, period, bar_time) 幂等去重（盘中全天重拉 upsert），
+-- trade_date 供按日增量（历史日已落盘不重算，只追加新日）。
+CREATE TABLE IF NOT EXISTS kline_minute_full(
+  symbol VARCHAR, period VARCHAR, bar_time TIMESTAMP, trade_date DATE,
+  open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume DOUBLE, amount DOUBLE,
+  source VARCHAR, synced_at TIMESTAMP,
+  PRIMARY KEY(symbol, period, bar_time));
+
 CREATE TABLE IF NOT EXISTS adj_factor(
   symbol VARCHAR, trade_date DATE, ex_factor DOUBLE, source VARCHAR, synced_at TIMESTAMP,
   PRIMARY KEY(symbol, trade_date));

@@ -115,3 +115,35 @@ datasets:
       float_share: float_share
     transforms:
       report_date: "parse_date(value, '%Y-%m-%d')"
+
+  depth5:
+    url: http://127.0.0.1:3021/depth5
+    method: POST
+    batch: 80
+    rpm: 200
+    timeout: 60
+    response_path: data
+    field_map:
+      symbol: symbol
+      asks: asks
+      bids: bids
+
+  full_minute:
+    # loader 仅对 minute 解析 asset_type_param/freq_param，此处省略（端点默认 1m）
+    url: http://127.0.0.1:3021/full_minute
+    method: POST
+    batch: 300
+    rpm: 120
+    timeout: 120
+    response_path: data
+    field_map:
+      symbol: symbol
+      datetime: datetime
+      open: open
+      high: high
+      low: low
+      close: close
+      volume: volume
+      amount: amount
+    transforms:
+      datetime: "parse_datetime(value, '%Y-%m-%d %H:%M:%S')"
