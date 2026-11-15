@@ -215,7 +215,17 @@ def _import_daily(repo, pct: _Pct, codes: list[str] | None, mode: str) -> dict:
         norm = _normalize_daily(df)
         if norm.is_empty():
             continue
-        repo.append_daily(norm)
+        # 880/881 段=通达信板块指数, 归 kline_index_daily, 防止混回股票表
+        # (2026-11-15 88段解码修复后源库已按指数存, 平台侧同步分流)
+        is_sector = norm["symbol"].str.starts_with("880") | norm["symbol"].str.starts_with("881")
+        sector_df = norm.filter(is_sector)
+        stock_df = norm.filter(~is_sector)
+        if not sector_df.is_empty():
+            repo.append_daily_asset("index", sector_df)
+            result.setdefault("sector_index_rows", 0)
+            result["sector_index_rows"] += sector_df.height
+        if not stock_df.is_empty():
+            repo.append_daily(stock_df)
         result["written_rows"] += norm.height
         result["chunks"] += 1
         elapsed = time.time() - started
