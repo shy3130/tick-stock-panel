@@ -34,6 +34,10 @@ import sources as src                                    # noqa: E402
 from dscore import (infer_exchange, log_sync, load_config, normalize_symbol,  # noqa: E402
                     parse_date_arg, symbol_parts)
 
+import logging
+
+logger = logging.getLogger("sync")
+
 STRPTIME = "strptime(CAST({col} AS VARCHAR), '%Y%m%d')::DATE"
 
 
@@ -300,8 +304,8 @@ def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
     if hasattr(ib, "register_external_conn"):
         try:
             ib.register_external_conn(cfg["db_path"], conn)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            logger.warning("对拍连接注入失败（回退重试/闩锁路径）: %s", e)
     try:
         for sym in sorted(uni):
             market, code = symbol_parts(sym)
