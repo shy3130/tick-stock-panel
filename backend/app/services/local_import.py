@@ -119,12 +119,31 @@ def _max_partition_date(base: Path) -> date | None:
 
 
 def _normalize_code(raw: str) -> str:
-    """600519 → 600519.SH; 已带后缀原样透传。"""
+    """600519 → 600519.SH; 已带后缀原样透传。
+
+    裸 8 开头二段式：88xxxx=上证板块指数段(88段) → .SH；其余 8 开头
+    (83/87 等北交所股票) → .BJ。此前一律补 .BJ 把 880008 判成股票，
+    _is_index_symbol BJ 分支只认 899 → IN 子句不命中 → 静默 0 行。
+    """
     s = raw.strip().upper()
     if "." in s or len(s) != 6 or not s.isdigit():
         return s
-    suffix = {0: "SZ", 3: "SZ", 6: "SH", 9: "SH", 4: "BJ", 8: "BJ"}.get(int(s[0]), "SZ")
+    if s[0] == "8":
+        suffix = "SH" if s.startswith("88") else "BJ"
+    else:
+        suffix = {0: "SZ", 3: "SZ", 6: "SH", 9: "SH", 4: "BJ"}.get(int(s[0]), "SZ")
     return f"{s}.{suffix}"
+
+
+def _selfcheck() -> None:
+    """三轮 finding-3 回归锚：裸 88 段必须落 .SH 指数段，北交所仍 .BJ。"""
+    assert _normalize_code("880008") == "880008.SH", _normalize_code("880008")
+    assert _normalize_code("833171") == "833171.BJ", _normalize_code("833171")
+    assert _normalize_code("000001") == "000001.SZ", _normalize_code("000001")
+    assert _normalize_code("000001.SH") == "000001.SH"
+    assert _is_index_symbol(_normalize_code("880008")), "880008.SH 应判为指数"
+    print("selfcheck _normalize_code: 4/4 PASS (880008.SH / 833171.BJ / "
+          "000001.SZ / 000001.SH 原样)")
 
 
 # 指数类代码前缀（按交易所后缀）。backend 进程不引入 local_datasource 依赖链，
@@ -681,3 +700,8 @@ def local_import_status(repo) -> dict:
             "python_ok": pytdx_ok,
         },
     }
+
+
+if __name__ == "__main__":
+    # 最小自检入口: backend/.venv/Scripts/python.exe -m app.services.local_import
+    _selfcheck()
