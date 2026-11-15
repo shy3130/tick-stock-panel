@@ -15,7 +15,7 @@ import duckdb
 sys.path.insert(0, "D:/developer/apps/tdx_down")
 from tdx_down.market import snapshot  # noqa: E402
 
-BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/9router/financials")
+BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/tickflow-data/financials")
 TODAY = datetime.date.today().isoformat()
 
 
@@ -33,7 +33,7 @@ def main() -> None:
     rows = []
     codes_seen = 0
     df = snapshot(all=True, with_finance=True)
-    for _, r in df.iterrows():
+    for r in (df if isinstance(df, list) else df.to_dict("records")):
         sym = to_symbol(r["market"], str(r["code"]).zfill(6))
         zg, lg = r.get("zongguben"), r.get("liutongguben")
         if not sym or not zg:

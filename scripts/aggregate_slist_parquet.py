@@ -12,7 +12,7 @@ import sys
 
 import polars as pl
 
-BASE = "D:/9router/ext_data"
+BASE = "D:/tickflow-data/ext_data"
 TAGS = {
     "ext_gn_ths": ("所属概念", ".bak_agg_1115"),
     "ext_hy_ths": ("所属同花顺行业", ".bak_agg_1115"),
