@@ -665,6 +665,24 @@ def set_instruments_schedule(hour: int, minute: int) -> dict:
     save({"instruments_schedule": {"hour": h, "minute": m}})
     return {"hour": h, "minute": m}
 
+def get_local_download_schedule() -> dict:
+    """返回本地数据链(tdx_down 下载→入库→平台同步)调度 {"enabled": False, "hour": 15, "minute": 45}。
+
+    软件内调度器执行, 不注册 OS 计划任务; 默认关闭, 用户在数据页显式开启。
+    """
+    d = load().get("local_download_schedule", {"enabled": False, "hour": 15, "minute": 45})
+    return {
+        "enabled": bool(d.get("enabled", False)),
+        "hour": d.get("hour", 15),
+        "minute": d.get("minute", 45),
+    }
+
+def set_local_download_schedule(enabled: bool, hour: int, minute: int) -> dict:
+    h = max(0, min(23, hour))
+    m = max(0, min(59, minute))
+    save({"local_download_schedule": {"enabled": bool(enabled), "hour": h, "minute": m}})
+    return {"enabled": bool(enabled), "hour": h, "minute": m}
+
 
 def get_enriched_batch_size() -> int:
     """返回 enriched 全量计算每批 symbol 数量。"""

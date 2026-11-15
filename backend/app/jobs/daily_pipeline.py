@@ -1321,6 +1321,40 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
         replace_existing=True,
     )
 
+LOCAL_DOWNLOAD_JOB_ID = "local_data_download"
+
+def register_local_download_job(scheduler, repo, hour: int, minute: int) -> None:
+    """注册/更新本地数据链定时 job (工作日 mon-fri, Asia/Shanghai, 软件内调度, 无 OS 计划任务)。
+
+    链路: tdx_down 下载(日线+5分钟, 无客户端零窗口) → local_datasource/sync.py 入库
+    → 平台同步(local_import)。与手动触发共用 job_store 单飞与重任务执行槽。
+    """
+    def _chain_task(on_progress=None):
+        from app.services.local_import import run_download_chain
+
+        app_state = _get_app_state()
+        qs = getattr(app_state, "quote_service", None)
+        try:
+            # 链内平台同步写 parquet, 与实时行情写同一批分区 → 暂停行情防并发覆写
+            if qs:
+                with qs.paused():
+                    return run_download_chain(repo, ["download", "ingest", "import"],
+                                              on_progress=on_progress)
+            return run_download_chain(repo, ["download", "ingest", "import"],
+                                      on_progress=on_progress)
+        finally:
+            repo.refresh_cache()
+
+    scheduler.add_job(
+        lambda: _run_tracked(_chain_task, "local_download"),
+        trigger=CronTrigger(day_of_week="mon-fri",
+                            hour=hour, minute=minute,
+                            timezone="Asia/Shanghai"),
+        id=LOCAL_DOWNLOAD_JOB_ID,
+        misfire_grace_time=3600,
+        replace_existing=True,
+    )
+
 
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
     """启动调度器。
@@ -1443,6 +1477,13 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
         _register_review_job(scheduler, repo, review_sched["hour"], review_sched["minute"])
         logger.info("scheduled_review enabled @%02d:%02d mon-fri",
                     review_sched["hour"], review_sched["minute"])
+
+    # 本地数据链定时 (tdx_down 下载 → 入库 → 平台同步): 软件内调度器执行, 不注册 OS 计划任务。
+    dl_sched = preferences.get_local_download_schedule()
+    if dl_sched["enabled"]:
+        register_local_download_job(scheduler, repo, dl_sched["hour"], dl_sched["minute"])
+        logger.info("local download chain enabled @%02d:%02d mon-fri",
+                    dl_sched["hour"], dl_sched["minute"])
 
     scheduler.start()
     logger.info("scheduler started; instruments@%02d:%02d, pipeline@%02d:%02d, depth@%02d:%02d mon-fri",

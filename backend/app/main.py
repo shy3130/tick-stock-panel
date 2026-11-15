@@ -49,6 +49,7 @@ from app.api import (
     stock_analysis,
     strategy,
     strategy_pool,
+    sync_local,
     task_registry,
     watchlist,
 )
@@ -711,6 +712,7 @@ app.include_router(abnormal.router)
 app.include_router(regime.router)
 app.include_router(analysis.router)
 app.include_router(pipeline.router)
+app.include_router(sync_local.router)
 app.include_router(position_policies.router)
 app.include_router(data.router)
 app.include_router(ext_data.router)
