@@ -472,8 +472,10 @@ def run_regime_batch(repo, start: date, end: date) -> pl.DataFrame:
     # 指数涨幅(主力指数)
     index_pct_map = _load_index_pct(repo, start, end)
 
-    # 口径: 默认剔除风险警示(ST)股(与主线统计同一开关) — 主板 ST 在 2026-07 前
-    # 享 5% 涨跌幅且是跨行业状态桶, 混入会系统性抬高涨停宽度/高度(弱市炒 ST 尤甚)。
+    # 口径: 默认剔除风险警示(ST)股(与主线统计同一开关) — 2026-07-06 起 ST 涨跌幅
+    # 已与主板同为 10%(见 price_limits.MAIN_BOARD_ST_LIMIT_CHANGE_DATE), 涨跌幅错配
+    # 不再存在; 仍剔除的原因是 ST 是跨行业状态桶, 混入会系统性抬高涨停宽度/高度
+    # (弱市炒 ST 尤甚), 且进/出风险警示名单会造成序列跳变。用户 2026-11-15 拍板维持剔除。
     # 涨跌家数/MA20 占比等宽度指标几乎不受影响。切换口径需全量重算 regime。
     try:
         from app.services import preferences as _prefs_st
