@@ -124,26 +124,34 @@ def _normalize_code(raw: str) -> str:
     裸 8 开头二段式：88xxxx=上证板块指数段(88段) → .SH；其余 8 开头
     (83/87 等北交所股票) → .BJ。此前一律补 .BJ 把 880008 判成股票，
     _is_index_symbol BJ 分支只认 899 → IN 子句不命中 → 静默 0 行。
+    裸 9 开头二段式（四轮 finding-4）：920xxx=北交所新代码段 → .BJ；其余 9 开头
+    (900xxx 等 B 股) → 维持 .SH。只影响裸码入口，带后缀一律透传。
     """
     s = raw.strip().upper()
     if "." in s or len(s) != 6 or not s.isdigit():
         return s
     if s[0] == "8":
         suffix = "SH" if s.startswith("88") else "BJ"
+    elif s[0] == "9":
+        # 四轮 finding-4：北交所新代码段 920xxx 归 .BJ；其余 9 开头维持 .SH（B股）
+        suffix = "BJ" if s.startswith("920") else "SH"
     else:
-        suffix = {0: "SZ", 3: "SZ", 6: "SH", 9: "SH", 4: "BJ"}.get(int(s[0]), "SZ")
+        suffix = {0: "SZ", 3: "SZ", 6: "SH", 4: "BJ"}.get(int(s[0]), "SZ")
     return f"{s}.{suffix}"
 
 
 def _selfcheck() -> None:
-    """三轮 finding-3 回归锚：裸 88 段必须落 .SH 指数段，北交所仍 .BJ。"""
+    """三轮 finding-3 / 四轮 finding-4 回归锚：裸 88 段落 .SH 指数段、北交所仍 .BJ、
+    裸 920xxx 落 .BJ、其余 9 开头维持 .SH。"""
     assert _normalize_code("880008") == "880008.SH", _normalize_code("880008")
     assert _normalize_code("833171") == "833171.BJ", _normalize_code("833171")
     assert _normalize_code("000001") == "000001.SZ", _normalize_code("000001")
     assert _normalize_code("000001.SH") == "000001.SH"
+    assert _normalize_code("920002") == "920002.BJ", _normalize_code("920002")
+    assert _normalize_code("900901") == "900901.SH", _normalize_code("900901")
     assert _is_index_symbol(_normalize_code("880008")), "880008.SH 应判为指数"
-    print("selfcheck _normalize_code: 4/4 PASS (880008.SH / 833171.BJ / "
-          "000001.SZ / 000001.SH 原样)")
+    print("selfcheck _normalize_code: 6/6 PASS (880008.SH / 833171.BJ / "
+          "000001.SZ / 000001.SH 原样 / 920002.BJ / 900901.SH)")
 
 
 # 指数类代码前缀（按交易所后缀）。backend 进程不引入 local_datasource 依赖链，

@@ -10,7 +10,14 @@
     本地行只在缺日期时补；同日两源 close 差异 >0.5% 的清单落 diffs CSV 供人工核；
   - 逐分区备份 kline_daily 侧 .bak_399mig_1115（固定后缀，回滚 = 逐分区用 .bak
     覆盖回去并删除 index 侧新增行/新分区）；
+  - 四轮 finding-3：index 侧既有分区覆写前同样留字节备份 .bak_399mig_idx_1115
+    （固定后缀，已存在则保留最初原件，复跑不覆盖）；
   - 原子替换：.tmp 写盘 + os.replace 短退避重试（平台读句柄瞬时存在时穿过）。
+
+四轮 finding-3 崩溃恢复顺序：⑤ 两步替换先写 index 侧、后写 daily 侧，两步之间崩溃
+会出现 (symbol,date) 双身份窗口（指数行同时存在于两侧）。恢复顺序：先复跑本脚本
+（幂等靠反连接——平台已有行跳过、缺日期补齐、daily 侧重写剔指数行），仍异常再用
+.bak 覆盖回滚。不改此逻辑，仅在此备忘。
 
 manifest（scripts/ 同目录）：
   migrate_399_manifest.csv: partition, moved_rows, skipped_dup, diff_gt_0.5pct
@@ -29,6 +36,7 @@ DATA = os.environ.get("SECIDX_DATA_ROOT", r"D:/9router")
 DAILY = os.path.join(DATA, "kline_daily")
 INDEX = os.path.join(DATA, "kline_index_daily")
 BACKUP_SUFFIX = ".bak_399mig_1115"
+INDEX_BACKUP_SUFFIX = ".bak_399mig_idx_1115"
 DIFF_TOL = 0.005
 COLS = "symbol, date, open, high, low, close, volume, amount"
 LEGACY_SQL = "(symbol LIKE '000%.SH' OR symbol LIKE '999%.SH' OR symbol LIKE '399%.SZ')"
@@ -129,6 +137,11 @@ def main() -> int:
                 f"WHERE NOT {LEGACY_SQL} ORDER BY symbol, date", [part])
             # ⑤ 原子写回两侧（index 侧可能全新分区，无备份即可回滚=整目录删除）
             os.makedirs(os.path.dirname(ipart), exist_ok=True)
+            if has_index:
+                # 四轮 finding-3：index 侧覆写前字节备份（固定后缀；已存在则保留最初原件）
+                ibak = ipart + INDEX_BACKUP_SUFFIX
+                if not os.path.exists(ibak):
+                    shutil.copy2(ipart, ibak)
             tmp_i = ipart + ".tmp"
             con.execute("COPY _merge TO ? (FORMAT PARQUET)", [tmp_i])
             replace_with_retry(tmp_i, ipart)

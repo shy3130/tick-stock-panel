@@ -292,6 +292,16 @@ def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
         "AND source='vipdoc' GROUP BY symbol").fetchall()}
     api = src.tdx_connect(cfg)
     rows, done, bad = [], 0, 0
+    # 四轮 finding-1：本函数的 conn 是 local.duckdb 写连接（run() connect_write 传入），
+    # tdx_down 源库缺省即同一文件——把写连接注入 index_bars，_connect_sector_db 命中
+    # 同路径复用之；否则对拍侧 read_only 直连被 DuckDB「different configuration」拒绝
+    # → 8 连败 → 闩锁 → 整轮仅信封校验（对拍防线静默失效）。老版 tdx_down 无此接口
+    # 则跳过注入，维持原重试/闩锁路径。
+    if hasattr(ib, "register_external_conn"):
+        try:
+            ib.register_external_conn(cfg["db_path"], conn)
+        except Exception:  # noqa: BLE001
+            pass
     try:
         for sym in sorted(uni):
             market, code = symbol_parts(sym)
@@ -314,6 +324,11 @@ def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
             done += 1
     finally:
         api.disconnect()
+        if hasattr(ib, "unregister_external_conn"):
+            try:
+                ib.unregister_external_conn(cfg["db_path"])
+            except Exception:  # noqa: BLE001
+                pass
     n = 0
     if rows:
         stage = pd.DataFrame(rows, columns=["symbol", "d", "open", "high", "low", "close", "volume", "amount"])
