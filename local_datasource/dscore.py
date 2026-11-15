@@ -236,7 +236,7 @@ def log_sync(conn, dataset: str, source: str, status: str, rows: int, seconds: f
     conn.execute(
         "INSERT INTO sync_log SELECT nextval('sync_log_seq'), now(), ?, ?, ?, ?, ?, ?",
         [dataset, source, status, int(rows or 0), round(float(seconds or 0), 3), (message or "")[:2000]],
-    )
+    ).fetchall()  # 必须消费结果：未 fetch 的 INSERT + 后续 SELECT/fetch 会让 register 报 ResourceInUse（实测复现）
 
 
 # ---------------------------------------------------------------- 输出整形
