@@ -14,7 +14,7 @@ from pathlib import Path
 
 import duckdb
 
-BASE = Path("D:/tickflow-data/ext_data")  # 平台后端 DATA_DIR 真读取路径 (仓库 data/ext_data 只是工作目录)
+BASE = Path("D:/developer/apps/tickflow-data/ext_data")  # 平台后端 DATA_DIR 真读取路径 (仓库 data/ext_data 只是工作目录)
 FIELDS = "f12,f14,f19"
 INTERVAL = 1.2
 HDRS = {
@@ -26,7 +26,7 @@ HDRS = {
 def load_symbols():
     con = duckdb.connect()
     rows = con.execute(
-        "select symbol, code, name from read_parquet('D:/tickflow-data/instruments/instruments.parquet') "
+        "select symbol, code, name from read_parquet('D:/developer/apps/tickflow-data/instruments/instruments.parquet') "
         "where region='CN' and type='stock' order by symbol"
     ).fetchall()
     con.close()

@@ -14,7 +14,7 @@ import sys
 import duckdb
 
 SRC = "D:/developer/apps/tickflow-stock-panel/local_datasource/data/local.duckdb"
-INDEX = "D:/tickflow-data/kline_index_daily"
+INDEX = "D:/developer/apps/tickflow-data/kline_index_daily"
 BACKUP_SUFFIX = ".bak_gapfill_1115"
 START = dt.date(2026, 11, 4)
 
@@ -81,11 +81,11 @@ def main() -> int:
     # 验收
     ki = con.execute(
         f"SELECT count(*), count(distinct symbol), max(date), "
-        f"sum(CASE WHEN close <= 0 THEN 1 ELSE 0 END) FROM read_parquet('D:/tickflow-data/kline_index_daily/*/part.parquet') "
+        f"sum(CASE WHEN close <= 0 THEN 1 ELSE 0 END) FROM read_parquet('D:/developer/apps/tickflow-data/kline_index_daily/*/part.parquet') "
         f"WHERE {idx_where()}").fetchone()
     print(f"验收: 平台指数段行={ki[0]} 票={ki[1]} max={ki[2]} 负价={ki[3]}")
     ok = con.execute(
-        "SELECT count(*) FROM read_parquet('D:/tickflow-data/kline_index_daily/*/part.parquet') p "
+        "SELECT count(*) FROM read_parquet('D:/developer/apps/tickflow-data/kline_index_daily/*/part.parquet') p "
         "JOIN src.kline_daily s ON s.symbol = p.symbol AND s.trade_date = p.date "
         f"WHERE {idx_where().replace('symbol', 'p.symbol')} AND p.date >= ? AND abs(p.close - s.close) > 0.005", [START]).fetchone()[0]
     print(f"对源库逐行差值>0.005 的行数: {ok} (预期 0)")

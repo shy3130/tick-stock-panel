@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""DATA_DIR 迁移: D:/9router → D:/tickflow-data (2026-11-15 用户拍板)。
+"""DATA_DIR 迁移: D:/9router → D:/developer/apps/tickflow-data (2026-11-15 用户拍板)。
 
 平台数据整体迁出, 9router 网关文件(auth/db/job_store网关侧/npm/logs等)留守。
 同卷 os.rename 原子移动; 迁前逐目录校验存在, 幂等(已迁跳过)。
@@ -11,7 +11,7 @@ import shutil
 import sys
 
 SRC = "D:/9router"
-DST = "D:/tickflow-data"
+DST = "D:/developer/apps/tickflow-data"
 
 # 平台数据目录(迁)。未列出的 9router 网关文件一律留守。
 MOVE = [

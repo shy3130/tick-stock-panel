@@ -15,7 +15,7 @@ import duckdb
 sys.path.insert(0, "D:/developer/apps/tdx_down")
 from tdx_down.market import snapshot  # noqa: E402
 
-BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/tickflow-data/financials")
+BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/developer/apps/tickflow-data/financials")
 TODAY = datetime.date.today().isoformat()
 
 

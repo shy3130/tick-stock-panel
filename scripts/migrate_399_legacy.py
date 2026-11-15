@@ -32,7 +32,7 @@ import time
 
 import duckdb
 
-DATA = os.environ.get("SECIDX_DATA_ROOT", r"D:/tickflow-data")
+DATA = os.environ.get("SECIDX_DATA_ROOT", r"D:/developer/apps/tickflow-data")
 DAILY = os.path.join(DATA, "kline_daily")
 INDEX = os.path.join(DATA, "kline_index_daily")
 BACKUP_SUFFIX = ".bak_399mig_1115"

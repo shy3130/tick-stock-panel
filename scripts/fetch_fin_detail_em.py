@@ -12,7 +12,7 @@ from pathlib import Path
 import akshare as ak
 import duckdb
 
-BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/tickflow-data/financials")
+BASE = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("D:/developer/apps/tickflow-data/financials")
 PERIODS = ["20251231", "20260331", "20260630", "20260930"]
 INTERVAL = 1.2  # 东财串行限流
 
