@@ -47,6 +47,13 @@ export const QK = {
   hubUpdown:      (code: string) => ['hub-updown', code] as const,
   hubLhb:         ['hub-lhb'] as const,
   hubConcepts:    (code: string) => ['hub-concepts', code] as const,
+  // 个股下钻扩展页签 (data-hub 扩展域, 2026-11-16): 事件类数据, 不进 SSE 失效清单
+  hubExtMoneyFlow: (code: string, mode: string) => ['hub-ext-moneyflow', code, mode] as const,
+  hubExtMargin:     (code: string) => ['hub-ext-margin', code] as const,
+  hubExtLhbStock:   (code: string) => ['hub-ext-lhb-stock', code] as const,
+  hubExtBlockTrade: (code: string) => ['hub-ext-blocktrade', code] as const,
+  hubExtLockup:     (code: string) => ['hub-ext-lockup', code] as const,
+  hubExtReports:    (code: string) => ['hub-ext-reports', code] as const,
 
   // Watchlist
   watchlist:            ['watchlist'] as const,

@@ -1,0 +1,47 @@
+# 个股下钻页扩展数据页签（全部6项）: 资金流/龙虎榜/融资融券/大宗交易/解禁/研报
+
+仓库: D:/developer/apps/tickflow-stock-panel（分支 upgrade-v0336）。铁律: 先设计后写码; 不 commit; 单数据源失败页面降级不崩; 增量不破坏现有页。
+
+## 背景
+- data-hub（D:/developer/apps/data-hub, 自检28项PASS）已拉通12个新域函数, 库面全部实测可用（tmp/model_shootout 同目录 tmp/hub_probe_1115.json + fund/futures 12/12 复核记录见其 HANDOVER 4.5节）。
+- 平台 .venv(py3.14) 不能 import data_hub（py3.12 venv019）, 统一经 :3022 HTTP。**但 :3022 server.py 是6条硬编码路由薄壳, 没有 fund/资金流/龙虎榜等新路由** → 需先在 data-hub 侧扩路由, 再在平台侧接代理。
+- 平台已有代理层: backend/app/api/hub.py（httpx 转发 :3022, _HUB_TIMEOUT=8s, 降级返回 {"data": [], "error": ...}）——新页签沿用此模式。
+- AI 模型链已切 wb1 cn:glm-5.3（2026-11-16 实测首字20s/总46.7s, 回滚备份 tickflow-data/user_data/secrets.json.bak_modelswap）——本任务不要碰 secrets.json/AI 配置。
+
+## 任务A: data-hub 侧（D:/developer/apps/data-hub, 直接改, 不 commit）
+1. server.py: 新增 12 条 GET 路由（薄壳风格对齐现有6条）, 全部经 data_hub 库函数执行:
+   - /api/hub/money_flow?code=&mode=minute|daily
+   - /api/hub/margin?code=（margin_series）
+   - /api/hub/lhb?code=（已有 /lhb 是全市场榜, 这个是单票查询, 路径用 /api/hub/lhb_stock 避免撞名）
+   - /api/hub/block_trade?code=（大宗交易）
+   - /api/hub/lockup?code=（解禁, forward_days=90）
+   - /api/hub/reports?code=&max_pages=1（研报）
+   - /api/hub/announcements?code=（公告）
+   - /api/hub/news?code=
+   - /api/hub/eps?code=
+   - /api/hub/hot_concept?code=
+   - /api/hub/fund_etf_quote?symbol=（拍板待定但顺手暴露）
+   - /api/hub/dividend_history?code=
+2. 限流/缓存沿用 data_hub core 已有机制（函数内部自带）; 每条路由超时保护 30s。
+3. selfcheck.py: 对 :3022 新路由做 1 次 HTTP 真调非空校验（600036）。
+4. HANDOVER.md 第2节追加一行。
+5. 重启 :3022（backend/.venv 模式: D:/hermes/venv019/Scripts/python.exe -X utf8 server.py, 数据目录无关）。
+
+## 任务B: 平台侧（同仓库, 改 backend+frontend）
+1. backend/app/api/hub.py: 按 data-hub 新路由逐条加转发函数（风格对齐现有 lhb 转发）, FastAPI 路由前缀 /api/hub/*。
+2. frontend: 个股下钻页（现有点开个股的详情视图, 找到现有 K线/财务 tab 的组件）新增6个数据页签:
+   - 资金流: 主力/大单净流入近10日柱状图+当日分时; 用现有图表库（frontend 已有的图表组件, 不要新引依赖）
+   - 龙虎榜: 上榜日+买卖前五席位表格（机构/游资标注如数据含营业部类型）
+   - 融资融券: 融资余额折线（近30日）
+   - 大宗交易: 表格（日期/价格/折溢价/买卖营业部）
+   - 解禁: 未来90天解禁列表（日期/股数/占流通比, 若数据含）
+   - 研报: 列表（机构/评级/目标价/日期/标题）
+   - 每个页签数据加载失败显示「取数失败: {error}」空态, 不白屏。
+3. 后端测试: 新增 test_hub_proxy_ext.py 转发层单测（mock data-hub 返回结构, 校验参数透传与降级）。前端不强制测试。
+4. HANDOVER.md 大事记追加一行。
+
+## 验收（写码前先列, 完成后逐条打勾）
+- :3022 新路由 12 条 curl 各 1 次非空或明确 error
+- 平台 GET /api/hub/*（3018）转发成功 ≥10 条
+- 下钻页 6 页签可切换、有数据渲染、失败有兜底文案
+- 现有页面无回归（pytest 全绿 + 手点四池页/自选页正常）

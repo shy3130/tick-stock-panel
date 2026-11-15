@@ -2816,6 +2816,73 @@ export interface HubConceptItem {
   chg?: number
   lead?: string
 }
+// ===== 个股扩展数据 (2026-11-16, 下钻页签经 /api/hub/* 代理) — 字段 = data-hub 域函数透传 =====
+/** 个股资金流点: daily 行含 date, minute 行含 time; 五档净额单位元。 */
+export interface HubStockFlowPoint {
+  date?: string
+  time?: string
+  main_net?: number
+  small_net?: number
+  mid_net?: number
+  large_net?: number
+  super_net?: number
+}
+/** 两融明细行 (rzye=融资余额, 单位元)。 */
+export interface HubMarginRow {
+  date: string
+  rzye?: number
+  rzmre?: number
+  rzche?: number
+  rqye?: number
+  rzrqye?: number
+}
+/** 单票龙虎榜聚合: 上榜记录 + 最近上榜日买卖席位TOP5 + 机构动向; 金额单位万。 */
+export interface HubLhbStockAgg {
+  records: { date: string; reason: string; net_buy: number; turnover: number }[]
+  seats: {
+    buy: { name: string; buy_amt: number; sell_amt: number; net: number }[]
+    sell: { name: string; buy_amt: number; sell_amt: number; net: number }[]
+  }
+  institution: { buy_amt: number; sell_amt: number; net_amt: number }
+}
+/** 大宗交易行 (premium_pct=折溢价%)。 */
+export interface HubBlockTradeRow {
+  date: string
+  price: number
+  close: number
+  premium_pct: number
+  vol: number
+  amount: number
+  buyer: string
+  seller: string
+}
+/** 解禁: history/upcoming 行 (type=限售类型, shares=股数, ratio=占比%)。 */
+export interface HubLockupData {
+  history: { date: string; type: string; shares: number; ratio: number }[]
+  upcoming: { date: string; type: string; shares: number; ratio: number }[]
+}
+/** 研报行 (东财 reportapi 透传; 无目标价字段)。 */
+export interface HubReportRow {
+  title?: string
+  orgSName?: string
+  publishDate?: string
+  emRatingName?: string
+  sRatingName?: string
+  predictThisYearEps?: number
+  indvInduName?: string
+}
+/** 公告行 (巨潮; tdx 降级时 data={f10_summary} 形状不同)。 */
+export interface HubAnnouncementRow { title?: string; type?: string; date?: string; url?: string }
+/** 个股新闻行。 */
+export interface HubNewsRow { title?: string; content?: string; time?: string; source?: string; url?: string }
+/** 一致预期 EPS 行 (THS 表透传, 键为中文列名)。 */
+export type HubEpsRow = Record<string, string | number | null>
+/** 热门概念命中行。 */
+export interface HubHotConceptRow { concept?: string; bk?: string; hit?: number }
+/** 场内 ETF 实时行情 (腾讯, 字段值为字符串)。 */
+export interface HubEtfQuote { symbol?: string; name?: string; code?: string; price?: string; pct?: string; time?: string }
+/** 分红送转行 (bonus_rmb=每股派息税前, 单位元)。 */
+export interface HubDividendRow { date?: string; bonus_rmb?: number; transfer_ratio?: number; bonus_ratio?: number; plan?: string }
 
 // ===== 四池 =====
 /** 池摘要: name 为池名 (含「持仓」), count 为成员数。 */
@@ -3756,6 +3823,32 @@ export const api = {
     request<HubResult<HubLhbMarket>>('/api/hub/lhb', { timeoutMs: 15_000, quiet: true }),
   hubConcepts: (code: string) =>
     request<HubResult<Record<string, HubConceptItem[]>>>(`/api/hub/concepts?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
+
+  // ===== 个股扩展数据 (下钻页签, 2026-11-16) — 30s 上游保护, 失败由页签降级「取数失败」, 不弹错 =====
+  hubMoneyFlow: (code: string, mode: 'minute' | 'daily') =>
+    request<HubResult<HubStockFlowPoint[]>>(`/api/hub/money_flow?code=${encodeURIComponent(code)}&mode=${mode}`, { timeoutMs: 35_000, quiet: true }),
+  hubMargin: (code: string) =>
+    request<HubResult<HubMarginRow[]>>(`/api/hub/margin?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubLhbStock: (code: string) =>
+    request<HubResult<HubLhbStockAgg>>(`/api/hub/lhb_stock?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubBlockTrade: (code: string) =>
+    request<HubResult<HubBlockTradeRow[]>>(`/api/hub/block_trade?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubLockup: (code: string) =>
+    request<HubResult<HubLockupData>>(`/api/hub/lockup?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubReports: (code: string, maxPages = 1) =>
+    request<HubResult<HubReportRow[]>>(`/api/hub/reports?code=${encodeURIComponent(code)}&max_pages=${maxPages}`, { timeoutMs: 35_000, quiet: true }),
+  hubAnnouncements: (code: string) =>
+    request<HubResult<HubAnnouncementRow[]>>(`/api/hub/announcements?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubNews: (code: string) =>
+    request<HubResult<HubNewsRow[]>>(`/api/hub/news?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubEps: (code: string) =>
+    request<HubResult<HubEpsRow[]>>(`/api/hub/eps?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubHotConcept: (code: string) =>
+    request<HubResult<HubHotConceptRow[]>>(`/api/hub/hot_concept?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
+  hubFundEtfQuote: (symbol: string) =>
+    request<HubResult<HubEtfQuote>>(`/api/hub/fund_etf_quote?symbol=${encodeURIComponent(symbol)}`, { timeoutMs: 35_000, quiet: true }),
+  hubDividendHistory: (code: string) =>
+    request<HubResult<HubDividendRow[]>>(`/api/hub/dividend_history?code=${encodeURIComponent(code)}`, { timeoutMs: 35_000, quiet: true }),
 
   // 概念涨幅轮动矩阵: 每列(日期)各自把所有概念按当天涨幅从高到低排序
   rpsRotation: (days: number, kind?: 'concept' | 'industry', level?: number) =>
