@@ -123,18 +123,21 @@ def sync_instruments(conn, cfg) -> dict:
 def classify(code: str, ex: str) -> str:
     """粗分类：股票 / 指数 / 其他（ETF、债券）。"""
     if ex == "BJ":
+        # 指数判定走统一口径（sources.is_index_symbol，与 tdx_down 同步）：
+        # BJ 899=指数；43/83/87/88/92 是北交所股票。
+        if src.is_index_symbol(f"{code}.{ex}"):
+            return "index"
         return "stock" if code.startswith(("43", "83", "87", "88", "92")) else "other"
     if ex == "SH":
-        if code.startswith(("880", "881")):
+        # 统一判定：SH 000/880/881/999 = 指数（000xxx.SZ 是股票，按后缀区分）
+        if src.is_index_symbol(f"{code}.{ex}"):
             return "index"
         if code.startswith(("60", "68", "69")):
             return "stock"
-        if code.startswith("000"):
-            return "index"
         return "etf" if code.startswith(("5", "6")) else "other"
     if code.startswith(("00", "30")):
         return "stock"
-    if code.startswith("399"):
+    if src.is_index_symbol(f"{code}.{ex}"):      # SZ 399 = 指数（统一口径）
         return "index"
     return "etf" if code.startswith(("15", "16", "18")) else "other"
 
@@ -192,12 +195,16 @@ def changed_files(cfg, since_ts: float) -> list[tuple[str, str]]:
 def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
     """协议补齐：落后于库内最新交易日（且不超过窗口）的标的，取最近 gap_bars 根后只插缺口日期。"""
     t0 = time.time()
-    # 88 段旧解码曾写入负价；入库前只清该段的非正价格（指数不可能 <= 0）。
+    # 88 段旧解码曾写入负价；入库前只清该段的协议侧非正价格。
+    # 必须限定 source='tdx_down'：vipdoc 真值行不允许被本清理触碰；
+    # 且统计型指数（涨停/涨跌家数类）协议值可能出现 0 家数（0.01 编码），非 vipdoc 专属判断。
     bad_n = int(conn.execute(
-        "SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' AND close <= 0"
+        "SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' "
+        "AND source='tdx_down' AND close <= 0"
     ).fetchone()[0])
     if bad_n:
-        conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' AND close <= 0")
+        conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' "
+                     "AND source='tdx_down' AND close <= 0")
     window = int(cfg.get("daily", {}).get("lag_window_days", 30))
     gap_bars = int(cfg.get("daily", {}).get("gap_bars", 15))
     newest = conn.execute("SELECT max(trade_date) FROM kline_daily").fetchone()[0]

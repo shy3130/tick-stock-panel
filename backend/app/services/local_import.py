@@ -127,6 +127,23 @@ def _normalize_code(raw: str) -> str:
     return f"{s}.{suffix}"
 
 
+# 指数类代码前缀（按交易所后缀）。backend 进程不引入 local_datasource 依赖链，
+# 这里是独立副本 —— 与 tdx_down.index_bars.is_index_symbol /
+# local_datasource.sources.is_index_symbol 三处保持同步（任一改动必须同步其余）。
+_INDEX_PREFIX_BY_SUFFIX = {"SH": ("000", "880", "881", "999"), "SZ": ("399",), "BJ": ("899",)}
+
+
+def _is_index_symbol(symbol: str) -> bool:
+    """统一指数判定（000xxx.SH=指数、000xxx.SZ=股票，按后缀区分）。
+    无后缀时只按前缀可唯一判定的段（88/999/399/899）判定；000 歧义按股票处理。"""
+    s = (symbol or "").strip().upper()
+    code, _, ex = s.partition(".")
+    prefixes = _INDEX_PREFIX_BY_SUFFIX.get(ex)
+    if prefixes:
+        return code.startswith(prefixes)
+    return code.startswith(("880", "881", "999", "399", "899"))
+
+
 def _source_symbols(con_sql_table: str, codes: list[str] | None, where_extra: str = "") -> list[str]:
     params: list = []
     where = [w for w in (where_extra,) if w]
@@ -215,9 +232,10 @@ def _import_daily(repo, pct: _Pct, codes: list[str] | None, mode: str) -> dict:
         norm = _normalize_daily(df)
         if norm.is_empty():
             continue
-        # 880/881 段=通达信板块指数, 归 kline_index_daily, 防止混回股票表
-        # (2026-11-15 88段解码修复后源库已按指数存, 平台侧同步分流)
-        is_sector = norm["symbol"].str.starts_with("880") | norm["symbol"].str.starts_with("881")
+        # 指数段（880/881 及 SH 000/999、SZ 399、BJ 899）= 指数, 归 kline_index_daily,
+        # 防止混回股票表; 判定走统一 _is_index_symbol（与 tdx_down/sources.py 同步）,
+        # 000xxx.SZ 是股票不会误分流 (2026-11-15 88段解码修复后源库已按指数存, 平台侧同步分流)
+        is_sector = norm["symbol"].map_elements(_is_index_symbol, return_dtype=pl.Boolean)
         sector_df = norm.filter(is_sector)
         stock_df = norm.filter(~is_sector)
         if not sector_df.is_empty():
@@ -235,6 +253,7 @@ def _import_daily(repo, pct: _Pct, codes: list[str] | None, mode: str) -> dict:
             f"[daily] 分块 {i + 1}/{len(chunks)} 已写 {result['written_rows']} 行, "
             f"预计剩余 {_fmt_eta(eta)}", int(done_pct))
     repo.refresh_view("kline_daily", f"{data_dir.as_posix()}/kline_daily/**/*.parquet")
+    repo.refresh_view("kline_index_daily", f"{data_dir.as_posix()}/kline_index_daily/**/*.parquet")
     pct(100, f"[daily] 完成: 源 {result['source_rows']} 行 → 写 {result['written_rows']} 行", 100)
     return result
 

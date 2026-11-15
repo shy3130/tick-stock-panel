@@ -254,7 +254,8 @@ def tdx_bars(cfg: dict, symbol: str, period: str = "day", count: int = 800,
         ib = mod.get("index_bars")
         # 指数码（SH 000/880/881/999、SZ 399、BJ 899）：响应带 up/down 家数字段，
         # 股票解析器自第 2 根错位 4 字节 → 负价垃圾；走 index_bars 双解析修复。
-        if ib and ib.is_index_code(code, market):
+        # 统一判定走 is_index_symbol（与 tdx_down.index_bars 同步，见下），不再散落前缀。
+        if ib and is_index_symbol(symbol):
             return ib.fetch(api, market, code, period, count, start, end)
         return mod["quotes"].fetch(api, market, code, period, count, start, end)
     finally:
@@ -295,6 +296,24 @@ def derive_snapshot_fields(q: dict, name: str | None, float_share: float | None)
         "change_pct": change_pct, "change_amount": change_amount,
         "amplitude": amplitude, "turnover_rate": turnover,
     }
+
+
+# ================================================================ 指数/股票统一判定
+
+# 指数类代码前缀（按交易所后缀）。与 tdx_down.index_bars.is_index_symbol 保持同步
+# （两处任一改动必须同步另一处）。000xxx.SH 是指数、000xxx.SZ 是股票，必须按后缀区分。
+_INDEX_PREFIX_BY_SUFFIX = {"SH": ("000", "880", "881", "999"), "SZ": ("399",), "BJ": ("899",)}
+
+def is_index_symbol(symbol: str) -> bool:
+    """统一指数判定 —— tickflow 侧权威副本（tdx_down.index_bars.is_index_symbol 同步）。
+    quotes.fetch / tdx_bars 路由 / sync.classify / local_import 分流共用同一口径。
+    无后缀时只按前缀可唯一判定的段（88/999/399/899）判定；000 歧义按股票处理。"""
+    s = (symbol or "").strip().upper()
+    code, _, ex = s.partition(".")
+    prefixes = _INDEX_PREFIX_BY_SUFFIX.get(ex)
+    if prefixes:
+        return code.startswith(prefixes)
+    return code.startswith(("880", "881", "999", "399", "899"))
 
 
 # ================================================================ 五档盘口（7709 裸协议同族）
