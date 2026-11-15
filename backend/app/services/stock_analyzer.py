@@ -246,7 +246,7 @@ def _build_user_prompt(
         "以下是该标的最近日 K 数据(JSON,含 OHLCV 与已计算的技术指标。"
         f"最近 {_KLINE_WINDOW} 个交易日,升序):",
         "```json",
-        json.dumps(kline_tail, ensure_ascii=False),
+        json.dumps(kline_tail, ensure_ascii=False, default=str),  # default=str: date/datetime 兜底(财务表 report_date 为 date 类型)
         "```",
     ]
 
@@ -256,7 +256,7 @@ def _build_user_prompt(
             "",
             "以下是该标的最新财务数据(JSON,核心指标 + 利润表,金额单位为元):",
             "```json",
-            json.dumps(fins, ensure_ascii=False),
+            json.dumps(fins, ensure_ascii=False, default=str),
             "```",
         ])
     elif asset_type == "index":
