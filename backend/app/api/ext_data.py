@@ -18,7 +18,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from app.market_time import CN_TZ, cn_today
-from app.services import ext_config_transfer
+from app.services import concepts_provider, ext_config_transfer
 from app.services.ext_data import (
     ExtConfig,
     ExtConfigStore,
@@ -215,6 +215,12 @@ def _parquet_glob(config: ExtConfig, data_dir: Path) -> str:
     """
     cfg_dir = data_dir / "ext_data" / config.id
     if config.mode == "snapshot":
+        if config.id == "ext_gn_ths":
+            # 概念表经 concepts_provider 解析 (THS 主源 → 东财兜底), 返回生效单文件,
+            # 避免 THS 快照与东财备份被 *.parquet glob 双算
+            resolved = concepts_provider.resolve_active_gn_parquet(data_dir)
+            if resolved:
+                return str(resolved)
         return str(cfg_dir / "*.parquet")
     return str(cfg_dir / "timeseries" / "**" / "*.parquet")
 
@@ -275,6 +281,11 @@ def _read_ext_dataframe(
         if start_date or end_date:
             raise HTTPException(400, "快照模式无历史分区, 不支持日期范围查询")
         path = cfg_dir / "part.parquet"
+        if config.id == "ext_gn_ths":
+            # 概念表读侧统一走 provider: THS 主源, 文件缺失回退东财聚合备份
+            resolved = concepts_provider.resolve_active_gn_parquet(data_dir)
+            if resolved:
+                path = resolved
         if not path.exists():
             return pl.DataFrame(), None
         return collect(pl.scan_parquet(path)), _latest_sync_date(config, data_dir)
@@ -1756,6 +1767,11 @@ def _refresh_views(request: Request) -> None:
                     mode = raw.get("mode", "snapshot")
                     if mode == "snapshot":
                         glob_pattern = f"{cfg_dir.as_posix()}/*.parquet"
+                        if cfg_id == "ext_gn_ths":
+                            # 概念表: 视图只指向 provider 解析的生效文件, 防 THS/东财备份双算
+                            resolved = concepts_provider.resolve_active_gn_parquet(Path(d))
+                            if resolved:
+                                glob_pattern = resolved.as_posix()
                     else:
                         glob_pattern = f"{cfg_dir.as_posix()}/timeseries/**/*.parquet"
                     sql = (

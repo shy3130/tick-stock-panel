@@ -18,6 +18,8 @@ from pathlib import Path
 
 import polars as pl
 
+from app.services import concepts_provider
+
 logger = logging.getLogger(__name__)
 
 # ---- Hermes SOT (只读) ----
@@ -177,35 +179,24 @@ def _read_market_limit_symbols(data_dir: Path, use_cache: bool = True) -> set[st
 
 
 def _load_concept_map(data_dir: Path, use_cache: bool = True) -> pl.DataFrame:
-    """读概念成分表 (symbol, 所属概念), TTL 缓存。缺失/损坏返回空表。"""
-    path = Path(data_dir) / "ext_data" / "ext_gn_ths" / "part.parquet"
+    """读概念成分表 (symbol, 所属概念), TTL 缓存。经 concepts_provider: THS 主源 + 东财兜底。"""
     now = time.monotonic()
-    cached = _concept_cache.get(str(path))
+    cached = _concept_cache.get("gn_map")
     if use_cache and cached and now - cached[0] < CACHE_TTL_SECONDS:
         return cached[1]
-    try:
-        df = pl.read_parquet(path, columns=["symbol", "所属概念"])
-    except Exception as e:  # noqa: BLE001
-        logger.warning("概念表读取失败 %s: %s", path, e)
-        df = pl.DataFrame(schema={"symbol": pl.String, "所属概念": pl.String})
-    _concept_cache[str(path)] = (now, df)
+    df = concepts_provider.load_concept_map(data_dir)
+    _concept_cache["gn_map"] = (now, df)
     return df
 
 
 def _load_symbol_names(data_dir: Path, use_cache: bool = True) -> dict[str, str]:
-    """symbol → 股票简称 (来自概念表, 入池记录里的名字优先于它)。缺表返回空。"""
-    path = Path(data_dir) / "ext_data" / "ext_gn_ths" / "part.parquet"
+    """symbol → 股票简称 (经 concepts_provider, 入池记录里的名字优先于它)。缺表返回空。"""
     now = time.monotonic()
-    cached = _names_cache.get(str(path))
+    cached = _names_cache.get("gn_names")
     if use_cache and cached and now - cached[0] < CACHE_TTL_SECONDS:
         return cached[1]
-    try:
-        df = pl.read_parquet(path, columns=["symbol", "股票简称"])
-        names = {r["symbol"]: r["股票简称"] for r in df.iter_rows(named=True) if r.get("股票简称")}
-    except Exception as e:  # noqa: BLE001
-        logger.warning("概念表名称列读取失败 %s: %s", path, e)
-        names = {}
-    _names_cache[str(path)] = (now, names)
+    names = concepts_provider.load_symbol_names(data_dir)
+    _names_cache["gn_names"] = (now, names)
     return names
 
 

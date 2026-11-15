@@ -1,0 +1,21 @@
+# 概念板块主源换 THS（东财 slist 降兜底）
+
+仓库: D:/developer/apps/tickflow-stock-panel（分支 upgrade-v0336）。DATA_DIR=D:/tickflow-data（勿改）。
+铁律: 先设计后写码；不自作主张 commit；认证失败一次即停上报（不许循环重试/变体重试）；单票失败不阻塞整批；实测真值验收。
+
+## 背景
+平台概念归属现走东财 push2 slist（get_concept_blocks 逻辑, 1.2s/票串行, IP 间歇风控——11-15 补扫 496/5892 FAIL 实证）。用户拍板: 概念主源换 THS（同花顺, 归属更准）, 东财降为兜底, 跑稳两周后代码级移除 slist 反扫。
+THS 协议栈已就位: D:/developer/apps/ths-data（src/scripts/mint_session.py 纯协议出票约24h, runtime/session.json 2026-11-15 新铸, 含 sessionid/userid/expires）。出票参考 D:/hermes/.hermes/scripts/data_client.py 的 get_realtime_ths（会话由 ths-data/runtime/session.json 维护）。
+
+## 任务
+1. 侦察: 在 ths-data/src 里找 THS 概念/板块归属的协议出票能力（现有脚本/data_samples 里查概念板块接口样本）。若 ths-data 已有概念接口直接复用; 若没有, 用 session.json + THS 网页协议(wencai 或问财 wapi 或行情接口)拉「个股所属概念板块」全量。**禁止**碰登录/密码链路——只用现有 session 出票, 出票失败 1 次即停并写明原因。
+2. 新脚本 scripts/fetch_concepts_ths.py: 全市场(以 {DATA_DIR}/instruments/instruments.parquet 为准, 5892 票)逐票拉概念归属, 落盘 {DATA_DIR}/ext_data/ext_gn_ths/ 下新快照文件 ths_concepts.jsonl + 聚合 parquet（schema 对齐现有 ext_gn_ths/part.parquet 列「所属概念」, 去重键 (symbol,code), 参考 scripts/aggregate_slist_parquet.py 的写法）。串行+礼貌间隔(≥0.3s/票), 单票失败记 fail 列表不阻塞。
+3. 兜底链路: 新服务 backend/app/services/concepts_provider.py——读取侧优先 THS 快照; THS 快照缺票/文件不存在时回退东财快照(slist_rows.jsonl 聚合产物), 再缺则返回空列表(不在线拉东财, 避免触发风控)。读侧统一走这个 provider, 替换现读侧对 ext_gn_ths part.parquet 的直连（ext_data.py 读侧 + pools_builder.py 题材热度分/概念列）。
+4. 刷新纪律: THS 快照标注 fetched_at, 后续每日刷新进现有软件内同步链(不做 OS 计划任务), 本次只做首次全量+读侧接线。
+5. 验收真值:
+   - ths_concepts.jsonl 覆盖 ≥5700 票, 抽 000711/600519/300750 概念列表非空且合理(茅台应含白酒类概念)
+   - parquet 行数 ≥ 现有 slist 聚合产物行数(77988)的 80%
+   - GET /api/ext-data/ext_gn_ths/rows 返回新快照 total
+   - pools 题材热度分切换 THS 源后重算, 抽一池 2 票评分变化在合理区间(打印前后值)
+   - 兜底验证: 临时改名 ths 快照→读侧自动回退东财快照→恢复
+6. HANDOVER.md 第 2 节追加一行。工作区有未提交的无关改动(nl_strategy/sync_local/dscore.py), 禁止 add。
