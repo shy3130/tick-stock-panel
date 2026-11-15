@@ -50,6 +50,7 @@ import { RepairDailyPanel } from '@/components/data/RepairDailyPanel'
 import { DataIntegrityPanel } from '@/components/data/DataIntegrityPanel'
 import { EnrichedRebuildPanel } from '@/components/data/EnrichedRebuildPanel'
 import { FinancialSyncPanel } from '@/components/data/FinancialSyncPanel'
+import { LocalSyncPanel } from '@/components/data/LocalSyncPanel'
 import { MinuteSyncConfig } from '@/components/data/MinuteSyncConfig'
 import { AdjFactorSyncConfig } from '@/components/data/AdjFactorSyncConfig'
 import { RegimeConfigCard } from '@/components/data/RegimeConfigCard'
@@ -175,6 +176,13 @@ export function Data() {
   const extConfigs = useQuery({
     queryKey: QK.extData,
     queryFn: api.extDataList,
+  })
+
+  // 本地接口数据链 (:3021) 状态 — 卡片显示源/平台缺口, 面板内 5s 刷新
+  const localSync = useQuery({
+    queryKey: QK.localSyncStatus,
+    queryFn: () => api.localSyncStatus(),
+    refetchInterval: activeJobId ? 5_000 : 60_000,
   })
 
   const deleteExt = useMutation({
@@ -578,6 +586,27 @@ export function Data() {
             pullTitle="手动拉取财务数据"
             onSettings={hasData ? () => setOpenSettings(v => v === 'financials' ? null : 'financials') : undefined}
             settingsOpen={openSettings === 'financials' || openSettings === 'financial-sync'}
+          />
+        )
+      }
+      case 'local_sync': {
+        const ls = localSync.data
+        const lsPending = ls
+          ? Object.values(ls.datasets).filter(d => d.pending).length
+          : 0
+        return (
+          <StatCard
+            title="本地同步"
+            hint=":3021 本地接口数据链"
+            stats={ls?.source_exists
+              ? { rows: Object.values(ls.datasets).reduce((a, d) => a + (d.source_rows ?? 0), 0) }
+              : null}
+            loading={localSync.isLoading}
+            active={activeCard === 'local_sync'}
+            stagePct={activeCard === 'local_sync' ? (job.data?.stage_pct ?? 0) : 0}
+            subLabel={ls?.source_exists ? `有缺口数据集 ${lsPending}/4 · 点「拉取」开始` : '源库不存在'}
+            onPull={() => setOpenSettings(v => v === 'local-sync' ? null : 'local-sync')}
+            pullTitle="本地接口同步 / 下载数据"
           />
         )
       }
@@ -1101,6 +1130,15 @@ export function Data() {
       </AnimatePresence>
 
       <AnimatePresence>
+        {openSettings === 'local-sync' && (
+          <SettingsModal title="本地同步 · :3021 数据链" onClose={() => setOpenSettings(null)} width="max-w-lg">
+            <LocalSyncPanel
+              isRunning={!!activeJobId}
+              job={job.data}
+              onStart={(jobId) => { setActiveJobId(jobId); qc.invalidateQueries({ queryKey: QK.pipelineJobs }) }}
+            />
+          </SettingsModal>
+        )}
         {openSettings === 'regime' && (
           <SettingsModal title="市场环境 · 计算设置" onClose={() => setOpenSettings(null)}>
             <RegimeConfigCard />

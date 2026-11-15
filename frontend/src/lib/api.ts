@@ -4103,6 +4103,27 @@ export const api = {
       `/api/pipeline/jobs?limit=${limit}`,
     ),
 
+  // ===== 本地接口数据同步 (:3021 数据链: tdx_down 下载 → sync.py 入库 → 平台同步) =====
+  localSyncStatus: () => request<LocalSyncStatus>('/api/sync/local/status'),
+  localSyncRun: (datasets: string[], codes?: string[]) =>
+    request<{ job_id: string; reused: boolean }>('/api/sync/local', {
+      method: 'POST',
+      body: JSON.stringify({ datasets, codes }),
+    }),
+  /** stages 可单独触发: ['download'] / ['ingest'] / ['import'], 缺省三段全跑 */
+  localChainRun: (stages?: string[]) =>
+    request<{ job_id: string; reused: boolean }>('/api/sync/download', {
+      method: 'POST',
+      body: JSON.stringify({ stages: stages ?? null }),
+    }),
+  localDownloadSchedule: () =>
+    request<{ enabled: boolean; hour: number; minute: number }>('/api/sync/download/schedule'),
+  updateLocalDownloadSchedule: (enabled: boolean, hour: number, minute: number) =>
+    request<{ enabled: boolean; hour: number; minute: number; scheduled: boolean }>(
+      '/api/sync/download/schedule',
+      { method: 'PUT', body: JSON.stringify({ enabled, hour, minute }) },
+    ),
+
   dataStatus: () => request<DataStatus>('/api/data/status'),
   dataIntegrity: () => request<{
     report: IntegrityReport | null
@@ -5279,11 +5300,40 @@ export interface PipelineJob {
     remaining_gaps?: number
     minute_rows?: number
     skipped_stages?: string[]
+    /** 本地接口同步 (services/local_import): 各数据集 源行数→写入行数 */
+    datasets?: Record<string, { source_rows?: number; written_rows?: number }>
+    /** 本地数据链: 本次执行的链路段 */
+    stages_run?: string[]
+    mode?: string
+    duration_s?: number
   } | null
   error: string | null
 }
 
 export type PipelineJobSummary = Omit<PipelineJob, 'log'>
+
+// ===== 本地接口数据同步 (:3021) =====
+export interface LocalDatasetStat {
+  source_rows?: number
+  source_latest?: string | null
+  platform_last_date?: string | null
+  platform_rows?: number | null
+  pending?: boolean
+  mode?: string
+  since_date?: string
+}
+
+export interface LocalSyncStatus {
+  source_db: string
+  source_exists: boolean
+  datasets: Record<'daily' | 'minute5' | 'adj_factor' | 'financial', LocalDatasetStat>
+  chain: {
+    tdx_down_root: string
+    vipdoc_dir: string
+    python: string | null
+    python_ok: boolean
+  }
+}
 
 // ===== Data status =====
 export type IntegrityAsset = 'stock' | 'etf' | 'index'
