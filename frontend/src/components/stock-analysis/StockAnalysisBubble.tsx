@@ -138,12 +138,15 @@ function BubbleItem({ task, isLast, onPointerDown }: {
 }) {
   const isWorking = task.phase === 'loading' || task.phase === 'streaming'
   const isError = task.phase === 'error'
+  const isCancelled = task.phase === 'cancelled'
 
   // 蓝色系(区别于财务分析的紫色)
   const accent = isWorking
     ? 'from-sky-500/25 to-blue-500/20 text-sky-300 border-sky-300/40 shadow-[0_6px_24px_-10px_rgba(14,165,233,0.5)]'
     : isError
       ? 'from-red-500/20 to-red-500/10 text-red-300 border-red-300/40 shadow-[0_6px_20px_-10px_rgba(239,68,68,0.4)]'
+      : isCancelled
+        ? 'from-amber-500/20 to-amber-500/10 text-amber-300 border-amber-300/40 shadow-[0_6px_20px_-10px_rgba(245,158,11,0.4)]'
       : 'from-emerald-500/20 to-emerald-500/10 text-emerald-300 border-emerald-300/40 shadow-[0_6px_20px_-10px_rgba(16,185,129,0.35)]'
 
   return (
@@ -167,7 +170,7 @@ function BubbleItem({ task, isLast, onPointerDown }: {
           </div>
         )}
         <span className="flex h-4 w-4 items-center justify-center shrink-0">
-          {isWorking ? <Loader2 className="h-3 w-3 animate-spin" />
+        {isWorking ? <Loader2 className="h-3 w-3 animate-spin" />
             : isError ? <AlertCircle className="h-3 w-3" />
             : <Check className="h-3 w-3" />}
         </span>
@@ -175,8 +178,9 @@ function BubbleItem({ task, isLast, onPointerDown }: {
           {task.name || task.symbol}
         </span>
         <span className="shrink-0 text-[9px] leading-none">
-          {isWorking ? <span className="text-sky-300/80">个股分析</span>
+        {isWorking ? <span className="text-sky-300/80">个股分析</span>
             : isError ? <span className="text-red-300/80">失败</span>
+            : isCancelled ? <span className="text-amber-300/80">已终止</span>
             : <span className="text-emerald-300/80">点击查看</span>}
         </span>
       </div>

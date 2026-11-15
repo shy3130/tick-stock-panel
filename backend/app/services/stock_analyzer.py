@@ -43,6 +43,7 @@ def _load_kline(repo, symbol: str) -> pl.DataFrame:
 
     repo: KlineRepository;走内存缓存,性能可控。
     """
+    symbol = _resolve_symbol(repo, symbol)
     end = cn_today()
     start = end - timedelta(days=_KLINE_WINDOW * 2)  # 多取一些保证交易日够
     # 按资产类型分流: ETF/指数走独立 enriched 存储 (无财务数据, 提示词已有兜底)
@@ -50,6 +51,17 @@ def _load_kline(repo, symbol: str) -> pl.DataFrame:
     if df.is_empty():
         return df
     return df.tail(_KLINE_WINDOW)
+
+def _resolve_symbol(repo, symbol: str) -> str:
+    """裸代码按 instruments 维表补全交易所后缀，避免 000711 查不到 000711.SZ。"""
+    s = (symbol or "").strip().upper()
+    if "." in s:
+        return s
+    inst = repo.get_instruments()
+    if inst.is_empty() or "code" not in inst.columns or "symbol" not in inst.columns:
+        return s
+    matches = inst.filter(pl.col("code") == s)
+    return matches["symbol"][0] if matches.height == 1 else s
 
 
 def _clean_rows(df: pl.DataFrame, keep_cols: list[str]) -> list[dict]:
@@ -329,6 +341,9 @@ async def analyze_stock_stream(
       {"type":"error","message":"..."}
       {"type":"done"}
     """
+    # 0. 裸代码补全后缀，后续行情/财务/报告统一用带后缀 symbol
+    symbol = _resolve_symbol(repo, symbol)
+
     # 1. 加载 K 线
     df = _load_kline(repo, symbol)
     if df.is_empty():

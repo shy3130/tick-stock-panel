@@ -76,6 +76,16 @@ export const IconBacktest = make(
   </>,
 )
 
+/** 四池 — 三层泳道池叠, 底层标记当前选中 */
+export const IconPools = make(
+  <>
+    <rect x="3.5" y="4" width="17" height="4.4" />
+    <rect x="3.5" y="9.8" width="17" height="4.4" />
+    <rect x="3.5" y="15.6" width="17" height="4.4" />
+    <circle cx="17.2" cy="17.8" r="1.15" fill="currentColor" stroke="none" />
+  </>,
+)
+
 /** 个股分析 — 取景角锁定单根 K 线 */
 export const IconStockFocus = make(
   <>

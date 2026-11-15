@@ -2817,6 +2817,41 @@ export interface HubConceptItem {
   lead?: string
 }
 
+// ===== 四池 =====
+/** 池摘要: name 为池名 (含「持仓」), count 为成员数。 */
+export interface PoolSummary {
+  name: string
+  count: number
+}
+export interface PoolListResponse {
+  /** Hermes cron 生成时间 (pool_codes.json `_生成时间`), 缺失为 null */
+  generated_at: string | null
+  pools: PoolSummary[]
+}
+/** 池内行: 评分为平台内自算 (动量0.5+质地0.3+题材0.2), 缺数据显示 null (禁造数)。 */
+export interface PoolRow {
+  /** 6 位代码 (SOT 原样) */
+  symbol: string
+  /** 带交易所后缀, 个股弹窗/图表用 */
+  full_symbol: string
+  name: string | null
+  score: number
+  entry_price: number | null
+  latest_close: number | null
+  pct_from_entry: number | null
+  change_pct: number | null
+  consecutive_limit_ups: number | null
+  /** 按题材热度降序前 3 */
+  concepts: string[]
+  has_fin: boolean
+}
+export interface PoolRowsResponse {
+  pool: string
+  generated_at: string | null
+  latest_trade_date: string | null
+  rows: PoolRow[]
+}
+
 // ===== API surface =====
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
@@ -3436,6 +3471,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(symbols),
     }),
+
+  // ===== 四池 (Hermes cron 链产出, 平台内自算评分) =====
+  pools: () => request<PoolListResponse>('/api/pools'),
+  poolRows: (name: string) =>
+    request<PoolRowsResponse>(`/api/pools/${encodeURIComponent(name)}/rows`),
   klineMinute: (symbol: string, date?: string, live?: boolean) =>
     request<{
       symbol: string
@@ -4640,7 +4680,7 @@ export const api = {
    * AI 个股四维分析 — 流式调用(NDJSON,与财务分析同协议)。
    * meta 里额外带 levels(关键价位)供图表回放。
    */
-  async *stockAnalyzeStream(symbol: string, focus?: string): AsyncGenerator<{
+  async *stockAnalyzeStream(symbol: string, focus?: string, signal?: AbortSignal): AsyncGenerator<{
     type: 'meta' | 'delta' | 'error' | 'done' | 'ping'
     symbol?: string
     summary?: string
@@ -4653,6 +4693,7 @@ export const api = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ symbol, focus: focus ?? '' }),
+      signal,
     })
     if (!res.ok) {
       let detail = ''

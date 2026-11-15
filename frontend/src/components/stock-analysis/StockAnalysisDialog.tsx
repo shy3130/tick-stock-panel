@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   X, Sparkles, Loader2, AlertTriangle, Copy, Check, RefreshCw,
-  Settings2, Send, Wand2, Minimize2, History, LineChart,
+  Settings2, Send, Wand2, Minimize2, History, LineChart, Square,
 } from 'lucide-react'
 import { cn } from '@/lib/cn'
 import { copyText } from '@/lib/clipboard'
@@ -11,6 +11,7 @@ import { MarkdownRenderer } from '@/components/financials/MarkdownRenderer'
 import {
   type ActiveTask, type HistoryReport,
   minimizeDialog, closeDialog, startAnalysis,
+  stopAnalysis,
 } from '@/lib/stockAnalysisStore'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 
@@ -25,7 +26,7 @@ interface Props {
   minimized: boolean
 }
 
-type Phase = 'loading' | 'streaming' | 'done' | 'error'
+type Phase = 'loading' | 'streaming' | 'done' | 'cancelled' | 'error'
 
 function getPhase(task: ActiveTask | HistoryReport | null): Phase {
   if (!task) return 'loading'
@@ -127,6 +128,11 @@ export function StockAnalysisDialog({ task, mode, minimized }: Props) {
                       <span className="h-1.5 w-1.5 rounded-full bg-sky-400 animate-pulse" />生成中
                     </span>
                   )}
+                  {phase === 'cancelled' && (
+                    <span className="flex items-center gap-1 text-amber-300 shrink-0">
+                      <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />已终止
+                    </span>
+                  )}
                   {isHistory && task && 'created_at' in task && (
                     <span className="shrink-0">{fmtRelative(task.created_at)}</span>
                   )}
@@ -190,7 +196,7 @@ export function StockAnalysisDialog({ task, mode, minimized }: Props) {
               </div>
             )}
 
-            {(content || phase === 'streaming') && (
+            {(content || phase === 'streaming' || (phase === 'cancelled' && !content)) && (
               <div className="relative">
                 <MarkdownRenderer content={content} />
                 {phase === 'streaming' && (
@@ -226,6 +232,14 @@ export function StockAnalysisDialog({ task, mode, minimized }: Props) {
                   title="以此关注点重新生成新报告"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />重新生成
+                </button>
+              ) : isWorking && task && 'phase' in task ? (
+                <button
+                  onClick={() => stopAnalysis(task.id)}
+                  className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-amber-500/15 border border-amber-400/30 text-xs font-medium text-amber-300 hover:bg-amber-500/20 transition-all shrink-0"
+                  title="终止本次分析，保留已生成内容"
+                >
+                  <Square className="h-3.5 w-3.5" />终止
                 </button>
               ) : (
                 <button

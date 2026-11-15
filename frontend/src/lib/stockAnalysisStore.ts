@@ -12,7 +12,7 @@ import { api, friendlyStreamError, type PriceLevel, type LevelType } from './api
  * 设计同 aiReportStore:流式接收逻辑在此,与弹窗解耦 → 关闭弹窗后台照常累积。
  */
 
-export type Phase = 'loading' | 'streaming' | 'done' | 'error'
+export type Phase = 'loading' | 'streaming' | 'done' | 'cancelled' | 'error'
 
 export interface ActiveTask {
   id: string
@@ -54,6 +54,7 @@ const listeners = new Set<() => void>()
 
 let activeDialogTaskId: string | null = null
 let dialogMinimized = false
+const abortControllers = new Map<string, AbortController>()
 
 function emit() { listeners.forEach(fn => fn()) }
 function subscribe(fn: () => void) { listeners.add(fn); return () => { listeners.delete(fn) } }
@@ -188,9 +189,11 @@ export async function startAnalysis(symbol: string, name: string, focus = ''): P
 }
 
 async function runStream(id: string, symbol: string, _name: string, focus: string) {
+  const controller = new AbortController()
+  abortControllers.set(id, controller)
   try {
     let firstDelta = true
-    for await (const chunk of api.stockAnalyzeStream(symbol, focus)) {
+    for await (const chunk of api.stockAnalyzeStream(symbol, focus, controller.signal)) {
       const cur = activeTasks.find(t => t.id === id)
       if (!cur) return
       switch (chunk.type) {
@@ -232,12 +235,25 @@ async function runStream(id: string, symbol: string, _name: string, focus: strin
       } catch { /* 持久化失败不影响展示 */ }
     }
   } catch (e: any) {
+    if (controller.signal.aborted || e?.name === 'AbortError') {
+      patchTask(id, { phase: 'cancelled' })
+      return
+    }
     const msg = String(e?.message ?? '分析失败')
     patchTask(id, {
       phase: 'error',
       error: normalizeAiError(friendlyStreamError(msg)),
     })
+  } finally {
+    abortControllers.delete(id)
   }
+}
+
+export function stopAnalysis(taskId: string): void {
+  const task = activeTasks.find(t => t.id === taskId)
+  if (!task || (task.phase !== 'loading' && task.phase !== 'streaming')) return
+  abortControllers.get(taskId)?.abort()
+  patchTask(taskId, { phase: 'cancelled' })
 }
 
 export function openDialog(taskId: string) {
@@ -251,7 +267,7 @@ export function closeDialog() {
 }
 export function restoreDialog(taskId: string) {
   const t = activeTasks.find(x => x.id === taskId)
-  if (t && (t.phase === 'done' || t.phase === 'error')) {
+  if (t && (t.phase === 'done' || t.phase === 'cancelled' || t.phase === 'error')) {
     patchTask(taskId, { dismissed: true })
   }
   activeDialogTaskId = taskId; dialogMinimized = false; rebuildSnap(); emit()

@@ -150,6 +150,10 @@ export const QK = {
   indexMinute:          (symbol: string, date: string) =>
                              ['index-minute', symbol, date] as const,
 
+  // 四池
+  pools:                ['pools'] as const,
+  poolRows:             (name: string) => ['pool-rows', name] as const,
+
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,
   tableSchema:          (table: string) => ['table-schema', table] as const,

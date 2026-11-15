@@ -40,6 +40,7 @@ from app.api import (
     pages_admin,
     paper,
     pipeline,
+    pools,
     position_policies,
     regime,
     rps,
@@ -708,6 +709,7 @@ app.include_router(indices.router)
 app.include_router(overview.router)
 app.include_router(pages_admin.router)
 app.include_router(paper.router)
+app.include_router(pools.router)
 app.include_router(abnormal.router)
 app.include_router(regime.router)
 app.include_router(analysis.router)

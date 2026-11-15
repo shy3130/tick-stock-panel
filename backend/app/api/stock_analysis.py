@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from datetime import timedelta
@@ -167,8 +168,12 @@ async def analyze_stock(request: Request, req: AnalyzeRequest):
     data_dir = repo.store.data_dir
 
     async def stream_gen():
-        async for chunk in with_heartbeat(analyze_stock_stream(repo, data_dir, req.symbol, req.focus)):
-            yield chunk + "\n"
+        try:
+            async for chunk in with_heartbeat(analyze_stock_stream(repo, data_dir, req.symbol, req.focus)):
+                yield chunk + "\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            logger.info("用户终止: symbol=%s", req.symbol)
+            raise
 
     return StreamingResponse(
         stream_gen(),
