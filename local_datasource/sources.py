@@ -162,7 +162,11 @@ def tdx(cfg: dict) -> dict | None:
         if path and path not in sys.path:
             sys.path.insert(0, path)
         from tdx_down import market as tdx_market, quotes as tdx_quotes  # noqa: PLC0415
-        _TDX = {"market": tdx_market, "quotes": tdx_quotes}
+        try:
+            from tdx_down import index_bars as tdx_index_bars  # noqa: PLC0415
+        except Exception:  # noqa: BLE001   旧版 tdx_down 无此模块
+            tdx_index_bars = None
+        _TDX = {"market": tdx_market, "quotes": tdx_quotes, "index_bars": tdx_index_bars}
     except Exception as e:  # noqa: BLE000
         sys.stderr.write("[tdx] tdx_down 不可用: %s\n" % e)
     return _TDX or None
@@ -247,6 +251,11 @@ def tdx_bars(cfg: dict, symbol: str, period: str = "day", count: int = 800,
     own = api is None
     api = api or tdx_connect(cfg)
     try:
+        ib = mod.get("index_bars")
+        # 指数码（SH 000/880/881/999、SZ 399、BJ 899）：响应带 up/down 家数字段，
+        # 股票解析器自第 2 根错位 4 字节 → 负价垃圾；走 index_bars 双解析修复。
+        if ib and ib.is_index_code(code, market):
+            return ib.fetch(api, market, code, period, count, start, end)
         return mod["quotes"].fetch(api, market, code, period, count, start, end)
     finally:
         if own:

@@ -4,6 +4,7 @@
 用法：
     python sync.py --full            # instruments + vipdoc 全历史日线 + vipdoc 财务包
     python sync.py --daily           # vipdoc 变化文件增量 + 协议补最近缺口 + 除权因子 + 快照
+    python sync.py --sector-index    # 88 段板块指数（880/881.SH）日K：清脏 + 增量入库
     python sync.py --realtime        # 只刷 realtime_snapshot
     python sync.py --minute          # vipdoc .lc5 批量入库（5m，可选大件）
     python sync.py --minute-live --symbols 600519.SH,000001.SZ   # 协议拉 1m 入库
@@ -93,6 +94,8 @@ def sync_instruments(conn, cfg) -> dict:
     conn.execute("INSERT INTO instruments SELECT * FROM stage "
                  "ON CONFLICT(symbol) DO NOTHING")     # 只补新代码，名称由协议侧回填
     vip_n = len(df)
+    conn.execute("UPDATE instruments SET asset_type = 'index', updated_at = now() "
+                 "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'")
     conn.execute("DROP TABLE IF EXISTS stage")
     conn.unregister("stage_raw")
 
@@ -122,6 +125,8 @@ def classify(code: str, ex: str) -> str:
     if ex == "BJ":
         return "stock" if code.startswith(("43", "83", "87", "88", "92")) else "other"
     if ex == "SH":
+        if code.startswith(("880", "881")):
+            return "index"
         if code.startswith(("60", "68", "69")):
             return "stock"
         if code.startswith("000"):
@@ -187,6 +192,12 @@ def changed_files(cfg, since_ts: float) -> list[tuple[str, str]]:
 def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
     """协议补齐：落后于库内最新交易日（且不超过窗口）的标的，取最近 gap_bars 根后只插缺口日期。"""
     t0 = time.time()
+    # 88 段旧解码曾写入负价；入库前只清该段的非正价格（指数不可能 <= 0）。
+    bad_n = int(conn.execute(
+        "SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' AND close <= 0"
+    ).fetchone()[0])
+    if bad_n:
+        conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' AND close <= 0")
     window = int(cfg.get("daily", {}).get("lag_window_days", 30))
     gap_bars = int(cfg.get("daily", {}).get("gap_bars", 15))
     newest = conn.execute("SELECT max(trade_date) FROM kline_daily").fetchone()[0]
@@ -223,7 +234,8 @@ def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
     finally:
         api.disconnect()
     if not rows:
-        log_sync(conn, "daily", "tdx_down", "failed", 0, time.time() - t0, "协议未返回任何日线")
+        log_sync(conn, "daily", "tdx_down", "failed", 0, time.time() - t0,
+                 f"协议未返回任何日线；清理 88 段脏行 {bad_n}")
         return 0
     stage = pd.DataFrame(rows, columns=["symbol", "d", "open", "high", "low", "close", "volume", "amount"])
     n = upsert(conn, stage, "kline_daily", ["symbol", "trade_date"],
@@ -231,8 +243,87 @@ def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
                 ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
                 ("volume", "volume"), ("amount", "amount")], "tdx_down")
     log_sync(conn, "daily", "tdx_down", "ok", n, time.time() - t0,
-             f"补齐 {done}/{len(lag)} 只落后标的（库内最新 {max(floor.values())}），脏日期丢弃 {bad} 条")
+             f"补齐 {done}/{len(lag)} 只落后标的（库内最新 {max(floor.values())}），"
+             f"清理 88 段脏行 {bad_n}，脏日期丢弃 {bad} 条")
     return n
+
+def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
+    """88 段板块指数（880xxx/881xxx.SH）日K增量入库。
+
+    根因：服务端对指数码的 K 线响应每根带 up/down 家数字段（多 4 字节），
+    股票解析器错位 → 2026-11-04~10 写入的 506 行 tdx_down 全是解码垃圾
+    （63 行负价 + 443 行假正值）。修复走 tdx_down.index_bars 双解析；
+    检测到负价残留时先整段清掉协议侧旧行再补。vipdoc 行优先级更高、
+    不受影响；只写各票既有水位之后的日期（与 sync_daily_tdx_gaps 同规则）。
+    """
+    t0 = time.time()
+    gap_bars = int(cfg.get("daily", {}).get("gap_bars", 15))
+    mod = src.tdx(cfg)
+    ib = mod.get("index_bars") if mod else None
+    if not ib:
+        log_sync(conn, "sector_index", "tdx_down", "failed", 0, time.time() - t0,
+                 "tdx_down.index_bars 不可用（tdx_down 版本过旧或未启用）")
+        return {"purged": 0, "rows": 0}
+    uni = {r[0] for r in conn.execute(
+        "SELECT DISTINCT symbol FROM kline_daily WHERE symbol LIKE '88%.SH'").fetchall()}
+    if symbols:
+        uni &= set(symbols)
+    if not uni:
+        log_sync(conn, "sector_index", "tdx_down", "skipped", 0, time.time() - t0, "库内无 88 段票")
+        return {"purged": 0, "rows": 0}
+    # 脏数据自愈：88 段协议行一旦出现非正值（旧解码残留），整段清掉重拉
+    n_bad = conn.execute("SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' AND source='tdx_down' "
+                         "AND (close<=0 OR open<=0 OR high<=0 OR low<=0)").fetchone()[0]
+    purged = 0
+    if n_bad:
+        purged = conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' "
+                              "AND source='tdx_down'").fetchone()[0]
+    # 水位用 vipdoc 行（协议行可能被旧解码污染/只写过零星 bar0）；
+    # 重复写入由 upsert 优先级覆盖（tdx_down 替换 tdx_down，不动 vipdoc），幂等。
+    floor = {s: int(str(d).replace("-", "")) for s, d in conn.execute(
+        "SELECT symbol, max(trade_date) FROM kline_daily WHERE symbol LIKE '88%.SH' "
+        "AND source='vipdoc' GROUP BY symbol").fetchall()}
+    api = src.tdx_connect(cfg)
+    rows, done, bad = [], 0, 0
+    try:
+        for sym in sorted(uni):
+            market, code = symbol_parts(sym)
+            try:
+                bars = ib.fetch(api, market, code, "day", gap_bars)
+            except Exception:  # noqa: BLE001
+                bad += 1
+                continue
+            for b in bars:
+                if not str(b["date"]).isdigit() or not valid_ymd(int(b["date"])):
+                    bad += 1
+                    continue
+                if min(b["open"], b["high"], b["low"], b["close"]) <= 0:
+                    bad += 1
+                    continue
+                d = int(b["date"])
+                if d > floor.get(sym, 0):                     # 只补各票自己的缺口
+                    rows.append((sym, d, b["open"], b["high"], b["low"], b["close"],
+                                 b["vol"], b["amount"]))         # 协议 vol 已是手，不换算
+            done += 1
+    finally:
+        api.disconnect()
+    n = 0
+    if rows:
+        stage = pd.DataFrame(rows, columns=["symbol", "d", "open", "high", "low", "close", "volume", "amount"])
+        n = upsert(conn, stage, "kline_daily", ["symbol", "trade_date"],
+                   [("symbol", "symbol"), ("trade_date", STRPTIME.format(col="d")),
+                    ("open", "open"), ("high", "high"), ("low", "low"), ("close", "close"),
+                    ("volume", "volume"), ("amount", "amount")], "tdx_down")
+    # 历史上 88 段被 classify 归 other → instruments 里修正为 index
+    try:
+        n_inst = conn.execute("UPDATE instruments SET asset_type='index', updated_at=now() "
+                              "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'").fetchone()[0]
+    except Exception:  # noqa: BLE001
+        n_inst = -1
+    log_sync(conn, "sector_index", "tdx_down", "ok" if (n or purged or done) else "skipped",
+             n, time.time() - t0,
+             f"{done}/{len(uni)} 只，补 {n} 行，清脏 {purged} 行，异常 {bad}，分类修正 {n_inst}")
+    return {"purged": purged, "rows": n, "symbols": done, "errors": bad, "inst_fixed": n_inst}
 
 
 # ---------------------------------------------------------------- minute
@@ -592,7 +683,9 @@ def sync_extra(conn, cfg, symbols: list[str] | None = None) -> dict:
 # ---------------------------------------------------------------- 编排
 
 def last_sync_ts(conn, dataset: str, source: str) -> dt.datetime | None:
-    row = conn.execute("SELECT max(ts) FROM sync_log WHERE dataset=? AND source=?", [dataset, source]).fetchone()
+    # fetchall 而非 fetchone：fetchone 不消费完整结果集，连接残留未完成结果，后续 register 报 ResourceInUse（实测复现）
+    rows = conn.execute("SELECT max(ts) FROM sync_log WHERE dataset=? AND source=?", [dataset, source]).fetchall()
+    row = rows[0] if rows else None
     return row[0] if row and row[0] else None
 
 
@@ -615,6 +708,7 @@ def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
                 files = changed_files(cfg, (since or dt.datetime.fromtimestamp(0)).timestamp() - 1)
                 out["daily_vipdoc"] = sync_daily_vipdoc(conn, cfg, files=files) if files else 0
                 out["daily_tdx"] = sync_daily_tdx_gaps(conn, cfg, None, cfg["daily"].get("gap_limit"))
+                out["sector_index"] = sync_sector_index(conn, cfg, symbols or None)
                 out["adj_factor"] = sync_adj_factor(conn, cfg, symbols)
             out["financial"] = sync_financial(conn, cfg)
             n, err = sync_realtime(conn, cfg)
@@ -629,6 +723,8 @@ def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
             out["minute_live"] = sync_minute_live(conn, cfg, symbols or [])
         elif mode == "adj":
             out["adj_factor"] = sync_adj_factor(conn, cfg, symbols)
+        elif mode == "sector_index":
+            out["sector_index"] = sync_sector_index(conn, cfg, symbols or None)
         elif mode in ("ths", "wind", "extra"):
             if mode == "ths":
                 out.update(sync_ths(conn, cfg, symbols))
@@ -681,6 +777,8 @@ def main() -> int:
     ap.add_argument("--minute", action="store_true", help="vipdoc .lc5 批量入库（5m）")
     ap.add_argument("--minute-live", action="store_true", help="协议拉 1m 入库（需 --symbols）")
     ap.add_argument("--adj", action="store_true", help="只算除权因子")
+    ap.add_argument("--sector-index", action="store_true",
+                    help="88 段板块指数（880/881.SH）日K：清脏 + 增量入库（可 --symbols 过滤）")
     ap.add_argument("--loop", action="store_true", help="常驻模式")
     ap.add_argument("--ths", action="store_true", help="同花顺无客户端：快照 + 概念板块入库")
     ap.add_argument("--wind", action="store_true", help="万得无客户端 REST：龙虎榜/日历/体检/预告入库")
@@ -696,6 +794,7 @@ def main() -> int:
     mode = ("full" if args.full else "daily" if args.daily else "realtime" if args.realtime
             else "minute" if args.minute else "minute_live" if args.minute_live
             else "adj" if args.adj else "extra" if args.extra
+            else "sector_index" if args.sector_index
             else "ths" if args.ths else "wind" if args.wind else "")
     if not mode:
         ap.print_help()
