@@ -27,20 +27,31 @@ router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
 
 @router.post("/run")
 async def run_now(request: Request) -> dict:
-    """异步触发盘后管道,立即返回 job_id。客户端轮询 /jobs/{id} 拿进度。"""
+    """异步触发盘后管道,立即返回 job_id。客户端轮询 /jobs/{id} 拿进度。
+
+    force=true 旁路交易日闸门(手动修复用);默认非交易日直接跳过(2026-11-15
+    定, 修复 11-14 周六白跑在线源调用的缺陷)。
+    """
+    force = (request.query_params.get("force") or "").lower() in ("1", "true")
     return await trigger_pipeline_job(
         request.app.state.repo,
         request.app.state.capabilities,
         getattr(request.app.state, "quote_service", None),
+        force=force,
     )
 
 
-async def trigger_pipeline_job(repo, capset, quote_service=None) -> dict:
+async def trigger_pipeline_job(repo, capset, quote_service=None, force: bool = False) -> dict:
     """触发盘后管道后台任务(HTTP 端点与 AI 助手共用同一条触发路径)。
 
     若已有任务在跑,**返回该任务 id 而不是开新任务**(防止并发拉数据撞限流)。
     卡死判定按「进度停滞」而非总时长(慢带宽下长任务不会被误杀), 见 reap_stale。
     """
+    if not force:
+        import datetime as _dt
+        if _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=8))).weekday() >= 5:
+            return {"job_id": None, "skipped": "trading_day_gate",
+                    "reason": "非交易日(周六/周日), 管道不跑; 手动修复传 ?force=true"}
     return await _submit_job(
         repo, quote_service,
         lambda progress: (lambda: daily_pipeline.run_now(repo, capset, on_progress=progress)),
