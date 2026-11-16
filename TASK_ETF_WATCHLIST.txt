@@ -1,0 +1,23 @@
+# ETF 进自选股（场内基金支持）
+
+仓库: D:/developer/apps/tickflow-stock-panel（分支 upgrade-v0336）。铁律: 先设计后写码; 不 commit; 增量不破坏; 单函数失败不阻塞。
+
+## 背景
+- 用户拍板: 自选股支持 ETF（如 510300 沪深300ETF）。AI 分析**暂不覆盖 ETF**（入口对 ETF 隐藏）。
+- 行情链: 现有链路 data_client/tdx_down 支持 ETF（通达信市场号 27=基金; 沪深场内基金如 510300 归属对应市场）——先实测确认现有 get_quote_full/get_kline 对 510300 出真值, 不出再考虑兜底。
+- 兜底: data-hub 已有 fund_etf_quote（:3022 /api/hub/fund_etf_quote, 实测非空, 腾讯源）。
+- 平台 AI 链已切 wb1 cn:glm-5.3（勿碰 secrets.json）。:3018/:3021/:3022 现役服务勿杀（验证用 HTTP 探活）。
+
+## 任务
+1. **行情实测先行**: 用 backend venv python 直调现有行情函数（get_quote_full/get_kline 或平台内对应 service）传 510300, 记录真值/空值。ETF 日 K 与实时价必须真实非空才算通; 通不了走 :3022 fund_etf_quote 兜底并写明。
+2. **自选股后端**: watchlist 存储/增删改查允许 ETF 代码（510300/159915 等场内基金）。加 `asset_type` 字段（stock|etf）或等价标记, 默认 stock 向后兼容。ETF 不进四池/评分/市场环境统计链路（这些链路读到 etf 类型直接跳过）。
+3. **前端**: 自选页加 ETF 支持现价/涨跌/涨跌幅显示; 添加自选入口接受 ETF 代码。ETF 行上**不显示** AI 分析按钮（或点了给明确提示「ETF 暂不支持 AI 分析」）。页面文案区分基金。
+4. **测试**: 后端单测覆盖 watchlist etf 增删查+评分链路跳过; 行情真值实测脚本落 tmp/。
+5. HANDOVER.md 大事记追加一行。
+
+## 验收（写码前先列, 完成后逐条打勾）
+- 510300 行情真值非空（主链或兜底, 写明走哪条）
+- 自选添加/删除/查询 510300 全链路真调通过
+- AI 分析对 ETF 隐藏或明确提示
+- 四池/评分链路不受 ETF 污染（单测证明）
+- pytest 新增用例全绿, 现有页面无回归（抽跑相关既有测试）

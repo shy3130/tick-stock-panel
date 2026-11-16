@@ -225,3 +225,5 @@ def test_to_full_symbol():
     assert pb._to_full_symbol("000001") == "000001.SZ"
     assert pb._to_full_symbol("300001") == "300001.SZ"
     assert pb._to_full_symbol("830001") == "830001.BJ"
+    assert pb._to_full_symbol("510300") == "510300.SH"
+    assert pb._to_full_symbol("159915") == "159915.SZ"

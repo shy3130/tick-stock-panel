@@ -343,6 +343,8 @@ def sync_and_persist_daily_batch(
     on_chunk_done: Callable[[int, int], None] | None = None,
     zero_row_out: list[str] | None = None,
     failed_out: list[str] | None = None,
+    *,
+    asset_type: str | None = None,
 ) -> int:
     """批量同步日 K 并落到 Parquet。返回写入的行数。
 
@@ -353,7 +355,29 @@ def sync_and_persist_daily_batch(
                   供上层 fail-loud 展示, 不再"显示成功实则全空" (#302)。
     failed_out: 可选出参。分块拉取失败(超时/异常)的标的, 供上层把单票失败
                 上浮为 stage_errors 而非静默当成功 (#514)。
+    未指定资产类型时按维表拆分股票/ETF (镜像 sync_and_persist_minute):
+    ETF 日K落 kline_etf_daily, 不进股票 kline_daily —— 否则 ETF 会进股票
+    enriched, 污染评分/四池/市场环境等只认股票 universe 的链路。
     """
+    if asset_type is None:
+        etf_set = repo.get_etf_symbol_set()
+        etf_symbols = [symbol for symbol in symbols if symbol in etf_set]
+        if etf_symbols:
+            stock_symbols = [symbol for symbol in symbols if symbol not in etf_set]
+            written = 0
+            for asset, group in (("stock", stock_symbols), ("etf", etf_symbols)):
+                if group:
+                    written += sync_and_persist_daily_batch(
+                        group, repo, capset, count=count,
+                        start_date=start_date, end_date=end_date,
+                        on_chunk_done=on_chunk_done, zero_row_out=zero_row_out,
+                        failed_out=failed_out, asset_type=asset,
+                    )
+            return written
+        asset_type = "stock"
+    if asset_type not in {"stock", "etf"}:
+        raise ValueError("日K落库批量同步仅支持股票和 ETF")
+
     seen: set[str] = set()
     failed_syms: list[str] = []
     skipped_bare: list[str] = []
@@ -372,13 +396,21 @@ def sync_and_persist_daily_batch(
                 zero_row_out.extend(zero)
         return written
 
-    original = list(symbols)
-    symbols, resolved, skipped_bare = _normalize_bare_symbols(symbols, repo.store.data_dir)
-    requested = symbols
-    # 完整符号 → 调用方原始写法: 0 行回报用用户输入的形式, 裸符号也能对上
-    orig_by_full: dict[str, str] = {}
-    for orig in original:
-        orig_by_full.setdefault(resolved.get(orig, orig), orig)
+    if asset_type == "stock":
+        original = list(symbols)
+        symbols, resolved, skipped_bare = _normalize_bare_symbols(symbols, repo.store.data_dir)
+        requested = symbols
+        # 完整符号 → 调用方原始写法: 0 行回报用用户输入的形式, 裸符号也能对上
+        orig_by_full: dict[str, str] = {}
+        for orig in original:
+            orig_by_full.setdefault(resolved.get(orig, orig), orig)
+    else:
+        # ETF 不在股票 instruments 维表里, 裸码补全不适用; 上游来源
+        # (自选/搜索结果/维表同步) 均为带后缀完整符号, 原样透传。
+        requested = list(dict.fromkeys(symbols))
+        symbols = requested
+        skipped_bare = []
+        orig_by_full: dict[str, str] = {}
 
     if not symbols:
         return _finalize(0)
@@ -400,14 +432,17 @@ def sync_and_persist_daily_batch(
                             seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
                         yield df
 
+                # 与 iter_custom_daily_frames 同契约: 旧股票插件可省略 asset_type
+                iter_kwargs: dict = {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "on_chunk_done": on_chunk_done,
+                }
+                if asset_type != "stock":
+                    iter_kwargs["asset_type"] = asset_type
                 return _finalize(_persist_daily_chunks(
-                    _tracking_chunks(iter_daily(
-                        symbols,
-                        start_time=start_time,
-                        end_time=end_time,
-                        on_chunk_done=on_chunk_done,
-                    )),
-                    repo,
+                    _tracking_chunks(iter_daily(symbols, **iter_kwargs)),
+                    repo, asset_type=asset_type,
                 ))
             df = provider.get_daily(
                 symbols,
@@ -419,9 +454,10 @@ def sync_and_persist_daily_batch(
                 return _finalize(0)
             if "symbol" in df.columns:
                 seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-            repo.append_daily(df)
+            repo.append_daily_asset(asset_type, df)
             d = repo.store.data_dir.as_posix()
-            repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
+            table = "kline_etf_daily" if asset_type == "etf" else "kline_daily"
+            repo.refresh_view(table, f"{d}/{table}/**/*.parquet")
             return _finalize(df.height)
         # 自定义源未配置 daily → 回退 TickFlow
 
@@ -447,15 +483,16 @@ def sync_and_persist_daily_batch(
     if df.is_empty():
         return _finalize(0)
 
-    repo.append_daily(df)
+    repo.append_daily_asset(asset_type, df)
 
     d = repo.store.data_dir.as_posix()
-    repo.refresh_view("kline_daily", f"{d}/kline_daily/**/*.parquet")
+    table = "kline_etf_daily" if asset_type == "etf" else "kline_daily"
+    repo.refresh_view(table, f"{d}/{table}/**/*.parquet")
 
     return _finalize(df.height)
 
 
-def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
+def _persist_daily_chunks(chunks, repo: KlineRepository, asset_type: str = "stock") -> int:
     """先把流式 provider 结果写入私有 staging,完整取数后再提交正式分区。"""
     staging_base = repo.store.data_dir / ".daily_sync_staging"
     _sweep_stale_daily_staging(staging_base)
@@ -477,7 +514,8 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
             files = sorted(date_dir.glob("*.parquet"))
             if not files:
                 continue
-            target_dir = repo.store.data_dir / "kline_daily" / date_dir.name
+            daily_table = "kline_etf_daily" if asset_type == "etf" else "kline_daily"
+            target_dir = repo.store.data_dir / daily_table / date_dir.name
             target_dir.mkdir(parents=True, exist_ok=True)
             existing = sorted(target_dir.glob("*.parquet"))
             if not existing:
@@ -490,7 +528,7 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
             merged = pl.concat([base, incoming], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             )
-            repo.append_daily(merged)
+            repo.append_daily_asset(asset_type, merged)
             for part in target_dir.glob("part-stream-*.parquet"):
                 part.unlink(missing_ok=True)
     finally:

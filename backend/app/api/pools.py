@@ -29,6 +29,7 @@ def get_pool_rows(pool_name: str, request: Request):
         return pools_builder.build_pool_rows(
             pool_name,
             request.app.state.repo.store.data_dir,
+            etf_symbols=request.app.state.repo.get_etf_symbol_set(),
         )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"未知池: {pool_name}") from None

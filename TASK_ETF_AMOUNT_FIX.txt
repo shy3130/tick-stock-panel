@@ -1,0 +1,32 @@
+# ETF amount 字段修复 + 测试数据目录隔离（红队 2 Major 闭环）
+
+仓库: 两个——D:/developer/apps/data-hub 与 D:/developer/apps/tickflow-stock-panel（分支 upgrade-v0336）。
+铁律: 先设计后写码; 不 commit; 增量; :3018/:3021/:3022 现役服务勿杀（验证走 HTTP 或直调函数）; 实测真值验收。
+
+## Major-1: ETF 实时行情 amount 字段语义错误
+红队实锤证据（必须先复现再修）:
+- data-hub `src/data_hub/domains/fund.py` ~136 行: `'amount': vals[7]` —— 腾讯场内基金快照 field7 实为**外盘（买量手数）**, 不是成交额。
+- 互证: 510300 外盘3,600,583 + 内盘4,909,919 = 8,510,502 手 = field35 第二段（总量）, 精确成立（三只票同规律）。
+- 真成交额: field35 第三段（元）= 3,489,035,776 元（与 :3021 /daily duckdb 同值）; 或 field37 vals[37]（万元, 自行实测验证口径）。
+- tickflow 平台 `backend/app/services/etf_quote_hub.py` _map_quote 把 data-hub 返回 amount 又按万元 ×10,000 放大 → 自选页显示 36,005,830,000（错 10 倍+语义错）。
+- 固化错误: `backend/tests/test_etf_quote_hub_mapping.py` 断言 36,005,830,000。
+
+修复要求:
+1. 先真调腾讯原始快照（data-hub fund 域或直连）打印 510300/159915/510500 的 vals[7]/vals[37]/field35 三段, 落盘 probe json 到 data-hub tmp/, 确认 vals[37] 或 field35 第三段哪个口径稳定, 写明依据再动手。
+2. data-hub fund.py: amount 改真成交额（统一返回**元**, 注释口径来源）。
+3. etf_quote_hub.py _map_quote: 按新口径换算, 不再盲乘 1e4; 510300 最终 amount ≈ 3.489e9（与 :3021 duckdb 差 <0.5%）。
+4. 改固化断言为真值口径。
+5. data-hub selfcheck 若覆盖 fund 域, 同步更新期望值。
+
+## Major-2: 测试套件读真实数据目录（事故根因类别未除）
+红队实锤: 默认环境跑 test_quote_demand.py 10 失败, 根因=测试读到真实 user_data/preferences.json（自定义实时源）; DATA_DIR=空目录复跑 18 passed 与 HEAD 一致。此前 API 测试误打真实 watchlist.parquet 事故同源。
+
+修复要求:
+1. backend/tests/conftest.py 顶层强制测试隔离: 所有测试 session 的 DATA_DIR/数据目录指到 pytest tmp 独立目录（参考红队实测: 设 DATA_DIR=空目录即全过——沿用同一机制进 conftest, 让单测环境默认安全）。注意: 个别真实需要落盘数据的测试用 fixture 自建; 改动后全量 pytest 必须仍绿或只余红队确认过的 1 个既有 collection error。
+2. 不许为了过测改产品代码逻辑; 只做隔离。
+
+## 验收
+- 510300 amount 与 :3021 /daily 真值偏差 <0.5% (直调 etf_quote_hub 实测落 tmp/)
+- 三只票 probe json 落盘, vals[7]≠amount 证据在案
+- pytest: test_etf_quote_hub_mapping 绿; test_quote_demand 全绿（或仅余既有 1 error）; conftest 改动不引入新失败
+- HANDOVER.md 各自追加 1 行

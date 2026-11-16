@@ -147,7 +147,10 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     由上游按空池结果如实呈现。
 
     repo 传入时过滤自选里的指数 symbol (指数日K走独立 kline_index_* 存储,
-    进股票池会污染 kline_daily/kline_minute)。ETF 刻意保留 (既有行为)。
+    进股票池会污染 kline_daily/kline_minute)。ETF 保留在池内: 分钟K按维表
+    拆分落 kline_etf_minute (sync_and_persist_minute), 日K批量同步同样按
+    资产拆分落 kline_etf_daily (sync_and_persist_daily_batch), 均不进股票
+    存储, 评分/四池/市场环境不受污染。
     """
     base: set[str] = set(get_pool("watchlist"))
     inst_path = Path(settings.data_dir) / "instruments" / "instruments.parquet"

@@ -60,7 +60,12 @@ _ENTRY_SCHEMA = {
     "added_at": pl.Utf8,
     "note": pl.Utf8,
     "group_ids": pl.List(pl.Utf8),
+    # 资产标记 (stock|etf)。旧文件缺列读取时补 "stock" 向后兼容; ETF 值由添加
+    # 入口显式写入 (搜索结果自带 asset_type)。展示/分流仍以 instruments 维表
+    # 推导为准 (watchlist_enriched), 本字段是存储侧的显式记录。
+    "asset_type": pl.Utf8,
 }
+_ASSET_TYPES = frozenset({"stock", "etf"})
 
 
 def _path() -> Path:
@@ -96,6 +101,8 @@ def _read_entries() -> pl.DataFrame:
         df = df.with_columns(pl.lit("", dtype=pl.Utf8).alias("added_at"))
     if "note" not in df.columns:
         df = df.with_columns(pl.lit(None, dtype=pl.Utf8).alias("note"))
+    if "asset_type" not in df.columns:
+        df = df.with_columns(pl.lit("stock", dtype=pl.Utf8).alias("asset_type"))
     return df.select(list(_ENTRY_SCHEMA))
 
 
@@ -174,8 +181,8 @@ def list_symbols() -> list[dict]:
         return [] if df.is_empty() else df.to_dicts()
 
 
-def add(symbol: str, note: str = "", group_id: str | None = None) -> list[dict]:
-    rows, _ = add_batch([symbol], note=note, group_id=group_id)
+def add(symbol: str, note: str = "", group_id: str | None = None, asset_type: str | None = None) -> list[dict]:
+    rows, _ = add_batch([symbol], note=note, group_id=group_id, asset_type=asset_type)
     return rows
 
 
@@ -184,13 +191,18 @@ def add_batch(
     note: str = "",
     group_id: str | None = None,
     group_ids: list[str] | None = None,
+    asset_type: str | None = None,
 ) -> tuple[list[dict], int]:
     """批量添加并保持既有语义：每个新处理的标的移动到列表最前面。
 
+    asset_type: 标的资产类型 (stock|etf)。None 时新行落 "stock", 既有行保留
+    原值; 显式传入时覆盖 (重复添加同一标的会更新其资产标记)。
     分组为可选的初始分组：``group_id`` 单组（如从某分组页添加）或 ``group_ids``
     多组（如批量导入同时并入多个分组）。重复添加的标的保留既有全部分组，
     仅把尚未属于的传入分组并入；二者可同时使用、内部去重。
     """
+    if asset_type is not None and asset_type not in _ASSET_TYPES:
+        raise ValueError("asset_type 仅支持 stock 或 etf")
     with _LOCK:
         groups = _read_groups()
         # 合并单/多组参数并去重；逐组校验存在性
@@ -206,6 +218,7 @@ def add_batch(
             existing = next((row for row in rows if row["symbol"] == symbol), None)
             if existing is None:
                 added += 1
+            resolved_type = asset_type or (existing or {}).get("asset_type") or "stock"
             rows = [row for row in rows if row["symbol"] != symbol]
             gids = list((existing or {}).get("group_ids") or [])
             for gid in apply_ids:
@@ -216,6 +229,7 @@ def add_batch(
                 "added_at": datetime.utcnow().isoformat(timespec="seconds"),
                 "note": note,
                 "group_ids": gids,
+                "asset_type": resolved_type,
             })
         out = pl.DataFrame(rows, schema=_ENTRY_SCHEMA) if rows else _empty_entries()
         _write_entries(out)

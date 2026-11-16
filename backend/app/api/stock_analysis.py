@@ -161,10 +161,13 @@ async def analyze_stock(request: Request, req: AnalyzeRequest):
     组合 K 线(技术指标)+ 财务表 + 关键价位 → 客观技术分析提示词 →
     流式调用 LLM → 逐 chunk 以 NDJSON 推给前端(每行一个 JSON)。
     """
+    repo = request.app.state.repo
     if not req.symbol:
         raise HTTPException(400, "symbol 不能为空")
-
-    repo = request.app.state.repo
+    # ETF 不在 AI 分析覆盖内 (用户拍板): 前端入口已隐藏, 这里是防御性兜底,
+    # 直调 API 也给出明确提示。
+    if repo.resolve_asset_type(req.symbol.strip().upper()) == "etf":
+        raise HTTPException(400, "ETF 暂不支持 AI 分析")
     data_dir = repo.store.data_dir
 
     async def stream_gen():

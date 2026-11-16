@@ -889,6 +889,21 @@ class QuoteService:
                                         partial_assets.add(asset)
                                 except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
                                     logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
+                    # ETF 实时兜底: 本地快照 universe 仅股票, 自选/订阅的 ETF
+                    # (demand 驱动, 量级个位数) 走 data-hub 腾讯场内基金源补拉。
+                    # 失败折叠为空, 不阻塞本轮 (与 fetch_symbols 同降级语义)。
+                    received = {r.get("symbol") for r in records}
+                    missing_etf = sorted(demand["etf"] - received)
+                    if missing_etf:
+                        try:
+                            from app.services.etf_quote_hub import fetch_etf_realtime
+
+                            etf_supplement = fetch_etf_realtime(missing_etf)
+                            if etf_supplement:
+                                records = records + etf_supplement
+                                partial_assets.add("etf")
+                        except Exception as exc:  # noqa: BLE001 -- 单函数失败不阻塞
+                            logger.warning("ETF 实时兜底补拉失败，保留已有数据: %s", exc)
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如自定义源指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。

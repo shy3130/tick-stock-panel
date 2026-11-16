@@ -177,7 +177,8 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
       groupId?: string | null
     }) => action === 'remove'
       ? api.watchlistRemove(symbol!)
-      : api.watchlistAdd(symbol!, '', groupId),
+      // index 不在自选 asset_type 存储口径内, 按 stock 缺省落库
+      : api.watchlistAdd(symbol!, '', groupId, assetType === 'etf' || assetType === 'stock' ? assetType : null),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: QK.watchlist })
       qc.invalidateQueries({ queryKey: ['watchlist-enriched'] })

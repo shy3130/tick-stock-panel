@@ -272,7 +272,7 @@ function StockSearchBox({
   /** symbol -> 该标的当前所属分组 id 列表; 不在 Map 中 = 未加自选 */
   existingBySymbol: Map<string, string[]>
   groups: WatchlistGroup[]
-  onAdd: (symbol: string, groupId: string | null) => void
+  onAdd: (symbol: string, groupId: string | null, assetType?: 'stock' | 'etf' | null) => void
   onToggleMember: (symbol: string, groupId: string, member: boolean) => void
   preferredGroupId: string | null
   addPending: boolean
@@ -410,7 +410,7 @@ function StockSearchBox({
                     <span className="flex shrink-0 items-center gap-0.5">
                       <button
                         type="button"
-                        onClick={event => { event.stopPropagation(); onAdd(r.symbol, preferredGroupId ?? null) }}
+                        onClick={event => { event.stopPropagation(); onAdd(r.symbol, preferredGroupId ?? null, (r.asset_type as 'stock' | 'etf' | undefined) ?? null) }}
                         disabled={addPending}
                         className="shrink-0 rounded p-1 text-muted transition-colors hover:bg-accent/10 hover:text-accent disabled:opacity-50 cursor-pointer"
                         title={
@@ -423,7 +423,7 @@ function StockSearchBox({
                         <Plus className="h-3.5 w-3.5" />
                       </button>
                       <WatchlistAddMenu
-                        onSelect={groupId => onAdd(r.symbol, groupId)}
+                        onSelect={groupId => onAdd(r.symbol, groupId, (r.asset_type as 'stock' | 'etf' | undefined) ?? null)}
                         preferredGroupId={preferredGroupId}
                         disabled={addPending}
                         triggerClassName="shrink-0 rounded p-1 text-muted transition-colors hover:bg-accent/10 hover:text-accent disabled:opacity-50"
@@ -606,6 +606,9 @@ const StockCard = React.memo(function StockCard({
             <span className={`shrink-0 inline-flex items-center justify-center px-1 h-[16px] rounded text-[9px] font-bold leading-none ${board.color}`}>
               {board.label}
             </span>
+          )}
+          {r.asset_type === 'etf' && (
+            <span className="shrink-0 px-1 py-0.5 rounded text-[10px] leading-none bg-accent/10 text-accent">ETF</span>
           )}
           {r.consecutive_limit_ups > 0 && (
             <span className="shrink-0 inline-flex items-center justify-center px-1 h-[16px] rounded bg-danger/15 text-danger text-[9px] font-bold tabular-nums">
@@ -965,8 +968,8 @@ export function Watchlist() {
   }, [intradayVisible, minuteBatch.data, enriched.data])
 
   const addMutation = useMutation({
-    mutationFn: ({ symbol, groupId }: { symbol: string; groupId: string | null }) =>
-      api.watchlistAdd(symbol, '', groupId),
+    mutationFn: ({ symbol, groupId, assetType }: { symbol: string; groupId: string | null; assetType?: 'stock' | 'etf' | null }) =>
+      api.watchlistAdd(symbol, '', groupId, assetType ?? null),
     onSuccess: (data) => {
       qc.setQueryData(QK.watchlist, data)
       qc.invalidateQueries({ queryKey: QK.watchlist })
@@ -1500,7 +1503,7 @@ export function Watchlist() {
               onPreview={(sym, name) => { setPreviewSymbol(sym); setPreviewName(name) }}
               existingBySymbol={groupBySymbol}
               groups={groups}
-              onAdd={(symbol, groupId) => addMutation.mutate({ symbol, groupId })}
+              onAdd={(symbol, groupId, assetType) => addMutation.mutate({ symbol, groupId, assetType })}
               onToggleMember={handleToggleMember}
               preferredGroupId={activeGroupId}
               addPending={addMutation.isPending}
@@ -1865,6 +1868,9 @@ export function Watchlist() {
                               {board.label}
                             </span>
                           ) : null}
+                          {r.asset_type === 'etf' && (
+                            <span className="shrink-0 px-1 py-0.5 rounded text-[10px] leading-none bg-accent/10 text-accent">ETF</span>
+                          )}
                           {monitoredSymbols.has(r.symbol) && <span className="ml-2"><RealtimeDot /></span>}
                         </button>
                         <QuoteFreshnessBadge freshness={r.quote_freshness} compact />

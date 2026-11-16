@@ -59,7 +59,9 @@ def _pool_sort_key(name: str) -> tuple[int, str]:
 
 def _to_full_symbol(code: str) -> str:
     c = code.strip()
-    if c.startswith(("6", "9")):
+    # 5xxxxx = 沪市场内基金 (51/56/58 ETF 等), 与 6/9 同属 SH;
+    # ETF 进 SOT 池时也走本映射 (评分链路随 etf_symbols 跳过)。
+    if c.startswith(("5", "6", "9")):
         return f"{c}.SH"
     if c.startswith(("8", "4")):
         return f"{c}.BJ"
@@ -347,6 +349,7 @@ def build_pool_rows(
     pools_path: Path | None = None,
     entry_path: Path | None = None,
     use_cache: bool = True,
+    etf_symbols: frozenset[str] | set[str] | None = None,
 ) -> dict:
     """构建池内表格行; 未知池名抛 KeyError (API 层转 404)。"""
     data_dir = Path(data_dir)
@@ -362,6 +365,13 @@ def build_pool_rows(
         raise KeyError(pool_name)
     codes: list[str] = pool["symbols"]
     full_symbols = [_to_full_symbol(c) for c in codes]
+    # 评分链路只认股票: SOT 池若混入场内基金 (etf 类型) 直接跳过, 不参与
+    # 评分/热度/涨停统计, 防止 ETF 的日K口径污染池页 (用户拍板 2026-11)。
+    if etf_symbols:
+        skipped_etf = [s for s in full_symbols if s in etf_symbols]
+        if skipped_etf:
+            logger.info("四池 %s 跳过 ETF %d 只: %s", pool_name, len(skipped_etf), skipped_etf[:10])
+        full_symbols = [s for s in full_symbols if s not in etf_symbols]
 
     entries = _load_entry_prices(entry_path).get(pool_name, {})
 

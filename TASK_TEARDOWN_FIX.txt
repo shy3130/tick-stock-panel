@@ -1,0 +1,17 @@
+# 测试 teardown 泄漏除根 + MagicMock 复发除根（红队收尾 2 项）
+
+仓库: D:/developer/apps/tickflow-stock-panel（分支 upgrade-v0336）。铁律: 不 commit; 只修测试不改产品逻辑; :3018/:3021/:3022 勿杀。
+
+## 1. test_quote_demand.py market fixture teardown 泄漏（红队实锤根因）
+机制: fixture teardown 里 `del service._process_full_market_records` 使 monkeypatch.undo 抛 AttributeError 中断 → watchlist.list_symbols 与 preferences 的补丁泄漏到后续测试。
+红队最小复现: quote_demand + 单只 watchlist 测试同跑必失败（泄漏 lambda 返回无 asset_type 行 → KeyError）。
+修法: 除根——重写该 fixture teardown（del 移出 monkeypatch 上下文或改 setattr 显式还原）; 禁止在 test_watchlist_etf 里打补丁绕。
+
+## 2. backend/MagicMock/ 目录复发（9a60aa21 清理后又长出来）
+根因: test_minute_routing.py::test_get_minute_batch_splits_stock_and_etf 的 mock_repo=MagicMock() 未设 store.data_dir, Path(MagicMock) 落盘泄漏。
+修法: 给该测试的 mock_repo 加真实 tmp_path data_dir（或 monkeypatch _write_minute_partition）; 修完删 backend/MagicMock/ 目录并确认 git status 干净。
+
+## 验收
+- pytest 全量: test_watchlist_etf 3 个全量序失败消失（35 failed→≤33 且无新增）; 或给出证据证明全量绿
+- backend/MagicMock 不再产生（连跑两次该测试验证）
+- 全仓 grep 无 `del service._process` 类 teardown 反模式残留

@@ -355,6 +355,8 @@ export interface WatchlistEntry {
   name?: string | null
   /** 所属分组 id 列表 (同一标的可属于多个分组; 空数组=未分组) */
   group_ids?: string[]
+  /** 资产标记: stock|etf (旧数据缺省按 stock) */
+  asset_type?: 'stock' | 'etf'
 }
 
 export type WatchlistGroupColor =
@@ -3642,10 +3644,10 @@ export const api = {
     }),
 
   watchlistList: () => request<{ symbols: WatchlistEntry[] }>('/api/watchlist'),
-  watchlistAdd: (symbol: string, note = '', groupId?: string | null) =>
+  watchlistAdd: (symbol: string, note = '', groupId?: string | null, assetType?: 'stock' | 'etf' | null) =>
     request<{ symbols: WatchlistEntry[] }>('/api/watchlist', {
       method: 'POST',
-      body: JSON.stringify({ symbol, note, group_id: groupId ?? null }),
+      body: JSON.stringify({ symbol, note, group_id: groupId ?? null, asset_type: assetType ?? null }),
     }),
   watchlistBatchAdd: (symbols: string[], note = '', groupId?: string | null, groupIds?: string[]) =>
     request<{ symbols: WatchlistEntry[]; added: number }>('/api/watchlist/batch', {
