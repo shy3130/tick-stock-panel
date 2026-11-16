@@ -77,6 +77,20 @@ def reset_cache() -> None:
         _CAL = (0.0, None)
 
 
+def known_trading_day_on_or_before(day: date) -> date | None:
+    """在本地日历已覆盖的日期范围内, 返回 day 当天或之前最近交易日。
+
+    day 超出日历覆盖上限时返回 None —— 调用方不能把“未来/未同步”误当作
+    上一个交易日; 库不可用同样返回 None, 由调用方做明确的近似回退。
+    """
+    days = duckdb_trading_days()
+    if not days:
+        return None
+    if day > max(days):
+        return None
+    return max((known for known in days if known <= day), default=None)
+
+
 def partition_trading_days(data_dir: Path) -> list[date]:
     """本地日K parquet 分区日期 = 已知交易日集合 (升序)。扫描失败返回空。"""
     root = Path(data_dir) / "kline_daily"

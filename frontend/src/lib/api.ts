@@ -3821,8 +3821,11 @@ export const api = {
     request<HubResult<HubMoneyflowData>>(`/api/hub/market_moneyflow?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
   hubUpdownStat: (code: string) =>
     request<HubResult<HubUpdownData>>(`/api/hub/updown_stat?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
-  hubLhb: () =>
-    request<HubResult<HubLhbMarket>>('/api/hub/lhb', { timeoutMs: 15_000, quiet: true }),
+  hubLhb: (date?: string) =>
+    request<HubResult<HubLhbMarket>>(
+      `/api/hub/lhb${date ? `?date=${encodeURIComponent(date)}` : ''}`,
+      { timeoutMs: 15_000, quiet: true },
+    ),
   hubConcepts: (code: string) =>
     request<HubResult<Record<string, HubConceptItem[]>>>(`/api/hub/concepts?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),
 

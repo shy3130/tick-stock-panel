@@ -7,10 +7,13 @@
 """
 from __future__ import annotations
 
+from datetime import date, timedelta
+
 import httpx
 from fastapi import APIRouter, Query
 
 from app.config import settings
+from app.services import trading_calendar
 
 router = APIRouter(prefix="/api/hub", tags=["hub"])
 
@@ -35,6 +38,24 @@ def _proxy(path: str, params: dict[str, str] | None = None) -> dict:
 def _norm_code(code: str) -> str:
     """600036.SH → 600036: data-hub 个股域函数只收 6 位裸码 (zfill 不剥后缀)。"""
     return (code or "").strip().split(".", 1)[0]
+
+
+def _lhb_date_param(raw_date: str) -> str:
+    """显式日期 → 本地日历已覆盖时的上一交易日; 覆盖外只做周末近似。
+
+    缺省 date 交由 :3022 现有“近12日回退”逻辑处理, 不提前锁定“今天”。
+    """
+    try:
+        selected = date.fromisoformat(raw_date)
+    except ValueError:
+        return raw_date
+    resolved = trading_calendar.known_trading_day_on_or_before(selected)
+    if resolved:
+        return resolved.isoformat()
+    if selected.weekday() >= 5:
+        # 周六/周日 → 上一周五; 不用日历外的“上一自然日”当交易日。
+        return (selected - timedelta(days=(selected.weekday() - 4) % 7)).isoformat()
+    return raw_date
 
 def _proxy_ext(path: str, params: dict[str, str] | None = None) -> dict:
     """扩展域转发: 与 _proxy 同降级语义 (HTTP 200 + 空数据 + error), 但走 30s 超时客户端。"""
@@ -70,8 +91,9 @@ def updown_stat(code: str = Query(default="881001.WI", max_length=16)):
 @router.get("/lhb")
 def lhb(date: str | None = Query(default=None, max_length=10)):
     """全市场龙虎榜; date 缺省由 data-hub 回退最近有数据的交易日。"""
-    params = {"date": date} if date else None
-    return _proxy("/lhb", params)
+    if not date:
+        return _proxy("/lhb")
+    return _proxy("/lhb", {"date": _lhb_date_param(date)})
 
 
 @router.get("/concepts")

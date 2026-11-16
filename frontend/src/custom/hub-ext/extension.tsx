@@ -6,6 +6,7 @@
  */
 import { lazy } from 'react'
 import type { FrontendExtension } from '@/extensions/types'
+import { Landmark } from 'lucide-react'
 
 const MoneyFlowTab = lazy(() => import('./MoneyFlowTab'))
 const LhbTab = lazy(() => import('./LhbTab'))
@@ -13,10 +14,17 @@ const MarginTab = lazy(() => import('./MarginTab'))
 const BlockTradeTab = lazy(() => import('./BlockTradeTab'))
 const LockupTab = lazy(() => import('./LockupTab'))
 const ReportsTab = lazy(() => import('./ReportsTab'))
+const MarketLhbPage = lazy(() => import('./MarketLhbPage').then(m => ({ default: m.MarketLhbPage })))
 
 const extension: FrontendExtension = {
   id: 'official.hub-ext',
   apiVersion: 1,
+  routes: [
+    { id: 'market-lhb', path: '/market-lhb', component: MarketLhbPage },
+  ],
+  navigation: [
+    { id: 'market-lhb', routeId: 'market-lhb', label: '龙虎榜', icon: Landmark },
+  ],
   slots: [
     { name: 'stock-preview.tabs', id: 'hub-ext.money-flow', label: '资金流', order: 110, component: MoneyFlowTab },
     { name: 'stock-preview.tabs', id: 'hub-ext.lhb', label: '龙虎榜', order: 111, component: LhbTab },

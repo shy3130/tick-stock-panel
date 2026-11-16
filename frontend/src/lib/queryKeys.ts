@@ -46,6 +46,7 @@ export const QK = {
   hubMoneyflow:   (code: string) => ['hub-moneyflow', code] as const,
   hubUpdown:      (code: string) => ['hub-updown', code] as const,
   hubLhb:         ['hub-lhb'] as const,
+  hubLhbDate:     (date: string) => ['hub-lhb-date', date] as const,
   hubConcepts:    (code: string) => ['hub-concepts', code] as const,
   // 个股下钻扩展页签 (data-hub 扩展域, 2026-11-16): 事件类数据, 不进 SSE 失效清单
   hubExtMoneyFlow: (code: string, mode: string) => ['hub-ext-moneyflow', code, mode] as const,
