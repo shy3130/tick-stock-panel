@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -293,9 +294,21 @@ def _manifest_path(data_dir: Path, run_id: str) -> Path:
         raise ValueError("回测编号无效")
     root = Path(data_dir).resolve()
     path = root / "backtest_runs" / f"{run_id}.json"
-    if path.resolve() != path:
+    if _resolved(path) != path:
         raise ValueError("回测记录目录无效")
     return path
+
+
+def _resolved(path: Path) -> Path:
+    # Windows 上目标文件正被 os.replace 落地的瞬间, realpath 剥 \\?\ 前缀前的二次探测拿到的是
+    # 「拒绝访问」而不是「不存在」, 于是把前缀留在了结果里 (CPython ntpath.realpath)。
+    # 前缀不改变路径指向, 比较前统一去掉; 防符号链接的语义不变。
+    text = str(path.resolve())
+    for prefix, replacement in (("\\\\?\\UNC\\", "\\\\"), ("\\\\?\\", "")):
+        if text.startswith(prefix):
+            text = replacement + text[len(prefix) :]
+            break
+    return Path(text)
 
 
 def save_evidence(data_dir: Path, evidence: dict) -> None:
@@ -308,7 +321,19 @@ def save_evidence(data_dir: Path, evidence: dict) -> None:
         raise ValueError("回测版本记录超过大小限制")
     # 先占用同编号写锁，防止两个 worker 的检查与原子替换之间发生覆盖。
     lock_path = path.with_suffix(".lock")
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    # 并发写同一编号时, 可能撞上另一个线程正要删掉的旧锁文件 (Windows 删除待定状态,
+    # 以及新文件的瞬时拒绝访问): O_EXCL 建锁会报 PermissionError 而不是 FileExistsError。
+    # 锁文件已消失就重试, 还在就照常报错。
+    for _ in range(100):
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except PermissionError:
+            if lock_path.exists():
+                raise
+            time.sleep(0.01)
+    else:
+        raise PermissionError(f"回测版本记录写锁无法创建: {lock_path}")
     os.close(descriptor)
     try:
         if path.exists():
