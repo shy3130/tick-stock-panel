@@ -60,35 +60,32 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
         return None
     from app.data_providers import custom as custom_sources
 
-    if not custom_sources.is_custom_provider(provider_name):
-        return None
-    provider = custom_sources.get_provider(provider_name)
-    if not hasattr(provider, "get_instruments"):
-        # 日K源(如 fuyao 插件)无维表能力 → 尝试其他声明了 instruments 数据集的自定义源
-        for src in custom_sources.loader.list_sources():
-            name = src.get("name")
-            if name == provider_name or not custom_sources.is_custom_provider(name):
-                continue
-            if "instruments" not in (src.get("datasets") or []):
-                continue
-            try:
-                cand = custom_sources.get_provider(name)
-                items = cand.get_instruments("stock") or []
-            except Exception as e:  # noqa: BLE001
-                logger.warning("provider %s get_instruments 失败: %s", name, e)
-                continue
-            rows = _flatten_instruments(items)
-            logger.info("instruments via %s: %d stocks", name, len(rows))
-            return rows
-        return None
-    try:
-        items = provider.get_instruments("stock") or []
-    except Exception as e:  # noqa: BLE001
-        logger.warning("provider %s get_instruments 失败: %s", provider_name, e)
-        return None
-    rows = _flatten_instruments(items)
-    logger.info("instruments via %s: %d stocks", provider_name, len(rows))
-    return rows
+    # 候选顺序: 日K偏好源优先, 其后是其他声明了 instruments 数据集的自定义源
+    # (维表与行情源解耦: fuyao 等插件源无维表能力时, 由 tdxapi 类声明式源补位)
+    candidates: list[str] = []
+    if custom_sources.is_custom_provider(provider_name):
+        candidates.append(provider_name)
+    for src in custom_sources.loader.list_sources():
+        name = src.get("name")
+        if name == provider_name or name in candidates:
+            continue
+        if not custom_sources.is_custom_provider(name):
+            continue
+        if "instruments" in (src.get("datasets") or []):
+            candidates.append(name)
+    for name in candidates:
+        provider = custom_sources.get_provider(name)
+        if not hasattr(provider, "get_instruments"):
+            continue
+        try:
+            items = provider.get_instruments("stock") or []
+        except Exception as e:  # noqa: BLE001
+            logger.warning("provider %s get_instruments 失败: %s", name, e)
+            continue
+        rows = _flatten_instruments(items)
+        logger.info("instruments via %s: %d stocks", name, len(rows))
+        return rows
+    return None
 
 
 def sync_instruments(data_dir: Path) -> int:
