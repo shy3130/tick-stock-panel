@@ -321,6 +321,22 @@ class GenericHTTPProvider(CheckedDailyClient):
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 原样透传源行。
+
+        行结构与 _flatten_instruments 期望一致: symbol/name/code/exchange/
+        region/type + ext 子字典(listing_date/total_shares/float_shares/
+        tick_size/limit_up/limit_down) —— tdxapi /api/instruments 原生输出该形态。
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后回退 tickflow。
+        """
+        if "instruments" not in self.config.datasets:
+            raise LookupError("数据源未声明 instruments 数据集")
+        cfg = self._dataset("instruments")
+        rows = self._request_rows_retry(cfg, symbols=[])
+        if asset_type and asset_type != "stock":
+            rows = [r for r in rows if r.get("type") == asset_type]
+        return rows or None
+
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
         asset_type: AssetType = "stock", freq: str = "1m", on_chunk_done=None,
