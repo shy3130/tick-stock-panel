@@ -690,3 +690,33 @@ def test_export_and_restore_nested_factor_without_preloaded_child(env, tmp_path,
         assert apply(blob, preview)["imported"] == 2
         assert {item["id"] for item in store.load_all(dest)} == {parent["id"], "uf_shared"}
         assert registry.get_factor(parent["id"]).inputs == {"uf_shared"}
+
+
+def test_strategy_self_produced_scoring_columns_are_not_missing_dependencies(env, tmp_path, monkeypatch):
+    """python_history_legacy 策略在 filter_history 内现算的临时列 (如 .alias("convergence")) 不得误报缺少依赖。"""
+    code = (
+        "import polars as pl\n"
+        'META = {"id": "custom_conv", "name": "高价均线收敛Top3", "description": "收敛", "tags": [], '
+        '"asset_types": ["stock"], "timeframes": ["1d"], "scoring": {"convergence": 1.0, "kw_score": 0.5}, '
+        '"order_by": "convergence", "descending": True}\n'
+        'EXECUTION_BACKEND = "python_history_legacy"\n'
+        "def filter_history(df, params):\n"
+        '    return df.with_columns((pl.col("close") / pl.col("open")).alias("convergence"), kw_score=pl.col("close"))\n'
+    )
+    write(env[0] / "strategies/custom/custom_conv.py", code)
+    write(env[0] / "user_data/strategy_overrides/custom_conv.json", {"scoring": {"convergence": 1.0}})
+    env[1].reload()
+
+    blob = export(env, [{"kind": "strategy", "id": "custom_conv"}])
+    preview = inspect(blob)
+    assert not any(entry["issues"] for entry in preview["entries"])
+
+    # 未在策略内产出、且非已知列/因子库列时仍必须报缺少依赖; 显式 uf_ 前缀即使 alias 也不得绕过
+    bad_code = code.replace('"kw_score": 0.5', '"missing_col": 0.5, "uf_missing": 0.5').replace(
+        'kw_score=pl.col("close")', 'uf_missing=pl.col("close")',
+    )
+    bad_preview = resource_bundle.inspect_resources([("custom_conv.py", bad_code.encode())])
+    item = next(entry for entry in bad_preview["entries"] if entry["kind"] == "strategy")
+    assert "缺少依赖: missing_col" in item["issues"]
+    assert "缺少依赖: uf_missing" in item["issues"]
+    assert "缺少依赖: convergence" not in item["issues"]
