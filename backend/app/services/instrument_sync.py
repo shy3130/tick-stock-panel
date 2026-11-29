@@ -50,6 +50,8 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
 
     返回 flatten 行列表; 未命中(仍应走 tickflow)时返回 None。
     标的维表跟随日K数据源(二者天然耦合, 无独立偏好项)。
+    增强: 日K源无 get_instruments(如 fuyao)时, 依次尝试其他声明了 instruments
+    数据集的自定义源(tdxapi 的 /api/instruments 即此类) —— 维表与行情源解耦。
     """
     from app.services import preferences
 
@@ -62,6 +64,22 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
         return None
     provider = custom_sources.get_provider(provider_name)
     if not hasattr(provider, "get_instruments"):
+        # 日K源(如 fuyao 插件)无维表能力 → 尝试其他声明了 instruments 数据集的自定义源
+        for src in custom_sources.loader.list_sources():
+            name = src.get("name")
+            if name == provider_name or not custom_sources.is_custom_provider(name):
+                continue
+            if "instruments" not in (src.get("datasets") or []):
+                continue
+            try:
+                cand = custom_sources.get_provider(name)
+                items = cand.get_instruments("stock") or []
+            except Exception as e:  # noqa: BLE001
+                logger.warning("provider %s get_instruments 失败: %s", name, e)
+                continue
+            rows = _flatten_instruments(items)
+            logger.info("instruments via %s: %d stocks", name, len(rows))
+            return rows
         return None
     try:
         items = provider.get_instruments("stock") or []
