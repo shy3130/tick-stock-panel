@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
 import pytest
 
 from app.backtest import matrix as matrix_module
@@ -1242,3 +1243,19 @@ def test_strategy_engine_run_all_builds_one_shared_matrix():
     assert build.call_count == 1
     assert results["macd_golden"].total == 1
     assert results["macd_copy"].total == 1
+
+def test_merged_batches_groups_until_min_rows() -> None:
+    """攒够 min_rows 行才吐一批; 尾批照吐; 单条直接透传不拷贝。"""
+    sizes = [2, 3, 10, 4, 1]
+    records = [pa.record_batch({"v": pa.array([i] * n)}) for i, n in enumerate(sizes)]
+
+    class _Scanner:
+        def to_batches(self):
+            return iter(records)
+
+    merged = list(matrix_module._merged_batches(_Scanner(), 5, None))
+
+    assert [batch.num_rows for batch in merged] == [5, 10, 5]
+    assert merged[0].column("v").to_pylist() == [0, 0, 1, 1, 1]
+    assert merged[1] is records[2]
+    assert merged[2].column("v").to_pylist() == [3, 3, 3, 3, 4]
