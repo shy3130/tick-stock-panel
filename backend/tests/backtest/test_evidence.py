@@ -70,10 +70,21 @@ MATRIX_STRATEGY = Strategy()
             source = '''
 import polars as pl
 META = {"id": "audit_test", "name": "audit", "scoring": {}, "params": []}
-EXECUTION_BACKEND = "polars_expr"
+'''
+            source += f'EXECUTION_BACKEND = {backend!r}\n'
+            # Only history callbacks see multiple dates. Keep the deliberately
+            # non-causal fixture on that path so the audit still has a real leak.
+            if backend == "python_history_legacy":
+                source += '''
+LOOKBACK_DAYS = 5
+def filter_history(df, params):
+    return df.filter(pl.col("close") > pl.col("close").mean().over("symbol"))
+'''
+            else:
+                source += '''
 def filter(df, params):
-    return EXPR
-'''.replace("EXPR", 'pl.col("close") > pl.col("close").mean().over("symbol")' if leak else 'pl.col("close") > 0')
+    return pl.col("close") > 0
+'''
         (strategies / "audit_test.py").write_text(source, encoding="utf-8")
         return StrategyBacktestService(BacktestEngine(repo), StrategyEngine(strategy_dirs=[strategies]))
 
@@ -203,8 +214,9 @@ def test_manifest_persists_and_rejects_unsafe_ids_and_overwrites(tmp_path):
         load_evidence(tmp_path, "0000000000")
 
 
-@pytest.mark.parametrize("backend", ["matrix_native", "polars_expr"])
-@pytest.mark.parametrize("leak", [False, True])
+@pytest.mark.parametrize(("backend", "leak"), [
+    ("matrix_native", False), ("matrix_native", True), ("polars_expr", False), ("python_history_legacy", True),
+])
 def test_real_service_checks_and_persists_exact_result_inputs(service_factory, tmp_path, backend, leak):
     service = service_factory(backend, leak)
     result = service.run_with_evidence(_config())
