@@ -14,6 +14,7 @@ from multiprocessing import current_process
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx
 import yaml
 
 from app import secrets_store
@@ -352,9 +353,43 @@ def minute_config_fingerprint(name: str) -> bytes:
     return hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).digest()
 
 
+def _credential_origin(url: str) -> tuple[str, str, int | None]:
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL:
+        raise ValueError("凭据地址必须是有效的 HTTP(S) 地址") from None
+    if target.scheme not in {"http", "https"} or not target.host or target.userinfo:
+        raise ValueError("凭据地址必须是有效的 HTTP(S) 地址")
+    return target.scheme, target.host, target.port
+
+
+def validate_draft_credentials(config: dict) -> None:
+    """An editor may reuse only the credential binding already installed for this source."""
+    auth = config.get("auth", {})
+    if auth.get("type", "none") == "none" or not auth.get("token_env"):
+        return
+    saved = get_config_dict(config["name"].lower())
+    message = "请先在服务器本地 YAML 中为此数据源配置凭据引用、鉴权方式及目标地址，再重新加载"
+    if not saved:
+        raise ValueError(message)
+    previous = saved["auth"]
+    fields = {"type": "none", "token_env": None}
+    if auth["type"] == "query":
+        fields["param"] = "token"
+    else:
+        fields["header"] = "Authorization"
+    if any(auth.get(key, default) != previous.get(key, default) for key, default in fields.items()):
+        raise ValueError(message)
+    allowed = {_credential_origin(ds["url"]) for ds in saved["datasets"].values()}
+    if any(_credential_origin(ds["url"]) not in allowed for ds in config["datasets"].values()):
+        raise ValueError(message)
+
+
 def create_provider(config: dict) -> GenericHTTPProvider:
     """Build a validated temporary provider without writing or registering it."""
-    parsed = config_from_dict(_sanitize_for_yaml(config))
+    cleaned = _sanitize_for_yaml(config)
+    validate_draft_credentials(cleaned)
+    parsed = config_from_dict(cleaned)
     provider = GenericHTTPProvider(parsed)
     errors = provider.validate()
     if errors:
@@ -436,6 +471,7 @@ def save_config(name: str, config: dict) -> Path:
     if not path.is_relative_to(base.resolve()):
         raise ValueError("invalid data source name: path escape detected")
     cleaned = _sanitize_for_yaml(config)
+    validate_draft_credentials(cleaned)
     # Static request data can contain credentials and is not returned to the settings editor.
     # A profile edit must preserve those values for the same endpoint and HTTP method.
     if path.is_file():

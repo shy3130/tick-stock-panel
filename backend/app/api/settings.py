@@ -827,7 +827,7 @@ def clear_plugin_key(name: str) -> dict:
     }
 
 
-@router.post("/data-sources/reload")
+@router.post("/data-sources/reload", dependencies=_MANAGE)
 def reload_data_sources() -> dict:
     """重新加载 data_sources/*.yaml。"""
     from app.data_providers import custom as custom_sources
@@ -891,7 +891,7 @@ def get_data_source(name: str) -> dict:
     return cfg
 
 
-@router.post("/data-sources")
+@router.post("/data-sources", dependencies=_MANAGE)
 def save_data_source(req: CustomSourceIn) -> dict:
     """创建或更新一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -919,7 +919,7 @@ def save_data_source(req: CustomSourceIn) -> dict:
     return list_data_sources()
 
 
-@router.delete("/data-sources/{name}")
+@router.delete("/data-sources/{name}", dependencies=_MANAGE)
 def delete_data_source(name: str, request: Request) -> dict:
     """删除一个自定义数据源 yaml, 保存后自动 reload。
 
@@ -949,7 +949,7 @@ def delete_data_source(name: str, request: Request) -> dict:
     return list_data_sources()
 
 
-@router.post("/data-sources/test")
+@router.post("/data-sources/test", dependencies=_MANAGE)
 def test_data_source(req: CustomSourceTestIn) -> dict:
     """试拉自定义数据源，不写盘。"""
     from app.data_providers import custom as custom_sources
