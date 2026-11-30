@@ -110,6 +110,7 @@ P2b (L2 内容寻址物化) 在此之上进一步覆盖跨 run/跨策略的因�
 - `app/factors/py_expr.py` T2 表达式级 Python: AST 白名单文法 (仅赋值/表达式
   语句, 名字限 ctx/pl/局部量, 禁 import/def/lambda/循环/推导式/下划线属性/
   回调与 IO 类方法) + {ctx, pl} + 空 builtins 求值, 结果必须是单个 pl.Expr。
+- 时间方向：T2 支持逐行算术、非负滞后、向前填充和尾随窗口。跨标的聚合限定在同一交易日，个股历史窗口按 symbol 分组。时间方向无法验证时，编译报告 E215。
 - 依赖: ctx.col 构造期登记 → FactorSpec.dependencies (回测计划/P2b 缓存键
   同源); warmup 从窗口常量保守推断, 显式声明只能增大 (安全下限)。
 - 贯通: registry FactorSpec.lang 字段 (默认 dsl, 存量零影响) → store to_spec

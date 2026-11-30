@@ -63,6 +63,7 @@ class CompiledPyExpr:
     input_windows: tuple[tuple[str, int], ...] = ()
     cross_sectional: bool = False
     formula_text: str = ""
+    history_partition: str | None = None
 
     def frame_transform(self, frame: pl.DataFrame) -> pl.DataFrame | None:
         """与 DSL CompiledFormula.frame_transform 同形: 缺依赖返回 None (跳过),
@@ -73,7 +74,8 @@ class CompiledPyExpr:
             return None
         from .dsl import FACTOR_COLUMN
 
-        return frame.with_columns(self.expr.alias(FACTOR_COLUMN))
+        expr = date_ordered_expression(self.expr, frame, self.history_partition)
+        return frame.with_columns(expr.alias(FACTOR_COLUMN))
 
 
 class _Ctx:
@@ -89,37 +91,177 @@ class _Ctx:
         return pl.col(name)
 
 
-def _window_warmup(tree: ast.Module) -> int:
-    """窗口调用常量的保守求和 (rolling 的 N + ewm 的 span/alpha 折算)。"""
+_UNKNOWN = object()
+
+
+def _literal(node: ast.AST | None, constants: dict[str, object]) -> object:
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        return constants.get(node.id, _UNKNOWN)
+    return _UNKNOWN
+
+
+def _statements_with_constants(tree: ast.Module):
+    constants: dict[str, object] = {}
+    for statement in tree.body:
+        yield statement, constants
+        if isinstance(statement, ast.Assign):
+            value = _literal(statement.value, constants)
+            for target in statement.targets:
+                if isinstance(target, ast.Name):
+                    constants[target.id] = value
+
+
+def window_warmup(tree: ast.Module) -> int:
+    """Conservatively add trailing windows, including named constants used by the formula."""
     total = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else ""
-        span: float | None = None
-        if name in _WINDOW_METHODS:
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (int, float)):
-                span = float(node.args[0].value)
-            for kw in node.keywords:
-                if kw.arg == "window_size" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-        elif name in {"shift", "diff", "pct_change"}:
-            lag = next((kw.value for kw in node.keywords if kw.arg == "n"), None)
-            if lag is None:
-                lag = node.args[0] if node.args else ast.Constant(1)
-            if isinstance(lag, ast.Constant) and isinstance(lag.value, int) and lag.value > 0:
-                span = lag.value
-        elif name == "ewm_mean":
-            for kw in node.keywords:
-                if kw.arg == "span" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-                elif kw.arg == "alpha" and isinstance(kw.value, ast.Constant):
-                    alpha = float(kw.value.value)
-                    span = 2.0 / alpha - 1.0 if 0 < alpha <= 1 else None
-        if span is not None:
-            total += max(int(span), 1)
+    for statement, constants in _statements_with_constants(tree):
+        for call in ast.walk(statement):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+                continue
+            name = call.func.attr
+            opts = {kw.arg: _literal(kw.value, constants) for kw in call.keywords}
+            span = None
+            if name in _WINDOW_METHODS:
+                index = 2 if name == "rolling_quantile" else 0
+                positional = _literal(call.args[index], constants) if len(call.args) > index else None
+                span = opts.get("window_size", 2 if positional is None and name == "rolling_quantile" else positional)
+            elif name in {"shift", "diff", "pct_change"}:
+                span = opts.get("n", _literal(call.args[0], constants) if call.args else 1)
+            elif name in {"ewm_mean", "ewm_var", "ewm_std"}:
+                span = opts.get("span")
+                alpha = opts.get("alpha")
+                if isinstance(alpha, (float, int)) and 0 < alpha <= 1:
+                    span = 2.0 / alpha - 1.0
+            if isinstance(span, (int, float)) and 0 < span < float("inf"):
+                total += max(int(span), 1)
     return total
+
+
+# Functions with row-local semantics and explicitly trailing windows. New temporal
+# operations need a cutoff-invariance test before they join the T2 language.
+_ROW_METHODS = frozenset("""
+    col lit when then otherwise alias cast abs neg sign sqrt cbrt exp log log10
+    floor ceil round round_sig_figs clip pow add sub mul truediv floordiv mod
+    eq ne lt le gt ge and_ or_ xor not_ is_null is_not_null is_nan is_not_nan
+    is_finite is_infinite is_between fill_nan eq_missing ne_missing
+    max_horizontal min_horizontal mean_horizontal sum_horizontal all_horizontal
+    any_horizontal coalesce forward_fill ewm_mean ewm_var ewm_std
+""".split())
+_REDUCTIONS = frozenset("min max mean median sum std var quantile rank first last count len".split())
+_CUMULATIVE = frozenset("cum_min cum_max cum_sum cum_prod cum_count".split())
+
+
+def _history_call(node: ast.Call) -> bool:
+    if not isinstance(node.func, ast.Attribute):
+        return False
+    name = node.func.attr
+    if name == "fill_null":
+        return len(node.args) > 1 or any(kw.arg == "strategy" for kw in node.keywords)
+    return name in _WINDOW_METHODS or name in _CUMULATIVE or name in {
+        "shift", "diff", "pct_change", "forward_fill", "ewm_mean", "ewm_std", "ewm_var",
+    }
+
+
+def history_partition(tree: ast.Module) -> str | None:
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    if not any(_history_call(node) for node in calls):
+        return None
+    if any(isinstance(node.func, ast.Attribute) and node.func.attr == "over" for node in calls):
+        return "explicit"
+    return "symbol"
+
+
+def date_ordered_expression(expr: pl.Expr, frame: pl.DataFrame, partition: str | None) -> pl.Expr:
+    if partition is None:
+        return expr
+    date = "date" if "date" in frame.columns else None
+    if partition == "symbol" and "symbol" in frame.columns:
+        return expr.over("symbol", order_by=date)
+    if date and not frame[date].is_sorted():
+        # Evaluate existing inner partitions chronologically, then map values back to input rows.
+        return expr.over(pl.lit(1), order_by=date)
+    return expr
+
+
+def _partition_keys(call: ast.Call) -> set[str]:
+    keys = [*call.args, *(kw.value for kw in call.keywords if kw.arg == "partition_by")]
+    names = set()
+    for key in keys:
+        for item in key.elts if isinstance(key, (ast.Tuple, ast.List)) else [key]:
+            if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                return set()
+            names.add(item.value)
+    return names
+
+
+def temporal_error(tree: ast.Module) -> str | None:
+    """Reject expressions with unverified time direction before constructing a Polars plan."""
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    explicit = any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and node.func.attr == "over" for node in parents)
+    for statement, constants in _statements_with_constants(tree):
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Subscript):
+                return "T2 不支持按位置索引序列，请用非负滞后"
+            if isinstance(node, ast.Attribute):
+                parent = parents.get(node)
+                if not (isinstance(parent, ast.Call) and parent.func is node):
+                    if isinstance(node.value, ast.Name) and node.value.id == "pl" and node.attr in {
+                        "Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "UInt8",
+                        "UInt16", "UInt32", "UInt64", "Boolean", "String", "Utf8", "Date", "Datetime",
+                    }:
+                        continue
+                    return "T2 方法须直接调用，以便验证时间方向"
+            if not isinstance(node, ast.Call):
+                continue
+            if not isinstance(node.func, ast.Attribute):
+                return "T2 仅支持可验证时间方向的直接方法调用"
+            name = node.func.attr
+            options = {kw.arg: kw.value for kw in node.keywords}
+            if None in options:
+                return "T2 不支持展开未知参数"
+            if explicit and _history_call(node):
+                enclosing = parents.get(node)
+                while enclosing is not None:
+                    if (isinstance(enclosing, ast.Call) and isinstance(enclosing.func, ast.Attribute)
+                            and enclosing.func.attr == "over"):
+                        break
+                    enclosing = parents.get(enclosing)
+                if enclosing is None:
+                    return "混用分组表达式时，每段历史窗口须显式声明 over 分组"
+            if name in _ROW_METHODS:
+                continue
+            if name in {"shift", "diff", "pct_change"}:
+                lag = _literal(options.get("n", node.args[0] if node.args else ast.Constant(1)), constants)
+                if type(lag) is int and lag >= 0:
+                    continue
+            elif name in _WINDOW_METHODS:
+                if _literal(options.get("center", ast.Constant(False)), constants) is False:
+                    continue
+            elif name in _CUMULATIVE:
+                if _literal(options.get("reverse", ast.Constant(False)), constants) is False:
+                    continue
+            elif name == "fill_null":
+                strategy = options.get("strategy", node.args[1] if len(node.args) > 1 else ast.Constant(None))
+                if _literal(strategy, constants) in (None, "forward", "zero", "one", "min_bound", "max_bound"):
+                    continue
+            elif name == "over":
+                order = _literal(options.get("order_by", ast.Constant(None)), constants)
+                descending = _literal(options.get("descending", ast.Constant(False)), constants)
+                if (not (options.keys() - {"partition_by", "order_by", "descending"})
+                        and order in (None, "date") and descending is False
+                        and _partition_keys(node) & {"symbol", "date"}):
+                    continue
+            elif name in _REDUCTIONS:
+                parent = parents.get(node)
+                outer = parents.get(parent)
+                if isinstance(parent, ast.Attribute) and parent.attr == "over" and isinstance(outer, ast.Call):
+                    if "date" in _partition_keys(outer):
+                        continue
+            return f"T2 无法保证 {name} 仅使用当前或历史数据"
+    return None
 
 
 def _validate_grammar(tree: ast.Module) -> list[DslError]:
@@ -170,6 +312,8 @@ def compile_python_expression(source: str, *, catalog: FactorLookup = BUILTIN_CA
         return CompiledPyExpr(ok=False, errors=[DslError("E201", f"语法错误: {e.msg}")], formula_text=source)
 
     errors = _validate_grammar(tree)
+    if not errors and (message := temporal_error(tree)):
+        errors.append(DslError("E215", message))
     if errors:
         return CompiledPyExpr(ok=False, errors=errors, formula_text=source)
 
@@ -200,7 +344,7 @@ def compile_python_expression(source: str, *, catalog: FactorLookup = BUILTIN_CA
 
     # 引用名里命中注册表因子 id 的, 单列为 referenced_factors (成员须先物化)
     referenced = frozenset(c for c in ctx.columns if catalog.get(c) is not None)
-    bars = _window_warmup(tree)
+    bars = window_warmup(tree)
     return CompiledPyExpr(
         ok=True,
         expr=result,
@@ -209,4 +353,5 @@ def compile_python_expression(source: str, *, catalog: FactorLookup = BUILTIN_CA
         warmup_bars=factor_warmup_bars(ctx.columns, catalog=catalog) + bars,
         input_windows=tuple((name, bars) for name in sorted(ctx.columns)),
         formula_text=source,
+        history_partition=history_partition(tree),
     )

@@ -24,6 +24,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import polars as pl
+from tivelo_backtest.research.py_expr import (
+    date_ordered_expression,
+    history_partition,
+    temporal_error,
+    window_warmup,
+)
 
 from app.factors.dsl import DslError
 
@@ -45,11 +51,6 @@ _FORBIDDEN_ATTRS = frozenset({
 })
 _FORBIDDEN_PL_PREFIXES = ("read_", "scan_")
 _ROOT_NAMES = frozenset({"ctx", "pl"})
-# 窗口调用 → warmup 推断 (span=2/alpha-1 由 alpha 折算)
-_WINDOW_METHODS = frozenset({
-    "rolling_min", "rolling_max", "rolling_mean", "rolling_sum",
-    "rolling_std", "rolling_var", "rolling_median", "rolling_quantile", "rolling_skew",
-})
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class CompiledPyExpr:
     input_windows: tuple[tuple[str, int], ...] = ()
     cross_sectional: bool = False
     formula_text: str = ""
+    history_partition: str | None = None
 
     def frame_transform(self, frame: pl.DataFrame) -> pl.DataFrame | None:
         """与 DSL CompiledFormula.frame_transform 同形: 缺依赖返回 None (跳过),
@@ -73,7 +75,8 @@ class CompiledPyExpr:
             return None
         from app.factors.dsl import FACTOR_COLUMN
 
-        return frame.with_columns(self.expr.alias(FACTOR_COLUMN))
+        expr = date_ordered_expression(self.expr, frame, self.history_partition)
+        return frame.with_columns(expr.alias(FACTOR_COLUMN))
 
 
 class _Ctx:
@@ -87,39 +90,6 @@ class _Ctx:
             raise ValueError(f"ctx.col 的列名必须是非空字符串: {name!r}")
         self.columns.add(name)
         return pl.col(name)
-
-
-def _window_warmup(tree: ast.Module) -> int:
-    """窗口调用常量的保守求和 (rolling 的 N + ewm 的 span/alpha 折算)。"""
-    total = 0
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        name = func.attr if isinstance(func, ast.Attribute) else ""
-        span: float | None = None
-        if name in _WINDOW_METHODS:
-            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, (int, float)):
-                span = float(node.args[0].value)
-            for kw in node.keywords:
-                if kw.arg == "window_size" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-        elif name in {"shift", "diff", "pct_change"}:
-            lag = next((kw.value for kw in node.keywords if kw.arg == "n"), None)
-            if lag is None:
-                lag = node.args[0] if node.args else ast.Constant(1)
-            if isinstance(lag, ast.Constant) and isinstance(lag.value, int) and lag.value > 0:
-                span = lag.value
-        elif name == "ewm_mean":
-            for kw in node.keywords:
-                if kw.arg == "span" and isinstance(kw.value, ast.Constant):
-                    span = float(kw.value.value)
-                elif kw.arg == "alpha" and isinstance(kw.value, ast.Constant):
-                    alpha = float(kw.value.value)
-                    span = 2.0 / alpha - 1.0 if 0 < alpha <= 1 else None
-        if span is not None:
-            total += max(int(span), 1)
-    return total
 
 
 def _validate_grammar(tree: ast.Module) -> list[DslError]:
@@ -170,6 +140,8 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
         return CompiledPyExpr(ok=False, errors=[DslError("E201", f"语法错误: {e.msg}")], formula_text=source)
 
     errors = _validate_grammar(tree)
+    if not errors and (message := temporal_error(tree)):
+        errors.append(DslError("E215", message))
     if errors:
         return CompiledPyExpr(ok=False, errors=errors, formula_text=source)
 
@@ -202,7 +174,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
     from app.factors.registry import factor_warmup_bars, get_factor
 
     referenced = frozenset(c for c in ctx.columns if get_factor(c) is not None)
-    bars = _window_warmup(tree)
+    bars = window_warmup(tree)
     return CompiledPyExpr(
         ok=True,
         expr=result,
@@ -211,6 +183,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
         warmup_bars=factor_warmup_bars(ctx.columns) + bars,
         input_windows=tuple((name, bars) for name in sorted(ctx.columns)),
         formula_text=source,
+        history_partition=history_partition(tree),
     )
 
 
