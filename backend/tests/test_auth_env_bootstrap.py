@@ -64,3 +64,13 @@ def test_bootstrap_from_env_does_not_override_existing_password(
     assert auth_path.read_bytes() == before
     assert auth.verify_and_create_session("web-managed-secret") is not None
     assert auth.verify_and_create_session("replacement-secret") is None
+
+
+def test_first_password_is_created_once(isolated_auth_store):
+    from concurrent.futures import ThreadPoolExecutor
+
+    auth, _, _ = isolated_auth_store
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(auth.initialize_password, ["first-local", "second-local"]))
+    assert sorted(results) == [False, True]
+    assert auth.verify_and_create_session(["first-local", "second-local"][results.index(True)])
