@@ -312,3 +312,22 @@ def test_repository_restores_active_rows_missing_from_latest_enriched(tmp_path):
     resumed = restored.filter(pl.col("symbol") == "000820.SZ").row(0, named=True)
     assert resumed["signal_limit_up"] is True
     assert resumed["ma5"] is None
+
+
+@pytest.mark.parametrize(("reference", "expected"), [(None, None), (10.0, 10.995)])
+def test_incremental_limit_keeps_raw_reference_without_adjustment_state(reference, expected):
+    symbol = "600001.SH"
+    quote = pl.DataFrame({
+        "symbol": [symbol], "date": [date(2026, 11, 26)], "open": [10.], "high": [10.],
+        "low": [10.], "close": [10.], "volume": [1000.], "amount": [1000000.],
+    })
+    if reference is not None:
+        quote = quote.with_columns(pl.lit(reference).alias("prev_close"))
+    history = _live_state().drop("_adj_factor").with_columns(pl.lit(9.).alias("close"))
+    out = compute_enriched_today(history, _previous_enriched(), quote, pl.DataFrame({"symbol": [symbol]}))
+    actual = out["limit_up_price"].item()
+    if expected is None:
+        assert actual is None
+    else:
+        assert actual == pytest.approx(expected)
+    assert out["consecutive_limit_ups"].item() == 0
