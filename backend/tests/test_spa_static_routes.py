@@ -143,3 +143,22 @@ def test_frontend_static_preserves_conditional_head_and_range_requests(tmp_path)
 def test_versioned_assets_do_not_fall_back_or_escape_asset_directory(tmp_path, path):
     response = _client(tmp_path).get(f"/_static/{__version__}/assets/{path}")
     assert response.status_code == 404
+
+
+def test_root_asset_only_serves_a_direct_file(tmp_path: Path) -> None:
+    from app.frontend_static import root_asset
+
+    (tmp_path / "brand.svg").write_text(SVG)
+    assert root_asset(tmp_path, "brand.svg") == tmp_path / "brand.svg"
+    for name in ("", "icons/brand.svg", r"icons\\brand.svg", "brand:alternate.svg"):
+        assert root_asset(tmp_path, name) is None
+
+
+def test_root_alias_to_nested_build_artifact_is_not_public(tmp_path: Path) -> None:
+    client = _client(tmp_path)
+    alias = tmp_path / "nested.js"
+    try:
+        alias.symlink_to(tmp_path / "assets" / "index-abc123.js")
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    assert client.get("/nested.js").text == INDEX_HTML
