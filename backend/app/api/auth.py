@@ -2,13 +2,13 @@
 
 端点:
   GET  /api/auth/status        — 是否已设密码、当前会话是否有效
-  POST /api/auth/setup         — 首次设置密码(仅限本机/内网, 防公网抢占)
+  POST /api/auth/setup         — 首次设置密码(仅限本机回环)
   POST /api/auth/login         — 登录(密码 → 会话 token, 含限流)
   POST /api/auth/logout        — 注销当前会话
   POST /api/auth/change-password — 改密码(需已登录)
 
 安全:
-  - setup 端点只接受本机/内网请求(request.client.host), 公网请求 403。
+  - setup 端点仅限本机回环；容器和远程部署通过 AUTH_PASSWORD 预置。
     否则黑客可比用户更早扫到域名, 抢先设密码, 反客为主。
   - login 限流: 同一来源 IP 连续失败 5 次, 锁 5 分钟(内存计数)。
   - 会话 token 通过 HttpOnly cookie 下发, 前端无需手动管理。
@@ -98,7 +98,7 @@ def require_management(request: Request) -> None:
     if auth.is_configured():
         if not auth.is_valid_session(request.cookies.get(COOKIE_NAME, "")):
             raise HTTPException(401, "请先登录")
-    elif not _is_loopback(_client_ip(request)) or not _is_loopback(request.url.hostname):
+    elif not _is_local_setup(request):
         raise HTTPException(403, "请先设置访问密码并登录，或通过本机访问此管理功能")
 
 
@@ -167,27 +167,30 @@ def auth_status(request: Request) -> dict:
     }
 
 
+def _is_local_setup(request: Request) -> bool:
+    return bool(request.client and _is_loopback(request.client.host)
+                and _is_loopback(request.url.hostname) and _is_loopback(_client_ip(request)))
+
+
 @router.post("/setup")
 def setup_password(req: PasswordIn, request: Request) -> dict:
-    """首次设置访问密码。仅限本机/内网同源请求(防公网抢占与跨站劫持)。
+    """首次设置访问密码。仅限本机回环同源请求。
 
     若已设置过密码, 返回 409(改密码走 /change-password)。
     """
     if is_cross_origin_request(request):
         raise HTTPException(status_code=403, detail="首次设置密码需要同源访问")
-    # 关键: 限制只有服务器主人(本机/内网)能设密码
     client_ip = _client_ip(request)
-    if not _is_local_network(client_ip):
+    if not _is_local_setup(request):
         logger.warning("setup rejected from non-local ip: %s", client_ip)
         raise HTTPException(
             status_code=403,
-            detail="首次设置密码仅允许本机或内网访问,请通过 SSH/本地浏览器操作",
+            detail="请通过服务器本机回环地址设置密码；Docker 或远程部署请预置 AUTH_PASSWORD",
         )
 
-    if auth.is_configured():
+    if not auth.initialize_password(req.password):
         raise HTTPException(status_code=409, detail="密码已设置,如需修改请登录后使用改密码功能")
 
-    auth.set_password(req.password)
     logger.info("access password set up from %s", client_ip)
     return {"ok": True, "configured": True}
 

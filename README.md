@@ -142,10 +142,10 @@
 
 ## 快速开始
 
-Docker 可直接运行工作台。行情、策略和用户配置保存在当前目录的 `data/`。
+Docker 可直接运行工作台。首次启动前，在当前目录的 `.env` 中设置自己的 `AUTH_PASSWORD`（至少 6 位）。行情、策略和用户配置保存在 `data/`。
 
 ```bash
-docker run -d --name tsp -p 3018:3018 \
+docker run -d --name tsp -p 127.0.0.1:3018:3018 --env-file .env \
   -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" \
   ghcr.io/shy3130/tick-stock-panel:latest
 ```
@@ -162,7 +162,7 @@ docker run -d --name tsp -p 3018:3018 \
 | 启动方式 | 操作 |
 | :--- | :--- |
 | 桌面版 | 从 [Releases](https://github.com/shy3130/tick-stock-panel/releases/latest) 下载对应平台的安装包 |
-| Docker Compose | 在项目目录执行 `docker compose up --build`，按部署指南配置数据挂载 |
+| Docker Compose | 在 `.env` 中预置 `AUTH_PASSWORD`，执行 `docker compose up --build`，按部署指南配置数据挂载 |
 | 源码运行 | 安装 Python 3.11+、Node.js 20+、uv 和 pnpm，再运行 `./dev.sh` 或 `.\dev.ps1` |
 
 [部署、升级与低配环境](./docs/deployment.md)　 [配置说明](./docs/configuration.md)　 [访问密码](./docs/deploy-password.md)

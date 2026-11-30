@@ -300,3 +300,12 @@ def test_main_app_middleware_blocks_cross_site_mutations(
         headers={"Sec-Fetch-Site": "cross-site"},
     )
     assert r2.status_code == 403
+
+
+@pytest.mark.parametrize(("peer", "host", "allowed"), [
+    ("127.0.0.1", "localhost", True), ("::1", "::1", True),
+    ("192.168.1.8", "localhost", False), ("172.17.0.1", "localhost", False),
+    ("127.0.0.1", "panel.example", False),
+])
+def test_first_setup_requires_local_transport_and_host(peer, host, allowed):
+    assert auth_api._is_local_setup(_fake_request(peer, hostname=host)) is allowed

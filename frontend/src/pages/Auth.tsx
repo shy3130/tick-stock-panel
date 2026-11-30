@@ -168,7 +168,7 @@ export function Auth() {
           {isSetup && (
             <div className="mt-3 space-y-1.5 text-[10px] leading-relaxed text-muted/70">
               <p>
-                出于安全考虑, 首次设置密码需在服务器本机或内网访问时操作。公网环境下仅可登录。
+                首次设置请使用服务器本机的回环地址。Docker 或远程部署可在启动前设置 AUTH_PASSWORD。
               </p>
               <p>
                 详细配置说明见{' '}
