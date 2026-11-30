@@ -21,6 +21,19 @@ _MIME_TYPES = {
 }
 
 
+def root_asset(directory: Path, name: str) -> Path | None:
+    """Return an existing direct child of the resolved build directory."""
+    if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", ":", "\0")):
+        return None
+    try:
+        candidate = (directory / name).resolve(strict=True)
+        if candidate.parent == directory and candidate.is_file():
+            return candidate
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
+
+
 def frontend_file_response(
     path: str | os.PathLike[str], *, status_code: int = 200,
     stat_result: os.stat_result | None = None,

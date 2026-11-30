@@ -64,7 +64,7 @@ from app.extensions.loader import (
     current_extension_context,
     start_backend_extensions,
 )
-from app.frontend_static import FrontendStaticFiles, frontend_file_response
+from app.frontend_static import FrontendStaticFiles, frontend_file_response, root_asset
 from app.jobs import daily_pipeline
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
@@ -830,6 +830,7 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     """
     # 旧客户端可能缓存了 text/plain 的 JS/CSS。使用版本化资源地址，连带
     # 相对路径动态 import 的分块一起绕过旧缓存；保留 /assets 兼容旧链接。
+    static_dir = static_dir.resolve()
     asset_base = f"/_static/{__version__}/assets"
     if (static_dir / "assets").exists():
         assets = FrontendStaticFiles(directory=static_dir / "assets")
@@ -839,12 +840,12 @@ def _register_static_routes(target: FastAPI, static_dir: Path) -> None:
     @target.get("/{full_path:path}", include_in_schema=False)
     def spa_fallback(full_path: str):
         # 只直出 dist 根目录文件 (单段路径); index.html 仍走下方 no-store 分支。
-        if full_path and "/" not in full_path and full_path not in (".", ".."):
-            asset = static_dir / full_path
-            if full_path != "index.html" and asset.is_file():
+        if full_path != "index.html":
+            asset = root_asset(static_dir, full_path)
+            if asset is not None:
                 return frontend_file_response(asset)
-        index = static_dir / "index.html"
-        if index.exists():
+        index = root_asset(static_dir, "index.html")
+        if index is not None:
             markup = index.read_text(encoding="utf-8")
             for quote in ('"', "'"):
                 markup = markup.replace(f"{quote}/assets/", f"{quote}{asset_base}/")
