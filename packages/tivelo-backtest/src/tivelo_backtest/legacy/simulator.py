@@ -122,6 +122,7 @@ class MatcherConfig:
     minute_fill: bool = False
     # 回测资产类型: 分钟K按资产类型分开存储, 精确成交据此路由分钟分区 (不凭代码格式猜测)。
     asset_type: str = "stock"
+    score_descending: bool = True
 
     def __post_init__(self) -> None:
         # 解析最终口径: 优先 entry_fill/exit_fill, 否则回退到 matching (向后兼容)。
@@ -1827,7 +1828,7 @@ class LegacySimulator:
                         _count("buy_score_filter")
                         continue
                     candidates.append((asset, score))
-                candidates.sort(key=lambda item: item[1], reverse=True)
+                candidates.sort(key=lambda item: item[1], reverse=config.score_descending)
                 slots = max_positions - len(positions)
                 if slots <= 0:
                     execution_stats["buy_no_slot"] += len(candidates)
@@ -2526,7 +2527,7 @@ class LegacySimulator:
                 candidates.append((idx, sym, score))
             if not candidates:
                 return
-            candidates.sort(key=lambda x: x[2], reverse=True)
+            candidates.sort(key=lambda x: x[2], reverse=config.score_descending)
 
             slots = max_positions - len(positions)
             if slots <= 0:
