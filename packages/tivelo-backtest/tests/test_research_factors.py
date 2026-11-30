@@ -185,3 +185,10 @@ def test_python_expression_retains_grammar_and_missing_input_behavior():
     assert compiled.frame_transform(pl.DataFrame({"other": [1]})) is None
     result = compiled.frame_transform(sample_frame())
     assert result.filter(pl.col("date") == 1)[FACTOR_COLUMN].null_count() == 3
+
+
+def test_python_factor_only_allows_reductions_within_one_trading_date():
+    for source in ('ctx.col("close").mean()', 'ctx.col("close").backward_fill()'):
+        result = compile_python_expression(source)
+        assert not result.ok and any(error.code == "E215" for error in result.errors)
+    assert compile_python_expression('ctx.col("close").mean().over("date")').ok

@@ -305,14 +305,17 @@ def _materialize_scoring_layer(frame: pl.DataFrame, names: Collection[str]) -> p
             continue
         if getattr(spec, "lang", "dsl") == "python":
             compiled = compile_python_expression_cached(spec.formula_text)
+            # Older cached T2 values used unpartitioned lags on multi-symbol panels.
+            cache_formula = f"t2-causal-v1:{spec.formula_text}"
         else:
             compiled = compile_formula_cached(spec.formula_text)
+            cache_formula = spec.formula_text
         if not getattr(compiled, "ok", True):
             continue
         if compiled.frame_transform is None:
             continue
         key = cache_key(
-            str(name), spec.formula_text, spec.version, frame,
+            str(name), cache_formula, spec.version, frame,
             spec.inputs | ({"symbol", "date"} & set(frame.columns)),
         )
         if key is not None:
