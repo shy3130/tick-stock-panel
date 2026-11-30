@@ -5,6 +5,7 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 import polars as pl
+from tivelo_backtest.research.scoring import factor_cache_formula
 from tivelo_backtest.research.scoring import scoring_value_expr as research_scoring_value_expr
 
 from app.factors.registry import factor_calculation_order, factor_warmup_bars
@@ -303,19 +304,17 @@ def _materialize_scoring_layer(frame: pl.DataFrame, names: Collection[str]) -> p
         spec = _registry_get_factor(str(name))
         if spec is None or spec.kind != "custom" or name in frame.columns:
             continue
-        if getattr(spec, "lang", "dsl") == "python":
+        lang = getattr(spec, "lang", "dsl")
+        if lang == "python":
             compiled = compile_python_expression_cached(spec.formula_text)
-            # Older cached T2 values used unpartitioned lags on multi-symbol panels.
-            cache_formula = f"t2-causal-v1:{spec.formula_text}"
         else:
             compiled = compile_formula_cached(spec.formula_text)
-            cache_formula = spec.formula_text
         if not getattr(compiled, "ok", True):
             continue
         if compiled.frame_transform is None:
             continue
         key = cache_key(
-            str(name), cache_formula, spec.version, frame,
+            str(name), factor_cache_formula(spec.formula_text, lang), spec.version, frame,
             spec.inputs | ({"symbol", "date"} & set(frame.columns)),
         )
         if key is not None:

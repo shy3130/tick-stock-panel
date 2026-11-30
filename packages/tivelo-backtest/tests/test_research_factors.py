@@ -151,14 +151,17 @@ def test_legacy_quote_and_lot_units_remain_explicit():
     assert result["log_float_mv"][0] == pytest.approx(math.log(120))
 
 
-def test_optional_cache_is_injected_and_cold_warm_results_match():
+@pytest.mark.parametrize(("lang", "formula"), [
+    ("dsl", "ts_mean(close, 2)"), ("python", 'ctx.col("close").shift(1)'),
+])
+def test_optional_cache_is_injected_and_cold_warm_results_match(lang, formula):
     class Cache:
         values = {}
         writes = 0
 
         def cache_key(self, factor_id, formula, version, frame, dependencies):
             assert dependencies == {"close", "symbol", "date"}
-            return factor_id
+            return f'{factor_id}:{formula}'
 
         def get_cached(self, key, rows):
             return self.values.get(key)
@@ -168,7 +171,11 @@ def test_optional_cache_is_injected_and_cold_warm_results_match():
             self.values[key] = column
 
     cache = Cache()
-    catalog = load_factor_definitions(graph_definitions()[:1])
+    definition = {"id": "uf_mean", "label": "test", "lang": lang, "formula": formula}
+    catalog = load_factor_definitions([definition])
+    if lang == "python":
+        # Emulate a persistent caller-owned cache populated before time-local windows.
+        cache.values[f"uf_mean:{formula}"] = pl.Series("uf_mean", [-55.] * sample_frame().height)
     cold = materialize_scoring_columns(sample_frame(), ["uf_mean"], catalog=catalog, cache=cache)
     warm = materialize_scoring_columns(sample_frame(), ["uf_mean"], catalog=catalog, cache=cache)
     uncached = materialize_scoring_columns(sample_frame(), ["uf_mean"], catalog=catalog)

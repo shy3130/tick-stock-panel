@@ -24,7 +24,12 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import polars as pl
-from tivelo_backtest.research.py_expr import needs_symbol_window, temporal_error, window_warmup
+from tivelo_backtest.research.py_expr import (
+    date_ordered_expression,
+    history_partition,
+    temporal_error,
+    window_warmup,
+)
 
 from app.factors.dsl import DslError
 
@@ -59,7 +64,7 @@ class CompiledPyExpr:
     input_windows: tuple[tuple[str, int], ...] = ()
     cross_sectional: bool = False
     formula_text: str = ""
-    implicit_symbol_window: bool = False
+    history_partition: str | None = None
 
     def frame_transform(self, frame: pl.DataFrame) -> pl.DataFrame | None:
         """与 DSL CompiledFormula.frame_transform 同形: 缺依赖返回 None (跳过),
@@ -70,9 +75,7 @@ class CompiledPyExpr:
             return None
         from app.factors.dsl import FACTOR_COLUMN
 
-        expr = self.expr
-        if self.implicit_symbol_window and "symbol" in frame.columns:
-            expr = expr.over("symbol", order_by="date" if "date" in frame.columns else None)
+        expr = date_ordered_expression(self.expr, frame, self.history_partition)
         return frame.with_columns(expr.alias(FACTOR_COLUMN))
 
 
@@ -180,7 +183,7 @@ def compile_python_expression(source: str) -> CompiledPyExpr:
         warmup_bars=factor_warmup_bars(ctx.columns) + bars,
         input_windows=tuple((name, bars) for name in sorted(ctx.columns)),
         formula_text=source,
-        implicit_symbol_window=needs_symbol_window(tree),
+        history_partition=history_partition(tree),
     )
 
 

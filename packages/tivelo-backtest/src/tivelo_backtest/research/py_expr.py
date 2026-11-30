@@ -63,7 +63,7 @@ class CompiledPyExpr:
     input_windows: tuple[tuple[str, int], ...] = ()
     cross_sectional: bool = False
     formula_text: str = ""
-    implicit_symbol_window: bool = False
+    history_partition: str | None = None
 
     def frame_transform(self, frame: pl.DataFrame) -> pl.DataFrame | None:
         """与 DSL CompiledFormula.frame_transform 同形: 缺依赖返回 None (跳过),
@@ -74,9 +74,7 @@ class CompiledPyExpr:
             return None
         from .dsl import FACTOR_COLUMN
 
-        expr = self.expr
-        if self.implicit_symbol_window and "symbol" in frame.columns:
-            expr = expr.over("symbol", order_by="date" if "date" in frame.columns else None)
+        expr = date_ordered_expression(self.expr, frame, self.history_partition)
         return frame.with_columns(expr.alias(FACTOR_COLUMN))
 
 
@@ -166,19 +164,36 @@ def _history_call(node: ast.Call) -> bool:
     }
 
 
-def needs_symbol_window(tree: ast.Module) -> bool:
+def history_partition(tree: ast.Module) -> str | None:
     calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
-    explicit = any(isinstance(node.func, ast.Attribute) and node.func.attr == "over" for node in calls)
-    return not explicit and any(_history_call(node) for node in calls)
+    if not any(_history_call(node) for node in calls):
+        return None
+    if any(isinstance(node.func, ast.Attribute) and node.func.attr == "over" for node in calls):
+        return "explicit"
+    return "symbol"
+
+
+def date_ordered_expression(expr: pl.Expr, frame: pl.DataFrame, partition: str | None) -> pl.Expr:
+    if partition is None:
+        return expr
+    date = "date" if "date" in frame.columns else None
+    if partition == "symbol" and "symbol" in frame.columns:
+        return expr.over("symbol", order_by=date)
+    if date and not frame[date].is_sorted():
+        # Evaluate existing inner partitions chronologically, then map values back to input rows.
+        return expr.over(pl.lit(1), order_by=date)
+    return expr
 
 
 def _partition_keys(call: ast.Call) -> set[str]:
     keys = [*call.args, *(kw.value for kw in call.keywords if kw.arg == "partition_by")]
-    return {
-        part.value for key in keys
-        for part in (key.elts if isinstance(key, (ast.Tuple, ast.List)) else [key])
-        if isinstance(part, ast.Constant) and isinstance(part.value, str)
-    }
+    names = set()
+    for key in keys:
+        for item in key.elts if isinstance(key, (ast.Tuple, ast.List)) else [key]:
+            if not isinstance(item, ast.Constant) or not isinstance(item.value, str):
+                return set()
+            names.add(item.value)
+    return names
 
 
 def temporal_error(tree: ast.Module) -> str | None:
@@ -338,5 +353,5 @@ def compile_python_expression(source: str, *, catalog: FactorLookup = BUILTIN_CA
         warmup_bars=factor_warmup_bars(ctx.columns, catalog=catalog) + bars,
         input_windows=tuple((name, bars) for name in sorted(ctx.columns)),
         formula_text=source,
-        implicit_symbol_window=needs_symbol_window(tree),
+        history_partition=history_partition(tree),
     )
