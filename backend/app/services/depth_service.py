@@ -25,20 +25,20 @@ import math
 import os
 import threading
 import time
-from datetime import date, time as dt_time
-
-from app.market_time import cn_now, cn_today
+from datetime import date
+from datetime import time as dt_time
 from pathlib import Path
 
 import polars as pl
 
-from app.tickflow.capabilities import Cap
-from app.tickflow.rate_limits import (
+from app.data_providers.capability_set import Cap
+from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
     resolve_limit,
     sleep_between_batches,
 )
+from app.market_time import cn_now, cn_today
 
 logger = logging.getLogger(__name__)
 
@@ -568,7 +568,7 @@ class DepthService:
         from app.tickflow.policy import tier_label
 
         capset = self._get_capset()
-        lim = capset.limits(__import__("app.tickflow.capabilities", fromlist=["Cap"]).Cap.DEPTH5_BATCH)
+        lim = capset.limits(Cap.DEPTH5_BATCH)
         batch_size = (lim.batch if lim and lim.batch else 100)
         rpm = (lim.rpm if lim and lim.rpm else 30)
 

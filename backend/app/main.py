@@ -66,6 +66,7 @@ from app.extensions.loader import (
 )
 from app.frontend_static import FrontendStaticFiles, frontend_file_response, root_asset
 from app.jobs import daily_pipeline
+from app.repository import DataStore, KlineRepository
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
 from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner
@@ -75,7 +76,6 @@ from app.services.shared_work import WorkBusyError
 from app.startup_diagnostics import startup_phase
 from app.tickflow import client as tf_client
 from app.tickflow.policy import detect_capabilities
-from app.tickflow.repository import DataStore, KlineRepository
 
 logging.basicConfig(
     level=settings.log_level,
@@ -773,7 +773,7 @@ app.state.extension_load_errors = extension_load_errors
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
-from app.tickflow.capabilities import CapabilityDenied
+from app.data_providers.capability_set import CapabilityDenied
 
 
 @app.get("/api/openapi.json", include_in_schema=False)

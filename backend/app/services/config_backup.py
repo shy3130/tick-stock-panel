@@ -619,7 +619,7 @@ def _validate_payload(entry: _Entry, payload: bytes) -> None:
 
 def _write_bytes_atomic(target: Path, payload: bytes) -> None:
     """二进制原子写: tmp + replace, 与 fs_utils.atomic_write_text 同语义。"""
-    from app.tickflow.repository import replace_with_retry
+    from app.repository import replace_with_retry
 
     tmp = target.with_name(target.name + ".tmp")
     tmp.write_bytes(payload)

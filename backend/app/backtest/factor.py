@@ -24,7 +24,12 @@ from app.backtest.fundamentals import (
     attach_fundamental_factors,
     load_fundamental_snapshot,
 )
-from app.factors.registry import RAW_CLOSE_FACTORS, factor_calculation_order, factor_warmup_bars, get_factor
+from app.factors.registry import (
+    RAW_CLOSE_FACTORS,
+    factor_calculation_order,
+    factor_warmup_bars,
+    get_factor,
+)
 from app.factors.registry import factor_columns_view as _factor_columns_view
 from app.strategy.scoring import (
     VIRTUAL_SCORING_DEPENDENCIES as DERIVED_FACTOR_DEPENDENCIES,
@@ -479,7 +484,7 @@ class FactorBacktestService:
         data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
         if data_dir is None:
             return None
-        from app.tickflow.repository import enriched_dirname
+        from app.repository import enriched_dirname
 
         values: list[date] = []
         root = data_dir / enriched_dirname(config.asset_type)

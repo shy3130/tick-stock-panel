@@ -282,7 +282,7 @@ def save_rule(req: RuleModel, request: Request):
     # 连板梯队封单监控 (type=ladder) 依赖五档盘口数据, 需 Pro+ (DEPTH5_BATCH 能力)。
     # 无能力时拒绝创建, 避免规则存了却永远无法触发。
     if rule.get("type") == "ladder":
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
         capset = getattr(request.app.state, "capabilities", None)
         if capset is None or not capset.has(Cap.DEPTH5_BATCH):
             raise HTTPException(

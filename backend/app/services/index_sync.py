@@ -6,20 +6,20 @@ quotes.get_by_universes 作为补充来源。日K统一走 klines.batch。
 """
 from __future__ import annotations
 
-import logging
 import gc
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import polars as pl
 
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
 from app.indicators.pipeline import compute_enriched
 from app.parquet import parquet_glob, scan_daily_parquet
+from app.repository import KlineRepository
 from app.services import kline_sync, preferences
-from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 

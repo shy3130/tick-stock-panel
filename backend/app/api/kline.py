@@ -166,7 +166,7 @@ def _batch_frames_json(parts, dt_col: str, dt_fmt: str, extra=None) -> bytes:
 
 def _minute_allowed(capset) -> bool:
     """仅当前分钟数据源确实可用时开放分钟 K 接口。"""
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
     provider = kline_sync._selected_minute_provider_name()
     if provider == "tickflow":
         return capset.has(Cap.KLINE_MINUTE_BATCH)
@@ -510,8 +510,8 @@ def get_daily(
     df = repo.get_daily_asset(asset_type, symbol, start, end)
 
     if df.is_empty():
+        from app.data_providers.capability_set import CapabilitySet
         from app.services import daily_bootstrap
-        from app.tickflow.capabilities import CapabilitySet
 
         capset = getattr(request.app.state, "capabilities", None) or CapabilitySet()
         try:
@@ -843,7 +843,7 @@ def get_minute_batch(request: Request, body: dict):
 
     import polars as pl
 
-    from app.tickflow.capabilities import Cap
+    from app.data_providers.capability_set import Cap
 
     symbols: list[str] = body.get("symbols", [])
     trade_date_str: str | None = body.get("date")
@@ -994,7 +994,7 @@ def get_minute_batch(request: Request, body: dict):
     # 按 asset_type 拆分调用 (自定义源 / TickFlow 路由均依赖 asset_type 正确传递)。
     day_start = datetime(trade_date.year, trade_date.month, trade_date.day, 9, 25, 0)
     session_end = datetime(trade_date.year, trade_date.month, trade_date.day, 15, 5, 0)
-    from app.tickflow.rate_limits import resolve_limit
+    from app.data_providers.rate_limits import resolve_limit
 
     # 与盘后同步 (kline_sync.sync_and_persist_minute) 同用 resolve_limit (×0.8 安全
     # 系数): 此前裸 limits().rpm=60 与盘后解析出的 48 分属两个互不感知的 rpm 桶,
@@ -1818,7 +1818,7 @@ async def extend_history(request: Request):
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 
@@ -1905,7 +1905,7 @@ async def repair_daily(request: Request):
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.tickflow.capabilities import Cap
+        from app.data_providers.capability_set import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
             raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
 

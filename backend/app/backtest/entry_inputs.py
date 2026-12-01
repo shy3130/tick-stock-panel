@@ -294,7 +294,7 @@ class EntryInputData:
         )
 
     def freeze(self) -> str | None:
-        from app.tickflow.repository import replace_with_retry
+        from app.repository import replace_with_retry
 
         if not self._frames or self.version is not None:
             return self.version
