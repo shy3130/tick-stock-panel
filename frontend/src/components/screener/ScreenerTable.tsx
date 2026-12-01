@@ -11,8 +11,9 @@ import type { KlineRow, MinuteKlineRow } from '@/lib/api'
 import { fmtPrice, formatExtNumber } from '@/lib/format'
 import type { ColumnConfig } from '@/lib/screener-columns'
 import { getSignals, signalCls } from '@/lib/stock-table'
-import { boardTag, renderBuiltinDataCell } from '@/components/stock-table/primitives'
+import { boardTag, renderBuiltinDataCell, renderComputedCell } from '@/components/stock-table/primitives'
 import { resolveCandleConfig, resolveIntradayConfig, resolveChartLink } from '@/lib/list-columns'
+import { resolveDisplayValue, displayToneClass } from '@/lib/column-display'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
 import { MiniIntraday, type MiniIntradayYMode, type MiniIntradayAuctionSeries } from '@/components/stock-table/MiniIntraday'
 import { boardLimitRate } from '@/lib/price-limit'
@@ -147,6 +148,9 @@ function renderExtValue(
 ): ReactNode {
   if (val == null || Number.isNaN(val)) return <span className="text-muted">—</span>
   if (typeof val === 'number') {
+    // 列配置了显示规则 (表达式/着色): 按规则变换并着色, 优先于下方的数字格式
+    const ruled = resolveDisplayValue(val, col)
+    if (ruled) return <span className={`tabular-nums ${displayToneClass(ruled.tone)}`}>{ruled.text}</span>
     // 数字格式化: 千分位 + 单位换算 + 小数位(由列配置控制)
     const cfg = col.extDisplay
     const hasNumFmt = cfg?.thousandSeparator || (cfg?.unitConvert && cfg.unitConvert !== 'none')
@@ -225,6 +229,10 @@ export function ScreenerTable({
   }
 
   const renderCell = (r: any, col: ColumnConfig): ReactNode => {
+    // 合成列: 按模板拼接引用列的显示值
+    if (col.source.type === 'computed') {
+      return renderComputedCell(r, col, columns)
+    }
     // ext 列
     if (col.source.type === 'ext') {
       const { configId, fieldName } = col.source

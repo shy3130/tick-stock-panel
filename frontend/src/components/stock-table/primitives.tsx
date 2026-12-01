@@ -11,7 +11,8 @@
 import type { ReactNode } from 'react'
 import { fmtPrice, fmtPct, fmtBigNum, fmtVolume, priceColorClass, cnDateFromUtc, pricePrecision } from '@/lib/format'
 import type { ColumnConfig } from '@/lib/list-columns'
-import { NUM_CELL_CLASS } from '@/lib/stock-table'
+import { getSortValue, NUM_CELL_CLASS } from '@/lib/stock-table'
+import { resolveDisplayValue, displayToneClass, parseComputedTemplate, computedPartValue, resolveComputedPart } from '@/lib/column-display'
 
 // ===== 板块标识（自选/策略页统一口径） =====
 
@@ -55,6 +56,13 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig, assetType: stri
 
   const numCls = `${alignTdClass(col.align)} ${NUM_CELL_CLASS}`
   const digits = pricePrecision(assetType)
+
+  // 列配置了显示规则 (表达式/着色): 统一按数值套用规则, 不再走该列的专用格式。
+  // 规则不适用 (值缺失/非数值) 时落回下面的默认渲染, 仍显示 "—"
+  if (col.displayRule) {
+    const ruled = resolveDisplayValue(getSortValue(r, col), col)
+    if (ruled) return <td key={col.id} className={`${numCls} ${displayToneClass(ruled.tone)}`}>{ruled.text}</td>
+  }
 
   switch (key) {
     // 价格
@@ -177,6 +185,24 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig, assetType: stri
     default:
       return <td key={col.id} className={`${alignTdClass(col.align)} text-muted`}>—</td>
   }
+}
+
+/** 合成列单元格：按模板拼接引用列的显示值，各引用段沿用被引用列自己的显示规则与着色。
+ *  无引用/空模板的合成列显示 "—"（列还没配完）。 */
+export function renderComputedCell(r: any, col: ColumnConfig, columns: ColumnConfig[]): ReactNode | null {
+  if (col.source.type !== 'computed' || !col.computedConfig) return null
+  const segments = parseComputedTemplate(col.computedConfig)
+  const hasPart = segments.some(s => s.kind === 'part')
+  return (
+    <td key={col.id} className={`${alignTdClass(col.align)} ${NUM_CELL_CLASS}`}>
+      {hasPart ? segments.map((seg, i) => {
+        if (seg.kind === 'text') return <span key={i}>{seg.text}</span>
+        const refCol = columns.find(c => c.id === seg.part.columnId)
+        const resolved = resolveComputedPart(computedPartValue(r, seg.part), refCol)
+        return <span key={i} className={displayToneClass(resolved.tone)}>{resolved.text}</span>
+      }) : <span className="text-muted">—</span>}
+    </td>
+  )
 }
 
 /** 根据列对齐返回 td 基础 class（不含 num 样式） */

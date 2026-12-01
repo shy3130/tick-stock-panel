@@ -17,12 +17,14 @@ import {
   useSortable, verticalListSortingStrategy,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import { X, GripVertical, Plus, ChevronDown, ChevronRight, Database, Settings2, Search } from 'lucide-react'
+import { X, GripVertical, Plus, ChevronDown, ChevronRight, Database, Settings2, Search, Trash2 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import { QK } from '@/lib/queryKeys'
-import type { ColumnConfig, ColumnGroup, ExtColumnDisplayConfig, CandleColumnConfig, IntradayColumnConfig, AuctionBarWidth, ChartLinkConfig } from '@/lib/list-columns'
-import { resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS, resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline } from '@/lib/list-columns'
+import type { ColumnConfig, ColumnGroup, ExtColumnDisplayConfig, CandleColumnConfig, IntradayColumnConfig, AuctionBarWidth, ChartLinkConfig, ColumnDisplayRule, ComputedColumnConfig, ComputedColumnPart } from '@/lib/list-columns'
+import { resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS, resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline, supportsDisplayRule, createComputedColumn } from '@/lib/list-columns'
+import { resolveDisplayValue, displayToneClass, parseComputedTemplate, resolveComputedPart, unmappedTemplateAliases } from '@/lib/column-display'
+import { compileDisplayExpression } from '@/lib/display-expression'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
 import type { MinuteKlineRow, KlineRow } from '@/lib/api'
@@ -124,6 +126,9 @@ function isNumericFieldType(ft?: string): boolean {
   return true
 }
 
+/** 显示规则 / 合成列面板的输入框与下拉样式 */
+const RULE_INPUT_CLS = 'flex-1 min-w-0 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 placeholder:text-muted focus:outline-none focus:border-accent/50'
+
 /** 模块级空数组常量：extSchema 未加载时用，避免 `?? []` 每次创建新引用导致 useMemo 失效。 */
 const EMPTY_EXT_TABLES: readonly { id: string; label: string; mode: string; columns: { name: string; label: string; type: string }[] }[] = []
 
@@ -160,7 +165,146 @@ const PREVIEW_KLINES: KlineRow[] = [
   { date: '2026-10-16', open: 10.11, high: 10.22, low: 10.06, close: 10.18, volume: 5800 },
 ]
 
-function SortableActiveCol({ col, onRemove, onConfig, configOpen, extTableLabel, extConfig, candleConfig: candlePanel, intradayConfig: intradayPanel, strategiesConfig, showStandaloneToggle, onToggleStandalone }: {
+/** 显示规则字段组（表达式 / 着色 / 小数位 / 正号）。内置数值列与扩展列共用；
+ *  示例原始值可改，右侧即时预览变换与着色效果（零网络依赖）。 */
+function DisplayRuleFields({ col, onUpdate }: {
+  col: ColumnConfig
+  onUpdate: (patch: Partial<ColumnDisplayRule>) => void
+}) {
+  const rule = col.displayRule ?? {}
+  const [sample, setSample] = useState('-16')
+  const sampleNum = Number(sample)
+  const sampleOk = sample.trim() !== '' && Number.isFinite(sampleNum)
+  const compiled = compileDisplayExpression(rule.expression)
+  const error = compiled && 'error' in compiled ? compiled.error : null
+  // 规则未生效 (还没填表达式也没开着色) 时预览原值, 让人看得到起点
+  const preview = sampleOk
+    ? resolveDisplayValue(sampleNum, col) ?? { text: String(sampleNum), tone: null }
+    : null
+  return (
+    <>
+      <label className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">表达式</span>
+        <input
+          type="text"
+          aria-label="显示表达式"
+          value={rule.expression ?? ''}
+          onChange={e => onUpdate({ expression: e.target.value.trim() ? e.target.value : undefined })}
+          placeholder="x 为原始值，如 -x"
+          className={RULE_INPUT_CLS}
+        />
+      </label>
+      {error && <p className="text-[10px] text-warning pl-[72px]">{error}，保存前按原值显示</p>}
+      <label className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">着色</span>
+        <select
+          aria-label="着色"
+          value={rule.color ?? 'none'}
+          onChange={e => onUpdate({ color: e.target.value as NonNullable<ColumnDisplayRule['color']> })}
+          className={RULE_INPUT_CLS}
+        >
+          <option value="none">不着色</option>
+          <option value="sign">按正负（正=红，负=绿）</option>
+          <option value="invert">反向（正=绿，负=红）</option>
+        </select>
+      </label>
+      <label className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">小数位</span>
+        <select
+          aria-label="小数位"
+          value={rule.decimals ?? 'auto'}
+          onChange={e => onUpdate({ decimals: e.target.value === 'auto' ? undefined : Number(e.target.value) })}
+          className={RULE_INPUT_CLS}
+        >
+          <option value="auto">自动（整数 0 位，小数 2 位）</option>
+          {[0, 1, 2, 3, 4].map(d => <option key={d} value={d}>{d}</option>)}
+        </select>
+      </label>
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">正号</span>
+        <button
+          type="button"
+          onClick={() => onUpdate({ plusSign: !rule.plusSign })}
+          className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors duration-200 cursor-pointer ${
+            rule.plusSign ? 'bg-accent' : 'bg-elevated'
+          }`}
+          aria-pressed={!!rule.plusSign}
+          aria-label="正数显示加号"
+        >
+          <span className={`inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+            rule.plusSign ? 'translate-x-[14px]' : 'translate-x-0.5'
+          }`} />
+        </button>
+        <span className="text-[10px] text-muted">正数前显示 +，如 +16</span>
+      </div>
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">示例预览</span>
+        <input
+          type="number"
+          aria-label="示例原始值"
+          value={sample}
+          onChange={e => setSample(e.target.value)}
+          className="w-20 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 text-center focus:outline-none focus:border-accent/50"
+        />
+        <span className="text-[10px] text-muted">→</span>
+        <span className={`font-mono text-xs tabular-nums ${displayToneClass(preview?.tone ?? null)}`}>{preview ? preview.text : '—'}</span>
+      </div>
+      <p className="text-[10px] text-muted leading-relaxed">
+        表达式支持 x、数字、+ - * / %、括号及 abs/round/floor/ceil/sqrt/log/log10/min/max/pow；着色按变换后的值判断。合成列引用本列时沿用这里的规则。
+      </p>
+    </>
+  )
+}
+
+/** 合成列预览的示例原始值（按引用顺序取前几项的预设，再多按序号递增）；每项可改，即时看到拼接效果 */
+const COMPUTED_SAMPLE_VALUES = ['19', '-30', '2.5', '1234']
+
+function ComputedPreview({ col, columns }: { col: ColumnConfig; columns: ColumnConfig[] }) {
+  const cfg = col.computedConfig
+  const [samples, setSamples] = useState<Record<string, string>>({})
+  if (!cfg) return null
+  const sampleOf = (alias: string, idx: number): { raw: number | null; text: string } => {
+    const s = samples[alias] ?? (COMPUTED_SAMPLE_VALUES[idx] ?? String(100 + idx))
+    const n = Number(s)
+    return s.trim() === '' || !Number.isFinite(n) ? { raw: null, text: s } : { raw: n, text: s }
+  }
+  const segments = parseComputedTemplate(cfg)
+  return (
+    <>
+      {cfg.parts.length > 0 && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+          <span className="text-secondary w-16 shrink-0">示例数据</span>
+          {cfg.parts.map((p, i) => (
+            <label key={p.columnId} className="flex items-center gap-1">
+              <span className="text-[10px] text-muted">{p.alias}</span>
+              <input
+                type="number"
+                aria-label={`示例 ${p.alias}`}
+                value={sampleOf(p.alias, i).text}
+                onChange={e => setSamples(prev => ({ ...prev, [p.alias]: e.target.value }))}
+                className="w-16 h-6 rounded bg-elevated border border-border text-foreground text-[11px] px-1.5 text-center focus:outline-none focus:border-accent/50"
+              />
+            </label>
+          ))}
+        </div>
+      )}
+      <div className="flex items-center gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0">效果预览</span>
+        <span className="px-2 py-1 rounded bg-base border border-border/60 font-mono tabular-nums">
+          {segments.map((seg, i) => {
+            if (seg.kind === 'text') return <span key={i}>{seg.text}</span>
+            const idx = cfg.parts.findIndex(p => p.columnId === seg.part.columnId)
+            const refCol = columns.find(c => c.id === seg.part.columnId)
+            const resolved = resolveComputedPart(sampleOf(seg.part.alias, idx).raw, refCol)
+            return <span key={i} className={displayToneClass(resolved.tone)}>{resolved.text}</span>
+          })}
+        </span>
+      </div>
+    </>
+  )
+}
+
+function SortableActiveCol({ col, onRemove, onConfig, configOpen, extTableLabel, extConfig, candleConfig: candlePanel, intradayConfig: intradayPanel, strategiesConfig, computedConfig, ruleConfig, showStandaloneToggle, onToggleStandalone }: {
   col: ColumnConfig
   onRemove: (id: string) => void
   onConfig: (id: string | null) => void
@@ -170,6 +314,8 @@ function SortableActiveCol({ col, onRemove, onConfig, configOpen, extTableLabel,
   candleConfig: () => React.ReactNode
   intradayConfig: () => React.ReactNode
   strategiesConfig: () => React.ReactNode
+  computedConfig: () => React.ReactNode
+  ruleConfig: () => React.ReactNode
   showStandaloneToggle?: boolean
   onToggleStandalone?: (id: string) => void
 }) {
@@ -180,10 +326,15 @@ function SortableActiveCol({ col, onRemove, onConfig, configOpen, extTableLabel,
   const isCandle = col.source.type === 'builtin' && col.source.key === 'candle'
   const isIntraday = col.source.type === 'builtin' && col.source.key === 'intraday'
   const isStrategies = col.source.type === 'builtin' && col.source.key === 'strategies'
-  const hasConfig = isExt || isCandle || isIntraday || isStrategies
-  const label = isExt
-    ? `${col.label}（${extTableLabel}）`
-    : col.label
+  const isComputed = col.source.type === 'computed'
+  // 内置列里只有承载单一数值的才开放显示规则 (图表/标签/文本列不适用)
+  const hasRule = col.source.type === 'builtin' && supportsDisplayRule(col)
+  const hasConfig = isExt || isCandle || isIntraday || isStrategies || isComputed || hasRule
+  const label = isComputed
+    ? `${col.label}（合成列）`
+    : isExt
+      ? `${col.label}（${extTableLabel}）`
+      : col.label
 
   return (
     <>
@@ -248,7 +399,14 @@ function SortableActiveCol({ col, onRemove, onConfig, configOpen, extTableLabel,
         </button>
       </div>
       {hasConfig && configOpen && (
-        <div className="mb-1">{isExt ? extConfig() : isCandle ? candlePanel() : isIntraday ? intradayPanel() : strategiesConfig()}</div>
+        <div className="mb-1">
+          {isExt ? extConfig()
+            : isCandle ? candlePanel()
+              : isIntraday ? intradayPanel()
+                : isStrategies ? strategiesConfig()
+                  : isComputed ? computedConfig()
+                    : ruleConfig()}
+        </div>
       )}
     </>
   )
@@ -406,9 +564,105 @@ function extGranularityOf(
     const cols = columnsRef.current
     onChangeRef.current(cols.map(c => {
       if (c.id !== colId) return c
-      const { extDisplay, ...rest } = c
+      const { extDisplay, displayRule, ...rest } = c
       return rest
     }))
+  }, [])
+
+  const updateDisplayRule = useCallback((colId: string, patch: Partial<ColumnDisplayRule>) => {
+    const cols = columnsRef.current
+    onChangeRef.current(cols.map(c => {
+      if (c.id !== colId) return c
+      return { ...c, displayRule: { ...(c.displayRule || {}), ...patch } }
+    }))
+  }, [])
+
+  const resetDisplayRule = useCallback((colId: string) => {
+    const cols = columnsRef.current
+    onChangeRef.current(cols.map(c => {
+      if (c.id !== colId) return c
+      const { displayRule, ...rest } = c
+      return rest
+    }))
+  }, [])
+
+  /** 可被合成列引用的列: 承载单一数值的内置列与全部扩展列 (不含固定列与合成列自身一类) */
+  const referenceableCols = useMemo(
+    () => columns.filter(c => !c.pinned && c.source.type !== 'computed' && supportsDisplayRule(c)),
+    [columns],
+  )
+  const computedCols = useMemo(() => columns.filter(c => c.source.type === 'computed'), [columns])
+
+  /** 新建合成列并直接展开它的配置面板 */
+  const addComputedColumn = useCallback(() => {
+    const cols = columnsRef.current
+    const newCol = createComputedColumn(cols)
+    const next = [...cols]
+    const actionIdx = next.findIndex(c => c.id === 'builtin:action')
+    if (actionIdx >= 0) next.splice(actionIdx, 0, newCol)
+    else next.push(newCol)
+    onChangeRef.current(next)
+    setConfigOpenId(newCol.id)
+  }, [])
+
+  const updateComputedConfig = useCallback((colId: string, patch: Partial<ComputedColumnConfig>) => {
+    const cols = columnsRef.current
+    onChangeRef.current(cols.map(c => {
+      if (c.id !== colId) return c
+      return { ...c, computedConfig: { parts: [], template: '', ...(c.computedConfig || {}), ...patch } }
+    }))
+  }, [])
+
+  /** 加一条引用: 别名默认取扩展字段名 / 内置 key; 撞名 (常见于两张表的同名字段) 时
+   *  默认改用「表id.字段名」, 与后端 ext_columns 的写法一致, 看得出是哪张表; 模板还空着时顺手填上 {别名} */
+  const addComputedPart = useCallback((colId: string, columnId: string) => {
+    const target = columnsRef.current.find(c => c.id === columnId)
+    if (!target || target.source.type === 'computed') return
+    const base = target.source.type === 'ext' ? target.source.fieldName : target.source.key
+    onChangeRef.current(columnsRef.current.map(c => {
+      if (c.id !== colId || !c.computedConfig) return c
+      const parts = c.computedConfig.parts
+      if (parts.some(p => p.columnId === columnId)) return c
+      let alias = base
+      if (parts.some(p => p.alias.trim() === alias) && target.source.type === 'ext') {
+        alias = `${target.source.configId}.${target.source.fieldName}`
+      }
+      for (let n = 2; parts.some(p => p.alias.trim() === alias); n += 1) alias = `${base}${n}`
+      return {
+        ...c,
+        computedConfig: {
+          parts: [...parts, { alias, columnId, source: target.source }],
+          template: c.computedConfig.template.trim() ? c.computedConfig.template : `{${alias}}`,
+        },
+      }
+    }))
+  }, [])
+
+  /** 改一条引用。改别名时模板里的 {旧别名} 一并换成 {新别名} —— 别名和占位符是一份绑定的两端,
+   *  不能让改个名字就把绑定弄断 (清空再重打的过程也跟着走, 用允许空名的匹配)。 */
+  const updateComputedPart = useCallback((colId: string, columnId: string, patch: Partial<ComputedColumnPart>) => {
+    onChangeRef.current(columnsRef.current.map(c => {
+      if (c.id !== colId || !c.computedConfig) return c
+      const prev = c.computedConfig
+      let template = prev.template
+      if (patch.alias !== undefined) {
+        const old = prev.parts.find(p => p.columnId === columnId)?.alias ?? ''
+        template = template.replace(/\{([^{}]*)\}/g, (m, name: string) =>
+          (name as string).trim() === old.trim() ? `{${patch.alias}}` : m)
+      }
+      return { ...c, computedConfig: { ...prev, template, parts: prev.parts.map(p => p.columnId === columnId ? { ...p, ...patch } : p) } }
+    }))
+  }, [])
+
+  /** 永久删除列。「移出列表」只是隐藏; 合成列是用户自建的, 删除即移除定义 */
+  const deleteColumn = useCallback((colId: string, label: string) => {
+    if (!window.confirm(`删除合成列「${label}」？`)) return
+    setConfigOpenId(cur => (cur === colId ? null : cur))
+    onChangeRef.current(columnsRef.current.filter(c => c.id !== colId))
+  }, [])
+
+  const renameColumn = useCallback((colId: string, label: string) => {
+    onChangeRef.current(columnsRef.current.map(c => (c.id === colId ? { ...c, label } : c)))
   }, [])
 
   /** 恢复默认: 优先回到用户保存的「默认方案」快照; 没保存过才回退内置默认。
@@ -430,9 +684,10 @@ function extGranularityOf(
       if (id) defaultVisible.add(id)
     }
     const next = prev.map(c => {
-      const { candleConfig, intradayConfig, extDisplay, standalone, ...rest } = c
+      const { candleConfig, intradayConfig, extDisplay, standalone, displayRule, ...rest } = c
       if (c.pinned) return c
-      if (c.source.type === 'ext') return { ...rest, visible: false }
+      // 扩展列与合成列移出列表 (隐藏但保留定义, 左栏仍可重新勾选)
+      if (c.source.type === 'ext' || c.source.type === 'computed') return { ...rest, visible: false }
       return { ...rest, visible: defaultVisible.has(c.id) }
     })
     onChangeRef.current(next)
@@ -814,7 +1069,14 @@ function extGranularityOf(
             )}
           </>
         )}
-        {col.extDisplay && (
+        {/* 显示规则 (表达式/着色): 与内置数值列共用同一组字段; 生效时优先于上方的数字格式 */}
+        {col.source.type === 'ext' && isNumericFieldType(col.source.fieldType) && (
+          <>
+            <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">显示规则</div>
+            <DisplayRuleFields col={col} onUpdate={patch => updateDisplayRule(col.id, patch)} />
+          </>
+        )}
+        {(col.extDisplay || col.displayRule) && (
           <div className="flex justify-end pt-1">
             <button onClick={() => resetExtDisplay(col.id)} className="text-[10px] text-muted hover:text-foreground transition-colors">
               恢复默认
@@ -903,6 +1165,138 @@ function extGranularityOf(
       </div>
     </motion.div>
   )
+
+  // 内置数值列配置（目前只有显示规则：表达式 / 着色）
+  const renderRuleConfig = (col: ColumnConfig) => (
+    <motion.div
+      initial={{ height: 0, opacity: 0 }}
+      animate={{ height: 'auto', opacity: 1 }}
+      exit={{ height: 0, opacity: 0 }}
+      transition={{ duration: 0.15 }}
+      className="overflow-hidden"
+    >
+      <div className="pl-10 pr-3 py-2 space-y-2 border-l-2 border-accent/20 ml-[18px]">
+        <div className="text-[10px] text-muted">显示规则</div>
+        <DisplayRuleFields col={col} onUpdate={patch => updateDisplayRule(col.id, patch)} />
+        {col.displayRule && (
+          <div className="flex justify-end pt-1">
+            <button onClick={() => resetDisplayRule(col.id)} className="text-[10px] text-muted hover:text-foreground transition-colors">
+              恢复默认
+            </button>
+          </div>
+        )}
+      </div>
+    </motion.div>
+  )
+
+  // 合成列配置: 列名 + 引用列 (别名) + 模板, 附示例数据的效果预览
+  const renderComputedConfig = (col: ColumnConfig) => {
+    const cfg = col.computedConfig
+    if (!cfg) return null
+    /** 引用目标的完整名字: 「表 · 字段名（字段标签）」。两张表的同名字段 (如两张人气表都有 rank)
+     *  靠表名和字段名区分 —— 标签可能一样, 只看标签分不出来。 */
+    const refLabel = (c: ColumnConfig): string => {
+      if (c.source.type !== 'ext') return `${c.label} (${c.source.key})`
+      const table = extTableLabelMap.get(c.source.configId) || c.source.configId
+      return c.label && c.label !== c.source.fieldName
+        ? `${table} · ${c.source.fieldName}（${c.label}）`
+        : `${table} · ${c.source.fieldName}`
+    }
+    const unusedRefs = referenceableCols.filter(c => !cfg.parts.some(p => p.columnId === c.id))
+    const unmapped = unmappedTemplateAliases(cfg)
+    const trimmedAliases = cfg.parts.map(p => p.alias.trim())
+    const dupAliases = trimmedAliases.filter((a, i) => a && trimmedAliases.indexOf(a) !== i)
+    return (
+      <motion.div
+        initial={{ height: 0, opacity: 0 }}
+        animate={{ height: 'auto', opacity: 1 }}
+        exit={{ height: 0, opacity: 0 }}
+        transition={{ duration: 0.15 }}
+        className="overflow-hidden"
+      >
+        <div className="pl-10 pr-3 py-2 space-y-2 border-l-2 border-accent/20 ml-[18px]">
+          <label className="flex items-center gap-2 text-xs">
+            <span className="text-secondary w-16 shrink-0">列名</span>
+            <input
+              type="text"
+              aria-label="合成列列名"
+              value={col.label}
+              onChange={e => renameColumn(col.id, e.target.value)}
+              className={RULE_INPUT_CLS}
+            />
+          </label>
+          <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">引用列：模板占位符 {'{别名}'} ← 取自哪一列</div>
+          {cfg.parts.map(p => {
+            const refCol = columns.find(c => c.id === p.columnId)
+            return (
+              <div key={p.columnId} className="flex items-center gap-1.5 text-xs">
+                <input
+                  type="text"
+                  aria-label="引用别名"
+                  value={p.alias}
+                  onChange={e => updateComputedPart(col.id, p.columnId, { alias: e.target.value })}
+                  className="w-24 h-7 shrink-0 rounded bg-elevated border border-border text-foreground text-xs px-2 focus:outline-none focus:border-accent/50"
+                />
+                <span className="text-muted shrink-0" title="占位符的值取自右侧这一列">←</span>
+                <span className="flex-1 min-w-0 truncate text-secondary" title={refCol ? refLabel(refCol) : p.columnId}>
+                  {refCol ? refLabel(refCol) : p.columnId}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => updateComputedConfig(col.id, { parts: cfg.parts.filter(x => x.columnId !== p.columnId) })}
+                  className="shrink-0 p-1 rounded text-muted hover:text-danger hover:bg-elevated transition-colors"
+                  title="移除引用"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )
+          })}
+          <label className="flex items-center gap-2 text-xs">
+            <span className="text-secondary w-16 shrink-0">添加引用</span>
+            <select
+              aria-label="添加引用列"
+              value=""
+              disabled={unusedRefs.length === 0}
+              onChange={e => { if (e.target.value) addComputedPart(col.id, e.target.value) }}
+              className={RULE_INPUT_CLS}
+            >
+              <option value="">{unusedRefs.length === 0 ? '没有可引用的列' : '选择一列…'}</option>
+              {unusedRefs.map(c => <option key={c.id} value={c.id}>{refLabel(c)}</option>)}
+            </select>
+          </label>
+          <label className="flex items-center gap-2 text-xs">
+            <span className="text-secondary w-16 shrink-0">模板</span>
+            <input
+              type="text"
+              aria-label="合成列模板"
+              value={cfg.template}
+              onChange={e => updateComputedConfig(col.id, { template: e.target.value })}
+              placeholder="如 {rank}({rank_change})"
+              className={RULE_INPUT_CLS}
+            />
+          </label>
+          {unmapped.length > 0 && (
+            <p className="text-[10px] text-warning pl-[72px]">
+              模板里的 {unmapped.map(n => `{${n}}`).join('、')} 没有对应的引用列，会按文字原样显示
+            </p>
+          )}
+          {dupAliases.length > 0 && (
+            <p className="text-[10px] text-warning pl-[72px]">别名重复：{dupAliases.join('、')}，模板里只会取第一个</p>
+          )}
+          <p className="text-[10px] text-muted leading-relaxed">
+            {'{别名}'} 处显示该引用列的值，其余文字原样显示；引用列沿用它自己的显示规则（表达式/着色），到被引用列的配置里改。点击表头按第一个引用列排序。
+          </p>
+          <ComputedPreview col={col} columns={columns} />
+          <div className="flex justify-end pt-1">
+            <button onClick={() => deleteColumn(col.id, col.label)} className="text-[10px] text-muted hover:text-danger transition-colors">
+              删除合成列
+            </button>
+          </div>
+        </div>
+      </motion.div>
+    )
+  }
 
   // 日k / 分时 高度联动共享块: 在两个面板各渲染一次, 状态同读 resolveChartLink(columns)、
   // 同写分时一列的 intradayConfig.link —— 单一副本, 两面板不可能显示不一致。
@@ -1547,6 +1941,45 @@ function extGranularityOf(
                   暂无扩展数据表，可在「数据」页面创建
                 </div>
               )}
+
+              {/* 合成列: 用户自建的拼接列, 可引用内置数值列与扩展列 */}
+              <div className="pt-1 border-t border-border mt-1">
+                <div className="flex items-center gap-1.5 px-1 py-1.5">
+                  <Plus className="h-3 w-3 text-muted" />
+                  <span className="text-[10px] font-semibold text-muted uppercase tracking-wider">合成列</span>
+                  <button
+                    type="button"
+                    onClick={addComputedColumn}
+                    className="ml-auto text-[10px] text-accent hover:text-accent/80 transition-colors"
+                  >
+                    ＋ 新建
+                  </button>
+                </div>
+                {computedCols.length === 0 ? (
+                  <div className="text-[10px] text-muted px-1 pb-1.5 leading-relaxed">
+                    把几列拼进一格，如 名次(变化)。新建后选引用列、填模板。
+                  </div>
+                ) : (
+                  <div className="space-y-0.5 pb-1">
+                    {computedCols.map(c => (
+                      <div key={c.id} className="flex items-center gap-1 pr-1 rounded hover:bg-elevated/50 group">
+                        <button onClick={() => toggleVisible(c.id)} className="flex items-center gap-2 flex-1 min-w-0 py-1.5 text-left">
+                          {renderCheckbox(c.visible)}
+                          <span className={`flex-1 text-xs truncate ${c.visible ? 'text-foreground' : 'text-muted'}`}>{c.label}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => deleteColumn(c.id, c.label)}
+                          className="shrink-0 p-1 rounded text-muted opacity-0 group-hover:opacity-100 hover:text-danger hover:bg-elevated transition-colors"
+                          title="删除合成列"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
                 </div>
               </div>
 
@@ -1582,6 +2015,8 @@ function extGranularityOf(
                           candleConfig={() => renderCandleConfig(col)}
                           intradayConfig={() => renderIntradayConfig(col)}
                           strategiesConfig={() => renderStrategiesConfig(col)}
+                          computedConfig={() => renderComputedConfig(col)}
+                          ruleConfig={() => renderRuleConfig(col)}
                           showStandaloneToggle={showStandaloneToggle}
                           onToggleStandalone={toggleStandalone}
                         />

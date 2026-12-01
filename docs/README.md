@@ -7,7 +7,7 @@
 | 要完成的任务 | 文档 |
 | :--- | :--- |
 | 首次部署、升级、保留原数据 | [0.4.3 版本说明](./release-v0.4.3.md) · [部署指南](./deployment.md) · [访问密码](./deploy-password.md) · [环境和数据配置](./configuration.md) |
-| 使用自选、看板、监控、模拟盘等页面 | [操作说明书](../操作说明书.md) · [功能手册](./features.md) · [截图索引](../screenshots/README.md) |
+| 使用自选、看板、监控、模拟盘等页面 | [操作说明书](../操作说明书.md) · [功能手册](./features.md) · [自定义列规则](./features.md#自定义列显示规则与合成列) · [截图索引](../screenshots/README.md) |
 | 在个股详情配置字段、日 K 显示范围和指标 | [个股详情与自定义图表指标](./custom-chart-indicators.md) |
 | 自建策略、因子、信号或导入资源 | [策略指南](./strategy.md) · [导入与备份](./extension-packages.md) |
 | 分析市场阶段、挖掘因子与验证结果 | [市场环境](./market-phase.md) · [因子与策略挖掘](./mining.md) · [回测证据](./backtest-evidence.md) |
