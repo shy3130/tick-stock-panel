@@ -145,7 +145,7 @@ class MinuteRefreshService:
         if capset is None:
             return False
         try:
-            from app.tickflow.capabilities import Cap
+            from app.data_providers.capability_set import Cap
 
             return capset.has(Cap.INTRADAY_UNIVERSE)
         except Exception:

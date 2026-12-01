@@ -10,10 +10,10 @@ from typing import Optional
 import polars as pl
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
 from app.services import index_sync, kline_sync, preferences, trading_day  # noqa: F401
-from app.tickflow.capabilities import Cap
 
 logger = logging.getLogger(__name__)
 

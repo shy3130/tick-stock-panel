@@ -128,9 +128,9 @@ def scan_integrity(body: IntegrityScanIn, request: Request) -> dict:
 @router.post("/integrity/repair")
 def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     from app.data_providers import custom
+    from app.data_providers.capability_set import Cap
     from app.services import preferences
     from app.services.integrity_check import latest_report, run_repair
-    from app.tickflow.capabilities import Cap
 
     state = request.app.state
     report = latest_report(state.repo.store.data_dir)

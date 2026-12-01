@@ -21,14 +21,14 @@ from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
 from app.config import settings
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.parquet import parquet_glob
+from app.repository import KlineRepository
 from app.services import index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
-from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.pools import get_pool
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 

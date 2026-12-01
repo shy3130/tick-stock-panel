@@ -23,6 +23,7 @@ from typing import NamedTuple
 import polars as pl
 
 from app.data_providers.base import AssetType, ProviderRequestError
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.data_providers.minute_normalizer import (
     CANONICAL_MINUTE_COLS as CANONICAL_MINUTE_COLS,
 )
@@ -34,15 +35,14 @@ from app.data_providers.minute_normalizer import (
     _timestamp_to_beijing_datetime,
 )
 from app.data_providers.minute_stream import iter_minute_frames
+from app.data_providers.rate_limits import chunked, resolve_limit, sleep_between_batches
 from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
+from app.repository import KlineRepository, replace_with_retry
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
-from app.tickflow.capabilities import Cap, CapabilitySet
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
-from app.tickflow.repository import KlineRepository, replace_with_retry
 from app.tickflow.request_guard import (
     SDKCallTimeoutError as SDKCallTimeoutError,
 )
