@@ -111,6 +111,14 @@ def sync_instruments(data_dir: Path) -> int:
 
     if not all_rows:
         return 0
+    # 完整性校验(fail-closed): 上游部分失败时残缺维表会污染全库
+    # (2026-12-01 实测 2826/5584 行写盘)。不足 3000 行视为上游部分失败,
+    # 拒绝写盘保护既有维表 —— 数据源恢复后下次同步重试。
+    if len(all_rows) < 3000:
+        logger.error(
+            "instruments 同步结果异常(%d 行 < 3000), 疑似上游部分失败 —— "
+            "拒绝写盘以保护既有维表, 请排查数据源后重试", len(all_rows))
+        return 0
 
     df = pl.DataFrame(all_rows)
     df = _preserve_instrument_fields(df, data_dir)
