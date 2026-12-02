@@ -404,8 +404,10 @@ class DepthService:
             "symbol": pl.Utf8,
             "sealed_up": pl.Boolean,
             "sealed_down": pl.Boolean,
-            "ask1_vol": pl.Int64,
-            "bid1_vol": pl.Int64,
+            # 量为 double(JSON 365.0), Int64 strict 收 Float 值必失败
+            # (2026-12-02 实测: 涨停挂单价格量混入/量值小数, Int64/Float64 冲突)
+            "ask1_vol": pl.Float64,
+            "bid1_vol": pl.Float64,
             "status": pl.Utf8,
             "fetched_at": pl.Float64,
         })
