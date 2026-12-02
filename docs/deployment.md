@@ -124,6 +124,8 @@ BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
 git pull
 ```
 
+`dev.sh` / `dev.ps1` 启动时会比对 `uv.lock`、`pyproject.toml`、`package.json`、`pnpm-lock.yaml` 与上次安装时的指纹，发现变化（例如拉取了带新依赖的版本）会自动重新执行 `uv sync --frozen` 和 `pnpm install`，不必手动删 `.venv` / `node_modules`。手动启动的用户仍需自行重新安装依赖。
+
 > 用方式 A 镜像直跑(无本地仓库)的用户:`docker pull ghcr.io/shy3130/tick-stock-panel:latest` 后删除旧容器重跑;compose 换 `image:` 的用户执行 `docker compose pull && docker compose up -d`。
 
 > ⚠️ **方式 A 重建容器时必须保留 `-e DATA_DIR=/app/data` 与原有的宿主机数据目录挂载。** 更换启动目录时,相对的 `${PWD}/data` 也会指向另一份数据;建议使用固定宿主机绝对路径。自定义容器数据目录时,环境变量和挂载目标须一致。

@@ -166,21 +166,60 @@ free_port backend  "$BACKEND_PORT"
 free_port frontend "$FRONTEND_PORT"
 
 # ===== 3. 依赖安装 =====
-if [ ! -d "$BACKEND_DIR/.venv" ] || [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
-  if [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
-    info "同步后端 Python 依赖，extras: $BACKEND_EXTRAS"
-  else
-    info "后端首次启动 — 安装 Python 依赖(约 1-2 分钟)..."
-  fi
+# .venv / node_modules 不在 git 里, 而 git pull 可能改依赖声明 (v0.4.1 把后端依赖
+# 拆成 packages/ 下的 tivelo-* 包): 只在首次启动装依赖, 旧环境一启动就 ImportError。
+# 装完把「依赖声明指纹」记在环境目录里, 下次启动指纹变了 (如 git pull 之后) 就重新同步。
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256_cmd=(sha256sum)
+else
+  sha256_cmd=(shasum -a 256)  # macOS 默认只有 shasum
+fi
+deps_fingerprint() {
+  local label="$1"; shift
+  local f
+  {
+    echo "label:$label"
+    for f in "$@"; do
+      if [ -f "$f" ]; then cat "$f"; else echo "missing:$f"; fi
+    done
+  } | "${sha256_cmd[@]}" | cut -d' ' -f1
+}
+deps_stale() {
+  local stamp="$1" label="$2"; shift 2
+  [ "$(deps_fingerprint "$label" "$@")" != "$(cat "$stamp" 2>/dev/null || true)" ]
+}
+
+BACKEND_VENV="$BACKEND_DIR/.venv"
+BACKEND_DEPS_STAMP="$BACKEND_VENV/.tsp-deps-stamp"
+backend_sync_reason=""
+if [ ! -d "$BACKEND_VENV" ]; then
+  backend_sync_reason="后端首次启动 — 安装 Python 依赖(约 1-2 分钟)..."
+elif [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
+  backend_sync_reason="同步后端 Python 依赖，extras: $BACKEND_EXTRAS"
+elif deps_stale "$BACKEND_DEPS_STAMP" "$BACKEND_EXTRAS" "$BACKEND_DIR/uv.lock" "$BACKEND_DIR/pyproject.toml"; then
+  backend_sync_reason="后端 uv.lock / pyproject.toml 自上次安装后有变化 (git pull?) — 重新同步 Python 依赖..."
+fi
+if [ -n "$backend_sync_reason" ]; then
+  info "$backend_sync_reason"
   # macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable,
   # ${arr[@]+"${arr[@]}"} 守卫:数组为空时展开为零个参数,非空时逐个带引号展开。
   ( cd "$BACKEND_DIR" && uv sync --frozen ${BACKEND_EXTRA_ARGS[@]+"${BACKEND_EXTRA_ARGS[@]}"} )
+  deps_fingerprint "$BACKEND_EXTRAS" "$BACKEND_DIR/uv.lock" "$BACKEND_DIR/pyproject.toml" > "$BACKEND_DEPS_STAMP" 2>/dev/null || true
   ok "后端依赖装好了"
 fi
 
-if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
-  info "前端首次启动 — 安装 Node 依赖..."
+FRONTEND_MODULES="$FRONTEND_DIR/node_modules"
+FRONTEND_DEPS_STAMP="$FRONTEND_MODULES/.tsp-deps-stamp"
+frontend_sync_reason=""
+if [ ! -d "$FRONTEND_MODULES" ]; then
+  frontend_sync_reason="前端首次启动 — 安装 Node 依赖..."
+elif deps_stale "$FRONTEND_DEPS_STAMP" "" "$FRONTEND_DIR/package.json" "$FRONTEND_DIR/pnpm-lock.yaml"; then
+  frontend_sync_reason="前端 package.json / pnpm-lock.yaml 自上次安装后有变化 (git pull?) — 重新安装 Node 依赖..."
+fi
+if [ -n "$frontend_sync_reason" ]; then
+  info "$frontend_sync_reason"
   ( cd "$FRONTEND_DIR" && pnpm install )
+  deps_fingerprint "" "$FRONTEND_DIR/package.json" "$FRONTEND_DIR/pnpm-lock.yaml" > "$FRONTEND_DEPS_STAMP" 2>/dev/null || true
   ok "前端依赖装好了"
 fi
 
