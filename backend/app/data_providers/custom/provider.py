@@ -107,6 +107,29 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def __init__(self, config: CustomSourceConfig) -> None:
         super().__init__(config, lambda name: _token_from_env(name))
+        # 全市场股票池缓存: get_intraday_latest 缺省标的用。
+        # TSP 的 fetch_intraday_custom_latest 只传 count 不传 symbols, 源须自查股票池;
+        # /api/instruments 全量约 5600 行, 增量轮 3-6s 一次不能每轮重拉 → 10 分钟 TTL。
+        self._universe_cache: tuple[float, list[str]] | None = None
+        self._universe_ttl_s = 600.0
+
+    def _universe_symbols(self) -> list[str]:
+        """全市场股票池(symbol 列表), 带 TTL 缓存; 取不到时沿用上一份缓存。"""
+        now = time.monotonic()
+        cached = self._universe_cache
+        if cached is not None and now - cached[0] < self._universe_ttl_s:
+            return cached[1]
+        try:
+            rows = self.get_instruments("stock") or []
+        except Exception as e:  # noqa: BLE001 — 枚举失败退回旧缓存, 不打断增量轮
+            logger.warning("custom %s: 全市场股票池枚举失败: %s", self.name, e)
+            return cached[1] if cached else []
+        symbols = [str(r.get("symbol") or "").strip() for r in rows]
+        symbols = [s for s in symbols if s]
+        if symbols:
+            self._universe_cache = (now, symbols)
+            return symbols
+        return cached[1] if cached else []
 
 
     def validate(self) -> list[str]:
@@ -380,7 +403,12 @@ class GenericHTTPProvider(CheckedDailyClient):
         MinuteRefreshService 因此不再降级为「仅修复轮」, 可跑 3-10s 稳态节奏。
         symbols 缺省返回空帧 (调用方传全市场标的池)。
         """
-        targets = list(symbols or [])
+        targets = list(symbols) if symbols else []
+        if not targets:
+            # TSP 契约: fetch_intraday_custom_latest 只传 count, symbols 缺省 = 全市场。
+            # 自查股票池(带 600s 缓存)——此前直接返回空帧, 增量轮空转 → 连续空轮
+            # 被判为自愈信号, 反而退回 60s 全天修复轮 (2026-12-03 修正)。
+            targets = self._universe_symbols()
         if not targets:
             return pl.DataFrame()
         count = max(1, min(int(count), 30))
