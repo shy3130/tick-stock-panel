@@ -392,8 +392,8 @@ class DepthService:
                 "symbol": sym,
                 "sealed_up": e.get("sealed_up"),
                 "sealed_down": e.get("sealed_down"),
-                "ask1_vol": e.get("ask1_vol"),
-                "bid1_vol": e.get("bid1_vol"),
+                "ask1_vol": int(e.get("ask1_vol") or 0),
+                "bid1_vol": int(e.get("bid1_vol") or 0),
                 "status": e.get("status"),
                 "fetched_at": e.get("fetched_ts"),
             })
