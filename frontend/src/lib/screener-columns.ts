@@ -2,7 +2,7 @@
  * 策略结果列表自定义列配置。
  *
  * 内置列与分组与自选页 (watchlist-columns) 保持一致，额外保留策略特有的
- * 「策略」「评分」两列。通用列模型/合并/扩展列参数来自 list-columns。
+ * 「策略」「权重」两列。通用列模型/合并/扩展列参数来自 list-columns。
  */
 import { storage } from '@/lib/storage'
 import {
@@ -26,7 +26,7 @@ export const SCREENER_BUILTIN_COLUMNS: ColumnConfig[] = [
   { id: 'builtin:symbol', source: { type: 'builtin', key: 'symbol' }, label: '标的', visible: true, pinned: true, align: 'left' },
   // 策略特有列
   { id: 'builtin:strategies', source: { type: 'builtin', key: 'strategies' }, label: '策略', visible: true, align: 'left' },
-  { id: 'builtin:score', source: { type: 'builtin', key: 'score' }, label: '评分', visible: true, align: 'right' },
+  { id: 'builtin:score', source: { type: 'builtin', key: 'score' }, label: '权重', visible: true, align: 'right' },
   // 价格
   { id: 'builtin:price', source: { type: 'builtin', key: 'price' }, label: '现价', visible: true, align: 'right' },
   { id: 'builtin:pct', source: { type: 'builtin', key: 'pct' }, label: '涨跌幅', visible: true, align: 'right' },
