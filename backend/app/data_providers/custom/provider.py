@@ -393,47 +393,21 @@ class GenericHTTPProvider(CheckedDailyClient):
         if cfg.freq_param:
             override[cfg.freq_param] = freq
         chunks = chunked(symbols, cfg.batch)
-        # 窗口模式按自然日切段(5 日/段): 大窗口 × 多标的的单请求在 tdxapi 侧
-        # 逐股逐日串行(44 只 × 21 日 ≈ 130s)必然超 httpx 超时(ReadTimeout);
-        # 切段后单请求 44 只 × 5 日 ≈ 25s。非交易日段返回空帧(解码层已宽容)。
-        if start_time and end_time and (end_time.date() - start_time.date()).days > 5:
-            windows = self._split_minute_windows(start_time, end_time)
-        else:
-            windows = [(start_time, end_time)]
-        emitted = 0
-        for w_start, w_end in windows:
-            for i, chunk in enumerate(chunks):
-                self._minute_pacer.wait(ds_name, cfg.rpm,
-                                        (lambda cur=i: on_chunk_done(cur, len(chunks))) if on_chunk_done else None)
-                try:
-                    rows = self._request_rows(
-                        cfg, symbols=chunk, start_time=w_start, end_time=w_end,
-                        override_params=override or None, override_body=override or None,
-                    )
-                except Exception as exc:  # history failures must reach the task
-                    raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
-                df = self._mapped_frame(cfg, rows)
-                df = self._normalize_minute(df)
-                if df.is_empty() and len(windows) > 1:
-                    continue  # 空段(非交易日)直接跳过
-                yield df
-                emitted += 1
-                if on_chunk_done:
-                    on_chunk_done(emitted, len(chunks) * len(windows))
-
-    @staticmethod
-    def _split_minute_windows(start_time: datetime, end_time: datetime,
-                              window_days: int = 5) -> list[tuple[datetime, datetime]]:
-        """把 [start, end] 窗口切成不超过 window_days 的自然日段(末端对齐 end_time)。"""
-        windows: list[tuple[datetime, datetime]] = []
-        cur = start_time
-        while cur < end_time:
-            seg_end = min(cur + timedelta(days=window_days), end_time)
-            windows.append((cur, seg_end))
-            cur = seg_end
-        if not windows:
-            windows = [(start_time, end_time)]
-        return windows
+        for i, chunk in enumerate(chunks):
+            self._minute_pacer.wait(ds_name, cfg.rpm,
+                                    (lambda cur=i: on_chunk_done(cur, len(chunks))) if on_chunk_done else None)
+            try:
+                rows = self._request_rows(
+                    cfg, symbols=chunk, start_time=start_time, end_time=end_time,
+                    override_params=override or None, override_body=override or None,
+                )
+            except Exception as exc:  # history failures must reach the task
+                raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
+            df = self._mapped_frame(cfg, rows)
+            df = self._normalize_minute(df)
+            yield df
+            if on_chunk_done:
+                on_chunk_done(i + 1, len(chunks))
 
     def get_financials(
         self,
@@ -560,6 +534,27 @@ class GenericHTTPProvider(CheckedDailyClient):
 
 
     def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
+        # depth5: tdxapi 嵌套挂单量是 JSON int 形态(double 最短表示去掉 .0),
+        # 与价格 float 同数组混合, 泛型推断的 List/Int64 builder 冲突 →
+        # depth5 走显式 schema 特化构造(strict=False 容忍类型偏差)
+        if rows and isinstance(rows[0], dict) and "asks" in rows[0]:
+            for r in rows:
+                for k in ("asks", "bids"):
+                    v = r.get(k)
+                    if isinstance(v, list):
+                        r[k] = [[float(x[0]), float(x[1])] for x in v
+                                if isinstance(x, (list, tuple)) and len(x) >= 2]
+            df = pl.DataFrame(rows, schema={
+                "symbol": pl.Utf8,
+                "asks": pl.List(pl.List(pl.Float64)),
+                "bids": pl.List(pl.List(pl.Float64)),
+                "ask_prices": pl.List(pl.Float64),
+                "ask_volumes": pl.List(pl.Float64),
+                "bid_prices": pl.List(pl.Float64),
+                "bid_volumes": pl.List(pl.Float64),
+                "timestamp": pl.Float64,
+            }, strict=False)
+            return df
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
