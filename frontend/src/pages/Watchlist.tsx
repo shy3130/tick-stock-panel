@@ -784,10 +784,11 @@ export function Watchlist() {
   )
   // 分时列渲染配置（宽高, 来自列定制, 已钳制边界; 量带/高度受联动 link 影响）
   const intradayResolved = useMemo(() => resolveIntradayConfig(intradayColumn?.intradayConfig, chartLink), [intradayColumn, chartLink])
-  // 分时图依赖分钟K批量数据 (kline.minute.batch), 无数据时开了列也不拉
+  // 分时图支持分钟K批量 (kline.minute.batch) 或全量分钟 (intraday.universe) 本地落盘读
   const caps = useCapabilities()
   const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
-  const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
+  const hasFullMinute = !!caps.data?.capabilities?.['intraday.universe']
+  const intradayVisible = !!intradayColumn && (hasMinuteBatch || hasFullMinute) && intradayChartVisible
 
   // 计算可见列（列是否出现只由自定义列配置决定）
   const visibleColumns = useMemo(() => {

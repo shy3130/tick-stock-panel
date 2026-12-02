@@ -657,7 +657,8 @@ export function Screener() {
   })
   const fullMinuteHealthy = !!refreshStatus.data?.healthy
   const hasMinuteBatch = !!caps.data?.capabilities?.['kline.minute.batch']
-  const intradayVisible = !!intradayColumn && hasMinuteBatch && intradayChartVisible
+  const hasFullMinute = !!caps.data?.capabilities?.['intraday.universe']
+  const intradayVisible = !!intradayColumn && (hasMinuteBatch || hasFullMinute) && intradayChartVisible
 
   // 分时数据加载策略 (与自选页一致, 简洁优先):
   //  - 全量加载当前列表 symbol, 但按数据源 batch 上限截断,
@@ -673,11 +674,11 @@ export function Screener() {
     () => displayRows.map((r: any) => r.symbol),
     [displayRows],
   )
-  // 拉模型 (走批量接口) 才截断到 batch 上限; 全量分钟健康时读本地分区无上限
-  const intradayTruncated = intradayVisible && !fullMinuteHealthy && allIntradaySymbols.length > minuteBatchCap
+  // 拉模型 (走批量接口) 才截断到 batch 上限; 全量分钟健康或仅全量分钟时读本地分区无上限
+  const intradayTruncated = intradayVisible && hasMinuteBatch && !fullMinuteHealthy && allIntradaySymbols.length > minuteBatchCap
   const intradaySymbols = useMemo(
     () => intradayTruncated ? allIntradaySymbols.slice(0, minuteBatchCap) : allIntradaySymbols,
-    [allIntradaySymbols, intradayTruncated, minuteBatchCap, fullMinuteHealthy],
+    [allIntradaySymbols, intradayTruncated, minuteBatchCap],
   )
   const intradayRequestSymbols = useMemo(
     () => [...new Set(intradaySymbols)].sort(),
@@ -687,7 +688,7 @@ export function Screener() {
   const minuteBatch = useMinuteBatchQuery(intradayRequestSymbols, {
     // 共享增量缓存; 切换列表时立即补拉当前标的, 不依赖轮询是否开启。
     enabled: intradayVisible && documentVisible,
-    preferLocal: fullMinuteHealthy,
+    preferLocal: fullMinuteHealthy || !hasMinuteBatch,
     // 仅当开启分时刷新偏好 且 盘中实时行情运行时 才轮询 (省 rpm)
     refetchInterval: (intradayRefreshEnabled && realtimeRunning)
       ? pollingInterval(intradayRefreshInterval * 1000, false, documentVisible) : false,
