@@ -185,3 +185,92 @@ def test_shift_and_rolling_warmup_accumulate():
     compiled = compile_python_expression('ctx.col("close").shift(200).rolling_mean(80).over("symbol")')
     assert compiled.ok
     assert compiled.warmup_bars == 281
+
+
+@pytest.mark.parametrize("source", [
+    'ctx.col("close").shift(-1)', 'ctx.col("close").diff(n=-1)',
+    'ctx.col("close").pct_change(-2)', 'ctx.col("close").rolling_mean(3, center=True)',
+    'ctx.col("close").fill_null(strategy="backward")', 'ctx.col("close").backward_fill()',
+    'ctx.col("close").fill_null(strategy="mean")', 'ctx.col("close").cum_sum(reverse=True)',
+    'lag = -1\nctx.col("close").shift(lag)', 'ctx.col("close").reverse()',
+    'ctx.col("close").mean()', 'ctx.col("close").shift(ctx.col("offset"))',
+    'ctx.col("close").sum().over("date", ctx.col("group").shift(1))',
+])
+def test_t2_excludes_future_observations_in_both_compilers(source):
+    from tivelo_backtest.research.py_expr import compile_python_expression as compile_standalone
+
+    for compile_factor in (compile_python_expression, compile_standalone):
+        result = compile_factor(source)
+        assert not result.ok
+        assert "E215" in {error.code for error in result.errors}
+
+
+def test_causal_factor_keeps_earlier_values_when_future_rows_are_appended():
+    from tivelo_backtest.research.py_expr import compile_python_expression as compile_standalone
+
+    source = 'ctx.col("close").forward_fill().shift(1).rolling_mean(2).over("symbol")'
+    history = pl.DataFrame({"symbol": ["A"] * 5, "close": [4., None, 8., 6., 200.]})
+    for compile_factor in (compile_python_expression, compile_standalone):
+        result = compile_factor(source)
+        assert result.ok
+        full = history.select(result.expr).to_series().to_list()
+        assert full[:4] == history.head(4).select(result.expr).to_series().to_list()
+        assert full[3] == 6.
+
+
+def test_implicit_lag_is_local_to_each_symbol_on_a_multi_asset_panel():
+    from tivelo_backtest.research.py_expr import compile_python_expression as compile_standalone
+
+    from app.factors.dsl import FACTOR_COLUMN
+
+    panel = pl.DataFrame({"symbol": ["A", "A", "B", "B"], "date": [1, 2, 1, 2],
+                          "close": [10., 99., 20., 88.]})
+    for compile_factor in (compile_python_expression, compile_standalone):
+        lag = compile_factor('ctx.col("close").shift(1)')
+        output = lag.frame_transform(panel)
+        assert output[FACTOR_COLUMN].to_list() == [None, 10., None, 20.]
+        prior = lag.frame_transform(panel.filter(pl.col("date") == 1))
+        assert prior[FACTOR_COLUMN].to_list() == [None, None]
+
+
+def test_named_lag_sets_both_compilers_warmup_and_input_window():
+    from tivelo_backtest.research.py_expr import compile_python_expression as compile_standalone
+
+    source = 'n = 20\nctx.col("close").shift(n)'
+    for compile_factor in (compile_python_expression, compile_standalone):
+        lag = compile_factor(source)
+        assert lag.ok
+        assert lag.warmup_bars == 21
+        assert lag.input_windows == (("close", 20),)
+
+
+def test_t2_materialization_skips_cache_from_the_old_window_semantics(monkeypatch):
+    from app.strategy.scoring import materialize_scoring_columns
+
+    monkeypatch.setattr(materialize_cache, "_MIN_ROWS", 1)
+    source = 'ctx.col("close").shift(1)'
+    spec = register_definition({"id": "uf_t2_cached_lag", "label": "lag", "kind": "custom",
+                                "lang": "python", "formula": source, "status": "active"})
+    panel = pl.DataFrame({"symbol": ["A", "A", "B"], "date": [1, 2, 1], "close": [2., 3., 8.]})
+    try:
+        key = materialize_cache.cache_key(spec.id, source, spec.version, panel, {"symbol", "date", "close"})
+        materialize_cache.put_cached(key, pl.Series(spec.id, [None, 2., 3.]))
+        result = materialize_scoring_columns(panel, [spec.id])
+        assert result[spec.id].to_list() == [None, 2., None]
+    finally:
+        unregister_factor(spec.id)
+
+
+@pytest.mark.parametrize("window", ["", '.over("symbol")', '.over("symbol", order_by="date")'])
+def test_lags_follow_trade_dates_when_rows_arrive_out_of_order(window):
+    from tivelo_backtest.research.py_expr import compile_python_expression as compile_standalone
+
+    from app.factors.dsl import FACTOR_COLUMN
+
+    panel = pl.DataFrame({"symbol": ["A", "B", "A", "B"], "date": [2, 2, 1, 1], "close": [90., 80., 10., 20.]})
+    for compile_factor in (compile_python_expression, compile_standalone):
+        result = compile_factor('ctx.col("close").shift(1)' + window)
+        assert result.ok
+        output = result.frame_transform(panel)
+        assert output[FACTOR_COLUMN].to_list() == [10., 20., None, None]
+        assert output["date"].to_list() == panel["date"].to_list()

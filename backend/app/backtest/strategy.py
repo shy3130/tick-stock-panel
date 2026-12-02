@@ -1757,6 +1757,11 @@ class StrategyBacktestService:
                              "phase": "dynamic_signals"})
 
         position_policy_compute, position_policy_params = _resolve_position_policy(config)
+        # Fused and weighted scores retain their numerical value for thresholds and attribution.
+        # Matrix strategies and unweighted panel order_by already encode their sort direction.
+        use_strategy_order = s.execution_backend == "composite" or (
+            _panel_backend(s.execution_backend) and bool(effective_scoring(s.meta.get("scoring"), overrides))
+        )
         matcher_config = MatcherConfig(
             matching=config.matching,
             entry_fill=config.entry_fill,
@@ -1781,6 +1786,7 @@ class StrategyBacktestService:
             position_policy_params=position_policy_params,
             minute_fill=config.minute_fill,
             asset_type=config.asset_type,
+            score_descending=bool(s.meta.get("descending", True)) if use_strategy_order else True,
         )
         t_signal = time.perf_counter()
         selection_stats: dict[str, int | bool]
@@ -2845,22 +2851,23 @@ class StrategyBacktestService:
                 candidate_filter=self._build_candidate_filter_mask,
                 factor_snapshot=factor_snapshot,
             )
-        basic_mask = pl.Series("_basic", [True] * len(panel), dtype=pl.Boolean)
+        basic_mask = None
         if basic_filter and basic_filter.get("enabled", True):
             expr = StrategyEngine._basic_filter_expr(panel, basic_filter)
             if expr is not None:
                 basic_mask = panel.select(expr.alias("_basic"))["_basic"].fill_null(False).cast(pl.Boolean)
-        candidate = basic_mask & self._build_candidate_filter_mask(panel, strategy, params)
-        panel = self._apply_score(
-            panel, strategy, overrides, universe_mask=candidate, factor_snapshot=factor_snapshot,
-        )
-        entry = self._build_entry_mask_from_candidate(panel, candidate, strategy, entry_signals)
+        candidate = self._build_candidate_filter_mask(panel, strategy, params, basic_mask)
         overlay = StrategyEngine._effective_overlay(overrides)
         if overlay:
             mask, error = self._overlay_panel_mask(panel, overlay)
             if error is not None:
                 raise ValueError(error)
-            entry = entry & mask
+            if mask is not None:
+                candidate = candidate & mask
+        panel = self._apply_score(
+            panel, strategy, overrides, universe_mask=candidate, factor_snapshot=factor_snapshot,
+        )
+        entry = self._build_entry_mask_from_candidate(panel, candidate, strategy, entry_signals)
         exits = self._build_signal_mask(panel, exit_signals, "_exit")
         return panel, candidate, entry, exits
 
@@ -2879,51 +2886,36 @@ class StrategyBacktestService:
         panel: pl.DataFrame,
         s: StrategyDef,
         params: dict,
+        basic_mask: pl.Series | None = None,
     ) -> pl.Series:
-        """生成策略候选层 mask。filter_history/filter 决定候选池, 不包含 entry_signals。"""
-        false_mask = pl.Series("_candidate_filter", [False] * len(panel), dtype=pl.Boolean)
-        true_mask = pl.Series("_candidate_filter", [True] * len(panel), dtype=pl.Boolean)
+        """Apply the scanner's history, basic and daily snapshot filters in order."""
+        if not s.filter_history_fn and not s.filter_fn:
+            if basic_mask is not None:
+                return basic_mask
+            return pl.Series("_candidate_filter", [True] * len(panel), dtype=pl.Boolean)
 
-        history_failed = False
-        # 优先: filter_history_fn 策略 (涨停/反包等多日形态, 与策略路径共用同一逻辑)
-        if s.filter_history_fn:
-            try:
-                hit_df = s.filter_history_fn(panel, params)
-                if hit_df is None or hit_df.is_empty():
-                    return false_mask
-                # 命中行 (symbol,date) → 转 panel 等长布尔 mask
-                hits = hit_df.select(["symbol", "date"]).unique()
-                marked = (
-                    panel.select(["symbol", "date"])
-                    .join(
-                        hits.with_columns(pl.lit(True).alias("_hit")),
-                        on=["symbol", "date"],
-                        how="left",
-                    )
-                )
-                return marked["_hit"].fill_null(False).cast(pl.Boolean)
-            except Exception as e:
-                history_failed = True
-                logger.warning("strategy filter_history_fn failed: %s", e)
-                # 失败则回退到 filter_fn (若存在)
-
-        # 策略 filter_fn: 候选层 (filter_history 不可用或失败时)
-        if s.filter_fn:
-            try:
-                expr = s.filter_fn(panel, params)
-                if expr is not None:
-                    result = panel.select(expr.alias("_candidate_filter"))
-                    if not result.is_empty():
-                        return result["_candidate_filter"].fill_null(False).cast(pl.Boolean)
-            except Exception as e:
-                logger.warning("strategy filter_fn failed: %s", e)
-                return false_mask
-
-        if history_failed:
-            return false_mask
-
-        # 没有策略候选层时, 由 entry_signals 直接决定买点。
-        return true_mask
+        keys = ["symbol", "date"]
+        try:
+            candidates = s.filter_history_fn(panel, params) if s.filter_history_fn else panel
+            if basic_mask is not None:
+                if candidates is panel:
+                    candidates = panel.filter(basic_mask)
+                else:
+                    eligible = panel.select(keys).filter(basic_mask)
+                    candidates = candidates.join(eligible, on=keys, how="semi", maintain_order="left")
+            if s.filter_fn and not candidates.is_empty():
+                # Plugins may read the supplied DataFrame eagerly while building
+                # their expression. Give each call the same daily snapshot as scan.
+                daily_keys = [
+                    day.filter(s.filter_fn(day, params)).select(keys)
+                    for _, day in candidates.group_by("date", maintain_order=True)
+                ]
+                candidates = pl.concat(daily_keys)
+            matched = candidates.select(keys).unique().with_columns(pl.lit(True).alias("_hit"))
+            marked = panel.select(keys).join(matched, on=keys, how="left", maintain_order="left")
+            return marked["_hit"].fill_null(False)
+        except Exception as exc:
+            raise ValueError(f"策略候选过滤失败: {exc}") from exc
 
     @staticmethod
     def _overlay_panel_mask(
@@ -3336,7 +3328,7 @@ class StrategyBacktestService:
 
         order_by = s.meta.get("order_by")
         if order_by and order_by != "score" and order_by in work.columns:
-            direction = 1 if s.meta.get("descending", True) else -1
+            direction = 1 if scoring or s.meta.get("descending", True) else -1
             score_expr = pl.col(order_by).fill_null(0) * direction
             if has_universe:
                 score_expr = pl.when(pl.col("_score_universe")).then(score_expr).otherwise(0.0)

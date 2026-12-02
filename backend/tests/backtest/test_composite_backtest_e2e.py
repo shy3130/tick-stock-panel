@@ -168,3 +168,25 @@ def test_worker_strategy_dirs_includes_composite(tmp_path):
     assert "composite" in dir_names, f"worker._strategy_dirs 缺 composite 目录: {dir_names}"
     assert "custom" in dir_names
     assert "ai" in dir_names
+
+
+@pytest.mark.parametrize(("descending", "expected"), [(True, "600000.SH"), (False, "000001.SZ")])
+def test_composite_portfolio_respects_parents_fused_score_order(composite_setup, monkeypatch, descending, expected):
+    from app.backtest.matrix import make_signal_matrix
+
+    service, _ = composite_setup
+    strategy_id = "custom_e2e_blend"
+    service.strategy_engine.get(strategy_id).meta["descending"] = descending
+
+    def daily_scores(children, market, *args):
+        scores = np.broadcast_to(np.array([10., 20., 30.]), market.shape)
+        return make_signal_matrix(market.shape, entry=np.ones(market.shape), score=scores)
+
+    monkeypatch.setattr(service, "_generate_composite_signal_matrix", daily_scores)
+    result = service.run(StrategyBacktestConfig(
+        strategy_id=strategy_id, symbols=None, start=date(2025, 2, 1), end=date(2025, 3, 1),
+        mode="position", max_positions=1, matching="close_t", holding_days=2,
+        overrides={"basic_filter": {"enabled": False}},
+    ))
+    assert result.error is None
+    assert result.trades[0]["symbol"] == expected

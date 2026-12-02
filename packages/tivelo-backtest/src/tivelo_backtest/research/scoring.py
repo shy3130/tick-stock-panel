@@ -301,6 +301,11 @@ def _rolling_corr_expr(
     ).otherwise(None)
 
 
+def factor_cache_formula(formula: str, lang: str) -> str:
+    """Keep T2 results computed with older window semantics outside the current cache."""
+    return f"t2-causal-v1:{formula}" if lang == "python" else formula
+
+
 def materialize_scoring_columns(
     frame: pl.DataFrame,
     names: Collection[str],
@@ -355,7 +360,8 @@ def _materialize_scoring_layer(
         spec = catalog.get(str(name))
         if spec is None or spec.kind != "custom" or name in frame.columns:
             continue
-        if getattr(spec, "lang", "dsl") == "python":
+        lang = getattr(spec, "lang", "dsl")
+        if lang == "python":
             compiled = compile_python(spec.formula_text)
         else:
             compiled = compile_dsl(spec.formula_text)
@@ -364,7 +370,7 @@ def _materialize_scoring_layer(
         if compiled.frame_transform is None:
             continue
         key = cache.cache_key(
-            str(name), spec.formula_text, spec.version, frame,
+            str(name), factor_cache_formula(spec.formula_text, lang), spec.version, frame,
             spec.inputs | ({"symbol", "date"} & set(frame.columns)),
         ) if cache is not None else None
         if cache is not None and key is not None:

@@ -620,3 +620,29 @@ def test_chinext_302_no_limit_window_follows_gem_registration_date():
 
     # 2023-02-17 主板注册制之前、2020-08-24 创业板注册制之后上市
     assert no_limit_window_days("302001.SZ", date(2021, 6, 1)) == 5
+
+
+@pytest.mark.parametrize("prior", [None, 0., float("nan"), float("inf")])
+def test_intraday_limit_requires_valid_session_reference(prior):
+    from app.indicators.pipeline import _compute_limit_signals_today
+
+    symbol = "600000.SH"
+    frame = pl.DataFrame({
+        "symbol": [symbol], "date": [date(2026, 11, 26)], "raw_close": [10.0],
+        "close_right": [9.0], "_adj_factor": [0.9],
+        "_prev_close_raw": pl.Series([prior], dtype=pl.Float64),
+    })
+    instrument = pl.DataFrame({"symbol": [symbol]})
+    missing = _compute_limit_signals_today(frame, instrument)
+    assert missing["limit_up_price"].item() is None
+    assert missing["limit_down_price"].item() is None
+    assert missing["consecutive_limit_ups"].item() == 0
+
+    exchange = _compute_limit_signals_today(frame, instrument.with_columns(
+        pl.lit(date(2026, 11, 26)).alias("as_of"), pl.lit(11.).alias("limit_up"),
+    ))
+    assert exchange["limit_up_price"].item() == pytest.approx(10.995)
+    assert exchange["limit_down_price"].item() is None
+    normal = _compute_limit_signals_today(frame.with_columns(pl.lit(10.).alias("_prev_close_raw")), instrument)
+    assert normal["limit_up_price"].item() == pytest.approx(10.995)
+    assert normal["consecutive_limit_ups"].item() == 0

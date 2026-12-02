@@ -24,9 +24,9 @@ from pathlib import Path
 import polars as pl
 
 from app.config import settings
-from app.tickflow.capabilities import Cap, CapabilitySet
+from app.data_providers.capability_set import Cap, CapabilitySet
+from app.data_providers.rate_limits import chunked, resolve_limit
 from app.tickflow.client import get_client
-from app.tickflow.rate_limits import chunked, resolve_limit
 
 logger = logging.getLogger(__name__)
 

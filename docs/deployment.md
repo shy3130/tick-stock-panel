@@ -11,11 +11,12 @@
 Docker 镜像工作流在推送到 `main`、推送 `v*` 标签或手动运行时构建多架构镜像（`linux/amd64`、`linux/arm64`）并发布到 GHCR。手动选择候选分支构建时会上传提交 SHA 对应的镜像标签。按目标版本选择镜像标签后即可直接拉取运行。[构建工作流](../.github/workflows/docker.yml)
 
 ```bash
-docker run -d --name tsp -p 3018:3018 -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" ghcr.io/shy3130/tick-stock-panel:latest
+# 先从 .env.example 复制出 .env，并设置 AUTH_PASSWORD
+docker run -d --name tsp -p 127.0.0.1:3018:3018 --env-file .env -e DATA_DIR=/app/data -v "${PWD}/data:/app/data" ghcr.io/shy3130/tick-stock-panel:latest
 # 打开 http://localhost:3018
 ```
 
-- 需要配置时:从 `.env.example` 复制出 `.env`,命令里加 `--env-file .env`,保留 `-e DATA_DIR=/app/data` 与数据挂载,避免旧镜像把 `DATA_DIR=./data` 解析到未挂载的 `/data`。
+- 首次启动可通过 `--env-file .env` 预置密码。保留 `-e DATA_DIR=/app/data` 与数据挂载,避免旧镜像把 `DATA_DIR=./data` 解析到未挂载的 `/data`。
 - 自定义绝对数据路径会原样保留,需要把宿主机目录挂载到相同目标。Compose 用户需要同时调整 `environment` 和 `volumes`,仅修改 `.env` 不会覆盖 Compose 中明确指定的路径。
 - 自定义数据源等服务跑在宿主机、容器内需通过 `host.docker.internal` 访问时,Linux 的 `docker run` 要在命令里加 `--add-host=host.docker.internal:host-gateway`(Docker Desktop 的 macOS/Windows 默认已可解析;方式 B 的 compose 已在 `extra_hosts` 配好),否则报 `Name or service not known`。
 - 镜像默认包含 Tivelo 回测引擎。老 CPU（无 AVX2）请用方式 B 通过 `BACKEND_EXTRAS=legacy-cpu` 自构建。
@@ -39,6 +40,7 @@ docker rm -f tsp
 
 ```bash
 cp .env.example .env
+# 在 .env 中设置 AUTH_PASSWORD 后启动
 docker compose up --build
 # 打开 http://localhost:3018
 ```
@@ -177,11 +179,11 @@ Windows 覆盖安装会沿用安装器登记的原安装位置；只有新装时
 
 ## 访问密码设置(公网部署必读)
 
-面板部署在公网服务器时,首次设置访问密码有限制 —— **必须从本机或内网访问**,以防公网上陌生人抢先设置密码锁死你的面板。
+从浏览器首次设置访问密码，需要通过服务器本机的回环地址访问。Docker、反向代理和局域网共享部署可在启动时预置密码。
 
 如果你在公网浏览器直接打开页面,会看到提示:
 
-> 首次设置密码仅允许本机或内网访问,请通过 SSH/本地浏览器操作
+> 请通过服务器本机回环地址设置密码；Docker 或远程部署请预置 AUTH_PASSWORD
 
 有两种方式解决,任选其一。
 
@@ -215,7 +217,7 @@ AUTH_PASSWORD='你的密码'
 rm data/user_data/auth.json   # 停服后执行,清空后重启
 ```
 
-### 方式二:SSH 端口转发
+### 方式二:SSH 端口转发（直接运行后端时）
 
 不用改配置,在你**自己电脑**的终端执行(不是服务器上):
 
@@ -248,8 +250,8 @@ ssh -L 3018:127.0.0.1:3018 root@123.45.67.89
 
 ### 原理说明
 
-- **为什么限制本机/内网?** 面板部署到公网后,任何人都能访问 URL。如果不限制,攻击者可以在你之前打开页面、设置一个密码,把你的面板锁死。
-- **本机/内网如何判断?** 后端检查客户端 IP 是否属于 `127.0.0.1 / ::1 / 10.x / 192.168.x / 172.16-31.x`。
+- **为什么限制本机？** 局域网中的其他设备也能打开面板，首次设置应由服务器操作者完成。
+- **本机如何判断？** 浏览器地址和客户端都须为回环地址，如 `127.0.0.1` 或 `::1`。容器网桥和局域网部署使用 `AUTH_PASSWORD` 初始化。
 - **SSH 转发为什么有效?** `-L` 把本机端口通过 SSH 隧道转发到服务器的 `127.0.0.1`,等同于在服务器本地访问,客户端 IP 变成 `127.0.0.1`,通过校验。
 - **反向代理注意:** 若面板在 Nginx 等反代之后,需正确配置 `X-Forwarded-For` 头,后端据此取真实客户端 IP。
 

@@ -984,8 +984,12 @@ class QuoteService:
                     partial_assets.add(asset)
             _core_syms = sorted(set(_core_syms))
             if _core_syms:
-                from app.tickflow.capabilities import Cap, CapabilitySet
-                from app.tickflow.rate_limits import chunked, resolve_limit, sleep_between_batches
+                from app.data_providers.capability_set import Cap, CapabilitySet
+                from app.data_providers.rate_limits import (
+                    chunked,
+                    resolve_limit,
+                    sleep_between_batches,
+                )
 
                 capset = getattr(self._app_state, "capabilities", None) if self._app_state else None
                 limit = resolve_limit(capset or CapabilitySet(), Cap.QUOTE_BATCH, default_batch=200)
@@ -2166,7 +2170,7 @@ class QuoteService:
                 from datetime import timedelta
 
                 from app.indicators.pipeline import compute_enriched
-                from app.tickflow.repository import _live_agg_window_start
+                from app.repository import _live_agg_window_start
 
                 logger.info("enriched 全量计算 (live_agg=%s, 上次日期=%s)",
                             "ok" if not live_agg.is_empty() else "空", prev_date)

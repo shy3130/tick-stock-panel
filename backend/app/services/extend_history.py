@@ -20,11 +20,11 @@ import logging
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
+from app.data_providers.capability_set import Cap, CapabilitySet
 from app.parquet import parquet_glob
+from app.repository import KlineRepository
 from app.services import kline_sync
 from app.services.pipeline_jobs import job_store
-from app.tickflow.capabilities import Cap, CapabilitySet
-from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 

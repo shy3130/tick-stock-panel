@@ -68,7 +68,8 @@ Before changing anything, check the upstream and downstream along this chain. It
 | --- | --- | --- |
 | `backend/app/api/` | HTTP, SSE, parameter validation, and response mapping | Keep it thin. No heavy computation, full scans, or data-source-specific business logic |
 | `backend/app/services/` | Synchronization, realtime quotes, notifications, and other business orchestration | Compose domain capabilities. Do not duplicate repository or provider implementations |
-| `backend/app/tickflow/` | Data storage, repositories, capability detection, and TickFlow integration | Expose capabilities only through existing abstractions; upper layers must not depend on storage details |
+| `backend/app/repository.py` | Data storage and repositories (`DataStore` / `KlineRepository`, Parquet + DuckDB); vendor-neutral | Expose capabilities only through existing abstractions; upper layers must not depend on storage details |
+| `backend/app/tickflow/` | TickFlow SDK client, tier/capability detection, request scheduling, and universes | Vendor-specific code only. General features must go through `backend/app/data_providers/`; the same-named modules left here (`repository` / `capabilities` / `rate_limits`) are compatibility forwarders to their new homes |
 | `backend/app/data_providers/` | Data source interfaces, normalized models, and custom data sources | Define the dataset contract first for any new data capability, then implement it in a provider |
 | `backend/app/plugins/` | Plugin discovery, loading, and plugin protocol | Plugin failure must not break main flows when the plugin is not enabled |
 | `backend/app/indicators/` | Indicator computation and the enriched pipeline | Keep it vectorized; be explicit about raw price, adjusted price, and output units |
@@ -504,7 +505,8 @@ The measure of following this guide is not how much documentation is written, bu
 | --- | --- | --- |
 | `backend/app/api/` | HTTP、SSE、参数校验和响应映射 | 保持薄层，不放重计算、全量扫描或数据源专属业务 |
 | `backend/app/services/` | 同步、实时行情、通知等业务编排 | 组合领域能力，不复制仓库或 provider 的实现 |
-| `backend/app/tickflow/` | 数据存储、仓库、能力检测和 TickFlow 接入 | 对外通过既有抽象暴露能力，避免上层依赖存储细节 |
+| `backend/app/repository.py` | 数据存储与仓库（`DataStore` / `KlineRepository`，Parquet + DuckDB），与供应商无关 | 对外通过既有抽象暴露能力，避免上层依赖存储细节 |
+| `backend/app/tickflow/` | TickFlow SDK 客户端、档位/能力探测、请求调度与标的池 | 仅放供应商专属代码；通用能力必须经 `backend/app/data_providers/`。此处保留的同名模块（`repository` / `capabilities` / `rate_limits`）仅是到新位置的兼容转发 |
 | `backend/app/data_providers/` | 数据源接口、标准化模型和自定义数据源 | 新数据能力先定义数据集契约，再由 provider 实现 |
 | `backend/app/plugins/` | 插件发现、加载和插件协议 | 插件失败不得破坏未启用插件的主流程 |
 | `backend/app/indicators/` | 指标计算和 enriched 流水线 | 保持向量化，明确原始价、复权价和输出单位 |
