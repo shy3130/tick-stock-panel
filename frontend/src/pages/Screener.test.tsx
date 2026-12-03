@@ -20,6 +20,7 @@ vi.mock('@/lib/api', async importOriginal => {
   return { ...original, api: { ...original.api,
     screenerStrategies: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
     screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(),
+    extDataSchemaAll: vi.fn(async () => ({ items: [] })),
     watchlistList: vi.fn(async () => ({ symbols: [] })),
     monitorRulesList: vi.fn(async () => ({ rules: [] })),
     minuteRefreshStatus: vi.fn(async () => ({ enabled: false, running: false })),
@@ -242,4 +243,61 @@ it.each(['single', 'all'] as const)('refreshes %s strategy prices on ordinary qu
   await act(async () => { await vi.advanceTimersByTimeAsync(6_000) })
   expect(host.querySelector('output')?.textContent).toBe('000001.SZ 12 0.02')
   expect(api.screenerCachedSummary).toHaveBeenCalledTimes(1)
+})
+
+it('loads referenced ext_columns automatically and filters strategy rows via condition filter', async () => {
+  vi.mocked(api.extDataSchemaAll).mockResolvedValue({
+    items: [{
+      id: 'ext_tdxrq', label: '通达信人气', mode: 'timeseries', market_level: false, granularity: 'daily',
+      columns: [
+        { name: 'symbol', type: 'VARCHAR', label: '代码' },
+        { name: 'rank', type: 'BIGINT', label: '人气排名' },
+      ],
+    }],
+  })
+  vi.mocked(api.screenerCachedSummary).mockResolvedValue({
+    as_of: day, results: { daily: { as_of: day, total: 3 } }, today_ever_counts: {}, minute_pending: [],
+  } as any)
+  vi.mocked(api.screenerCachedResult).mockImplementation(async (_sid, extCols) => {
+    const withExt = extCols?.includes('ext_tdxrq.rank')
+    return {
+      result: {
+        as_of: day, strategy: 'daily', total: 3, elapsed_ms: 1,
+        rows: [
+          { symbol: '300750.SZ', score: 3, ...(withExt ? { ext_tdxrq__rank: 28 } : {}) },
+          { symbol: '000001.SZ', score: 2, ...(withExt ? { ext_tdxrq__rank: 260 } : {}) },
+          { symbol: '600000.SH', score: 1, ...(withExt ? { ext_tdxrq__rank: null } : {}) },
+        ],
+      },
+      strategy_ids_by_symbol: {}, today_ever_rows: null, updated_at: null,
+    } as any
+  })
+
+  await render()
+  await clickCard('日线策略')
+  expect(host.querySelector('output')?.textContent).toContain('300750.SZ')
+  expect(host.querySelector('output')?.textContent).toContain('000001.SZ')
+  expect(host.querySelector('output')?.textContent).toContain('600000.SH')
+
+  // 打开条件过滤面板 → 添加条件 (默认选通达信人气 · 人气排名 < ) → 输入 100
+  const filterBtn = [...host.querySelectorAll('button')].find(el => el.textContent?.includes('条件过滤'))!
+  await act(async () => filterBtn.click())
+  await tick()
+
+  const addBtn = [...host.querySelectorAll('button')].find(el => el.textContent?.includes('添加条件'))!
+  await act(async () => addBtn.click())
+  await tick()
+
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'ext_tdxrq.rank')
+
+  const input = host.querySelector<HTMLInputElement>('input[aria-label="条件 1 比较值"]')!
+  await act(async () => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    setter.call(input, '100')
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await tick()
+
+  // 仅保留人气排名 < 100 的 300750.SZ (260 与 null 均被排除)
+  expect(host.querySelector('output')?.textContent).toBe('300750.SZ  ')
 })

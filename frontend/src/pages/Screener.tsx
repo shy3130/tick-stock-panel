@@ -23,7 +23,19 @@ import { useStrategyPool } from '@/lib/useStrategyPool'
 import { StrategyCard, CardSize, loadCardSize, cardWrapCls } from '@/components/screener/StrategyCard'
 import { ScreenerTable } from '@/components/screener/ScreenerTable'
 import type { MiniIntradayYMode } from '@/components/stock-table/MiniIntraday'
-import { ScreenerFilter as ScreenerFilterType, defaultFilter, filterActive, countActiveFilters, applyFilter, FilterPanel } from '@/components/screener/ScreenerFilter'
+import {
+  ScreenerFilter as ScreenerFilterType,
+  defaultFilter,
+  filterActive,
+  countActiveFilters,
+  hasAnyFilterConfig,
+  applyFilter,
+  loadScreenerFilter,
+  saveScreenerFilter,
+  mergeExtColumnsParam,
+  hasPendingFilterExtData,
+  FilterPanel,
+} from '@/components/screener/ScreenerFilter'
 import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDialog'
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { ResourceTransferButton } from '@/components/ResourceTransferDialog'
@@ -117,8 +129,8 @@ export function Screener() {
   const [intradayCapDismissed, setIntradayCapDismissed] = useState(false)
   const [showAll, setShowAll] = useState(false)
   const [showFilter, setShowFilter] = useState(false)
-  const [filter, setFilter] = useState<ScreenerFilterType>(defaultFilter)
-  const filterMap = useRef<Map<string, ScreenerFilterType>>(new Map())
+  const [filter, setFilter] = useState<ScreenerFilterType>(loadScreenerFilter)
+  const extRunRefetchRef = useRef<string>('')
   const runAllDateRef = useRef<string | null>(null)
   const minuteRunDateRef = useRef<string | null>(null)
   const qc = useQueryClient()
@@ -139,21 +151,31 @@ export function Screener() {
     saveScreenerColumnConfig(next)
   }, [])
 
-  // 扩展表 schema: 用实时字段标签刷新 ext 列显示名 (快照是添加时刻的, 编辑
-  // 字段后不跟随)。与列定制弹窗同一 query key, 共享缓存; 无 ext 列时不请求。
+  // 扩展表 schema: 用实时字段标签刷新 ext 列显示名，同时为条件过滤面板提供扩展字段目录。
+  // 与列定制弹窗同一 query key, 共享缓存; 无 ext 列、未展开过滤且无 ext 过滤条件时不请求。
   // 引用相等收敛 — 无变化时 setColumns 传原引用, 不触发重渲染。
   const hasExtColumns = columns.some(c => c.source.type === 'ext')
+  const hasExtFilter = filter.conditions.some(c => c.field.type === 'ext')
   const extSchema = useQuery({
     queryKey: QK.extDataSchemaAll,
     queryFn: api.extDataSchemaAll,
-    enabled: hasExtColumns,
+    enabled: hasExtColumns || showFilter || hasExtFilter,
     staleTime: 60_000,
   })
+  const extTables = extSchema.data?.items
   useEffect(() => {
-    setColumns(prev => refreshExtColumns(prev, extSchema.data?.items))
-  }, [extSchema.data])
+    setColumns(prev => refreshExtColumns(prev, extTables))
+  }, [extTables])
 
-  const extColumnsParam = useMemo(() => buildExtColumnsParam(columns, extSchema.data?.items), [columns, extSchema.data])
+  const baseExtColumnsParam = useMemo(
+    () => buildExtColumnsParam(columns, extTables),
+    [columns, extTables],
+  )
+  // 条件过滤引用的扩展字段自动并入 ext_columns（即使未加入表格展示列也能直接过滤）
+  const extColumnsParam = useMemo(
+    () => mergeExtColumnsParam(baseExtColumnsParam, filter, columns, extTables),
+    [baseExtColumnsParam, filter, columns, extTables],
+  )
 
   // 各策略命中数 (进入页面自动跑)
   const [hitCounts, setHitCounts] = useState<Record<string, number>>({})
@@ -165,21 +187,16 @@ export function Screener() {
   const [pendingRun, setPendingRun] = useState<{ ids: string[]; startedAt: number; taskId?: string } | null>(null)
   const pendingRunIds = useMemo(() => new Set(pendingRun?.ids ?? []), [pendingRun])
 
-  // 筛选条件变化时同步到 map（供切换策略时读取最新值）
+  // 条件过滤全局持久化（跨策略卡片切换与刷新保持生效）
   useEffect(() => {
-    if (activeStrategy) filterMap.current.set(activeStrategy, filter)
-  }, [filter, activeStrategy])
-
-  // 切换策略时恢复该策略之前保存的筛选
-  const handleStrategySwitch = useCallback((strategyId: string) => {
-    setFilter(filterMap.current.get(strategyId) ?? { ...defaultFilter })
-  }, [])
+    saveScreenerFilter(filter)
+  }, [filter])
 
   // 对原始结果应用过滤 (memo: 否则每次渲染都对全部结果行过滤,
   // 且新数组身份会击穿下游 displayRows 的 memo)
   const filteredRows = useMemo(
-    () => (result ? applyFilter(result.rows, filter) : []),
-    [result, filter],
+    () => (result ? applyFilter(result.rows, filter, extTables) : []),
+    [result, filter, extTables],
   )
 
   const { data: prefs } = usePreferences()
@@ -225,6 +242,7 @@ export function Screener() {
     queryKey: QK.screenerCached(asOf, extColumnsParam),
     queryFn: () => api.screenerCached(extColumnsParam || undefined),
     enabled: assetType === 'stock' && tfFilter !== '1m' && showAll,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[1] === asOf ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
@@ -236,6 +254,8 @@ export function Screener() {
       && !showAll
       && !!activeStrategy
       && summaryQuery.data?.results[activeStrategy]?.as_of === asOf,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[1] === (activeStrategy ?? '') && prevQuery?.queryKey[2] === asOf ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
@@ -594,7 +614,7 @@ export function Screener() {
   // 当前显示的行数据 (全部模式 或 单策略模式) + 失效行
   const displayRows = useMemo(() => {
     let rows = showAll
-      ? applyFilter(allRows, filter)
+      ? applyFilter(allRows, filter, extTables)
       : filteredRows
     // 排序：用户点了表头则按该列，否则默认评分降序
     rows = sort
@@ -612,7 +632,7 @@ export function Screener() {
       }
     }
     return mainRows
-  }, [showAll, allRows, filteredRows, filter, activeStrategy, strategyLimits, expiredRows, sort, sortRows, columns])
+  }, [showAll, allRows, filteredRows, filter, extTables, activeStrategy, strategyLimits, expiredRows, sort, sortRows, columns])
 
   // 日k列是否启用 → 决定是否加载批量 kline 数据
   const candleColumn = useMemo(() =>
@@ -788,10 +808,31 @@ export function Screener() {
     },
   })
 
+  // ETF / 分钟策略走实时单跑 (不经过 singleCachedQuery): 新增扩展字段过滤条件时自动补拉一次
+  useEffect(() => {
+    if (showAll || !activeStrategy || !result || result.strategy !== activeStrategy) return
+    if (assetType === 'stock' && activeStrategyTimeframe === '1d') return
+    if (run.isPending || !extSchema.isSuccess) return
+    if (!hasPendingFilterExtData(result.rows, filter, extTables)) return
+    const key = `${assetType}|${activeStrategy}|${activeStrategyTimeframe}|${extColumnsParam}`
+    if (extRunRefetchRef.current === key) return
+    extRunRefetchRef.current = key
+    run.mutate({ id: activeStrategy, date: '', timeframe: activeStrategyTimeframe, ensure: true })
+  }, [showAll, activeStrategy, result, assetType, activeStrategyTimeframe, run, extSchema.isSuccess, filter, extTables, extColumnsParam])
+
+  const rawResultRows = showAll ? allRows : (result?.rows ?? [])
+  const extFilterPending = useMemo(
+    () => hasPendingFilterExtData(rawResultRows, filter, extTables)
+      && (showAll ? fullCachedQuery.isFetching : (singleCachedQuery.isFetching || run.isPending)),
+    [rawResultRows, filter, extTables, showAll, fullCachedQuery.isFetching, singleCachedQuery.isFetching, run.isPending],
+  )
+  const isFilterActive = useMemo(() => filterActive(filter, extTables), [filter, extTables])
+  const activeFilterCount = useMemo(() => countActiveFilters(filter, extTables), [filter, extTables])
+
   const handleRun = (s: ScreenerStrategy) => {
     // 缓存命中时不会发起新计算，须主动清除上个卡片的错误和订阅。
     run.reset()
-    handleStrategySwitch(s.id)
+    extRunRefetchRef.current = ''
     setActiveStrategy(s.id)
     setShowAll(false)
     if (result?.strategy !== s.id || result.as_of !== asOf) setResult(null)
@@ -1190,7 +1231,7 @@ export function Screener() {
                   )}
                   <TrendingUp className="h-4 w-4 text-accent" />
                   {showAll ? '全部' : ''}命中 <span className="text-accent num">{displayRows.length}</span> 只
-                  {filterActive(filter) && displayRows.length !== (showAll ? allRows.length : result!.total) && (
+                  {isFilterActive && displayRows.length !== (showAll ? allRows.length : result!.total) && (
                     <span className="text-muted text-xs">/ {showAll ? allRows.length : result!.total}</span>
                   )}
                   <span className="text-[11px] text-muted font-normal">
@@ -1209,7 +1250,7 @@ export function Screener() {
                       <button
                         onClick={() => setShowFilter(v => !v)}
                         className={`inline-flex items-center gap-1.5 px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer
-                          ${filterActive(filter)
+                          ${isFilterActive
                             ? 'bg-accent/15 text-accent'
                             : showFilter
                               ? 'bg-accent/8 text-accent'
@@ -1217,22 +1258,19 @@ export function Screener() {
                           }`}
                       >
                         <Filter className="h-3 w-3" />
-                        筛选
-                        {filterActive(filter) && (
+                        条件过滤
+                        {isFilterActive && (
                           <span className="bg-accent text-white rounded-full min-w-4 h-4 px-1 flex items-center justify-center text-[10px] font-bold leading-none">
-                            {countActiveFilters(filter)}
+                            {activeFilterCount}
                           </span>
                         )}
                       </button>
-                      {filterActive(filter) && (
+                      {hasAnyFilterConfig(filter) && (
                         <>
                           <span className="w-px self-stretch my-1 bg-border" />
                           <button
-                            onClick={() => {
-                              setFilter(defaultFilter)
-                              if (activeStrategy) filterMap.current.delete(activeStrategy)
-                            }}
-                            title="清空筛选条件"
+                            onClick={() => setFilter({ ...defaultFilter, boards: [], conditions: [] })}
+                            title="清空条件过滤"
                             className="inline-flex items-center gap-1 px-2 text-muted
                               hover:bg-danger/10 hover:text-danger transition-colors duration-150 cursor-pointer"
                           >
@@ -1294,26 +1332,29 @@ export function Screener() {
                 </div>
               </div>
 
-              {/* 筛选面板: 只要原始结果有数据就显示 (哪怕筛完后为空, 用户才能改条件) */}
+              {/* 条件过滤面板: 只要原始结果有数据就显示 (哪怕滤完后为空, 用户才能改条件) */}
               {showFilter && (showAll ? allRows.length > 0 : !!result?.rows.length) && (
                 <FilterPanel
                   value={filter}
                   onChange={setFilter}
                   onClose={() => setShowFilter(false)}
-                  onReset={() => {
-                    setFilter(defaultFilter)
-                    if (activeStrategy) filterMap.current.delete(activeStrategy)
-                  }}
+                  onReset={() => setFilter({ ...defaultFilter, boards: [], conditions: [] })}
+                  extTables={extTables}
+                  extSchemaLoading={extSchema.isLoading}
+                  extSchemaError={extSchema.isError}
+                  extDataLoading={extFilterPending}
                 />
               )}
 
               {displayRows.length === 0 ? (
                 <EmptyState
                   icon={ScanSearch}
-                  title={filterActive(filter) ? '筛选后无命中' : '今日无命中'}
-                  hint={filterActive(filter)
-                    ? '当前筛选条件过严, 试试放宽或重置筛选。'
-                    : '可能数据未跑盘后管道,或策略条件过于严苛。试试 POST /api/pipeline/run。'}
+                  title={extFilterPending ? '正在加载扩展字段…' : isFilterActive ? '过滤后无命中' : '今日无命中'}
+                  hint={extFilterPending
+                    ? '正在按当前过滤条件拉取扩展数据，请稍候。'
+                    : isFilterActive
+                      ? '当前条件过滤过严或所选扩展字段缺失数据，试试调整、暂停或清空条件。'
+                      : '可能数据未跑盘后管道,或策略条件过于严苛。试试 POST /api/pipeline/run。'}
                 />
               ) : (
                 <>

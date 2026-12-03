@@ -1780,6 +1780,7 @@ def discover_all_schemas(request: Request):
             "id": config.id,
             "label": config.label,
             "mode": config.mode,
+            "market_level": bool(config.market_level),
             # 日内多盘表的时间列名 (pull.time_field): 前端据此展示「选盘时刻/迷你图」
             # 列配置; snapshot 表与未配置时间列的表为 null
             "time_field": (config.pull.time_field if config.pull else None),
