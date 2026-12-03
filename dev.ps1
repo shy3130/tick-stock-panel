@@ -195,23 +195,65 @@ if (-not [string]::IsNullOrWhiteSpace($BackendExtras)) {
     }
 }
 
-if (-not (Test-Path (Join-Path $BackendDir '.venv')) -or $BackendExtraArgs.Count) {
-    if ($BackendExtraArgs.Count) {
-        Log-Info "syncing Python deps with extras: $BackendExtras"
-    } else {
-        Log-Info 'first run - installing Python deps (1-2 min)...'
+# .venv / node_modules 不在 git 里, 而 git pull 可能改依赖声明 (v0.4.1 把后端依赖
+# 拆成 packages/ 下的 tivelo-* 包): 只在首次启动装依赖, 旧环境一启动就 ImportError。
+# 装完把「依赖声明指纹」记在环境目录里, 下次启动指纹变了 (如 git pull 之后) 就重新同步。
+function Get-DepsFingerprint([string]$Label, [string[]]$Files) {
+    $parts = @("label:$Label")
+    foreach ($f in $Files) {
+        if (Test-Path $f) { $parts += (Get-FileHash $f -Algorithm SHA256).Hash } else { $parts += "missing:$f" }
     }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes(($parts -join "`n"))
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '')
+    } finally { $sha.Dispose() }
+}
+function Read-DepsStamp([string]$Path) {
+    if (-not (Test-Path $Path)) { return '' }
+    return ((Get-Content $Path -Raw -ErrorAction SilentlyContinue) -replace '\s', '')
+}
+function Write-DepsStamp([string]$Path, [string]$Value) {
+    # 记不上指纹只影响下次多同步一次, 不能因此中断启动
+    try { Set-Content -Path $Path -Value $Value -Encoding ASCII } catch {}
+}
+
+$VenvDir     = Join-Path $BackendDir '.venv'
+$BackendStamp  = Join-Path $VenvDir '.tsp-deps-stamp'
+$BackendDeps   = @((Join-Path $BackendDir 'uv.lock'), (Join-Path $BackendDir 'pyproject.toml'))
+$ModulesDir    = Join-Path $FrontendDir 'node_modules'
+$FrontendStamp = Join-Path $ModulesDir '.tsp-deps-stamp'
+$FrontendDeps  = @((Join-Path $FrontendDir 'package.json'), (Join-Path $FrontendDir 'pnpm-lock.yaml'))
+
+$BackendSyncReason = ''
+if (-not (Test-Path $VenvDir)) {
+    $BackendSyncReason = 'first run - installing Python deps (1-2 min)...'
+} elseif ($BackendExtraArgs.Count) {
+    $BackendSyncReason = "syncing Python deps with extras: $BackendExtras"
+} elseif ((Get-DepsFingerprint $BackendExtras $BackendDeps) -ne (Read-DepsStamp $BackendStamp)) {
+    $BackendSyncReason = 'backend uv.lock / pyproject.toml changed since last install (git pull?) - syncing Python deps...'
+}
+if ($BackendSyncReason) {
+    Log-Info $BackendSyncReason
     Push-Location $BackendDir
     try { & uv sync --frozen @BackendExtraArgs } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { Log-Err 'uv sync failed'; exit 1 }
+    Write-DepsStamp $BackendStamp (Get-DepsFingerprint $BackendExtras $BackendDeps)
     Log-Ok 'backend deps installed'
 }
 
-if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
-    Log-Info 'first run - installing Node deps...'
+$FrontendSyncReason = ''
+if (-not (Test-Path $ModulesDir)) {
+    $FrontendSyncReason = 'first run - installing Node deps...'
+} elseif ((Get-DepsFingerprint '' $FrontendDeps) -ne (Read-DepsStamp $FrontendStamp)) {
+    $FrontendSyncReason = 'frontend package.json / pnpm-lock.yaml changed since last install (git pull?) - installing Node deps...'
+}
+if ($FrontendSyncReason) {
+    Log-Info $FrontendSyncReason
     Push-Location $FrontendDir
     try { & pnpm install } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { Log-Err 'pnpm install failed'; exit 1 }
+    Write-DepsStamp $FrontendStamp (Get-DepsFingerprint '' $FrontendDeps)
     Log-Ok 'frontend deps installed'
 }
 

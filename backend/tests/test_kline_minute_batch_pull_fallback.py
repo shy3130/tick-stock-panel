@@ -153,3 +153,83 @@ def test_since_filter_drops_symbol_and_truncated_marker(repo, monkeypatch):
     ).body)
     assert _SYM not in out["data"]
     assert "truncated" not in out, "标记必须与 data 键一致, 不回传的标的不得标记"
+
+
+def test_pull_provider_request_error_falls_back_to_local_rows(repo, monkeypatch):
+    """补拉抛出 ProviderRequestError (如上游断连) → 不得 502, 回退返回本地快照并标 truncated。"""
+    from app.api import kline as kline_api
+    from app.data_providers.base import ProviderRequestError
+
+    calls: list = []
+    _pin_clock(repo, monkeypatch, {_SYM: _bars(_SYM, _dt.datetime(2026, 10, 23, 9, 30), 30)},
+               pl.DataFrame(), calls)
+
+    def boom(symbols, *args, **kwargs):
+        calls.append(list(symbols))
+        raise ProviderRequestError("TickFlow 分钟同步未完成: 1/1 批请求失败, 已保存的数据保留")
+
+    monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", boom)
+
+    out = json.loads(kline_api.get_minute_batch(_fake_req(repo), {"symbols": [_SYM]}).body)
+    assert calls == [[_SYM]]
+    assert len(out["data"][_SYM]) == 30
+    assert out.get("truncated") == [_SYM]
+
+
+@pytest.mark.parametrize("healthy", [True, False])
+def test_full_minute_only_reads_local_without_batch_pull(repo, monkeypatch, healthy):
+    """只有全量分钟 (intraday.universe)、无 kline.minute.batch 时:
+    无论全量分钟服务当前是否健康 (含午休/盘后/短暂断连), 均放行本地读且不越权调 sync_minute_batch。
+    """
+    from app.api import kline as kline_api
+
+    calls: list = []
+    _pin_clock(repo, monkeypatch, {_SYM: _bars(_SYM, _dt.datetime(2026, 10, 23, 9, 30), 30)},
+               pl.DataFrame(), calls)
+
+    capset = CapabilitySet()
+    capset.grant(Cap.INTRADAY_UNIVERSE)
+    svc = type("Svc", (), {"is_healthy": lambda self: healthy})()
+    state = type("S", (), {"repo": repo, "capabilities": capset, "minute_refresh": svc})()
+    req = type("R", (), {"app": type("A", (), {"state": state})(), "headers": {}})()
+
+    out = json.loads(kline_api.get_minute_batch(req, {"symbols": [_SYM]}).body)
+    assert calls == [], "无 kline.minute.batch 权限时不得发起实时批量补拉"
+    assert len(out["data"][_SYM]) == 30
+    assert out.get("truncated") == [_SYM]
+
+
+@pytest.mark.parametrize("raise_err", [False, True])
+def test_single_minute_intraday_falls_back_to_local_partial_when_live_unavailable(
+    repo, monkeypatch, raise_err,
+):
+    """个股 /minute 当日盘中: 本地已有全量分钟落盘行, 单股补拉为空(无分钟权限)或抛 ProviderRequestError 时,
+    回退返回 local_partial 而非清空为 source=none。
+    """
+    from app.api import kline as kline_api
+    from app.data_providers.base import ProviderRequestError
+
+    monkeypatch.setattr(kline_api, "cn_today", lambda: _BJ_DATE)
+    monkeypatch.setattr(kline_api, "cn_now", lambda: _BJ_NOW)
+    monkeypatch.setattr(kline_api, "in_continuous_session", lambda: True)
+    monkeypatch.setattr(kline_api.trading_day, "is_trading_day", lambda: True)
+    monkeypatch.setattr(repo, "resolve_asset_type", lambda _s: "stock")
+    monkeypatch.setattr(repo, "get_minute", lambda _s, _d, asset_type="stock": _bars(_SYM, _dt.datetime(2026, 10, 23, 9, 30), 30).drop("symbol"))
+
+    def fake_single(*args, **kwargs):
+        if raise_err:
+            raise ProviderRequestError("TickFlow 分钟同步未完成: 1/1 批请求失败, 已保存的数据保留")
+        return pl.DataFrame()
+
+    monkeypatch.setattr(kline_api.kline_sync, "fetch_minute_single", fake_single)
+
+    capset = CapabilitySet()
+    capset.grant(Cap.INTRADAY_UNIVERSE)
+    state = type("S", (), {"repo": repo, "capabilities": capset})()
+    req = type("R", (), {"app": type("A", (), {"state": state})(), "headers": {}})()
+
+    out = kline_api.get_minute(req, symbol=_SYM, trade_date=_BJ_DATE, live=True)
+    assert out["source"] == "local_partial"
+    assert len(out["rows"]) == 30
+    assert out["actual"] == 30
+    assert out["expected"] == 90
