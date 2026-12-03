@@ -200,6 +200,16 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
     )
   }
   if (def.type === 'select' && def.options) {
+    // 后端口径是字符串数组; 老策略/手写 META 可能给 {label, value} 对象, 这里归一化,
+    // 否则对象会被当作 React 子节点直接抛 "Objects are not valid as a React child"。
+    const options = def.options.map(o => {
+      if (o && typeof o === 'object') {
+        const obj = o as { label?: unknown; value?: unknown }
+        const v = String(obj.value ?? obj.label ?? '')
+        return { value: v, label: String(obj.label ?? v) }
+      }
+      return { value: String(o), label: String(o) }
+    })
     return (
       <div className="flex items-center gap-2">
         <span className={PARAM_LABEL_CLS} title={def.label}>{def.label}</span>
@@ -216,7 +226,7 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
           }}
           className={`${FIELD_INPUT_CLS} w-full max-w-[240px] px-1.5`}
         >
-          {def.options.map(o => <option key={o} value={o}>{o}</option>)}
+          {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
       </div>
     )

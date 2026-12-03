@@ -92,7 +92,7 @@ class BacktestRequest(BaseModel):
     max_hold_days: int | None = None
     fees_pct: float = 0.0002
     slippage_bps: float = 5
-    matching: Literal["close_t", "open_t+1"] = "close_t"
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
     asset_type: str = "stock"
 
 
@@ -356,8 +356,8 @@ class StrategyBacktestRequest(BaseModel):
     params: dict | None = None
     overrides: dict | None = None
     # matching 向后兼容; 显式传 entry_fill/exit_fill 时以二者为准。
-    matching: Literal["close_t", "open_t+1"] = "open_t+1"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "open_t+1"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     fees_pct: float = 0.0002
     commission_pct: float | None = None

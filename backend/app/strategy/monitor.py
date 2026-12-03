@@ -602,7 +602,8 @@ class MonitorRuleEngine:
         )
 
     def evaluate(self, df: pl.DataFrame, asset_type: str = "stock",
-                 reset_strategy_results: bool = True) -> list[dict]:
+                 reset_strategy_results: bool = True,
+                 rule_types: frozenset[str] | None = None) -> list[dict]:
         """行情更新后评估规则。
 
         按 asset_type 只评估匹配资产类型的规则; ETF 规则应传 ETF enriched 快照。
@@ -613,6 +614,8 @@ class MonitorRuleEngine:
             df: 实时 enriched 数据 (含 signal_/csg_/指标列)
             asset_type: 只评估该资产类型的规则 (默认 stock, 向后兼容)
             reset_strategy_results: 是否重置策略结果缓存 (多轮评估时仅首轮 True)
+            rule_types: 只评估这些类型的规则 (None=全部)。集合竞价窗口内传
+                frozenset({"strategy"}), 避免价格类规则拿竞价指示价触发。
         Returns:
             触发的 AlertEvent dict 列表 (含 ts/rule_id/source/type/symbol/...)
         """
@@ -718,6 +721,8 @@ class MonitorRuleEngine:
         # 会触发 "dictionary changed size during iteration", 整轮告警丢失
         for rule_id, rule in list(self._rules.items()):
             if rule.get("asset_type", "stock") != asset_type:
+                continue
+            if rule_types is not None and rule.get("type", "signal") not in rule_types:
                 continue
             if rule.get("type") in ("sector", "abnormal", "date"):
                 # 三者不走行情 DataFrame 评估, 各走 evaluate_sectors / evaluate_abnormal /

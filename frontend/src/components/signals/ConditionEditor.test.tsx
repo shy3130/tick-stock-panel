@@ -30,6 +30,9 @@ function render(props: {
   onChange: (next: any[]) => void
   hideDays?: boolean
   allowEmpty?: boolean
+  groups?: { key: string; label: string; fields: { key: string; label: string }[] }[]
+  fields?: { key: string; label: string }[]
+  stringFields?: string[]
 }) {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   if (root) { act(() => { root!.unmount() }); root = null }
@@ -40,7 +43,13 @@ function render(props: {
       <ConditionEditor
         conditions={props.conditions}
         onChange={props.onChange}
-        options={{ ...baseOptions, hideDays: props.hideDays }}
+        options={{
+          ...baseOptions,
+          ...(props.fields ? { fields: props.fields } : {}),
+          ...(props.stringFields ? { stringFields: props.stringFields } : {}),
+          ...(props.groups ? { groups: props.groups } : {}),
+          hideDays: props.hideDays,
+        }}
         allowEmpty={props.allowEmpty}
       />,
     )
@@ -50,10 +59,10 @@ function render(props: {
 function pickField(label: string) {
   // 打开字段选择弹层 (portal 到 body) 并点击目标字段
   act(() => {
-    container.querySelector<HTMLButtonElement>('button.min-w-\\[80px\\]')!.click()
+    container.querySelector<HTMLButtonElement>('button[data-field-picker-trigger="true"]')!.click()
   })
-  const btns = Array.from(document.body.querySelectorAll('button'))
-  const target = btns.find(b => b.textContent?.trim() === label)
+  const btns = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[data-field-option-id]'))
+  const target = btns.find(b => b.querySelector('[data-field-option-label]')?.textContent?.trim() === label)
   expect(target, `字段选项 ${label} 应存在`).toBeTruthy()
   act(() => { target!.click() })
 }
@@ -137,7 +146,8 @@ it('switching to a string field resets op to contains and right value', () => {
     onChange,
   })
 
-  pickField('扩展·名称')
+  // ext_x_name (label=扩展·名称) 按「表名 · 字段名」拆分到「扩展」分组下，选项显示「名称」
+  pickField('名称')
   expect(onChange).toHaveBeenCalledTimes(1)
   expect(onChange.mock.calls[0][0][0]).toMatchObject({
     left: 'ext_x_name', op: 'contains', right: '',
@@ -156,4 +166,48 @@ it('switching within numeric fields keeps op/right intact', () => {
   expect(onChange).toHaveBeenCalledWith([
     expect.objectContaining({ left: 'close', op: '>', right: '10' }),
   ])
+})
+
+it('groups ext fields by table name at the top with type tags and supports table search', () => {
+  const onChange = vi.fn()
+  render({
+    conditions: [{ left: 'ext_tdxrq_rank', op: '<', right: '100', leftDays: 0, rightDays: 0 }],
+    onChange,
+    fields: [
+      { key: 'close', label: '收盘价' },
+      { key: 'ext_tdxrq_rank', label: '通达信人气·人气排名' },
+      { key: 'ext_tdxrq_tag', label: '通达信人气·标签' },
+    ],
+    stringFields: ['ext_tdxrq_tag'],
+    groups: [
+      { key: 'quote', label: '行情', fields: [{ key: 'close', label: '收盘价' }] },
+      { key: 'factor:扩展数据', label: '因子 · 扩展数据', fields: [{ key: 'ext_tdxrq_rank', label: '通达信人气·人气排名' }] },
+      { key: 'ext_string', label: '扩展 · 字符串', fields: [{ key: 'ext_tdxrq_tag', label: '通达信人气·标签' }] },
+    ],
+  })
+
+  // 触发按钮格式化为「表名 · 字段名」
+  const trigger = container.querySelector<HTMLButtonElement>('button[data-field-picker-trigger="true"]')!
+  expect(trigger.textContent).toContain('通达信人气 · 人气排名')
+
+  act(() => { trigger.click() })
+  const optionButtons = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[data-field-option-id]'))
+  // 扩展数据字段置顶（同一张表的数值与文本合并到同一组），行情在后
+  expect(optionButtons.map(b => b.dataset.fieldOptionId)).toEqual([
+    'ext_tdxrq_rank',
+    'ext_tdxrq_tag',
+    'close',
+  ])
+  expect(optionButtons[0].textContent).toContain('数值')
+  expect(optionButtons[1].textContent).toContain('文本')
+
+  // 按扩展表名搜索应命中该表下全部字段
+  const search = document.body.querySelector<HTMLInputElement>('input[placeholder*="搜索"]')!
+  act(() => {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+    setter.call(search, '通达信')
+    search.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const matched = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button[data-field-option-id]'))
+  expect(matched.map(b => b.dataset.fieldOptionId)).toEqual(['ext_tdxrq_rank', 'ext_tdxrq_tag'])
 })

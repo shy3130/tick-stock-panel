@@ -115,6 +115,62 @@ def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
 
 
+# ── 集合竞价策略评估窗口 ──────────────────────────────
+# 竞价策略要在开盘前出结果 (默认 9:26 左右), 才能在 9:30 前留出决策时间。
+# 窗口必须晚于数据源的定型时刻: 9:25 撮合后逐股结果还要刷新 30~45s, TSP-Hub
+# 的定型盘约 9:25:40~9:26:10 落盘, 本地增量拉取再等一个轮询周期。数据源行为
+# 会变 (2026-11 之前 9:24 就有数据, 之后要到 9:25), 故做成可配置而非写死。
+_AUCTION_WINDOW_DEFAULT_START = "09:25:30"
+_AUCTION_WINDOW_DEFAULT_END = "09:30:00"
+
+
+def _norm_clock(value, default: str) -> str:
+    """"HH:MM" / "HH:MM:SS" 归一为 "HH:MM:SS"; 非法值回退默认 (fail-safe)。"""
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return default
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError:
+        return default
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def get_auction_strategy_window() -> tuple[bool, str, str]:
+    """竞价策略评估窗口 (enabled, start, end)。默认 09:25:30~09:30:00 开启。
+
+    窗口内只评估 type=strategy 规则: 竞价策略读的是 9:25 撮合定型盘 (口径正确),
+    而价格/信号/板块类规则仍锁连续竞价时段, 避免用竞价指示价误触发。
+    """
+    data = load()
+    enabled = bool(data.get("auction_strategy_window_enabled", True))
+    start = _norm_clock(data.get("auction_strategy_window_start"), _AUCTION_WINDOW_DEFAULT_START)
+    end = _norm_clock(data.get("auction_strategy_window_end"), _AUCTION_WINDOW_DEFAULT_END)
+    return enabled, start, end
+
+
+def set_auction_strategy_window(
+    *, enabled: bool | None = None, start: str | None = None, end: str | None = None,
+) -> tuple[bool, str, str]:
+    """保存竞价策略评估窗口。只更新传入的字段, 其余保持原值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["auction_strategy_window_enabled"] = bool(enabled)
+    if start is not None:
+        updates["auction_strategy_window_start"] = _norm_clock(
+            start, _AUCTION_WINDOW_DEFAULT_START)
+    if end is not None:
+        updates["auction_strategy_window_end"] = _norm_clock(
+            end, _AUCTION_WINDOW_DEFAULT_END)
+    if updates:
+        save(updates)
+    return get_auction_strategy_window()
+
+
 def get_watchlist_groups_in_nav() -> bool:
     """自选分组是否显示在侧边栏（可展开二级子菜单）。默认 False。"""
     return load().get("watchlist_groups_in_nav", False)
@@ -1053,6 +1109,22 @@ def get_system_notify_enabled() -> bool:
 def set_system_notify_enabled(enabled: bool) -> bool:
     """保存系统通知开关。"""
     save({"system_notify_enabled": bool(enabled)})
+    return bool(enabled)
+
+
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认开启, 保持升级前的行为。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选): 只要配了
+    Webhook 地址就无条件投递。高频自动跟单时容易把监控告警刷没, 所以单列一个
+    开关, 关掉只停模拟盘, 不影响策略告警与竞价推送。
+    """
+    return bool(load().get("paper_webhook_enabled", True))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
     return bool(enabled)
 
 

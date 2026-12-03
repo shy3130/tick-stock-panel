@@ -1433,6 +1433,28 @@ class QuoteService:
         return now.weekday() < 5 and (morning or afternoon)
 
     @staticmethod
+    def _is_auction_strategy_window() -> bool:
+        """集合竞价策略评估窗口 (北京时间, 仅工作日)。
+
+        竞价策略 (依赖集合竞价定型盘的 type=strategy 规则) 必须在开盘前出结果,
+        留出决策时间。窗口默认 09:25:30~09:30:00, 可通过系统设置调整 (数据源
+        定型时刻会变: 2026-11 之前 9:24 就有数据, 之后要到 9:25 撮合后才填充)。
+
+        与 _is_continuous_trading 的区别: 那段窗口专供价格类告警, 竞价指示价不是
+        成交价不能用来触发价格告警; 而竞价策略读的是 9:25 定型盘 (撮合结果), 口径正确。
+        """
+        from app.services import preferences
+
+        enabled, start, end = preferences.get_auction_strategy_window()
+        if not enabled:
+            return False
+        now = cn_now()
+        if now.weekday() >= 5:
+            return False
+        clock = now.strftime("%H:%M:%S")
+        return start <= clock < end
+
+    @staticmethod
     def _save_enabled(enabled: bool) -> None:
         from app.services import preferences
         preferences.save({"realtime_quotes_enabled": enabled})
@@ -1444,10 +1466,13 @@ class QuoteService:
     def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
-            # 仅在「交易日 + 连续竞价时段」评估监控 —— 避开集合竞价指示价、盘前/收盘后
-            # 缓冲。轮询窗口(_is_trading_hours)更宽是为盘前预热/收盘捕捉, 但告警不应
-            # 基于这些非连续竞价价格。
-            if not self._is_continuous_trading():
+            # 连续竞价时段正常评估; 集合竞价窗口 (9:25:30~9:30) 额外允许「策略类规则」
+            # 评估 —— 竞价策略读的是 9:25 定型盘 (撮合结果), 不是指示价, 9:26 出结果
+            # 才能给开盘留出决策时间。价格类告警仍只走连续竞价时段, 避免用竞价指示价
+            # 触发止损/突破这类价格事件。
+            auction_strategy_window = self._is_auction_strategy_window()
+            in_continuous = self._is_continuous_trading()
+            if not (in_continuous or auction_strategy_window):
                 return
             # 获取 enriched 数据 (刚算好的)
             enriched_today, enriched_date = self.get_enriched_today()
@@ -1462,6 +1487,9 @@ class QuoteService:
             rule_events: list[dict] = []
             paper_watch_events: list[dict] = []  # 模拟盘合成规则的沙盒信号 (只喂模拟盘)
             engine = None
+            # 集合竞价窗口(9:25:30~9:30)只跑策略类规则: 策略读 9:25 定型盘口径正确,
+            # 价格/信号/板块/异动轮依赖连续竞价行情, 盘前评估会拿指示价误触发。
+            auction_only = auction_strategy_window and not in_continuous
 
             # 通用监控规则评估 (统一引擎: signal/price/market/strategy)
             if self._app_state:
@@ -1484,10 +1512,20 @@ class QuoteService:
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
-                        rule_events = engine.evaluate(eval_df, asset_type="stock")
+                        # 集合竞价窗口内只跑策略类规则: 竞价策略读 9:25 定型盘,
+                        # 而价格/信号类规则若在此刻评估会用竞价指示价触发误报。
+                        if auction_only:
+                            rule_events = engine.evaluate(
+                                eval_df, asset_type="stock",
+                                rule_types=frozenset({"strategy"}),
+                            )
+                        else:
+                            rule_events = engine.evaluate(eval_df, asset_type="stock")
                         if engine.consume_strategy_result_updates():
                             self.notify_strategy_results_updated()
-                    if engine.has_rule_type("sector"):
+                    # 集合竞价窗口只跑策略规则: 板块/异动/日期轮都依赖连续竞价行情,
+                    # 盘前评估没有意义 (且会拿指示价算偏离)。连续竞价内部才走全量轮次。
+                    if not auction_only and engine.has_rule_type("sector"):
                         rule_events += engine.evaluate_sectors(
                             enriched_today if stock_ready else pl.DataFrame(),
                             self.get_index_quotes(),
@@ -1495,7 +1533,7 @@ class QuoteService:
                     # 异动边缘规则轮: 快照 (enriched 偏离列 + 实时叠加) 由
                     # abnormal_moves.build_overview 统一构建, 引擎只做边缘触发判定。
                     # 30s 限频 —— 快照历史部分 60s 缓存, 无需跟行情轮询同频重算。
-                    if engine.has_rule_type("abnormal") and self._repo is not None:
+                    if not auction_only and engine.has_rule_type("abnormal") and self._repo is not None:
                         _now_ts = time.time()
                         if _now_ts - self._abnormal_last_eval >= 30.0:
                             self._abnormal_last_eval = _now_ts
@@ -1510,7 +1548,7 @@ class QuoteService:
                             except Exception as e:  # noqa: BLE001
                                 logger.warning("异动监控规则评估失败 (不影响其他告警): %s", e)
                     # 日期提醒轮: 纯日历、无行情, 已在盘中; 引擎内按天 cooldown 保证每天一次
-                    if engine.has_rule_type("date"):
+                    if not auction_only and engine.has_rule_type("date"):
                         try:
                             rule_events = rule_events + engine.evaluate_date_rules()
                         except Exception as e:  # noqa: BLE001
@@ -1643,7 +1681,8 @@ class QuoteService:
                         except Exception as e:  # noqa: BLE001
                             logger.warning("模拟盘成交留痕失败: %s", e)
                         self._maybe_send_system_notifications(paper_events)
-                        self._maybe_send_paper_webhook(paper_events)
+                        self._maybe_send_paper_webhook(
+                            paper_events, enriched_today, quote_extra)
                 except Exception as e:
                     logger.warning("模拟盘钩子失败 (不影响监控): %s", e)
 
@@ -1991,15 +2030,29 @@ class QuoteService:
         except Exception as e:  # noqa: BLE001
             logger.warning("Webhook 提交异常 (不影响告警主流程): %s", e)
 
-    def _maybe_send_paper_webhook(self, events: list[dict]) -> None:
+    def _maybe_send_paper_webhook(
+        self,
+        events: list[dict],
+        enriched_today: pl.DataFrame | None = None,
+        quote_extra: pl.DataFrame | None = None,
+    ) -> None:
         """模拟盘成交 → 已配置的飞书/企业微信/自定义 Webhook (异步投递, 失败静默)。
 
         与监控规则的按规则勾选不同: 成交事件无规则载体, 渠道地址已配置即投递。
         模拟盘成交低频 (手动 + cooldown 规则), 刷屏风险低。
+
+        正文补全: 事件本身只有 symbol/message/rule_id, 推送里看不出「哪只票、
+        什么策略触发、当时什么价位」。这里用本轮 enriched 快照补名称与涨跌幅、
+        用监控规则补策略名, 让收到的人不用回应用里翻。
         """
         try:
             from app import secrets_store
             from app.services import preferences, webhook_adapter
+
+            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
+            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            if not preferences.get_paper_webhook_enabled():
+                return
 
             feishu_url = preferences.get_feishu_webhook_url()
             feishu_secret = preferences.get_feishu_webhook_secret()
@@ -2009,9 +2062,68 @@ class QuoteService:
             if not any((feishu_url, wecom_url, custom_url)):
                 return
 
+            # 名称: symbol → name (维表 memo, 不做 iter_rows 重建)
+            name_map: dict[str, str] = {}
+            if self._app_state is not None:
+                try:
+                    name_map = _monitor_name_map(self._app_state.repo)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("模拟盘推送取名称失败 (不影响推送): %s", e)
+
+            # 涨跌幅: 优先用本轮实时补充字段, 缺失时用 enriched 的 close/raw_close 兜底
+            pct_map: dict[str, float] = {}
+            if quote_extra is not None and not quote_extra.is_empty() \
+                    and "change_pct" in quote_extra.columns:
+                pct_map = {
+                    str(s): float(v) for s, v in zip(
+                        quote_extra["symbol"].to_list(),
+                        quote_extra["change_pct"].to_list(), strict=False,
+                    ) if v is not None
+                }
+            price_map: dict[str, float] = {}
+            if enriched_today is not None and not enriched_today.is_empty():
+                cols = set(enriched_today.columns)
+                if "close" in cols:
+                    price_map = {
+                        str(s): float(v) for s, v in zip(
+                            enriched_today["symbol"].to_list(),
+                            enriched_today["close"].to_list(), strict=False,
+                        ) if v is not None
+                    }
+
+            # 策略名: rule_id → 监控规则名 (规则里同时有 strategy_id)
+            rule_name_map: dict[str, str] = {}
+            engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
+            if engine is not None:
+                for rid, rule in list(getattr(engine, "rules", {}).items()):
+                    label = str(rule.get("name") or "").strip()
+                    if label:
+                        rule_name_map[str(rid)] = label
+
             enqueued = 0
             for ev in events:
-                body = f"{ev.get('symbol', '')} {ev.get('message', '')}".strip()
+                symbol = str(ev.get("symbol") or "")
+                # 优先用事件自带的展示字段 (paper_auto 在触发时已把名称/涨跌/规则名
+                # 带出来, 异步投递时也不会过期); 老事件缺字段时回退到本轮行情快照。
+                name = str(ev.get("name") or "").strip() or name_map.get(symbol, "")
+                message = str(ev.get("message") or "")
+                rule_name = str(ev.get("rule_name") or "").strip()
+                if not rule_name:
+                    rule_name = rule_name_map.get(str(ev.get("rule_id") or ""), "")
+
+                parts = [f"{symbol} {name}".strip() if name else symbol, message]
+                if rule_name:
+                    parts.append(f"策略「{rule_name}」")
+                body = " · ".join(p for p in parts if p)
+                # 现价/涨跌幅 (沿用监控推送同一格式化, 避免两套口径)
+                body = _body_with_quote(body, {
+                    "price": ev.get("price") if ev.get("price") is not None else price_map.get(symbol),
+                    "change_pct": (
+                        ev.get("change_pct") if ev.get("change_pct") is not None
+                        else pct_map.get(symbol)
+                    ),
+                })
+
                 if feishu_url:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)

@@ -220,22 +220,39 @@ function DisplayRuleFields({ col, onUpdate }: {
           {[0, 1, 2, 3, 4].map(d => <option key={d} value={d}>{d}</option>)}
         </select>
       </label>
-      <div className="flex items-center gap-2 text-xs">
-        <span className="text-secondary w-16 shrink-0">正号</span>
-        <button
-          type="button"
-          onClick={() => onUpdate({ plusSign: !rule.plusSign })}
-          className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors duration-200 cursor-pointer ${
-            rule.plusSign ? 'bg-accent' : 'bg-elevated'
-          }`}
-          aria-pressed={!!rule.plusSign}
-          aria-label="正数显示加号"
-        >
-          <span className={`inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-            rule.plusSign ? 'translate-x-[14px]' : 'translate-x-0.5'
-          }`} />
-        </button>
-        <span className="text-[10px] text-muted">正数前显示 +，如 +16</span>
+      {/* 符号模板: 一次机制覆盖所有符号需求 (箭头/正号/涨跌/自定义文字)。
+          旧配置的 plusSign / arrows 仍生效 —— 展示时回退到对应模板。 */}
+      <div className="flex items-start gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0 pt-1.5">符号</span>
+        <div className="flex-1 space-y-1.5">
+          {([
+            ['positive', '正', '+{n}', '如 +16 / ↑5 / 涨5 / 5↑'],
+            ['negative', '负', '-{n}', '留空 = 默认带负号'],
+            ['zero', '零', '0', '留空 = 原样 0'],
+          ] as const).map(([key, label, placeholder, hint]) => (
+            <div key={key} className="flex items-center gap-1.5">
+              <span className="text-[10px] text-muted w-3 shrink-0">{label}</span>
+              <input
+                type="text"
+                aria-label={`符号模板 ${label}`}
+                value={rule.format?.[key] ?? ''}
+                onChange={e => {
+                  const next = { ...(rule.format ?? {}), [key]: e.target.value || undefined }
+                  const hasAny = Object.values(next).some(v => !!v?.trim())
+                  // 三项都清空时移除 format, 回到默认写法
+                  onUpdate({ format: hasAny ? next : undefined })
+                }}
+                placeholder={placeholder}
+                title="{n} 代表数值绝对值，小数位由上面的「小数位」控制"
+                className={RULE_INPUT_CLS}
+              />
+              <span className="text-[9px] text-muted/60 shrink-0">{hint}</span>
+            </div>
+          ))}
+          <p className="text-[10px] text-muted pl-4">
+            {'{n}'} 代表数值，如 <code className="text-accent">↑{'{n}'}</code> → ↑5
+          </p>
+        </div>
       </div>
       <div className="flex items-center gap-2 text-xs">
         <span className="text-secondary w-16 shrink-0">示例预览</span>
