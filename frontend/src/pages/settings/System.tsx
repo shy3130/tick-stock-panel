@@ -41,6 +41,31 @@ export function SettingsSystemPanel() {
   const [extTpl, setExtTpl] = useState(() => loadStockExternalTemplate())
   const [clearing, setClearing] = useState(false)
 
+  // 盘前竞价策略评估窗口 (服务端偏好; 默认 09:25:30~09:30:00)
+  const auctionWinQuery = useQuery({
+    queryKey: QK.auctionStrategyWindow,
+    queryFn: api.auctionStrategyWindow,
+    staleTime: 60_000,
+  })
+  const auctionWin = auctionWinQuery.data ?? {
+    enabled: true, start: '09:25:30', end: '09:30:00',
+    default_start: '09:25:30', default_end: '09:30:00',
+  }
+  const saveAuctionWindow = useCallback(async (
+    payload: { enabled?: boolean; start?: string; end?: string },
+  ) => {
+    setSaving(true)
+    try {
+      await api.updateAuctionStrategyWindow(payload)
+      await qc.invalidateQueries({ queryKey: QK.auctionStrategyWindow })
+      toast('已保存竞价评估窗口', 'success')
+    } catch (e) {
+      toast(`保存失败：${e instanceof Error ? e.message : '请重试'}`, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }, [qc])
+
   // ===== 界面缩放 (桌面客户端无浏览器缩放快捷键, transform 作用于 #root) =====
   const [pageZoom, setPageZoomState] = useState(() => getPageZoom())
   const changeZoom = useCallback((delta: number) => {
@@ -199,6 +224,67 @@ export function SettingsSystemPanel() {
           disabled={saving}
           onChange={(v) => save({ screener_auto_run: v })}
         />
+
+        {/* 竞价策略评估窗口: 盘前只跑策略类规则, 让竞价策略在开盘前出结果并推送。
+            数据源定型时刻会变, 故时刻可配而不是写死。 */}
+        <div className="mt-2 border-t border-border pt-3">
+          <div className="flex items-center justify-between gap-4 py-2">
+            <div className="min-w-0">
+              <div className="text-sm text-foreground">盘前竞价策略评估</div>
+              <div className="text-[11px] text-muted leading-4">
+                该时段内只评估策略类监控规则（竞价策略读 9:25 定型盘）；价格/信号类告警仍锁定连续竞价时段。
+                窗口需晚于数据源定型时刻（默认 09:25:30），早于开盘。
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => saveAuctionWindow({ enabled: !auctionWin.enabled })}
+              disabled={saving}
+              className={`relative shrink-0 inline-flex h-4 w-7 items-center rounded-full transition-colors duration-200 cursor-pointer disabled:opacity-50 ${
+                auctionWin.enabled ? 'bg-accent' : 'bg-elevated'
+              }`}
+              aria-pressed={auctionWin.enabled}
+            >
+              <span className={`inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200 ${
+                auctionWin.enabled ? 'translate-x-[14px]' : 'translate-x-0.5'
+              }`} />
+            </button>
+          </div>
+
+          {auctionWin.enabled && (
+            <div className="flex flex-wrap items-center gap-2 py-2 text-[11px]">
+              <span className="text-muted">窗口</span>
+              <input
+                type="time"
+                step={1}
+                value={auctionWin.start}
+                disabled={saving}
+                onChange={(e) => saveAuctionWindow({ start: e.target.value })}
+                className="rounded-input border border-border bg-surface px-2 py-1 font-mono text-xs text-foreground outline-none focus:border-accent"
+              />
+              <span className="text-muted">至</span>
+              <input
+                type="time"
+                step={1}
+                value={auctionWin.end}
+                disabled={saving}
+                onChange={(e) => saveAuctionWindow({ end: e.target.value })}
+                className="rounded-input border border-border bg-surface px-2 py-1 font-mono text-xs text-foreground outline-none focus:border-accent"
+              />
+              <button
+                type="button"
+                onClick={() => saveAuctionWindow({
+                  start: auctionWin.default_start, end: auctionWin.default_end,
+                })}
+                disabled={saving}
+                className="ml-1 inline-flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-muted hover:text-accent hover:border-accent/50 transition-colors disabled:opacity-50"
+              >
+                <RotateCcw className="h-3 w-3" />
+                恢复默认
+              </button>
+            </div>
+          )}
+        </div>
       </section>
 
       <section className="rounded-card border border-border bg-surface p-5 mt-6">

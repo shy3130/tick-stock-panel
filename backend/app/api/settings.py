@@ -1542,6 +1542,13 @@ class QuoteIntervalIn(BaseModel):
     interval: float
 
 
+class AuctionStrategyWindowIn(BaseModel):
+    """竞价策略评估窗口。字段均可选, 只更新传入项。"""
+    enabled: bool | None = None
+    start: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+    end: str | None = Field(None, pattern=r"^\d{2}:\d{2}(:\d{2})?$")
+
+
 class SystemNotifyPrefsIn(BaseModel):
     enabled: bool
 
@@ -1876,6 +1883,33 @@ def get_quote_interval(request: Request) -> dict:
         "min_interval": qs.get_min_interval(),
         "max_interval": qs.MAX_INTERVAL,
     }
+
+
+@router.get("/preferences/auction-strategy-window")
+def get_auction_strategy_window_pref() -> dict:
+    """竞价策略评估窗口 (盘前只跑 type=strategy 规则的时段)。
+
+    默认 09:25:30~09:30:00。窗口必须晚于数据源定型时刻, 早于开盘, 才能让竞价
+    策略在开盘前出结果并推送。
+    """
+    from app.services import preferences
+
+    enabled, start, end = preferences.get_auction_strategy_window()
+    return {
+        "enabled": enabled, "start": start, "end": end,
+        "default_start": "09:25:30", "default_end": "09:30:00",
+    }
+
+
+@router.put("/preferences/auction-strategy-window")
+def update_auction_strategy_window_pref(req: AuctionStrategyWindowIn) -> dict:
+    """更新竞价策略评估窗口。字段可选, 只改传入项; 非法时刻归一为默认值。"""
+    from app.services import preferences
+
+    enabled, start, end = preferences.set_auction_strategy_window(
+        enabled=req.enabled, start=req.start, end=req.end,
+    )
+    return {"enabled": enabled, "start": start, "end": end}
 
 
 class TestEndpointIn(BaseModel):

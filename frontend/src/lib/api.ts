@@ -3319,6 +3319,16 @@ export const api = {
       '/api/settings/preferences/quote-interval',
       { method: 'PUT', body: JSON.stringify({ interval }) },
     ),
+  auctionStrategyWindow: () =>
+    request<{
+      enabled: boolean; start: string; end: string
+      default_start: string; default_end: string
+    }>('/api/settings/preferences/auction-strategy-window'),
+  updateAuctionStrategyWindow: (payload: { enabled?: boolean; start?: string; end?: string }) =>
+    request<{ enabled: boolean; start: string; end: string }>(
+      '/api/settings/preferences/auction-strategy-window',
+      { method: 'PUT', body: JSON.stringify(payload) },
+    ),
   intradayRefresh: () => request<{ status: string }>('/api/intraday/refresh', { method: 'POST' }),
   subscribeQuotes: (clientId: string, symbols: string[]) =>
     request<{ lease_seconds: number }>(`/api/intraday/subscriptions/${encodeURIComponent(clientId)}`, {
