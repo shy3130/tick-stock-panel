@@ -2049,6 +2049,11 @@ class QuoteService:
             from app import secrets_store
             from app.services import preferences, webhook_adapter
 
+            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
+            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            if not preferences.get_paper_webhook_enabled():
+                return
+
             feishu_url = preferences.get_feishu_webhook_url()
             feishu_secret = preferences.get_feishu_webhook_secret()
             wecom_url = preferences.get_wecom_webhook_url()

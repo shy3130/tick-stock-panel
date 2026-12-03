@@ -31,7 +31,8 @@ def _service(rule_name: str | None = "策略监控 · 竞价早封开板·竞昨
 def _capture(svc, events, enriched=None, quote_extra=None, name_map=None):
     """跑一次推送, 返回 [(title, body), ...]。"""
     sent: list[tuple] = []
-    with patch("app.services.preferences.get_feishu_webhook_url",
+    with patch("app.services.preferences.get_paper_webhook_enabled", return_value=True), \
+         patch("app.services.preferences.get_feishu_webhook_url",
                return_value="https://open.feishu.cn/open-apis/bot/v2/hook/xxx"), \
          patch("app.services.preferences.get_feishu_webhook_secret", return_value=""), \
          patch("app.services.preferences.get_wecom_webhook_url", return_value=None), \
@@ -106,3 +107,45 @@ def test_no_webhook_configured_returns_early():
          patch("app.services.preferences.get_wecom_webhook_url", return_value=None), \
          patch("app.services.preferences.get_custom_webhook_url", return_value=None):
         svc._maybe_send_paper_webhook([_EVENT])  # 不抛异常即可
+
+
+def test_switch_off_sends_nothing():
+    """开关关闭: 模拟盘成交不推送, 即使 Webhook 已配置。"""
+    svc = _service()
+    sent: list[tuple] = []
+    with patch("app.services.preferences.get_paper_webhook_enabled", return_value=False), \
+         patch("app.services.preferences.get_feishu_webhook_url",
+               return_value="https://open.feishu.cn/open-apis/bot/v2/hook/xxx"), \
+         patch("app.services.quote_service._WEBHOOK_EXECUTOR") as ex:
+        ex.submit = lambda fn, *a, **k: sent.append((a[1], a[2]))
+        svc._maybe_send_paper_webhook([_EVENT])
+    assert sent == [], "模拟盘推送开关关闭时不应投递任何消息"
+
+
+def test_switch_off_does_not_block_rule_alerts():
+    """关键回归: 关掉模拟盘推送后, 监控规则告警仍走自己的 webhook_channels。"""
+    from app.services.quote_service import QuoteService as QS
+
+    svc = QS.__new__(QS)
+    svc._app_state = MagicMock()
+    engine = MagicMock()
+    engine.rules = {"mr_test": {"name": "策略监控 · 竞价早封开板·竞昨比前9",
+                                "webhook_channels": ["feishu"]}}
+    svc._app_state.monitor_engine = engine
+
+    rule_ev = {"source": "strategy", "rule_id": "mr_test", "symbol": "600198.SH",
+               "name": "大唐电信", "message": "触发买入"}
+    sent: list[tuple] = []
+    with patch("app.services.preferences.get_paper_webhook_enabled", return_value=False), \
+         patch("app.services.preferences.get_feishu_webhook_url",
+               return_value="https://open.feishu.cn/open-apis/bot/v2/hook/xxx"), \
+         patch("app.services.preferences.get_feishu_webhook_secret", return_value=""), \
+         patch("app.services.preferences.get_wecom_webhook_url", return_value=None), \
+         patch("app.services.preferences.get_custom_webhook_url", return_value=None), \
+         patch("app.services.email_adapter.is_configured", return_value=False), \
+         patch("app.services.quote_service._WEBHOOK_EXECUTOR") as ex:
+        ex.submit = lambda fn, *a, **k: sent.append((a[1], a[2]))
+        svc._maybe_send_webhook([rule_ev], engine)
+
+    assert len(sent) == 1, "规则告警推送不受模拟盘开关影响"
+    assert "大唐电信" in sent[0][1]

@@ -1112,6 +1112,22 @@ def set_system_notify_enabled(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认开启, 保持升级前的行为。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选): 只要配了
+    Webhook 地址就无条件投递。高频自动跟单时容易把监控告警刷没, 所以单列一个
+    开关, 关掉只停模拟盘, 不影响策略告警与竞价推送。
+    """
+    return bool(load().get("paper_webhook_enabled", True))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
+    return bool(enabled)
+
+
 def get_feishu_webhook_url() -> str:
     """飞书自定义机器人 Webhook 地址 — 全局共用一处, 所有启用推送的规则都推到这一个群。"""
     return load().get("feishu_webhook_url", "")

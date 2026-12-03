@@ -687,6 +687,7 @@ def get_preferences() -> dict:
         "strategy_monitor_enabled": preferences.get_strategy_monitor_enabled(),
         "strategy_monitor_ids": preferences.get_strategy_monitor_ids(),
         "system_notify_enabled": preferences.get_system_notify_enabled(),
+        "paper_webhook_enabled": preferences.get_paper_webhook_enabled(),
         "feishu_webhook_url": preferences.get_feishu_webhook_url(),
         "feishu_webhook_secret": preferences.get_feishu_webhook_secret(),
         "wecom_webhook_url": preferences.get_wecom_webhook_url(),
@@ -1551,6 +1552,22 @@ class AuctionStrategyWindowIn(BaseModel):
 
 class SystemNotifyPrefsIn(BaseModel):
     enabled: bool
+
+
+class PaperWebhookPrefsIn(BaseModel):
+    enabled: bool
+
+
+@router.put("/preferences/paper-webhook")
+def update_paper_webhook(req: PaperWebhookPrefsIn) -> dict:
+    """模拟盘成交推送开关 — 只影响模拟盘成交的 Webhook, 不动监控规则与竞价推送。
+
+    模拟盘成交不经规则的 webhook_channels 勾选 (成交事件没有规则载体), 只要配了
+    地址就投递。自动跟单频繁时容易把策略告警刷掉, 因此单独给一个开关。
+    """
+    from app.services import preferences
+    saved = preferences.set_paper_webhook_enabled(req.enabled)
+    return {"paper_webhook_enabled": saved}
 
 
 @router.put("/preferences/system-notify")

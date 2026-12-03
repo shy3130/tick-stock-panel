@@ -2572,6 +2572,8 @@ export interface Preferences {
   strategy_monitor_enabled: boolean
   strategy_monitor_ids: string[]
   system_notify_enabled: boolean
+  /** 模拟盘成交是否推送到 Webhook (默认 true); 关掉不影响策略告警与竞价推送 */
+  paper_webhook_enabled?: boolean
   feishu_webhook_url?: string
   feishu_webhook_secret?: string
   wecom_webhook_url?: string
@@ -3363,6 +3365,12 @@ export const api = {
     }>('/api/settings/preferences/realtime-monitor', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+  /** 模拟盘成交推送开关 (只停模拟盘, 不动监控规则与竞价推送) */
+  updatePaperWebhook: (enabled: boolean) =>
+    request<{ paper_webhook_enabled: boolean }>('/api/settings/preferences/paper-webhook', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
     }),
   updateSystemNotify: (enabled: boolean) =>
     request<{ system_notify_enabled: boolean }>('/api/settings/preferences/system-notify', {
