@@ -755,6 +755,14 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
     )
   }
   if (param.type === 'select') {
+    // 标准口径是字符串数组; 旧策略可能给 {label, value}, 归一化后再渲染
+    const options = (param.options ?? []).map(o => {
+      if (o && typeof o === 'object') {
+        const v = String(o.value ?? o.label ?? '')
+        return { value: v, label: String(o.label ?? v) }
+      }
+      return { value: String(o), label: String(o) }
+    })
     return (
       <label className="block">
         <span className="mb-1 block text-[11px] text-secondary">{param.label}</span>
@@ -771,7 +779,7 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
           }}
           className={INPUT_CLS}
         >
-          {(param.options ?? []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          {options.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
         </select>
       </label>
     )
@@ -1006,11 +1014,13 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [start, setStart] = useState(snapshotInput?.start ?? saved?.start ?? THREE_MONTHS_AGO)
   const [end, setEnd] = useState(snapshotInput?.end ?? saved?.end ?? TODAY)
   // 成交口径: 建仓/清仓可独立配置。向后兼容老 matching (派生为 entry=exit=matching)。
-  const [matching] = useState<'close_t' | 'open_t+1'>(saved?.matching ?? 'open_t+1')
-  const [entryFill, setEntryFill] = useState<'close_t' | 'open_t+1'>(saved?.entryFill ?? saved?.matching ?? 'open_t+1')
+  const [matching] = useState<'close_t' | 'open_t' | 'open_t+1'>(saved?.matching ?? 'open_t+1')
+  const [entryFill, setEntryFill] = useState<'close_t' | 'open_t' | 'open_t+1'>(saved?.entryFill ?? saved?.matching ?? 'open_t+1')
   const [exitFill, setExitFill] = useState<'close_t' | 'open_t+1' | 'signal_next_minute'>(
     snapshotInput && saved?.exitFill === 'signal_next_minute'
-      ? 'open_t+1' : saved?.exitFill ?? saved?.matching ?? (saved ? 'close_t' : 'open_t+1'),
+      ? 'open_t+1'
+      // saved.matching 可能是 open_t（仅建仓口径）: 清仓不接受该值, 归一为 close_t
+      : saved?.exitFill ?? (saved?.matching === 'open_t' ? 'close_t' : saved?.matching) ?? (saved ? 'close_t' : 'open_t+1'),
   )
   const [fees, setFees] = useState(saved?.fees ?? '2')
   const [stampTax, setStampTax] = useState(saved?.stampTax ?? '1')
@@ -2167,7 +2177,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <span className="text-[8px] px-1 py-px rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">分钟</span>
               </div>
             ) : (
-              <select value={entryFill} onChange={e => setEntryFill(e.target.value as 'close_t' | 'open_t+1')} className={INPUT_CLS}>
+              <select value={entryFill} onChange={e => setEntryFill(e.target.value as 'close_t' | 'open_t' | 'open_t+1')} className={INPUT_CLS}>
+                <option value="open_t">当日开盘（竞价/开盘前信号）</option>
                 <option value="open_t+1">次日开盘（推荐）</option>
                 <option value="close_t">信号日收盘</option>
               </select>

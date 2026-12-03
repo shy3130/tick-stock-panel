@@ -649,8 +649,8 @@ class StrategyBacktestConfig:
     params: dict | None = None
     overrides: dict | None = None
     # matching 为向后兼容入口; 显式传 entry_fill/exit_fill 时以二者为准。
-    matching: Literal["close_t", "open_t+1"] = "open_t+1"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "open_t+1"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     fees_pct: float = 0.0002
     commission_pct: float | None = None

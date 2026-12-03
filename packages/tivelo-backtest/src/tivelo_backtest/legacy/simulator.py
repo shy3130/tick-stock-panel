@@ -91,8 +91,8 @@ def _apply_position_policy(
 class MatcherConfig:
     # matching 为向后兼容入口: 仅传 matching 时, entry_fill/exit_fill 都取 matching 的值。
     # 显式传入 entry_fill/exit_fill 时以二者为准 (允许建仓/清仓口径不同)。
-    matching: Literal["close_t", "open_t+1"] = "close_t"
-    entry_fill: Literal["close_t", "open_t+1"] | None = None
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
+    entry_fill: Literal["close_t", "open_t", "open_t+1"] | None = None
     exit_fill: Literal["close_t", "open_t+1", "signal_next_minute"] | None = None
     # 成本模型: 优先使用拆分口径 (佣金双边 + 印花税仅卖出 + 滑点双边)。
     # 未设 commission_pct 时回退到 fees_pct 作为双边佣金 (向后兼容, 无印花税)。
@@ -269,7 +269,7 @@ class LegacySimulator:
         same_prev_symbol = np.zeros(n, dtype=bool)
         same_prev_symbol[1:] = panel_symbols[1:] == panel_symbols[:-1]
 
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
 
         if config.entry_fill == "open_t+1":
@@ -417,7 +417,7 @@ class LegacySimulator:
     @staticmethod
     def _resolve_entry_prices(matrix: MarketMatrix, config: MatcherConfig) -> np.ndarray:
         """入场价矩阵: 分钟策略的逐格覆盖有限值处优先, 否则按 open/close 惯例。"""
-        base = matrix.open if config.entry_fill == "open_t+1" else matrix.close
+        base = matrix.open if config.entry_fill in ("open_t", "open_t+1") else matrix.close
         if matrix.entry_price is None:
             return base
         return np.where(np.isfinite(matrix.entry_price), matrix.entry_price, base)
@@ -897,7 +897,7 @@ class LegacySimulator:
         low_prices = panel["low"].to_numpy()
         close_prices = panel["close"].to_numpy()
         # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
 
         # ── 分钟K精确成交预加载 (同 simulate_portfolio) ──
@@ -2101,7 +2101,7 @@ class LegacySimulator:
         low_prices = panel["low"].to_numpy()
         close_prices = panel["close"].to_numpy()
         # 撮合价: 建仓/清仓各自独立选列。
-        entry_prices = open_prices if config.entry_fill == "open_t+1" else close_prices
+        entry_prices = open_prices if config.entry_fill in ("open_t", "open_t+1") else close_prices
         exit_prices = open_prices if config.exit_fill == "open_t+1" else close_prices
         has_volume = "volume" in panel.columns
         volumes = panel["volume"].fill_null(0).to_numpy() if has_volume else np.ones(n, dtype=float)

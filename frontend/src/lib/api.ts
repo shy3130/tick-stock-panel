@@ -3960,7 +3960,7 @@ export const api = {
     end?: string
     stop_loss_pct?: number
     max_hold_days?: number
-    matching?: 'close_t' | 'open_t+1'
+    matching?: 'close_t' | 'open_t' | 'open_t+1'
     asset_type?: 'stock' | 'etf' | 'index'
   }) =>
     request<BacktestResult>('/api/backtest/run', {
@@ -4201,7 +4201,7 @@ export const api = {
     end?: string | null
     params?: Record<string, any> | null
     overrides?: Record<string, any> | null
-    matching?: 'close_t' | 'open_t+1'
+    matching?: 'close_t' | 'open_t' | 'open_t+1'
     entry_fill?: 'close_t' | 'open_t+1' | null
     exit_fill?: 'close_t' | 'open_t+1' | 'signal_next_minute' | null
     fees_pct?: number

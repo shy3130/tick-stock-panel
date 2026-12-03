@@ -169,8 +169,8 @@ export const storage = {
     priceBasis?: BacktestPriceBasis
     start: string
     end: string
-    matching: 'close_t' | 'open_t+1'
-    entryFill: 'close_t' | 'open_t+1'
+    matching: 'close_t' | 'open_t' | 'open_t+1'
+    entryFill: 'close_t' | 'open_t' | 'open_t+1'
     exitFill: 'close_t' | 'open_t+1' | 'signal_next_minute'
     fees: string
     stampTax?: string

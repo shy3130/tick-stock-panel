@@ -88,3 +88,67 @@ def test_open_t1_still_blocks_one_price_limit_fill_day():
     result = _run(_panel(limit_day_idx=6, one_price=True), date(2024, 1, 6), "open_t+1")
     assert result.stats.get("n_trades") == 0
     assert result.trades == []
+
+
+# ── entry_fill=open_t: 信号当日开盘价成交 (竞价策略专用口径) ──
+# 竞价策略在 09:25 定型、开盘前下单, 当日开盘价就是真实可成交价。
+# 该口径既不等收盘(close_t 会与 4 小时后的走势混在一起), 也不延后一天(open_t+1)。
+
+
+def _spread_panel(limit_day_idx: int | None = None, one_price: bool = False) -> pl.DataFrame:
+    """open 与 close 明确不同的面板, 用于区分三种成交口径。"""
+    start = date(2024, 1, 1)
+    rows = []
+    for i in range(6):
+        o = 10.0 + i
+        c = o + 0.5
+        if i == limit_day_idx:
+            prev_close = 10.0 + (i - 1) + 0.5
+            limit = round(prev_close * 1.1, 2)
+            o = c = limit  # 一字板: 开=收=涨停价
+            rows.append({
+                "symbol": "A", "date": start + timedelta(days=i),
+                "open": o, "high": limit, "low": limit, "close": c,
+                "volume": 100_000,
+                "signal_limit_up": True, "signal_limit_down": False,
+            })
+        else:
+            rows.append({
+                "symbol": "A", "date": start + timedelta(days=i),
+                "open": o, "high": c + 0.1, "low": o - 0.1, "close": c,
+                "volume": 100_000,
+                "signal_limit_up": False, "signal_limit_down": False,
+            })
+    return pl.DataFrame(rows).sort(["symbol", "date"])
+
+
+def test_open_t_fills_same_day_open():
+    """open_t 用信号当日开盘价成交, 不延后、不用收盘价。"""
+    panel = _spread_panel()
+    result = _run(panel, date(2024, 1, 4), "open_t")
+    assert result.stats.get("n_trades") == 1
+    trade = result.trades[0]
+    assert trade.entry_date == "2024-01-04", "必须是信号当日, 不是次日"
+    assert trade.entry_price == 13.0, "必须是当日开盘价, 不是收盘价 13.5"
+
+
+def test_open_t_differs_from_close_t_and_open_t1_on_same_signal():
+    """同一条信号, 三种口径成交价各不相同 — 证明 open_t 是独立分支。"""
+    panel = _spread_panel()
+    signal_day = date(2024, 1, 4)
+    prices = {}
+    for fill in ("open_t", "close_t", "open_t+1"):
+        res = _run(panel, signal_day, fill)
+        assert res.stats.get("n_trades") == 1, fill
+        prices[fill] = (res.trades[0].entry_date, res.trades[0].entry_price)
+    assert prices["open_t"] == ("2024-01-04", 13.0)
+    assert prices["close_t"] == ("2024-01-04", 13.5)
+    assert prices["open_t+1"] == ("2024-01-05", 14.0)
+
+
+def test_open_t_blocks_one_price_limit_open():
+    """信号日一字涨停(开盘即涨停) → open_t 买不进。"""
+    panel = _spread_panel(limit_day_idx=3, one_price=True)
+    result = _run(panel, date(2024, 1, 4), "open_t")
+    assert result.stats.get("n_trades") == 0
+    assert result.trades == []
