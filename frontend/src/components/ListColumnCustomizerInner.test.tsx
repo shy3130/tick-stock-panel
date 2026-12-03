@@ -145,8 +145,9 @@ it('扩展数值列可配显示规则: 原值 −16 经 -x 变 +16 并按正负�
   expect(host.textContent).toContain('显示规则')
   await type('input[aria-label="显示表达式"]', '-x')
   await select('着色', 'sign')
-  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="正数显示加号"]')!.click() })
-  expect(columns[0].displayRule).toEqual({ expression: '-x', color: 'sign', plusSign: true })
+  // 符号模板: 正数写 "+{n}" → 显示 +16
+  await type('input[aria-label="符号模板 正"]', '+{n}')
+  expect(columns[0].displayRule).toEqual({ expression: '-x', color: 'sign', format: { positive: '+{n}' } })
   // 示例原始值默认 −16 → 预览 +16 (涨色)
   const preview = host.querySelector('span.font-mono.tabular-nums')!
   expect(preview.textContent).toBe('+16')
