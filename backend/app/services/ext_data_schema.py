@@ -77,6 +77,9 @@ class PullConfigReq(BaseModel):
     # 增量续传参数名 (如 "since"): 每次拉取自动带上本地目标日分区 time_field 的
     # 最大值, 源只返回其后数据 (盘中多盘表免全量重拉); 需先配置 time_field
     since_param: str | None = Field(None, min_length=1, max_length=16, pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
+    # 全量兜底时刻 "HH:MM": 该时刻之后的拉取不带 since, 整日重拉一次补齐盘中
+    # 增量可能漏掉的盘次 (收盘后兜底)。依赖 since_param, 未配置时不生效。
+    full_pull_after: str | None = Field(None, pattern=r"^\d{2}:\d{2}$")
     # 序列粒度: auto=按数据形态自动判断 (时间列值含非零时刻→日内, 否则日级;
     # 未配 time_field 恒为日级) | intraday=日内多盘 | daily=日级别。
     # 决定 series 端点口径与列表迷你图形态

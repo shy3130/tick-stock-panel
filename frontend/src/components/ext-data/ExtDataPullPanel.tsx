@@ -291,6 +291,8 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
   // 序列粒度: auto=按数据形态判断 | intraday=日内多盘 | daily=日级别 (钉死判断)
   const [granularity, setGranularity] = useState<'auto' | 'intraday' | 'daily'>(pull?.granularity ?? 'auto')
   const [sinceParam, setSinceParam] = useState(pull?.since_param ?? '')
+  // 全量兜底时刻: 过了该时刻不带 since 整日重拉一次, 补齐盘中增量可能漏掉的盘次
+  const [fullPullAfter, setFullPullAfter] = useState(pull?.full_pull_after ?? '')
   const [timeoutSec, setTimeoutSec] = useState(pull?.timeout_seconds ?? 30)
   // 分页协议 (仅 GET): 页码参数名配置后按页循环拉取
   const [pageParam, setPageParam] = useState(pull?.page_param ?? '')
@@ -376,6 +378,7 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
       date_format: dateFormat,
       time_field: timeField.trim() || null,
       since_param: sinceParam.trim() || null,
+      full_pull_after: fullPullAfter.trim() || null,
       granularity,
       timeout_seconds: effTimeoutSec,
       page_param: pageParam.trim() || null,
@@ -942,6 +945,23 @@ function ExtPullConfigDialog({ config, onSaved, onClose }: {
                 />
                 {!timeField.trim() && (
                   <div className="mt-1 text-[10px] text-muted/70">需先填「时间字段」才能增量续传</div>
+                )}
+              </div>
+              <div>
+                <div className="text-[11px] font-medium text-secondary mb-1.5">
+                  全量兜底时刻
+                  <span className="ml-1.5 text-[10px] font-normal text-muted">可选 · 如 09:41 · 过后整日重拉一次补齐缺口</span>
+                </div>
+                <input
+                  type="time"
+                  value={fullPullAfter} onChange={e => setFullPullAfter(e.target.value)}
+                  placeholder="09:41 · 留空=不做兜底"
+                  disabled={!sinceParam.trim()}
+                  title="过了该时刻（北京时间）的拉取不再带增量游标，整日全量重拉一次，补齐盘中增量可能漏掉的盘次（TSP 停机、数据源补采晚于最后一次增量）。每天只兜底一次，成功后当天不再重复。需先配置增量参数名"
+                  className="h-9 w-full rounded-lg border border-border bg-base px-3 text-xs font-mono text-foreground placeholder:text-muted/40 focus:outline-none focus:ring-1 focus:ring-accent/25 focus:border-accent/50 transition-shadow disabled:opacity-40"
+                />
+                {!sinceParam.trim() && (
+                  <div className="mt-1 text-[10px] text-muted/70">需先填「增量参数名」才能配置兜底</div>
                 )}
               </div>
               <div>

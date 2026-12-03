@@ -1235,6 +1235,7 @@ def configure_pull(request: Request, config_id: str, body: PullConfigReq):
         date_format=body.date_format,
         time_field=body.time_field,
         since_param=body.since_param,
+        full_pull_after=body.full_pull_after,
         granularity=body.granularity,
         auth=new_auth,
         timeout_seconds=body.timeout_seconds,

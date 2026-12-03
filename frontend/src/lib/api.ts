@@ -4599,6 +4599,7 @@ export const api = {
     date_param?: string | null;
     time_field?: string | null;
     since_param?: string | null;
+    full_pull_after?: string | null;
     granularity?: 'auto' | 'intraday' | 'daily';
     auth?: ExtPullAuth;
     timeout_seconds?: number;
@@ -5667,6 +5668,8 @@ export interface PullConfig {
   granularity?: 'auto' | 'intraday' | 'daily'
   /** 增量续传参数名 (如 "since"): 每次拉取自动带上本地目标日分区时间列最大值, 源只返回其后数据; 需先配置 time_field */
   since_param?: string | null
+  /** 全量兜底时刻 (HH:MM): 过了该时刻不带增量游标整日重拉一次, 补齐盘中缺口; 依赖 since_param */
+  full_pull_after?: string | null
   auth?: ExtPullAuth | null
   /** 单次拉取请求超时 (秒), 默认 30 */
   timeout_seconds?: number
