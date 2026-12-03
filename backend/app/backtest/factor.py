@@ -22,7 +22,6 @@ from app.backtest.engine import BacktestEngine, history_load_start
 from app.backtest.fundamentals import (
     FUNDAMENTAL_FACTOR_NAMES,
     attach_fundamental_factors,
-    fundamental_snapshot_available,
     load_fundamental_snapshot,
 )
 from app.factors.registry import (
@@ -406,8 +405,7 @@ class FactorBacktestService:
         return loader(asset_type) if callable(loader) else None
 
     def _fundamentals_missing(self) -> bool:
-        # 只读 schema 判断可得性: 这里每次因子评估都会调用, 完整加载快照要几百毫秒
-        return not fundamental_snapshot_available(self._fundamentals_data_dir())
+        return load_fundamental_snapshot(self._fundamentals_data_dir()) is None
 
     def _fundamentals_data_dir(self) -> Path | None:
         repo = getattr(self.engine, "repo", None)

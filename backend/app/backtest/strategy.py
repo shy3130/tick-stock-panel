@@ -31,7 +31,6 @@ from app.backtest.engine import (
 )
 from app.backtest.entry_inputs import EntryFilters, EntryInputData
 from app.backtest.fundamentals import FUNDAMENTAL_FACTOR_NAMES
-from app.factors.registry import RAW_CLOSE_FACTORS
 from app.backtest.matrix import (
     MarketDataMatrix,
     MatrixCacheProfile,
@@ -299,10 +298,6 @@ class StrategyDependencyResolver:
             required_signals=frozenset(required_signals),
             warmup_bars=max(60, int(strategy.lookback_days or 1), scoring_warmup_bars(scoring)),
         )
-        fundamental_columns = frozenset(required_features & FUNDAMENTAL_FACTOR_NAMES)
-        if fundamental_columns & RAW_CLOSE_FACTORS:
-            # 财务因子不落 enriched, 但分母是股价的要用不复权价, 须显式物化该字段
-            matrix_columns = set(matrix_columns) | {"raw_close"}
         return ResolvedFeaturePlan(
             base_columns=base_columns,
             intermediate_columns=frozenset(),
@@ -313,7 +308,9 @@ class StrategyDependencyResolver:
             warmup_bars=plan.warmup_bars,
             full_feature_fallback=full_fallback,
             execution_backend=strategy.execution_backend,
-            fundamental_columns=fundamental_columns,
+            fundamental_columns=frozenset(
+                required_features & FUNDAMENTAL_FACTOR_NAMES
+            ),
         )
 
     @staticmethod
@@ -369,10 +366,6 @@ class StrategyDependencyResolver:
             "signal_limit_up",
             "signal_limit_down",
         }
-        fundamental_columns = frozenset(required_features & FUNDAMENTAL_FACTOR_NAMES)
-        if fundamental_columns & RAW_CLOSE_FACTORS:
-            # 财务因子不落 enriched, 但分母是股价的要用不复权价, 须显式物化该字段
-            matrix_columns.add("raw_close")
         return ResolvedFeaturePlan(
             base_columns=base_columns,
             intermediate_columns=frozenset(),
@@ -383,7 +376,9 @@ class StrategyDependencyResolver:
             warmup_bars=warmup_bars,
             full_feature_fallback=False,
             execution_backend="matrix_native",
-            fundamental_columns=fundamental_columns,
+            fundamental_columns=frozenset(
+                required_features & FUNDAMENTAL_FACTOR_NAMES
+            ),
         )
 
 

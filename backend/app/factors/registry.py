@@ -23,14 +23,12 @@ from typing import Literal
 Kind = Literal["base", "virtual", "composite", "custom"]
 Direction = Literal["high", "low", "none"]
 Unit = Literal["ratio", "pct", "score", "count", "days", "currency", "none"]
-PitSource = Literal["financial_announce", "share_capital_announce", "dividend_ex_date", "none"]
+PitSource = Literal["financial_announce", "share_capital_announce", "none"]
 Stability = Literal["stable", "experimental", "deprecated"]
 
 _ALL_ASSETS = frozenset({"stock", "etf"})
 _STOCK_ONLY = frozenset({"stock"})
-# 分母为股价的因子必须用不复权价: 每股分红/每股净资产都是当时的标称值,
-# 与前复权价比会把长历史标的的比率系统性放大 (前复权价随分红累积而缩小)。
-RAW_CLOSE_FACTORS = frozenset({"pb_latest", "vwap_bias", "log_float_mv", "dividend_yield_latest"})
+RAW_CLOSE_FACTORS = frozenset({"pb_latest", "vwap_bias", "log_float_mv"})
 
 
 @dataclass(frozen=True)
@@ -87,10 +85,10 @@ def _virtual(fid: str, label: str, group: str, desc: str, deps: frozenset[str], 
     )
 
 
-def _financial(fid: str, label: str, desc: str, pit_source: PitSource = "financial_announce") -> FactorSpec:
+def _financial(fid: str, label: str, desc: str) -> FactorSpec:
     return FactorSpec(
         id=fid, label=label, group="财务", formula_text=desc,
-        kind="base", pit=True, pit_source=pit_source, asset_types=_STOCK_ONLY,
+        kind="base", pit=True, pit_source="financial_announce", asset_types=_STOCK_ONLY,
     )
 
 
@@ -317,17 +315,6 @@ _CATALOG: tuple[FactorSpec, ...] = (
         "kdj_kd_diff", "KDJ K-D差", "趋势",
         "KDJ K值 - D值, 正值代表快线在慢线上方",
         deps=frozenset({"kdj_k", "kdj_d"}),
-    ),
-    # --- 分红 (点时, 仅股票; 追加在末尾以保持 mining 默认前 48 个因子不变) ---
-    _financial(
-        "dividend_yield_latest", "股息率(近12月)",
-        "近12个月每股分红合计 / 收盘价 x 100; 按除权日滚动, 无分红事件为空",
-        pit_source="dividend_ex_date",
-    ),
-    _financial(
-        "payout_ratio_latest", "股利支付率(近12月)",
-        "近12个月每股分红合计 / 最近年报每股收益 x 100; 年报亏损或缺失为空",
-        pit_source="dividend_ex_date",
     ),
 )
 
