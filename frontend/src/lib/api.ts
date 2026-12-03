@@ -905,7 +905,8 @@ export interface StrategyParamDef {
   min?: number
   max?: number
   step?: number
-  options?: string[]
+  /** 字符串数组为标准口径; 兼容旧策略手写的 {label, value} 对象 */
+  options?: (string | { label?: string; value?: string })[]
   /** UI 元数据: 分组节标题 (相同组名的相邻参数归并) */
   group?: string
   /** UI 元数据: 级联显隐 — 条件成立时显示 (见 ParamVisibleIf) */
