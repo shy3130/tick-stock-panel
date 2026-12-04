@@ -13,7 +13,7 @@ import httpx
 import polars as pl
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
-from .._http_request import checked_request_logging, retry_after
+from .._http_request import checked_request_logging, redact_text, retry_after
 from ..legacy.pacing import RequestPacer
 from .config import CN_EX_FACTOR_PROFILE, CN_RAW_MINUTE_PROFILES, CustomSourceConfig, DatasetConfig
 from .mapper import apply_transforms, datetime_payload, extract_rows, map_rows
@@ -186,25 +186,51 @@ class CheckedHTTPClient:
             request_kwargs["params"] = auth_params
             request_kwargs["json"] = body
         if strict:
-            with (
-                checked_request_logging(),
-                self._client.stream(method, cfg.url, **request_kwargs) as resp,
-            ):
-                resp.raise_for_status()
-                content = bytearray()
-                for block in resp.iter_bytes(chunk_size=65536):
-                    if checkpoint:
-                        checkpoint()
-                    if len(content) + len(block) > 16 * 1024**2:
-                        raise ValueError("Oversized source page")
-                    content.extend(block)
+            try:
+                with (
+                    checked_request_logging(),
+                    self._client.stream(method, cfg.url, **request_kwargs) as resp,
+                ):
+                    resp.raise_for_status()
+                    content = bytearray()
+                    for block in resp.iter_bytes(chunk_size=65536):
+                        if checkpoint:
+                            checkpoint()
+                        if len(content) + len(block) > 16 * 1024**2:
+                            raise ValueError("Oversized source page")
+                        content.extend(block)
+            except httpx.HTTPError as exc:
+                raise self._redacted_error(exc) from None
             exact = cfg.research_profile == CN_EX_FACTOR_PROFILE or cfg.research_profile in CN_RAW_MINUTE_PROFILES
             return extract_rows(
                 json.loads(content, parse_float=Decimal if exact else float), cfg.response_path, strict=True
             )
-        resp = self._client.request(method, cfg.url, **request_kwargs)
-        resp.raise_for_status()
-        return extract_rows(resp.json(), cfg.response_path)
+        try:
+            with checked_request_logging():
+                resp = self._client.request(method, cfg.url, **request_kwargs)
+                resp.raise_for_status()
+                return extract_rows(resp.json(), cfg.response_path)
+        except httpx.HTTPError as exc:
+            raise self._redacted_error(exc) from None
+
+    def _sensitive_keys(self) -> tuple[str, ...]:
+        """查询参数式鉴权的参数名 —— 脱敏时要连自定义参数名一起遮。"""
+        auth = self.config.auth
+        return (auth.param,) if auth.type == "query" and auth.param else ()
+
+    def _redacted(self, text: str) -> str:
+        return redact_text(text, self._sensitive_keys())
+
+    def _redacted_error(self, exc: httpx.HTTPError) -> httpx.HTTPError:
+        """异常文本里内嵌完整 URL(含 query 密钥), 重抛脱敏版本。
+
+        保留异常类型与状态码, 上层隔离/重试逻辑不受影响; 日志里仍能定位
+        数据源与错误原因, 但搜不到密钥原值。
+        """
+        message = self._redacted(str(exc))
+        if isinstance(exc, httpx.HTTPStatusError):
+            return httpx.HTTPStatusError(message, request=exc.request, response=exc.response)
+        return httpx.RequestError(message, request=exc.request)
 
     def _auth_parts(self, *, required: bool = False) -> tuple[dict[str, str], dict[str, str]]:
         auth = self.config.auth
