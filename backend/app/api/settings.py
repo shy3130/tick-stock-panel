@@ -625,6 +625,9 @@ class CustomSourceIn(BaseModel):
     display_name: str = ""
     auth: AuthConfigIn = AuthConfigIn()
     datasets: dict[str, DatasetConfigIn] = {}
+    # 乐观并发: GET 返回的配置内容哈希。带上时后端校验 yaml 未被其他操作改过,
+    # 不匹配返回 409 —— 防止过期页面(旧配置 state)保存时静默覆盖新增的数据集。
+    rev: str | None = None
 
 
 class CustomSourceTestIn(BaseModel):
@@ -889,12 +892,23 @@ def uninstall_plugin(name: str) -> dict:
 
 @router.get("/data-sources/{name}")
 def get_data_source(name: str) -> dict:
-    """读取一个自定义数据源的完整配置(用于前端编辑回填)。"""
+    """读取一个自定义数据源的完整配置(用于前端编辑回填), 附内容哈希 rev 供保存时校验。"""
     from app.data_providers import custom as custom_sources
     cfg = custom_sources.get_config_dict(name)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"数据源 '{name}' 不存在")
+    cfg["rev"] = _source_file_rev(name)
     return cfg
+
+
+def _source_file_rev(name: str) -> str:
+    """数据源 yaml 内容哈希 (sha256 前 16 位), 用于编辑保存的乐观并发校验。"""
+    import hashlib
+    from app.data_providers import custom as custom_sources
+    path = custom_sources.data_sources_dir() / f"{name.lower()}.yaml"
+    if not path.is_file():
+        return ""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
 
 @router.post("/data-sources", dependencies=_MANAGE)
@@ -909,6 +923,15 @@ def save_data_source(req: CustomSourceIn) -> dict:
     from app.data_providers import custom as custom_sources
     config = req.model_dump()
     config["name"] = (config.get("name") or "").lower()
+    # 乐观并发: 页面回填时带走的 rev 与当前 yaml 不一致 → 配置已被别的操作
+    # 改过 (典型: 过期页面的旧配置 state), 拒绝保存以免静默丢数据集。
+    if req.rev:
+        current = _source_file_rev(config["name"])
+        if current and current != req.rev:
+            raise HTTPException(
+                status_code=409,
+                detail="该数据源配置在页面打开后被修改过 (可能来自过期的页面标签), 请刷新设置页后重新编辑保存",
+            )
     probe = None
     try:
         probe = custom_sources.create_provider(config)  # 失败自抛 ValueError(含全部校验原因)

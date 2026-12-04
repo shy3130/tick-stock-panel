@@ -2405,6 +2405,8 @@ export interface CustomSourceConfig {
   display_name: string
   auth: AuthConfig
   datasets: Record<string, DatasetConfig>
+  /** 配置内容哈希 (GET 回填时下发); 保存时带回, 后端不匹配返回 409 防过期页面覆盖 */
+  rev?: string
 }
 
 export interface WecomBotStatus {
