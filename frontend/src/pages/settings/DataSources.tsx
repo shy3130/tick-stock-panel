@@ -50,6 +50,7 @@ import { TickFlowKeySection, TierHelpPopover, useInvalidateTierRelated } from '.
 const DATASET_LABEL: Record<string, string> = {
   realtime: '实时',
   daily: '日K',
+  instruments: '维表',
   minute: '分钟',
   adj_factor: '除权',
   depth5: '五档',
@@ -61,6 +62,7 @@ const DATASET_LABEL: Record<string, string> = {
 const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   realtime: Radio,
   daily: CandlestickIcon,
+  instruments: ListChecks,
   minute: Timer,
   full_minute: Zap,
   adj_factor: Scale,
@@ -611,6 +613,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
   const effProvider: Record<string, string> = {
     daily: dailyPref,
+    instruments: prefs.data?.instruments_data_provider || 'tickflow',
     adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
     minute: prefs.data?.minute_data_provider || 'tickflow',
     full_minute: prefs.data?.full_minute_data_provider || 'tickflow',

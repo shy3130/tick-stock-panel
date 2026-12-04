@@ -9,11 +9,12 @@ import { toast } from '@/components/Toast'
 const INPUT_CLS =
   'w-full h-9 px-2.5 rounded-lg bg-base border-0 ring-1 ring-border/40 text-xs text-foreground placeholder:text-muted/30 focus:outline-none focus:ring-2 focus:ring-accent/40 transition-shadow'
 
-const DATASETS = ['daily', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute', 'financial'] as const
+const DATASETS = ['daily', 'instruments', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute', 'financial'] as const
 type DatasetKey = typeof DATASETS[number]
 
 const DATASET_LABEL: Record<DatasetKey, string> = {
   daily: '日K',
+  instruments: '标的维表',
   adj_factor: '除权因子',
   realtime: '实时行情',
   minute: '分钟K',
@@ -53,6 +54,9 @@ const FINANCIAL_ALL_FIELDS = [
 
 const TARGET_FIELDS: Record<DatasetKey, string[]> = {
   daily: ['symbol', 'date', 'open', 'high', 'low', 'close', 'volume', 'amount'],
+  // instruments 行结构原样透传 (源行本身是 symbol/name/... + ext 形态),
+  // field_map 可选; 仅当源用不同命名时才需要映射到以下标准列
+  instruments: ['symbol', 'name', 'code', 'exchange', 'region', 'type'],
   adj_factor: ['symbol', 'trade_date', 'ex_factor'],
   realtime: ['symbol', 'name', 'last_price', 'prev_close', 'open', 'high', 'low', 'volume', 'amount', 'change_pct', 'change_amount', 'amplitude', 'turnover_rate', 'timestamp', 'session'],
   minute: ['symbol', 'datetime', 'open', 'high', 'low', 'close', 'volume', 'amount'],
@@ -65,7 +69,7 @@ const TARGET_FIELDS: Record<DatasetKey, string[]> = {
 // 财务的映射下拉选项 = 五表 canonical 全列 (预填只给骨架, 下拉覆盖全部)
 const TARGET_OPTIONS: Record<DatasetKey, string[]> = {
   ...Object.fromEntries(
-    (['daily', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
+    (['daily', 'instruments', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
       k => [k, TARGET_FIELDS[k]],
     ),
   ),
@@ -76,6 +80,10 @@ const TARGET_OPTIONS: Record<DatasetKey, string[]> = {
 // 内部字段的中文说明 (下拉选项展示用)
 const FIELD_LABELS: Record<string, string> = {
   symbol: '股票代码 (如 000001.SZ / 600000.SH)',
+  code: '交易所原始代码 (如 600000)',
+  exchange: '交易所 (SH/SZ/BJ)',
+  region: '市场区域 (如 CN)',
+  type: '标的类型 (stock/etf/index)',
   date: '交易日期 (YYYY-MM-DD)',
   datetime: '时间戳 (YYYY-MM-DD HH:MM:SS)',
   open: '开盘价',
