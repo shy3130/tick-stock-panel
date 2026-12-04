@@ -107,6 +107,31 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def __init__(self, config: CustomSourceConfig) -> None:
         super().__init__(config, lambda name: _token_from_env(name))
+        # 全市场股票池缓存: get_intraday_latest 缺省标的用。
+        # TSP 的 fetch_intraday_custom_latest 只传 count 不传 symbols, 源须自查股票池;
+        # /api/instruments 全量约 5600 行, 增量轮 3-6s 一次不能每轮重拉 → 10 分钟 TTL。
+        self._universe_cache: tuple[float, list[str]] | None = None
+        self._universe_ttl_s = 600.0
+        # 上游忽略 count 参数时置位, 让能力判定降级为修复轮
+        self._count_param_ignored = False
+
+    def _universe_symbols(self) -> list[str]:
+        """全市场股票池(symbol 列表), 带 TTL 缓存; 取不到时沿用上一份缓存。"""
+        now = time.monotonic()
+        cached = self._universe_cache
+        if cached is not None and now - cached[0] < self._universe_ttl_s:
+            return cached[1]
+        try:
+            rows = self.get_instruments("stock") or []
+        except Exception as e:  # noqa: BLE001 — 枚举失败退回旧缓存, 不打断增量轮
+            logger.warning("custom %s: 全市场股票池枚举失败: %s", self.name, e)
+            return cached[1] if cached else []
+        symbols = [str(r.get("symbol") or "").strip() for r in rows]
+        symbols = [s for s in symbols if s]
+        if symbols:
+            self._universe_cache = (now, symbols)
+            return symbols
+        return cached[1] if cached else []
 
 
     def validate(self) -> list[str]:
@@ -321,6 +346,30 @@ class GenericHTTPProvider(CheckedDailyClient):
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+
+        与试拉 (test_dataset) 共用同一套 field_map 与股票筛选, 避免「试拉看到
+        映射后的列、正式同步拿到原始行」的不一致:
+        - YAML 声明了 field_map → 走 _mapped_frame 映射成标准列名
+        - 未声明 field_map → 源行原样返回 (要求本身就是 symbol/name/... + ext 形态)
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源。
+        """
+        if "instruments" not in self.config.datasets:
+            raise LookupError("数据源未声明 instruments 数据集")
+        cfg = self._dataset("instruments")
+        rows = self._request_rows_retry(cfg, symbols=[])
+        if not rows:
+            return None
+        if cfg.field_map:
+            items = self._mapped_frame(cfg, rows).to_dicts()
+        else:
+            items = rows
+        if asset_type and items:
+            typed = [r for r in items if (r.get("type") or "stock") == asset_type]
+            items = typed
+        return items or None
+
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
         asset_type: AssetType = "stock", freq: str = "1m", on_chunk_done=None,
@@ -338,8 +387,8 @@ class GenericHTTPProvider(CheckedDailyClient):
         """全量分钟修复轮: 按当日窗口批量拉取 full_minute 数据集 (chunked + rpm 限速)。
 
         与 get_minute 同形 (字段映射/归一一致), 区别仅在数据集名与窗口由调用方
-        传当日值。稳态增量 (get_intraday_latest) YAML 声明式源不提供 — 服务自动
-        降级为仅修复轮模式并放慢节奏。
+        传当日值。稳态增量见 get_intraday_latest — 同走 full_minute 数据集,
+        行情服务器无频率限制时全量拉取代增量轮 (2026-12-03 实测 880 req/s 零失败)。
         """
         # 当日窗口按北京时间墙钟 (naive, 与分钟K契约及 kline_sync.fetch_intraday_custom_batch
         # 回退路径同口径): datetime.now() 取服务器本地时区, UTC 主机上窗口整体早 8 小时
@@ -347,6 +396,68 @@ class GenericHTTPProvider(CheckedDailyClient):
         start = end.replace(hour=0, minute=0, second=0, microsecond=0)
         return self._fetch_minute_dataset(
             "full_minute", symbols, start, end, asset_type, "1m", None,
+        )
+
+    def supports_intraday_latest(self) -> bool:
+        """能否提供稳态增量轮 (每只最新 count 根)。
+
+        只有声明了 instruments 数据集、能自查全市场股票池的源才算支持:
+        仅配 full_minute 的旧源没有标的枚举能力, 增量轮只会取回 0 行却按 6s
+        节奏空转, 必须继续走原来的全天修复轮。
+        上游忽略 count 时也会降级 (避免每轮重复拉全天数据)。
+        """
+        if self._count_param_ignored:
+            return False
+        return "instruments" in self.config.datasets
+
+    def get_intraday_latest(
+        self,
+        symbols: list[str] | None = None,
+        count: int = 3,
+    ) -> pl.DataFrame:
+        """全量分钟稳态增量轮: 走 full_minute 当日窗口全量拉取, 每只取最新 count 根。
+
+        照 tdxquant 的 get_intraday_latest 契约实现, 但数据源是**全量分钟**而不是
+        快照: tdxsharp /api/minute 支持一次多只(symbol 逗号串)、且行情服务器无频率
+        限制, 全市场一轮 = ceil(标的数/batch) 个请求, 比逐只增量更省往返。
+
+        与修复轮共用同一数据集与 rpm 池, 差别只在输出裁剪到每只末尾 count 根;
+        MinuteRefreshService 因此不再降级为「仅修复轮」, 可跑 3-10s 稳态节奏。
+        symbols 缺省时用缓存的股票池; 无枚举能力时抛错, 调用方据此降级修复轮。
+        """
+        targets = list(symbols) if symbols else []
+        if not targets:
+            # TSP 契约: fetch_intraday_custom_latest 只传 count, symbols 缺省 = 全市场。
+            targets = self._universe_symbols()
+        if not targets:
+            raise LookupError("数据源未声明 instruments 数据集, 无法枚举全市场标的")
+        count = max(1, min(int(count), 30))
+        end = cn_now().replace(tzinfo=None)
+        start = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        # count 透传给上游(tdxsharp /api/minute): 当日窗口仍全天取数并写缓存,
+        # 响应只回末尾 count 根 —— 增量轮单轮传输/落盘 240 行 → count 行。
+        # 上游不支持该参数时会被忽略, 下面的本地 tail 仍保证结果正确, 同时标记
+        # 降级 (否则每轮都在重复拉全天数据)。
+        df = self._fetch_minute_dataset(
+            "full_minute", targets, start, end, "stock", "1m", None,
+            extra_params={"count": count},
+        )
+        if df.is_empty() or "symbol" not in df.columns or "datetime" not in df.columns:
+            return df
+        raw_rows = df.height
+        expected = count * len(targets)
+        if raw_rows > max(expected * 2, expected + 200):
+            if not self._count_param_ignored:
+                logger.warning(
+                    "custom %s: 上游忽略 count 参数 (返回 %d 行, 期望约 %d), "
+                    "增量轮降级为修复轮以免每轮重复拉全天", self.name, raw_rows, expected,
+                )
+            self._count_param_ignored = True
+        # 每只保留末尾 count 根: 先按 symbol+datetime 升序, 再分组取尾
+        return (
+            df.sort(["symbol", "datetime"])
+            .group_by("symbol", maintain_order=True)
+            .tail(count)
         )
 
     def _fetch_minute_dataset(
@@ -358,15 +469,18 @@ class GenericHTTPProvider(CheckedDailyClient):
         asset_type: AssetType = "stock",
         freq: str = "1m",
         on_chunk_done: Callable[[int, int], None] | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> pl.DataFrame:
         parts = [df for df in self._iter_minute_dataset(
             ds_name, symbols, start_time, end_time, asset_type, freq, on_chunk_done,
+            extra_params=extra_params,
         ) if not df.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
     def _iter_minute_dataset(
         self, ds_name: str, symbols: list[str], start_time: datetime | None,
         end_time: datetime | None, asset_type: AssetType, freq: str, on_chunk_done,
+        extra_params: dict[str, Any] | None = None,
     ) -> Iterator[pl.DataFrame]:
         if not symbols:
             return
@@ -376,6 +490,8 @@ class GenericHTTPProvider(CheckedDailyClient):
             override[cfg.asset_type_param] = asset_type
         if cfg.freq_param:
             override[cfg.freq_param] = freq
+        if extra_params:
+            override.update(extra_params)
         chunks = chunked(symbols, cfg.batch)
         for i, chunk in enumerate(chunks):
             self._minute_pacer.wait(ds_name, cfg.rpm,

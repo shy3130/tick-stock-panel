@@ -1354,6 +1354,14 @@ def fetch_intraday_custom_latest(
     method = getattr(provider, "get_intraday_latest", None)
     if not callable(method):
         return None
+    # 源可以声明自己无法提供增量 (如只配 full_minute、无法枚举标的的旧源)
+    checker = getattr(provider, "supports_intraday_latest", None)
+    if callable(checker):
+        try:
+            if not checker():
+                return None
+        except Exception:  # noqa: BLE001 — 声明异常按不支持处理
+            return None
     try:
         df = method(count=count)
     except Exception as e:  # noqa: BLE001
