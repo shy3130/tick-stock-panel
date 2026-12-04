@@ -1,12 +1,16 @@
 """详情缺数补拉必须遵循日K/复权数据源及查询窗口。"""
+from contextlib import closing
 from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import polars as pl
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from app.api import kline as api
+from app.config import settings
 from app.data_providers import custom
 from app.services import kline_sync
 from app.tickflow.capabilities import Cap, CapabilitySet
@@ -14,6 +18,40 @@ from app.tickflow.repository import DataStore, KlineRepository
 
 ETF = "159558.SZ"
 DAY = date(2026, 11, 4)
+
+
+def test_stock_daily_cold_start_fetches_once_and_persists(tmp_path, monkeypatch):
+    symbol = "000001.SZ"
+    start = date(2026, 11, 3)
+    daily = pl.DataFrame({
+        "symbol": [symbol, symbol], "date": [start, DAY], "open": [10.0, 10.5],
+        "high": [11.0, 11.5], "low": [9.5, 10.0], "close": [10.5, 11.0],
+        "volume": [100.0, 200.0], "amount": [1050.0, 2200.0],
+    })
+    get_daily = Mock(return_value=daily)
+    providers = {"test": SimpleNamespace(get_daily=get_daily)}
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(kline_sync.preferences, "get_daily_data_provider", lambda: "test")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda name, dataset: name in providers and dataset == "daily")
+    monkeypatch.setattr(custom, "get_provider", providers.__getitem__)
+    app = FastAPI()
+    app.include_router(api.router)
+    params = {"symbol": symbol, "start_date": str(start), "end_date": str(DAY)}
+    with closing(DataStore(tmp_path)) as store, TestClient(app) as client:
+        repo = KlineRepository(store)
+        app.state.repo = repo
+        first = client.get("/api/kline/daily", params=params)
+        assert first.status_code == 200, first.text
+        assert first.json()["source"] == "live"
+        second = client.get("/api/kline/daily", params=params)
+        assert second.status_code == 200, second.text
+        assert second.json()["source"] == "enriched"
+        for response in (first, second):
+            rows = response.json()["rows"]
+            assert [(r["date"], r["close"]) for r in rows] == [(str(start), 10.5), (str(DAY), 11.0)]
+        assert repo.execute_one("SELECT count(*) FROM kline_daily WHERE symbol = ?", [symbol]) == (2,)
+    get_daily.assert_called_once()
+    assert get_daily.call_args.args == ([symbol],)
 
 
 @pytest.mark.parametrize("asset_type", ["stock", "etf", "index"])
@@ -44,7 +82,6 @@ def route(monkeypatch, tmp_path):
     })
     repo = KlineRepository(DataStore(tmp_path))
     repo.save_etf_instruments(pl.DataFrame({"symbol": [ETF], "name": ["test"]}))
-    monkeypatch.setattr(repo, "get_daily_asset", lambda *a: pl.DataFrame())
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo, capabilities=CapabilitySet())), headers={})
     calls = []
 

@@ -42,7 +42,8 @@ def ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end:
 
 def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end: date, source: tuple) -> pl.DataFrame:
     """先读本地；缺数才取源，完整取数且校验成功后写入原有资产目录。"""
-    local = repo.get_daily_asset(asset_type, symbol, start, end)
+    # 补齐持有普通任务额度，两次本地读取都只叠加已有快照，避免触发独占的全市场刷新。
+    local = repo.get_daily_asset(asset_type, symbol, start, end, refresh_latest=False)
     if not local.is_empty():
         repo.remember_prepared_daily(asset_type, local)
         return local
@@ -61,7 +62,7 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     if raw.is_empty():
         return raw
     # 网络请求期间实时行情或其他同步可能已补上该标的，优先复用最新本地结果。
-    current = repo.get_daily_asset(asset_type, symbol, start, end)
+    current = repo.get_daily_asset(asset_type, symbol, start, end, refresh_latest=False)
     if not current.is_empty():
         repo.remember_prepared_daily(asset_type, current)
         return current

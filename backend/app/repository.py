@@ -1587,8 +1587,10 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        *,
+        refresh_latest: bool = True,
     ) -> pl.DataFrame:
-        """单股日K查询 — 从14列parquet读取后即时计算指标。"""
+        """单股日K查询。refresh_latest=False 时只叠加已就绪的最新日快照。"""
         from datetime import timedelta
         self._assert_daily_usable(symbols=[symbol], end=end)
 
@@ -1619,7 +1621,7 @@ class KlineRepository:
             scan_cols = list(columns) if "date" in columns else ["date", *columns]
             df = self._scan_daily_symbol(symbol, start, end, scan_cols)
             if not df.is_empty() and all(c in df.columns for c in scan_cols):
-                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
+                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end, refresh=refresh_latest)
                 if (
                     cached is not None
                     and not cached.is_empty()
@@ -1642,18 +1644,19 @@ class KlineRepository:
             df = self._scan_daily_symbol(symbol, warmup_start, end, None)
             if not df.is_empty():
                 df = self._compute_enriched_range(df)
+        if df.is_empty():
+            return df
 
         # 尝试用缓存数据覆盖最新日 (盘中更准确)
-        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
-        if not df.is_empty() and cached is not None and not cached.is_empty() and cache_date:
+        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end, refresh=refresh_latest)
+        if cached is not None and not cached.is_empty() and cache_date:
             if start <= cache_date <= end:
                 cached_part = self._filter_cached(cached, symbol, None)
                 if not cached_part.is_empty():
                     df = pl.concat([df.filter(pl.col("date") != cache_date), cached_part], how="diagonal_relaxed")
 
         # 裁剪到请求范围
-        if not df.is_empty():
-            df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
+        df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
 
         if columns and not df.is_empty():
             existing = [c for c in columns if c in df.columns]
@@ -1811,9 +1814,11 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        *,
+        refresh_latest: bool = True,
     ) -> pl.DataFrame:
         if asset_type == "stock":
-            return self.get_daily(symbol, start, end, columns)
+            return self.get_daily(symbol, start, end, columns, refresh_latest=refresh_latest)
         if asset_type == "index":
             return self.get_index_daily(symbol, start, end, columns)
         if asset_type == "etf":

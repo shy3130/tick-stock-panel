@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import date, timedelta
 
 import polars as pl
+import pytest
 from polars.testing import assert_frame_equal
 
-from app.tickflow.repository import KlineRepository
+from app.services.heavy_job_limiter import shared_heavy_job_limiter
+from app.tickflow.repository import DataStore, KlineRepository
 
 SYM = "600001.SH"
 
@@ -89,6 +92,31 @@ def test_get_daily_cache_path_matches_scan_path():
         check_exact=False,
         rel_tol=1e-9,
     )
+
+
+@pytest.mark.parametrize("columns", [None, ["date", "close"]])
+def test_get_daily_reads_local_rows_in_normal_job_with_cold_cache(tmp_path, columns):
+    raw = _raw_frame(days=3)
+    with closing(DataStore(tmp_path)) as store:
+        repo = KlineRepository(store)
+        repo.append_enriched(raw)
+        with shared_heavy_job_limiter.slot("normal"):
+            result = repo.get_daily_asset("stock", SYM, raw["date"][0], raw["date"][-1], columns, refresh_latest=False)
+    assert_frame_equal(result.select("date", "close"), raw.select("date", "close"))
+
+
+def test_get_daily_cold_detail_keeps_indicators_for_single_stored_bar(tmp_path):
+    raw = _raw_frame(days=1)
+    day = raw["date"][0]
+    with closing(DataStore(tmp_path)) as store:
+        instruments = pl.DataFrame({"symbol": [SYM], "name": ["测试股"], "float_shares": [10_000_000]})
+        instruments.write_parquet(tmp_path / "instruments" / "instruments.parquet")
+        repo = KlineRepository(store)
+        repo.append_enriched(raw)
+        repo.rebuild_views()
+        detail = repo.get_daily_asset("stock", SYM, day, day)
+    assert detail["turnover_rate"].item() == 10.0
+    assert "ma5" in detail.columns
 
 
 def test_get_daily_falls_back_to_scan_when_cache_does_not_cover_start():
