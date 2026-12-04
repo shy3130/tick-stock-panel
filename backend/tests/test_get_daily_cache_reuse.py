@@ -127,6 +127,36 @@ def test_get_daily_with_columns_reuses_history_cache_and_overlays_latest():
     assert projected.filter(pl.col("date") == end)["close"].item() == 99.5
 
 
+def test_daily_batch_cold_event_prices_match_detail_and_survive_sparse_live_row():
+    raw = _raw_frame()
+    repo, _ = _bare_repo(raw)
+    repo.get_instruments = lambda: pl.DataFrame({"symbol": [SYM], "name": ["测试股"]})
+    dates = raw["date"].to_list()
+    start, end = dates[-8], dates[-1]
+    columns = ["symbol", "date", "close", "raw_low", "raw_close", "limit_down_price"]
+    scans = []
+
+    def scan(symbols, since, until, projection):
+        scans.append((symbols, since))
+        rows = raw.filter(pl.col("date").is_between(since, until))
+        return rows if projection is None else rows.select(c for c in projection if c in rows.columns)
+
+    repo._scan_daily_batch = scan
+    detail = repo.get_daily(SYM, start, end).select(columns)
+    assert detail["limit_down_price"][0] is not None
+    assert_frame_equal(repo.get_daily_batch([SYM], start, end, columns), detail)
+    assert len(scans) == 1 and scans[0][1] < start
+
+    repo._enriched_history_cache = repo._compute_enriched_range(raw)
+    repo._enriched_history_start = dates[0]
+    latest = raw.tail(1).select("symbol", "date", "close", "raw_low", "raw_close")
+    repo.get_enriched_latest = lambda **kwargs: (latest, end)
+    cached = repo.get_daily_batch([SYM], start, end, columns)
+    assert_frame_equal(cached.head(7), detail.head(7))
+    assert cached["limit_down_price"][-1] is None
+    assert len(scans) == 1
+
+
 def test_date_partition_files_prunes_range_and_handles_legacy_layouts(tmp_path):
     """纯按日分区目录只返回 [start, end] 内 parquet; 遇旧布局返回 None 回退 glob。"""
     base = tmp_path / "kline_daily_enriched"

@@ -351,6 +351,21 @@ def test_watchlist_enriched_limit_prices_and_quote_cols(monkeypatch):
     assert etf["limit_down_price"] is None
 
 
+def test_candle_events_use_engine_price_before_display_price_projection(monkeypatch):
+    symbol = "600001.SH"
+    day = date(2026, 8, 3)
+    monkeypatch.setattr(wl_api.watchlist, "list_symbols", lambda: [{"symbol": symbol}])
+    snapshot = pl.DataFrame({"symbol": [symbol], "date": [day], "prev_close": [10.0], "close": [9.3],
+                             "raw_close": [9.3], "raw_low": [9.0], "limit_down_price": [None],
+                             "signal_broken_limit_up": [True]})
+    req = _make_request(_FakeRepo(snapshot, day, name_map={symbol: "测试股"}))
+    assert "candle_events" not in wl_api.watchlist_enriched(req, None)["rows"][0]
+    row = wl_api.watchlist_enriched(req, None, include_events=True)["rows"][0]
+    assert row["limit_down_price"] == 9.0
+    assert row["candle_events"]["limit_down_price"] is None
+    assert row["candle_events"]["signal_broken_limit_up"] is True and row["candle_events"]["raw_low"] == 9.0
+
+
 def test_watchlist_enriched_limit_prices_legacy_st(monkeypatch):
     """数据日在 2026-07-06 划断之前: 主板 ST 涨跌幅为 5% 老规则, 非 ST 不受影响。"""
     monkeypatch.setattr(wl_api.watchlist, "list_symbols",

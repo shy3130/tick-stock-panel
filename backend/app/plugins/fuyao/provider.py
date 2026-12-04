@@ -43,6 +43,7 @@ import pyarrow.parquet as pq
 from app.data_providers.base import ProviderRequestError
 from app.data_providers.normalizer import DAILY_COLS, normalize_daily
 from app.indicators.pipeline import filter_halt_days
+from app.market_time import cn_today
 from app.plugins.fuyao import client as fuyao_client
 from app.plugins.fuyao.client import (
     HISTORICAL_BATCH_LIMIT,
@@ -874,7 +875,7 @@ class FuyaoProvider:
         - 同日拆行(如分红/送转各一行)按成分合并后推导, 顺序不可反;
         - 配股但配股价缺失 → 无法推导, 过滤。
         """
-        today = datetime.now().date()
+        today = cn_today()
         df = self._ensure_dump(_ADJ_DUMP_KIND, "adj_factors").rename({"thscode": "symbol"})
         df = (
             df.with_columns(

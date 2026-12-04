@@ -27,7 +27,7 @@ def inspect_uploads(uploads: list[tuple[str, bytes]], data_dir: Path) -> dict:
         elif suffix == ".zip":
             try:
                 with zipfile.ZipFile(io.BytesIO(data)) as archive:
-                    if len(archive.infolist()) > config_backup.MAX_ENTRIES:
+                    if len(archive.infolist()) > config_backup.MAX_ENTRIES + config_backup.MAX_PAPER_ORDERS:
                         raise ValueError("包内文件数量超过上限")
                     names = archive.namelist()
                     if sum(marker in names for marker in ("extension.yaml", "plugin.yaml", MARKER)) > 1:
@@ -40,11 +40,13 @@ def inspect_uploads(uploads: list[tuple[str, bytes]], data_dir: Path) -> dict:
                         kind = "source"
                     elif "manifest.json" in names:
                         info = archive.getinfo("manifest.json")
-                        if info.file_size > 64 * 1024:
+                        if info.file_size > config_backup.MAX_MANIFEST_BYTES:
                             raise ValueError("包清单超过 64 KiB")
                         doc = json.loads(archive.read(info))
-                        if isinstance(doc, dict) and doc.get("format") == "tick-config-backup":
+                        if isinstance(doc, dict) and doc.get("format") == config_backup.BACKUP_FORMAT:
                             kind = "backup"
+                    if kind != "backup" and len(names) > config_backup.MAX_ENTRIES:
+                        raise ValueError("包内文件数量超过上限")
             except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as exc:
                 raise ValueError("无法识别 ZIP 文件或包清单") from exc
         elif suffix == ".json":

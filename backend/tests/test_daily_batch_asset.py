@@ -1,9 +1,11 @@
 """daily-batch 混合资产分组测试。"""
-import json
 import datetime as _dt
+import json
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
+from fastapi import HTTPException
 
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -79,3 +81,78 @@ def test_daily_batch_window_ends_on_beijing_today(repo, monkeypatch):
     assert captured, "应查询日K"
     _start, end = captured[0]
     assert end == _BJ, f"窗口右端必须是北京日期 {_BJ}, 实际 {end} (服务器本地 {_dt.date.today()})"
+
+
+def test_daily_batch_event_projection_is_opt_in_and_stock_only(repo, monkeypatch):
+    from app.api import kline as kline_api
+
+    prices = {"date": [_BJ], "open": [10.0], "high": [11.0], "low": [9.0], "close": [10.5], "volume": [100.0]}
+    events = {"signal_limit_up": [False], "signal_limit_down": [False], "signal_broken_limit_up": [True],
+              "signal_limit_down_recovery": [False], "raw_low": [9.0], "raw_close": [10.5], "limit_down_price": [9.005]}
+    index_calls = []
+
+    def stock_batch(symbols, start, end, columns=None):
+        return pl.DataFrame({"symbol": [symbols[0]], **prices, **events}).select(columns)
+
+    def index_daily(symbol, start, end, columns=None):
+        index_calls.append(columns)
+        return pl.DataFrame({"symbol": [symbol], **prices}).select(columns)
+
+    monkeypatch.setattr(repo, "get_daily_batch", stock_batch)
+    monkeypatch.setattr(repo, "get_index_daily", index_daily)
+    monkeypatch.setattr(repo, "resolve_asset_type", lambda s: "index" if s == "000001.SH" else "stock")
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    body = {"symbols": ["600000.SH", "000001.SH"], "days": 5}
+    plain = json.loads(kline_api.get_daily_batch(req, body).body)["data"]
+    assert set(plain["600000.SH"][0]) == {"symbol", *prices}
+    colored = json.loads(kline_api.get_daily_batch(req, {**body, "include_events": True}).body)["data"]
+    assert {k: colored["600000.SH"][0][k] for k in events} == {k: v[0] for k, v in events.items()}
+    assert colored["000001.SH"] == plain["000001.SH"]
+    assert all(set(cols) == {"symbol", *prices} for cols in index_calls)
+
+
+@pytest.mark.parametrize("days", [1, 2, 3, 4, 12, 60])
+def test_daily_batch_days_and_historical_cutoff(repo, monkeypatch, days):
+    from app.api import kline
+
+    dates = [_BJ - _dt.timedelta(days=i) for i in range(-1, 65)]
+    symbol = "600000.SH"
+    history = pl.DataFrame({"symbol": [symbol] * len(dates), "date": dates, "close": list(range(len(dates)))})
+    monkeypatch.setattr(repo, "resolve_asset_type", lambda _: "stock")
+    monkeypatch.setattr(repo, "get_daily_batch", lambda symbols, start, end, columns: history)
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    body = {"symbols": [symbol], "days": days, "as_of": _BJ.isoformat()}
+    rows = json.loads(kline.get_daily_batch(req, body).body)["data"][symbol]
+    assert [row["date"] for row in rows] == [d.isoformat() for d in sorted(d for d in dates if d <= _BJ)[-days:]]
+    with pytest.raises(HTTPException, match="as_of"):
+        kline.get_daily_batch(req, {**body, "as_of": "2026-02-30"})
+
+
+def test_daily_batch_latest_only_reads_same_day_ohlcv_and_events_without_history(repo, monkeypatch):
+    from app.api import kline
+
+    symbol = "600000.SH"
+    frame = pl.DataFrame({"symbol": [symbol], "date": [_BJ], "open": [10.0], "high": [11.0], "low": [9.8],
+                          "close": [10.4], "volume": [42000], "signal_broken_limit_up": [True]})
+    monkeypatch.setattr(repo, "resolve_asset_type", lambda _: "stock")
+    monkeypatch.setattr(repo, "get_enriched_latest", lambda **kw: (frame, _BJ))
+    monkeypatch.setattr(repo, "get_daily_batch", lambda *a, **kw: pytest.fail("实时末根不可回扫历史"))
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    body = {"symbols": [symbol], "days": 1, "latest_only": True, "include_events": True, "as_of": _BJ.isoformat()}
+    assert json.loads(kline.get_daily_batch(req, body).body)["data"][symbol] == [{**frame.row(0, named=True), "date": _BJ.isoformat()}]
+    for offset in (-1, 1):
+        other = {**body, "as_of": (_BJ + _dt.timedelta(days=offset)).isoformat()}
+        assert json.loads(kline.get_daily_batch(req, other).body)["data"] == {}
+
+
+def test_daily_batch_latest_only_skips_cold_caches_for_all_assets(repo, monkeypatch):
+    from app.api import kline
+
+    asset_types = {"600000.SH": "stock", "510300.SH": "etf", "000001.SH": "index"}
+    monkeypatch.setattr(repo, "resolve_asset_type", asset_types.__getitem__)
+    for method in ("_refresh_enriched", "_refresh_etf_enriched", "_refresh_index_enriched",
+                   "get_daily_batch", "get_etf_daily", "get_index_daily"):
+        monkeypatch.setattr(repo, method, lambda *a, **kw: pytest.fail("轮询空缓存不可触发历史查询或计算"))
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(repo=repo)))
+    body = {"symbols": list(asset_types), "as_of": _BJ.isoformat(), "latest_only": True}
+    assert json.loads(kline.get_daily_batch(req, body).body)["data"] == {}

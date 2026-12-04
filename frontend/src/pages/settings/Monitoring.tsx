@@ -86,8 +86,8 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [intervalDraft, setIntervalDraft] = useState(interval)
   const feishuWebhookUrl = prefs?.feishu_webhook_url ?? ''
   const feishuWebhookSecret = prefs?.feishu_webhook_secret ?? ''
-  // 老后端没有这个字段时按开启处理, 与后端默认值一致。
-  const paperWebhookEnabled = prefs?.paper_webhook_enabled ?? true
+  // 老后端没有这个字段时按关闭处理, 与后端默认值一致。
+  const paperWebhookEnabled = prefs?.paper_webhook_enabled ?? false
   const [feishuDraft, setFeishuDraft] = useState(feishuWebhookUrl)
   const [feishuSecretDraft, setFeishuSecretDraft] = useState(feishuWebhookSecret)
   const [feishuError, setFeishuError] = useState('')

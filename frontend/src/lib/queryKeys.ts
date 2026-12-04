@@ -27,6 +27,7 @@ export const EXT_DATA_QUERY_PREFIXES = new Set([
 ])
 
 const screenerCachedPrefix = ['screener-cached'] as const
+const candleEventKey = (enabled: boolean) => enabled ? ['events'] as const : [] as const
 
 export const QK = {
   engineJobsRoot: ['engine-jobs'] as const,
@@ -67,7 +68,7 @@ export const QK = {
   watchlistGroups:      ['watchlist-groups'] as const,
   watchlistPrepare:     (symbols: string[]) => ['watchlist-prepare', symbols] as const,
   watchlistQuotes:      ['watchlist-quotes'] as const,
-  watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext ?? ''] as const,
+  watchlistEnriched:    (ext?: string, includeEvents = false) => ['watchlist-enriched', ext ?? '', ...candleEventKey(includeEvents)] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
@@ -78,7 +79,7 @@ export const QK = {
   // 当日最后一根蜡烛由 Watchlist 用 enriched 实时 OHLC 前端修补 (零额外请求)。
   // symbols 不进 key: 千只自选时 key 内嵌全量拼串 (12-17KB), 增删 1 只即换 key
   // 整批重拉且新旧两份共存; 数据按 symbol upsert 进单 key, 仅天数变化换 key。
-  watchlistKlineBatch:  (days: number) => ['kline-batch', days] as const,
+  watchlistKlineBatch:  (days: number, includeEvents = false) => ['kline-batch', days, ...candleEventKey(includeEvents)] as const,
   // 不用 watchlist- 前缀: 避免被 SSE quotes_updated 高频失效(expert 1s/pro 2s)
   // 导致每次都拉 TickFlow 触限流。分时图用固定 refetchInterval 刷新即可。
   // 同上不嵌 symbols: 单 key + 按 symbol 增量合并, 请求集合由视口收敛
@@ -95,9 +96,10 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
-  screenerCached:       (asOf?: string, ext?: string) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? ''] as const,
-  screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
+  screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
   extSeriesAll:        ['ext-series'] as const,
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,

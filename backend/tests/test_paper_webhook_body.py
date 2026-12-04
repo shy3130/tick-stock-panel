@@ -149,3 +149,25 @@ def test_switch_off_does_not_block_rule_alerts():
 
     assert len(sent) == 1, "规则告警推送不受模拟盘开关影响"
     assert "大唐电信" in sent[0][1]
+
+
+def test_default_is_off_when_preference_missing(tmp_path, monkeypatch):
+    """偏好里没有这个键 (新装/重置/换机器) 时默认关闭。
+
+    回归背景: 默认开启时, 为了收策略告警而配置的飞书地址会把自动跟单的
+    成交/下单一起推出去; 偏好文件一重置模拟盘推送就又回来。
+    """
+    import json
+
+    from app.services import preferences
+
+    cfg = tmp_path / "preferences.json"
+    cfg.write_text(json.dumps({"feishu_webhook_url": "https://open.feishu.cn/open-apis/bot/v2/hook/x"}))
+    monkeypatch.setattr(preferences, "_path", lambda: cfg)
+    preferences._invalidate_cache()  # 丢弃真实偏好文件的 mtime 签名缓存
+
+    assert preferences.get_paper_webhook_enabled() is False
+    assert preferences.set_paper_webhook_enabled(True) is True
+    assert preferences.get_paper_webhook_enabled() is True
+    assert preferences.set_paper_webhook_enabled(False) is False
+    assert preferences.get_paper_webhook_enabled() is False

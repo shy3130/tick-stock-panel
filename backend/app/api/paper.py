@@ -357,13 +357,10 @@ def rebuild(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
 @router.post("/freeze")
 def freeze(request: Request, frozen: bool = True, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     """冻结/解冻账户: 冻结后拒绝新订单, 持仓只读。"""
-    data_dir = _data_dir(request)
-    acc_id = _acc(request, account)
-    acc = paper.get_account(data_dir, acc_id)
-    if acc is None:
-        raise HTTPException(status_code=400, detail="尚未创建模拟账户")
-    acc["status"] = "frozen" if frozen else "active"
-    paper.save_account(data_dir, acc, acc_id)
+    try:
+        acc = paper.update_settings(_data_dir(request), _acc(request, account), frozen=frozen)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     return {"account": acc}
 
 

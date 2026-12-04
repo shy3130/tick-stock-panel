@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import calendar
 import itertools
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 
 import polars as pl
 import pytest
 
+from app import market_time
 from app.data_providers.base import ProviderRequestError
 from app.plugins.fuyao import client as fc
 from app.plugins.fuyao import provider as fp
@@ -1159,6 +1160,25 @@ def test_adj_dividend_factor_derivation(monkeypatch):
     row = df.row(0, named=True)
     assert row["trade_date"] == date(2026, 6, 12)
     assert row["ex_factor"] == pytest.approx(32.8 / 32.12)
+
+
+def test_adj_events_use_beijing_date_when_host_is_a_day_behind(monkeypatch):
+    class HostClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            instant = cls(2026, 6, 12, 1, 45, tzinfo=UTC)
+            if tz is None:
+                return instant.astimezone(timezone(timedelta(hours=-7))).replace(tzinfo=None)
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(fp, "datetime", HostClock)
+    monkeypatch.setattr(market_time, "datetime", HostClock)
+    events = [("600519.SH", date(2026, 6, day), 0.68, 0.0, 0.0, 0.0) for day in (12, 13)]
+    bars = {"600519.SH": [_bar(date(2026, 6, 11), 32.8), _bar(date(2026, 6, 12), 32.0)]}
+    provider = _adj_provider(monkeypatch, events, bars)
+    df = provider.get_adj_factors(["600519.SH"], None, None)
+    assert df["trade_date"].to_list() == [date(2026, 6, 12)]
+    assert df["ex_factor"][0] == pytest.approx(32.8 / 32.12)
 
 
 def test_adj_output_keeps_event_details(monkeypatch):

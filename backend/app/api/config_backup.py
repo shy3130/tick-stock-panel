@@ -40,7 +40,10 @@ def _category_param(raw: str) -> frozenset[str] | None:
 def export_backup(categories: str = "") -> Response:
     """导出用户配置为 ZIP 下载。categories 逗号分隔类别键, 不传导出全部 (不含密钥);
     显式包含 "secrets" 才打包明文密钥。"""
-    data, filename = config_backup.build_backup(categories=_category_param(categories))
+    try:
+        data, filename = config_backup.build_backup(categories=_category_param(categories))
+    except config_backup.ConfigBackupError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(
         content=data,
         media_type="application/zip",
@@ -49,7 +52,7 @@ def export_backup(categories: str = "") -> Response:
 
 
 async def _read_upload(file: UploadFile) -> bytes:
-    data = await file.read()
+    data = await file.read(config_backup.MAX_ARCHIVE_BYTES + 1)
     if not data:
         raise HTTPException(status_code=400, detail="空文件")
     if len(data) > config_backup.MAX_ARCHIVE_BYTES:
@@ -90,12 +93,16 @@ def _apply_backup(request: Request, data: bytes, allow_overwrite: bool, categori
         )
     except config_backup.ConfigBackupError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    _reload_states(request, result.get("reload_hints") or {})
+    reload_backup_states(request, result.get("reload_hints") or {})
     return result
 
 
-def _reload_states(request: Request, hints: dict) -> None:
+def reload_backup_states(request: Request, hints: dict) -> None:
     """按导入结果刷新进程内状态 (与 monitor_rules API 的 _sync_engine 同模式)。"""
+    if hints.get("custom_signals"):
+        from app.api.definitions import refresh_resource_state
+
+        refresh_resource_state(request)
     if hints.get("strategies"):
         engine = getattr(request.app.state, "strategy_engine", None)
         if engine is not None:

@@ -11,6 +11,7 @@ import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { useWatchlistDailyBatch } from '@/lib/useWatchlistDailyBatch'
 import { extendMinuteTail } from '@/lib/minuteTailExtend'
 import { extendDailyTail } from '@/lib/dailyTailExtend'
+import { useTheme, type Theme } from '@/lib/theme'
 import { useWatchlistPrepare } from '@/lib/useWatchlistPrepare'
 import { reuseUnchangedSeries, EMPTY_ROWS } from '@/lib/series-identity'
 import { QK } from '@/lib/queryKeys'
@@ -499,6 +500,7 @@ function useCardColumnCount(): number {
 const StockCard = React.memo(function StockCard({
   r,
   candleRows,
+  eventTheme,
   showCandle,
   onPreview,
   onConfirmRemove,
@@ -517,6 +519,7 @@ const StockCard = React.memo(function StockCard({
 }: {
   r: any
   candleRows: KlineRow[]
+  eventTheme?: Theme
   showCandle: boolean
   onPreview: (symbol: string, name: string) => void
   onConfirmRemove: (symbol: string) => void
@@ -686,7 +689,7 @@ const StockCard = React.memo(function StockCard({
       {/* 迷你蜡烛图 */}
       {showCandle && candleRows.length > 0 && (
         <div className="border-t border-border/40 px-3 py-1.5">
-          <MiniCandlestick rows={candleRows} height={32} />
+          <MiniCandlestick rows={candleRows} height={32} eventTheme={eventTheme} />
         </div>
       )}
     </div>
@@ -701,6 +704,7 @@ function minuteScopeFor(rows: { symbol: string; asset_type?: string }[]): string
 // ===== 主页面 =====
 
 export function Watchlist() {
+  const theme = useTheme()
   const qc = useQueryClient()
   const [viewMode, setViewMode] = useState<'table' | 'card'>(() => {
     return (storage.watchlistView.get('table') as 'table' | 'card')
@@ -776,6 +780,8 @@ export function Watchlist() {
   const candleVolume = dailyKChartVisible && candleResolved.volume
 
   const dailyKVisible = candleColumnEnabled && dailyKChartVisible
+  const includeCandleEvents = dailyKVisible && !groupCardsOpen && candleResolved.eventColors
+  const eventTheme = includeCandleEvents ? theme : undefined
 
   // 分时列检测: 用户开启且列可见时才拉数据
   const intradayColumn = useMemo(() =>
@@ -883,8 +889,9 @@ export function Watchlist() {
 
   // enriched 数据 — 传入 ext_columns 参数
   const enriched = useQuery({
-    queryKey: QK.watchlistEnriched(extColumnsParam),
-    queryFn: () => api.watchlistEnriched(extColumnsParam || undefined),
+    queryKey: QK.watchlistEnriched(extColumnsParam, includeCandleEvents),
+    queryFn: () => api.watchlistEnriched(extColumnsParam || undefined, includeCandleEvents),
+    placeholderData: (previous, query) => query?.queryKey[1] === extColumnsParam ? previous : undefined,
     enabled: (list.data?.symbols.length ?? 0) > 0,
   })
   const preparation = useWatchlistPrepare(enriched.data?.rows)
@@ -897,7 +904,7 @@ export function Watchlist() {
   const realtimeRunning = quoteStatus.data?.running ?? false
 
   // 批量日k数据 (天数由列配置决定; 分组卡片视图不展示蜡烛, 挂起请求)。
-  const klineBatch = useWatchlistDailyBatch(symbols, candleDays, dailyKVisible && !groupCardsOpen)
+  const klineBatch = useWatchlistDailyBatch(symbols, candleDays, dailyKVisible && !groupCardsOpen, includeCandleEvents)
 
   // 当日蜡烛实时修补: 历史 K 线按 staleTime 周期拉取 (见 queryKeys 注释), 最后一根
   // 蜡烛用每 tick 刷新的 enriched 当日 OHLC 前端覆盖/追加, 蜡烛随实时行情跳动, 零额外请求。
@@ -912,11 +919,11 @@ export function Watchlist() {
       prevKlineSeriesRef.current = base
       return base
     }
-    const patched = extendDailyTail(base, liveRows, enriched.data?.dates)
+    const patched = extendDailyTail(base, liveRows, enriched.data?.dates, includeCandleEvents, candleDays)
     const merged = reuseUnchangedSeries(prevKlineSeriesRef.current, patched)
     prevKlineSeriesRef.current = merged
     return merged
-  }, [dailyKVisible, klineBatch.data, enriched.data])
+  }, [dailyKVisible, klineBatch.data, enriched.data, includeCandleEvents, candleDays])
 
   // 批量分时数据 (有分钟K批量能力时, 列可见才拉)
   // 刷新策略: 仅当实时行情运行 且 用户在实时监控设置里开启 minute_intraday_refresh 时
@@ -1420,6 +1427,7 @@ export function Watchlist() {
       key={r.symbol}
       r={r}
       candleRows={klineData[r.symbol] ?? EMPTY_KLINE}
+      eventTheme={eventTheme}
       showCandle={dailyKVisible}
       onPreview={handleCardPreview}
       onConfirmRemove={handleCardConfirmRemove}
@@ -1979,7 +1987,7 @@ export function Watchlist() {
                       className="pl-2 pr-3 py-1.5"
                       style={{ width: candleSize.width + 4, minWidth: candleSize.width + 4, maxWidth: candleSize.width + 4, height: candleSize.height }}
                     >
-                      <MiniCandlestick rows={klineData[r.symbol] ?? EMPTY_ROWS} width={candleSize.width} height={candleSize.height} volume={candleVolume} />
+                      <MiniCandlestick rows={klineData[r.symbol] ?? EMPTY_ROWS} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />
                     </td>
                   )
                 }

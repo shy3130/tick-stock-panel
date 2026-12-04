@@ -6,6 +6,7 @@ import { storage } from '@/lib/storage'
 import type { ChartMarker, ChartPriceLine, ChartRange, ChartRenderer, DailyMarkerStyle, OHLC, VolumeCompareConfig } from '@/lib/chart-types'
 import { DEFAULT_VOLUME_COMPARE, normalizeVolumeCompare, OVERLAY_INDICATORS, SUB_CHART_META } from '@/lib/chart-indicators'
 import { CHART_LAYOUT, dailyChartHeight } from '@/lib/chart-layout'
+import { dailyCandleEvent, EVENT_COLORS } from '@/lib/daily-candle-events'
 
 const EChartsCandlestick = lazy(() => import('./EChartsCandlestick').then(m => ({ default: m.EChartsCandlestick })))
 const LightweightDaily = lazy(() => import('./charts/LightweightDaily').then(m => ({ default: m.LightweightDaily })))
@@ -73,27 +74,22 @@ export function toOHLC(rows: KlineRow[]): OHLC[] {
     }))
 }
 
-function isRecoveredLimitDown(row: KlineRow): boolean {
-  // 旧信号定义只涵盖收阳；图表用引擎判定价识别两种阴阳，不改用户的策略信号。
-  if (row.limit_down_price === undefined) return row.signal_limit_down_recovery === true
-  const { raw_low: low, raw_close: close, limit_down_price: limit } = row
-  return [low, close, limit].every(value => typeof value === 'number' && Number.isFinite(value) && value > 0)
-    && low! <= limit! && close! > limit!
-}
-
 function buildLimitMarkers(rows: KlineRow[], includeLimitDown: boolean): ChartMarker[] {
   const markers: ChartMarker[] = []
   for (const r of rows) {
+    const event = dailyCandleEvent(r, includeLimitDown)
+    if (!event) continue
     const date = typeof r.date === 'string' ? r.date.slice(0, 10) : String(r.date)
-    if (includeLimitDown && r.signal_limit_down) {
-      markers.push({ date, kind: 'sell', above: false, color: '#22D3EE', label: '跌', event: 'limit_down' })
-    } else if (r.signal_broken_limit_up) {
-      markers.push({ date, kind: 'neutral', above: true, color: '#8B5CF6', label: '炸', event: 'broken_limit_up' })
-    } else if (r.signal_limit_up) {
+    const color = EVENT_COLORS[event].body.dark
+    if (event === 'limit_down') {
+      markers.push({ date, kind: 'sell', above: false, color, label: '跌', event })
+    } else if (event === 'broken_limit_up') {
+      markers.push({ date, kind: 'neutral', above: true, color, label: '炸', event })
+    } else if (event === 'limit_up') {
       const boards: number = r.consecutive_limit_ups ?? 1
-      markers.push({ date, kind: 'buy', above: true, color: '#FACC15', label: boards <= 1 ? '板' : String(boards), event: 'limit_up' })
-    } else if (includeLimitDown && isRecoveredLimitDown(r)) {
-      markers.push({ date, kind: 'neutral', above: false, color: '#60A5FA', label: '翘', event: 'limit_down_recovery' })
+      markers.push({ date, kind: 'buy', above: true, color, label: boards <= 1 ? '板' : String(boards), event })
+    } else {
+      markers.push({ date, kind: 'neutral', above: false, color, label: '翘', event })
     }
   }
   return markers

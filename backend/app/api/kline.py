@@ -20,6 +20,7 @@ from app.indicators.pipeline import compute_enriched_single
 from app.market_time import cn_now, cn_today, in_continuous_session
 from app.parquet import parquet_glob
 from app.price_limits import (
+    DAILY_CANDLE_EVENT_COLUMNS,
     is_no_limit_day,
     is_risk_warning_name,
     parse_listing_date,
@@ -682,9 +683,7 @@ def _latest_live_candle(
         if key in q and q[key] is not None:
             live_row[key] = q[key]
     # 当前价变化时同步替换异动判定字段；缺失/无涨跌停时显式清空，不能残留旧标记。
-    for key in ("raw_low", "raw_close", "limit_down_price", "signal_limit_down",
-                "signal_limit_down_recovery", "signal_limit_up", "signal_broken_limit_up",
-                "consecutive_limit_ups"):
+    for key in (*DAILY_CANDLE_EVENT_COLUMNS, "consecutive_limit_ups"):
         live_row[key] = q.get(key)
     return live_row
 
@@ -739,7 +738,8 @@ class DailyBatchRequest:
 def get_daily_batch(request: Request, body: dict):
     """批量获取多只股票最近 N 天日K (OHLCV)。
 
-    用于自选列表迷你蜡烛图等场景，只返回基础列，不返回全部 enriched 指标。
+    默认仅返回基础列。include_events=true 时股票行附带个股详情使用的异动判定字段。
+    as_of 指定截止日，默认北京今天。latest_only 仅读该日实时快照，适合修补末根。
     按交易日语义取「最近 N 根」: 停牌/断档股在窗口内凑不满时向更早窗口回补,
     跳过停牌空档取复牌前的 K, 而不是把迷你K截成只剩复牌后几根。
     """
@@ -750,30 +750,59 @@ def get_daily_batch(request: Request, body: dict):
     # 大自选整表直发会构造千只级响应 (百万行 dict 峰值); 前端已按视口/分块
     # 收敛, 上限挡住旧客户端或异常调用的一次性全量请求 (值可配置)。
     _reject_over_limit(symbols, "daily")
-    days = max(5, min(60, days))
+    if type(days) is not int:
+        raise HTTPException(status_code=422, detail="days 必须为整数")
+    days = max(1, min(60, days))
 
     repo = request.app.state.repo
     from datetime import timedelta
 
     import polars as pl
 
-    # 窗口右端必须是北京今天: QuoteService 当日 flush 的分区日期是北京交易日。
-    # 美西主机整个 A 股交易时段、UTC 主机北京 00:00-08:00, date.today() 比北京早一天,
-    # 迷你蜡烛会把当日实时 K 排除在窗口外。
-    end = cn_today()
+    # 自选默认按北京今天查询，策略回看使用结果所属的交易日。
+    as_of = body.get("as_of")
+    if as_of is None:
+        end = cn_today()
+    else:
+        try:
+            end = date.fromisoformat(as_of)
+            if end.isoformat() != as_of:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="as_of 必须是 YYYY-MM-DD 格式的日期") from None
     start = end - timedelta(days=days * 2)  # 多取一些确保交易日够
 
     cols = ["symbol", "date", "open", "high", "low", "close", "volume"]
+    stock_cols = [*cols, *DAILY_CANDLE_EVENT_COLUMNS] if body.get("include_events") is True else cols
 
     # 资产类型解析一次, 回补轮次复用: stock 走批量缓存; etf/index 逐只查独立存储
     # (数量少, 成本可忽略)
     sym_type = {s: repo.resolve_asset_type(s) for s in symbols}
 
-    def _read_range(syms: list[str], s) -> pl.DataFrame:
+    if body.get("latest_only") is True:
+        # 分钟策略的日 K 末根随行情刷新。按资产各取一次内存快照，不读历史分区。
+        latest: dict[str, pl.DataFrame] = {}
+        for asset in set(sym_type.values()):
+            subset = [symbol for symbol in symbols if sym_type[symbol] == asset]
+            if asset == "stock":
+                frame, frame_date = repo.get_enriched_latest(symbols=subset, end=end, refresh=False)
+            else:
+                frame, frame_date = repo.get_enriched_latest_asset(asset, refresh=False)
+            if frame_date != end or frame.is_empty():
+                continue
+            fields = stock_cols if asset == "stock" else cols
+            frame = frame.filter(pl.col("symbol").is_in(subset) & (pl.col("date") == end)).select(
+                col for col in fields if col in frame.columns
+            )
+            for part in frame.partition_by("symbol"):
+                latest[part["symbol"][0]] = part.tail(1)
+        return _gzip_raw(request, _batch_frames_json(latest, "date", "%Y-%m-%d"), pref_key="daily_batch_compress")
+
+    def _read_range(syms: list[str], s) -> dict[str, pl.DataFrame]:
         stock_syms = [x for x in syms if sym_type[x] not in ("etf", "index")]
         frames: list[pl.DataFrame] = []
         if stock_syms:
-            df_stock = repo.get_daily_batch(stock_syms, s, end, columns=cols)
+            df_stock = repo.get_daily_batch(stock_syms, s, end, columns=stock_cols)
             if not df_stock.is_empty():
                 frames.append(df_stock)
         for x in syms:
@@ -785,24 +814,15 @@ def get_daily_batch(request: Request, body: dict):
                 sub = repo.get_index_daily(x, s, end, columns=cols)
                 if not sub.is_empty():
                     frames.append(sub)
-        if not frames:
-            return pl.DataFrame()
-        return pl.concat(frames, how="diagonal_relaxed")
-
-    def _tail_frames(df: pl.DataFrame) -> dict[str, pl.DataFrame]:
-        # 按 symbol 分组, 每只取最近 N 条。
-        # partition_by 一次切分, 避免 N 只自选时对同一批数据做 N 次全帧过滤。
-        # 全程持有帧不转 dict: 响应由 _batch_frames_json 直出 (见其 docstring)。
+        # 分资产保留各自的列，再按标的取最近 N 根，不给 ETF/指数补一整组空信号。
         out: dict[str, pl.DataFrame] = {}
-        if df.is_empty():
-            return out
-        for part in df.partition_by("symbol", maintain_order=True):
-            sub = part.sort("date").tail(days)
-            if not sub.is_empty():
+        for frame in frames:
+            for part in frame.filter(pl.col("date") <= end).partition_by("symbol", maintain_order=True):
+                sub = part.sort("date").tail(days)
                 out[sub["symbol"][0]] = sub
         return out
 
-    result = _tail_frames(_read_range(list(symbols), start))
+    result = _read_range(list(symbols), start)
 
     # 停牌回补: 首段窗口是「自然日×2 ≈ 交易日」启发式, 默认窗口内每个交易日都有行情;
     # 停牌股在窗口内交易日不足, tail(days) 只封顶不回补, 迷你K会只剩复牌后几根。
@@ -814,7 +834,7 @@ def get_daily_batch(request: Request, body: dict):
     for pad in (120, 480):
         if not backlog:
             break
-        wider = _tail_frames(_read_range(sorted(backlog), start - timedelta(days=pad)))
+        wider = _read_range(sorted(backlog), start - timedelta(days=pad))
         still: set[str] = set()
         for sym in backlog:
             w = wider.get(sym)

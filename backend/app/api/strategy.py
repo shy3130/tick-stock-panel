@@ -1033,11 +1033,9 @@ def _apply_strategy_bundle(request: Request, data: bytes, allow_overwrite: bool)
         result = service.apply_bundle(data, allow_overwrite=allow_overwrite)
     except service.StrategyBundleError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    hints = result.get("reload_hints") or {}
-    if hints.get("strategies"):
-        engine = getattr(request.app.state, "strategy_engine", None)
-        if engine is not None:
-            engine.reload()
+    from app.api.config_backup import reload_backup_states
+
+    reload_backup_states(request, result.get("reload_hints") or {})
     return result
 
 
