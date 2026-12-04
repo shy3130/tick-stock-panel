@@ -27,6 +27,8 @@ import { resolveDisplayValue, displayToneClass, parseComputedTemplate, resolveCo
 import { compileDisplayExpression } from '@/lib/display-expression'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { EVENT_COLORS, EVENT_LABELS } from '@/lib/daily-candle-events'
+import { useTheme } from '@/lib/theme'
 import type { MinuteKlineRow, KlineRow } from '@/lib/api'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 
@@ -151,18 +153,20 @@ const PREVIEW_AUCTION = {
 /** 日k列「效果预览」固定样例数据 (零网络依赖): 12 根日 K, 涨跌交替、
  *  成交量有高有低 — 配置面板据此即时反映宽高与量带效果 */
 const PREVIEW_KLINES: KlineRow[] = [
-  { date: '2026-09-24', open: 9.78, high: 9.86, low: 9.74, close: 9.84, volume: 2100 },
-  { date: '2026-09-25', open: 9.85, high: 9.98, low: 9.82, close: 9.95, volume: 3500 },
-  { date: '2026-09-26', open: 9.96, high: 10.04, low: 9.90, close: 9.92, volume: 1800 },
-  { date: '2026-09-29', open: 9.90, high: 9.96, low: 9.80, close: 9.83, volume: 2600 },
-  { date: '2026-09-30', open: 9.82, high: 9.88, low: 9.76, close: 9.86, volume: 1400 },
-  { date: '2026-10-08', open: 9.88, high: 10.10, low: 9.86, close: 10.06, volume: 5200 },
-  { date: '2026-10-09', open: 10.08, high: 10.18, low: 10.02, close: 10.14, volume: 4300 },
-  { date: '2026-10-12', open: 10.15, high: 10.16, low: 10.01, close: 10.05, volume: 3100 },
-  { date: '2026-10-13', open: 10.04, high: 10.08, low: 9.94, close: 9.97, volume: 2400 },
-  { date: '2026-10-14', open: 9.96, high: 10.02, low: 9.92, close: 10.00, volume: 1900 },
-  { date: '2026-10-15', open: 10.00, high: 10.12, low: 9.99, close: 10.10, volume: 4600 },
-  { date: '2026-10-16', open: 10.11, high: 10.22, low: 10.06, close: 10.18, volume: 5800 },
+  { date: '2026-10-12', open: 9.85, high: 10.05, low: 9.74, close: 10.00, volume: 2100 },
+  { date: '2026-10-13', open: 10.04, high: 10.14, low: 9.82, close: 10.10, volume: 3500 },
+  { date: '2026-10-14', open: 10.14, high: 11.11, low: 10.06, close: 11.11, volume: 5200, signal_limit_up: true },
+  { date: '2026-10-15', open: 11.85, high: 12.22, low: 11.40, close: 11.54, volume: 5800, signal_broken_limit_up: true },
+  { date: '2026-10-16', open: 11.50, high: 11.80, low: 11.20, close: 11.32, volume: 3100 },
+  { date: '2026-10-19', open: 11.20, high: 11.26, low: 10.19, close: 10.19, volume: 4300, signal_limit_down: true },
+  { date: '2026-10-20', open: 9.33, high: 10.08, low: 9.17, close: 10.03, volume: 5800,
+    raw_low: 9.17, raw_close: 10.03, limit_down_price: 9.175 },
+  { date: '2026-10-21', open: 10.05, high: 10.28, low: 9.94, close: 10.21, volume: 2400 },
+  { date: '2026-10-22', open: 10.19, high: 11.23, low: 10.12, close: 10.70, volume: 4600, signal_broken_limit_up: true },
+  { date: '2026-10-23', open: 10.68, high: 10.76, low: 10.28, close: 10.34, volume: 2600 },
+  { date: '2026-10-26', open: 10.10, high: 10.30, low: 9.31, close: 9.70, volume: 3200,
+    raw_low: 9.31, raw_close: 9.70, limit_down_price: 9.315 },
+  { date: '2026-10-27', open: 9.75, high: 10.15, low: 9.63, close: 10.05, volume: 1900 },
 ]
 
 /** 显示规则字段组（表达式 / 着色 / 小数位 / 正号）。内置数值列与扩展列共用；
@@ -446,6 +450,7 @@ export function ListColumnCustomizerInner({
   footer,
   submitting = false,
 }: ListColumnCustomizerProps) {
+  const theme = useTheme()
   const extSchema = useQuery({
     queryKey: QK.extDataSchemaAll,
     queryFn: api.extDataSchemaAll,
@@ -1443,6 +1448,34 @@ function extGranularityOf(
             宽度 40–300 / 高度 32–200 / 天数 1–60，越界自动钳制到边界
           </div>
           {renderLinkControls('candle')}
+          <label className="flex items-center gap-2 border-t border-border/40 pt-2 text-xs">
+            <span className="text-secondary w-16 shrink-0">日 K 配色</span>
+            <select
+              aria-label="日 K 配色"
+              value={cfg.eventColors ? 'events' : 'direction'}
+              onChange={e => updateCandleConfig(col.id, { eventColors: e.target.value === 'events' })}
+              className="min-w-0 flex-1 h-7 rounded bg-elevated border border-border text-foreground px-2 focus-visible:outline-accent"
+            >
+              <option value="direction">常规涨跌</option>
+              <option value="events">异动着色（同个股详情）</option>
+            </select>
+          </label>
+          {cfg.eventColors && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-secondary">
+              {(['limit_up', 'limit_down', 'broken_limit_up', 'limit_down_recovery'] as const).map(event => {
+                const colors = EVENT_COLORS[event]
+                return (
+                  <span key={event} className="inline-flex items-center gap-1">
+                    <span aria-hidden="true" className="inline-flex h-2.5 w-2.5 overflow-hidden rounded-sm">
+                      <span className="flex-1" style={{ backgroundColor: colors.body[theme] }} />
+                      {'bullBody' in colors && <span className="flex-1" style={{ backgroundColor: colors.bullBody[theme] }} />}
+                    </span>
+                    {EVENT_LABELS[event]}
+                  </span>
+                )
+              })}
+            </div>
+          )}
           {/* 成交量副图: 本列自管 (与分时各自独立) */}
           <div className="border-t border-border/40 pt-2 mt-1 flex items-center justify-between">
             <div className="text-[10px] text-muted">成交量副图</div>
@@ -1468,6 +1501,7 @@ function extGranularityOf(
                 width={Math.min(cfg.enabledWidth, 260)}
                 height={cfg.enabledHeight}
                 volume={cfg.volume}
+                eventTheme={cfg.eventColors ? theme : undefined}
               />
             </div>
           </div>

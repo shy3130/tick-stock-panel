@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.db_safe import quote_ident
+from app.price_limits import daily_candle_events
 from app.services import screener_work, strategy_cache, strategy_pool, strategy_run_queue
 from app.services.screener import ScreenerService
 from app.services.shared_work import WorkBusyError
@@ -307,7 +308,7 @@ _LIVE_QUOTE_FIELDS: tuple[str, ...] = (
 )
 
 
-def _live_quote_overlay(repo) -> tuple[dict[str, dict[str, Any]], str | None]:
+def _live_quote_overlay(repo, include_events: bool = False) -> tuple[dict[str, dict[str, Any]], str | None]:
     """当前实时 enriched 快照的展示字段: ({symbol: row}, 日期字符串)。
 
     缓存为空 (启动预热中) 或 repo 不支持该接口时返回空映射, 调用方原样返回
@@ -326,9 +327,10 @@ def _live_quote_overlay(repo) -> tuple[dict[str, dict[str, Any]], str | None]:
     columns = [c for c in ("symbol", *_LIVE_QUOTE_FIELDS) if c in frame.columns]
     if "symbol" not in columns:
         return {}, None
+    quotes = frame.select(*columns, daily_candle_events(frame, str(cache_date))) if include_events else frame.select(columns)
     return {
         str(row["symbol"]): row
-        for row in frame.select(columns).to_dicts()
+        for row in quotes.to_dicts()
     }, str(cache_date)
 
 
@@ -375,7 +377,7 @@ def _rows_with_live_quotes(
     return merged
 
 
-def _cached_with_live_quotes(request: Request) -> dict:
+def _cached_with_live_quotes(request: Request, include_events: bool = False) -> dict:
     """盘后缓存 + 监控实时结果 + 当前行情展示字段覆盖。
 
     与 `_cached_with_realtime` 的区别: 后者只覆盖「加入监控的策略」(每轮行情
@@ -388,7 +390,7 @@ def _cached_with_live_quotes(request: Request) -> dict:
     if not results and not ever_rows:
         return cached
 
-    overlay, live_date = _live_quote_overlay(request.app.state.repo)
+    overlay, live_date = _live_quote_overlay(request.app.state.repo, include_events)
     if not overlay:
         return cached
 
@@ -603,6 +605,7 @@ def _cached_with_realtime(request: Request) -> dict:
 def get_cached(
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    include_events: bool = False,
 ):
     """读取策略结果缓存, 并叠加监控引擎本轮实时算出的结果。
 
@@ -613,7 +616,7 @@ def get_cached(
     - 价格类展示字段统一用当前实时快照覆盖 (同日才覆盖), 避免列表显示扫描时刻
       价格、详情显示实时价格造成的"同一只票两个涨幅"。
     """
-    cached = _cached_with_live_quotes(request)
+    cached = _cached_with_live_quotes(request, include_events)
 
     # 无任何数据 (盘后缓存空 + 无实时结果) → 返回空标记, 前端据此提示
     if not cached.get("results") and cached.get("as_of") is None:
@@ -699,13 +702,14 @@ def get_cached_result(
     strategy_id: str,
     request: Request,
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
+    include_events: bool = False,
 ):
     """按需返回单个策略的完整明细及其今日失效行。
 
     与 /cached 一致: 价格类展示字段用当前实时快照覆盖 (同日才覆盖), 保证
     详情里的涨跌幅与列表、以及个股详情弹窗同源。
     """
-    cached = _cached_with_live_quotes(request)
+    cached = _cached_with_live_quotes(request, include_events)
     raw_result = (cached.get("results") or {}).get(strategy_id)
     if not isinstance(raw_result, dict):
         return {

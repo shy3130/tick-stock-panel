@@ -1130,13 +1130,14 @@ def set_system_notify_enabled(enabled: bool) -> bool:
 
 
 def get_paper_webhook_enabled() -> bool:
-    """模拟盘成交推送开关 — 默认开启, 保持升级前的行为。
+    """模拟盘成交推送开关 — 默认关闭, 需要时在设置页显式打开。
 
-    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选): 只要配了
-    Webhook 地址就无条件投递。高频自动跟单时容易把监控告警刷没, 所以单列一个
-    开关, 关掉只停模拟盘, 不影响策略告警与竞价推送。
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选)。默认关闭:
+    配了 Webhook 地址是为了收策略告警, 自动跟单的成交/下单是高频事件, 默认就
+    推会把告警刷没。偏好文件里没有这个键 (新装/重置) 时也按关闭处理, 避免
+    换机器部署后模拟盘推送又回来。
     """
-    return bool(load().get("paper_webhook_enabled", True))
+    return bool(load().get("paper_webhook_enabled", False))
 
 
 def set_paper_webhook_enabled(enabled: bool) -> bool:

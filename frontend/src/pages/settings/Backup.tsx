@@ -1,7 +1,7 @@
 /**
  * 配置备份面板 — 导出/导入用户配置, 解决切换设备配置丢失。
  *
- * 导出: 按类别勾选 (默认全选、密钥除外), 服务端打包 ZIP 直链下载。
+ * 导出: 按类别勾选 (默认全选、密钥除外), 服务端打包 ZIP 后下载。
  * 导入: 上传 → inspect 预览 (类别条目数/冲突) → 按类别勾选 + 二次确认 →
  *       apply → 失效受影响的前端查询 (后端已同步刷新引擎与数据源)。
  */
@@ -13,6 +13,7 @@ import type { ConfigBackupApplyResult, ConfigBackupInspect } from '@/lib/api'
 import { toast } from '@/components/Toast'
 import { Modal } from '@/components/Modal'
 import { QK } from '@/lib/queryKeys'
+import { downloadBlob } from '@/lib/resourceTransfer'
 import { notifyStrategyLibraryChanged, STRATEGY_LIBRARY_QUERY_KEYS } from '@/lib/strategyLibrary'
 
 /** 类别选项 — key 与后端 config_backup._CATEGORY_LABELS 一一对应 */
@@ -142,6 +143,11 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
   )
   const exportSecrets = exportSel.has('secrets') || exportSel.has('auth')
 
+  const exportM = useMutation({
+    mutationFn: () => api.configBackupExport([...exportSel]),
+    onSuccess: ({ blob, filename }) => downloadBlob(blob, filename),
+  })
+
   // ── 导入 ──
   const fileRef = useRef<HTMLInputElement>(null)
   const [file, setFile] = useState<File | null>(null)
@@ -206,21 +212,20 @@ export function SettingsBackupPanel({ mode = 'all' }: { mode?: 'all' | 'export' 
           title="导出配置备份"
           subtitle="打包所选用户配置；外部扩展安装文件需单独保留"
         >
-          <a
-            href={exportSel.size > 0 ? api.configBackupExportUrl([...exportSel]) : undefined}
-            download
-            aria-disabled={exportSel.size === 0}
-            onClick={(e) => { if (exportSel.size === 0) e.preventDefault() }}
-            className={`inline-flex items-center gap-1.5 rounded-btn px-3.5 py-1.5 text-xs font-medium transition-colors ${
-              exportSel.size > 0
-                ? 'bg-accent text-white hover:bg-accent/90'
-                : 'pointer-events-none bg-accent text-white opacity-40'
-            }`}
+          <button
+            type="button"
+            disabled={exportSel.size === 0 || exportM.isPending}
+            onClick={() => exportM.mutate()}
+            className="inline-flex items-center gap-1.5 rounded-btn bg-accent px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-accent/90 disabled:opacity-40"
           >
             <Download className="h-3.5 w-3.5" />
-            导出 .zip
-          </a>
+            {exportM.isPending ? '正在导出…' : '导出 .zip'}
+          </button>
         </CardHeader>
+
+        {exportM.isError && (
+          <p role="alert" className="mt-3 text-xs text-danger">{exportM.error.message || '导出备份失败'}</p>
+        )}
 
         {!exportSel.has('secrets') && (
           <p role="status" className="mt-2.5 text-xs leading-relaxed text-secondary">

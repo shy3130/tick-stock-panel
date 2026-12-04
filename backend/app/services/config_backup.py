@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import zipfile
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -34,7 +34,9 @@ BACKUP_FORMAT = "tick-config-backup"
 BACKUP_VERSION = 1
 
 MAX_ARCHIVE_BYTES = 128 * 1024 * 1024   # 上传压缩包上限
-MAX_ENTRIES = 2_000                     # 条目数上限
+MAX_ENTRIES = 2_000                     # 配置条目数上限 (含清单)
+MAX_PAPER_ORDERS = 20_000               # 订单单独计数; 一笔订单对应一个 JSON
+MAX_MANIFEST_BYTES = 64 * 1024
 MAX_FILE_BYTES = 10 * 1024 * 1024       # 单文件解压上限
 MAX_TOTAL_BYTES = 64 * 1024 * 1024      # 全包解压总量上限
 
@@ -109,11 +111,48 @@ _CATEGORY_ORDER = (
 _NAME_RE = re.compile(r"^[\w\-]{1,128}$", re.UNICODE)
 
 # 导入后需要上层 (API 层) 触发重载的状态类别。
-_RELOAD_HINT_KEYS = ("strategies", "monitor_rules", "data_sources", "watchlist")
+_RELOAD_HINT_KEYS = ("strategies", "custom_signals", "monitor_rules", "data_sources", "watchlist")
 
 
 class ConfigBackupError(ValueError):
     """备份文件不可接受 (格式/安全/超限)。API 层映射为 400。"""
+
+
+_PAPER_ORDER = re.compile(r"paper/accounts/[\w-]{1,128}/orders/[\w-]{1,128}\.json")
+_PAPER_LEDGER = re.compile(r"paper/accounts/[\w-]{1,128}/fills\.jsonl")
+
+
+def _file_limit(name: str) -> int:
+    if name == "manifest.json":
+        return MAX_MANIFEST_BYTES
+    return MAX_TOTAL_BYTES if _PAPER_LEDGER.fullmatch(name) else MAX_FILE_BYTES
+
+
+def _check_file_size(name: str, size: int, limit: int) -> None:
+    if size > limit:
+        raise ConfigBackupError(f"条目 {name} 超过单文件上限 ({size:,} > {limit:,} 字节)")
+
+
+@dataclass
+class _ArchiveLimits:
+    files: int = 0
+    orders: int = 0
+    total_bytes: int = 0
+
+    def add(self, name: str, size: int) -> None:
+        _check_file_size(name, size, _file_limit(name))
+        if _PAPER_ORDER.fullmatch(name):
+            self.orders += 1
+            if self.orders > MAX_PAPER_ORDERS:
+                raise ConfigBackupError(f"模拟盘订单条目数超过 {MAX_PAPER_ORDERS:,} 上限")
+        else:
+            self.files += 1
+            if self.files > MAX_ENTRIES:
+                raise ConfigBackupError(f"备份配置条目数超过 {MAX_ENTRIES:,} 上限")
+        if name != "manifest.json":
+            self.total_bytes += size
+            if self.total_bytes > MAX_TOTAL_BYTES:
+                raise ConfigBackupError(f"备份解压总量超过 {MAX_TOTAL_BYTES:,} 字节上限，请减少所选类别")
 
 
 def _data_dir() -> Path:
@@ -278,35 +317,25 @@ def _collect_backup_files(data_dir: Path) -> list[Path]:
                 p = sub / fname
                 if p.is_file():
                     out.append(p)
-    accounts_base = data_dir / "paper" / "accounts"
-    if accounts_base.is_dir():
-        for pattern in ("*.json", "*.jsonl"):
-            out.extend(sorted(accounts_base.rglob(pattern)))
-    # 只带走 classify 认可的文件, 保证导出/导入白名单严格对称。
-    return [
-        p for p in out
-        if _classify(PurePosixPath(p.relative_to(data_dir).as_posix()), data_dir) is not None
-    ]
+    return out
 
 
-def _export_payload(path: Path, category: str, *, include_secrets: bool) -> bytes | None:
-    """读取文件内容; 偏好/规则在不包含密钥时做脱敏。不可读/超限则跳过并告警。"""
+def _export_payload(path: Path, name: str, category: str, *, include_secrets: bool) -> bytes:
+    """读取勾选文件并按需脱敏。无法完整备份时向调用方报告具体条目。"""
     try:
-        raw = path.read_bytes()
-    except OSError as e:
-        logger.warning("config backup skip unreadable %s: %s", path.name, e)
-        return None
-    if len(raw) > MAX_FILE_BYTES:
-        logger.warning("config backup skip oversized %s (%d bytes)", path.name, len(raw))
-        return None
+        with path.open("rb") as stream:
+            raw = stream.read(_file_limit(name) + 1)
+    except OSError as exc:
+        raise ConfigBackupError(f"无法读取备份条目 {name}: {exc.strerror}") from exc
+    _check_file_size(name, len(raw), _file_limit(name))
     if not include_secrets:
         if category == "preferences":
-            data = json.loads(raw)
+            data = _validate_json_object(raw, what=name + " ")
             for key in SENSITIVE_PREFERENCE_KEYS:
                 data.pop(key, None)
             return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         if category == "monitor_rules":
-            data = json.loads(raw)
+            data = _validate_json_object(raw, what=name + " ")
             for key in SENSITIVE_RULE_FIELDS:
                 data.pop(key, None)
             return json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
@@ -378,25 +407,44 @@ def build_backup(*, categories: Iterable[str] | None = None) -> tuple[bytes, str
     buf = io.BytesIO()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for path in _collect_backup_files(data_dir):
-            rel = path.relative_to(data_dir).as_posix()
-            category, _ = _classify(PurePosixPath(rel), data_dir)  # collect 已过滤, 必非 None
-            if selected is not None and category not in selected:
-                continue
-            # 敏感类别 (密钥/访问凭证) 只在显式勾选时打包, 默认导出不带。
-            if category in SENSITIVE_CATEGORIES and not (
-                selected is not None and category in selected
-            ):
-                continue
-            payload = _export_payload(path, category, include_secrets=include_secrets)
-            if payload is None:
-                continue
-            zf.writestr(rel, payload)
-            counts[category] = counts.get(category, 0) + 1
+        limits = _ArchiveLimits()
+
+        def write_entry(name: str, payload: bytes) -> None:
+            limits.add(name, len(payload))
+            zf.writestr(name, payload)
+
+        def selected_entries(paths: Iterable[Path]) -> Iterator[tuple[str, bytes]]:
+            for path in paths:
+                rel = path.relative_to(data_dir).as_posix()
+                match = _classify(PurePosixPath(rel), data_dir)
+                if match is None:
+                    continue
+                category, _ = match
+                if selected is not None and category not in selected:
+                    continue
+                if category in SENSITIVE_CATEGORIES and selected is None:
+                    continue
+                payload = _export_payload(path, rel, category, include_secrets=include_secrets)
+                limits.add(rel, len(payload))
+                counts[category] = counts.get(category, 0) + 1
+                yield rel, payload
+
+        for name, payload in selected_entries(_collect_backup_files(data_dir)):
+            zf.writestr(name, payload)
+        if selected is None or "paper" in selected:
+            from app.strategy.paper import PAPER_LOCK, accounts_base
+
+            # 锁内只取有界快照，压缩不阻塞下单、撮合与结算。
+            with PAPER_LOCK:
+                accounts = accounts_base(data_dir)
+                paper_paths = (path for pattern in ("*.json", "*.jsonl") for path in accounts.rglob(pattern))
+                snapshot = list(selected_entries(paper_paths))
+            for name, payload in snapshot:
+                zf.writestr(name, payload)
         if include_secrets:
             secrets_payload = _backup_secrets(data_dir)
             if secrets_payload:
-                zf.writestr("user_data/secrets.json", json.dumps(secrets_payload, ensure_ascii=False, indent=2))
+                write_entry("user_data/secrets.json", json.dumps(secrets_payload, ensure_ascii=False, indent=2).encode())
                 counts["secrets"] = counts.get("secrets", 0) + 1
         manifest = {
             "format": BACKUP_FORMAT,
@@ -410,7 +458,9 @@ def build_backup(*, categories: Iterable[str] | None = None) -> tuple[bytes, str
                 if key in counts
             ],
         }
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+        write_entry("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2).encode())
+    if buf.tell() > MAX_ARCHIVE_BYTES:
+        raise ConfigBackupError(f"备份文件超过 {MAX_ARCHIVE_BYTES:,} 字节上限，请减少所选类别")
     logger.info(
         "config backup built: include_secrets=%s categories=%s",
         include_secrets,
@@ -438,14 +488,11 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
     except zipfile.BadZipFile as e:
         raise ConfigBackupError("不是有效的 ZIP 备份文件") from e
     with zf:
-        infos = [i for i in zf.infolist() if not i.is_dir()]
-        if len(infos) > MAX_ENTRIES:
-            raise ConfigBackupError(f"备份条目数超过上限 ({len(infos)} > {MAX_ENTRIES})")
         try:
-            manifest = json.loads(zf.read("manifest.json"))
+            manifest = json.loads(_read_entry(zf, "manifest.json", limit=MAX_MANIFEST_BYTES))
         except KeyError as e:
             raise ConfigBackupError("备份缺少 manifest.json") from e
-        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        except (zipfile.BadZipFile, json.JSONDecodeError, UnicodeDecodeError) as e:
             raise ConfigBackupError(f"manifest.json 解析失败: {e}") from e
         if not isinstance(manifest, dict) or manifest.get("format") != BACKUP_FORMAT:
             raise ConfigBackupError("不是本应用的配置备份文件")
@@ -456,16 +503,18 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
         data_dir = _data_dir()
         entries: list[_Entry] = []
         out_of_scope: list[str] = []
-        total = 0
-        for info in infos:
+        limits = _ArchiveLimits()
+        entry_names: set[PurePosixPath] = set()
+        for info in zf.infolist():
+            limits.add(info.filename, info.file_size)
+            if info.is_dir():
+                continue
+            rel = _safe_rel(info.filename)
+            if rel in entry_names:
+                raise ConfigBackupError(f"备份含重复条目 {info.filename}")
+            entry_names.add(rel)
             if info.filename == "manifest.json":
                 continue
-            total += info.file_size
-            if total > MAX_TOTAL_BYTES:
-                raise ConfigBackupError(f"备份解压总量超过 {MAX_TOTAL_BYTES // 1024 // 1024}MB 上限")
-            if info.file_size > MAX_FILE_BYTES:
-                raise ConfigBackupError(f"条目 {info.filename} 超过单文件 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
-            rel = _safe_rel(info.filename)
             cls = _classify(rel, data_dir)
             if cls is None:
                 out_of_scope.append(info.filename)
@@ -474,12 +523,13 @@ def _parse_archive(data: bytes) -> _ParsedArchive:
     return _ParsedArchive(manifest=manifest, entries=entries, out_of_scope=out_of_scope)
 
 
-def _read_entry(zf: zipfile.ZipFile, name: str) -> bytes:
+def _read_entry(zf: zipfile.ZipFile, name: str, *, limit: int | None = None) -> bytes:
     """按上限截断读取, 防止伪造 central directory 声明小尺寸的炸弹。"""
+    if limit is None:
+        limit = MAX_FILE_BYTES
     with zf.open(name) as f:
-        payload = f.read(MAX_FILE_BYTES + 1)
-    if len(payload) > MAX_FILE_BYTES:
-        raise ConfigBackupError(f"条目 {name} 实际大小超过 {MAX_FILE_BYTES // 1024 // 1024}MB 上限")
+        payload = f.read(limit + 1)
+    _check_file_size(name, len(payload), limit)
     return payload
 
 
@@ -490,7 +540,10 @@ def inspect_archive(data: bytes) -> dict[str, Any]:
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for entry in parsed.entries:
             if entry.category == "preferences":
-                _validate_preferences(_read_entry(archive, entry.name))
+                try:
+                    _validate_preferences(_read_entry(archive, entry.name))
+                except zipfile.BadZipFile as exc:
+                    raise ConfigBackupError(f"备份条目损坏: {entry.name}") from exc
     for entry in parsed.entries:
         c = cats.setdefault(
             entry.category,
@@ -577,16 +630,15 @@ def _validate_payload(entry: _Entry, payload: bytes) -> None:
     if name.endswith(".jsonl"):
         # 逐行 JSON (成交台账/净值/告警); 空行容忍, 坏行 fail-closed。
         try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError as e:
-            raise ConfigBackupError(f"{name} 不是有效 UTF-8: {e}") from e
-        for i, line in enumerate(text.splitlines()):
-            if not line.strip():
-                continue
-            try:
-                json.loads(line)
-            except json.JSONDecodeError as e:
-                raise ConfigBackupError(f"{name} 第 {i + 1} 行不是有效 JSON: {e}") from e
+            with io.TextIOWrapper(io.BytesIO(payload), encoding="utf-8") as stream:
+                for i, line in enumerate(stream, 1):
+                    if line.strip():
+                        try:
+                            json.loads(line)
+                        except json.JSONDecodeError as exc:
+                            raise ConfigBackupError(f"{name} 第 {i} 行不是有效 JSON: {exc}") from exc
+        except UnicodeDecodeError as exc:
+            raise ConfigBackupError(f"{name} 不是有效 UTF-8: {exc}") from exc
         return
     if entry.category == "watchlist" and name.endswith(".parquet"):
         import polars as pl
@@ -668,6 +720,7 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
     strategy_codes: dict[_Entry, str] = {}
     policy_codes: dict[_Entry, str] = {}
     plain_entries: list[tuple[_Entry, bytes]] = []
+    paper_entries: list[tuple[_Entry, bytes]] = []
     try:
         zf = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as e:  # _parse_archive 已校验过, 理论不可达
@@ -675,8 +728,8 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
     with zf:
         for entry in entries:
             try:
-                payload = _read_entry(zf, entry.name)
-            except ConfigBackupError as e:
+                payload = _read_entry(zf, entry.name, limit=_file_limit(entry.name))
+            except (ConfigBackupError, zipfile.BadZipFile) as e:
                 _result(entry.category)["failed"].append({"file": entry.name, "error": str(e)})
                 continue
             if entry.category == "preferences":
@@ -684,6 +737,9 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
                 continue
             if entry.category == "secrets":
                 secrets_payload = _validate_json_object(payload, what="密钥文件 ")
+                continue
+            if entry.category == "paper":
+                paper_entries.append((entry, payload))
                 continue
             if entry.target.exists() and not allow_overwrite:
                 _result(entry.category)["skipped_conflict"] += 1
@@ -742,6 +798,23 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
             _result("position_policies")["imported"] += 1
         _pp.invalidate_cache()
 
+    if paper_entries:
+        from app.strategy.paper import PAPER_LOCK
+
+        with PAPER_LOCK:
+            paper_result = _result("paper")
+            for entry, payload in paper_entries:
+                if entry.target.exists() and not allow_overwrite:
+                    paper_result["skipped_conflict"] += 1
+                    continue
+                try:
+                    _validate_payload(entry, payload)
+                    _write_payload(entry.target, payload)
+                except (ValueError, OSError) as exc:
+                    paper_result["failed"].append({"file": entry.name, "error": str(exc)})
+                    continue
+                paper_result["imported"] += 1
+
     for entry, payload in plain_entries:
         try:
             _validate_payload(entry, payload)
@@ -749,6 +822,11 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
                 from app.services import strategy_pool
 
                 strategy_pool.restore_snapshot(json.loads(payload), allow_overwrite=allow_overwrite)
+            elif entry.category == "watchlist":
+                from app.services import watchlist
+
+                with watchlist.external_write():
+                    _write_payload(entry.target, payload)
             else:
                 _write_payload(entry.target, payload)
         except (ConfigBackupError, ValueError, OSError, UnicodeDecodeError) as e:

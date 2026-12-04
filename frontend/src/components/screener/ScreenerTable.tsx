@@ -15,6 +15,7 @@ import { boardTag, renderBuiltinDataCell, renderComputedCell } from '@/component
 import { resolveCandleConfig, resolveIntradayConfig, resolveChartLink } from '@/lib/list-columns'
 import { resolveDisplayValue, displayToneClass } from '@/lib/column-display'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { useTheme } from '@/lib/theme'
 import { MiniIntraday, type MiniIntradayYMode, type MiniIntradayAuctionSeries } from '@/components/stock-table/MiniIntraday'
 import { boardLimitRate } from '@/lib/price-limit'
 import { EMPTY_ROWS } from '@/lib/series-identity'
@@ -198,6 +199,8 @@ export function ScreenerTable({
     : { width: candleResolved.disabledWidth, height: candleResolved.disabledHeight }
   // 量带只在展开态传入: 收起态保持现状 (逐像素一致), candleSize 仍只含 width/height
   const candleVolume = dailyKChartVisible && candleResolved.volume
+  const theme = useTheme()
+  const eventTheme = dailyKChartVisible && candleResolved.eventColors ? theme : undefined
 
   // 分时列渲染尺寸（开启用配置宽高，收起用 40×40 占位，与自选页一致）
   const intradayCol = columns.find(c => c.source.type === 'builtin' && c.source.key === 'intraday' && c.visible)
@@ -398,7 +401,7 @@ export function ScreenerTable({
             className="pl-2 pr-3 py-1.5"
             style={{ width: candleSize.width + 4, minWidth: candleSize.width + 4, maxWidth: candleSize.width + 4, height: candleSize.height }}
           >
-            <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} volume={candleVolume} />
+            <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />
           </td>
         )
       }

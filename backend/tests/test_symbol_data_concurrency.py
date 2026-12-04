@@ -4,8 +4,10 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import polars as pl
+import pytest
 
 from app.api import kline
 from app.services import daily_bootstrap, kline_sync
@@ -71,10 +73,34 @@ def test_same_live_minute_read_is_shared(monkeypatch):
     assert len(calls) == 1
 
 
-def test_list_and_detail_share_daily_preparation_and_notify_every_window(tmp_path, monkeypatch):
+@pytest.mark.parametrize("already_local", [True, False], ids=["before-fetch", "during-fetch"])
+def test_stock_preparation_prefers_local_bars_while_market_cache_is_cold(tmp_path, monkeypatch, already_local):
     repo = KlineRepository(DataStore(tmp_path))
-    symbol = "159558.SZ"
-    repo.save_etf_instruments(pl.DataFrame({"symbol": [symbol]}))
+    symbol, day = "000001.SZ", date(2026, 11, 5)
+    local = pl.DataFrame({
+        "symbol": [symbol], "date": [day], "open": [10.0], "high": [11.0], "low": [9.0],
+        "close": [11.0], "volume": [100.0], "amount": [1100.0],
+    })
+    if already_local:
+        repo.append_enriched(local)
+
+    def fetch(*args, **kwargs):
+        # 模拟另一个同步任务在上游返回前发布了更新的本地行情。
+        repo.append_enriched(local)
+        yield local.with_columns(pl.lit(10.0).alias("close"))
+
+    upstream = Mock(side_effect=fetch)
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", upstream)
+    bars = daily_bootstrap.ensure_history(repo, CapabilitySet(), symbol, "stock", day, day)
+    assert bars["close"].to_list() == [11.0]
+    assert upstream.call_count == (0 if already_local else 1)
+
+
+@pytest.mark.parametrize(("symbol", "asset_type"), [("000001.SZ", "stock"), ("159558.SZ", "etf")])
+def test_list_and_detail_share_daily_preparation_and_notify_every_window(tmp_path, monkeypatch, symbol, asset_type):
+    repo = KlineRepository(DataStore(tmp_path))
+    if asset_type == "etf":
+        repo.save_etf_instruments(pl.DataFrame({"symbol": [symbol]}))
     capset = CapabilitySet()
     quotes = QuoteService()
     subscribers = [quotes.subscribe(), quotes.subscribe()]
@@ -96,7 +122,7 @@ def test_list_and_detail_share_daily_preparation_and_notify_every_window(tmp_pat
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(daily_bootstrap.prepare, repo, capset, [symbol], day, on_updated=quotes.notify_data_updated)
         assert entered.wait(3)
-        second = pool.submit(daily_bootstrap.ensure_history, repo, capset, symbol, "etf", date(2026, 10, 5), day,
+        second = pool.submit(daily_bootstrap.ensure_history, repo, capset, symbol, asset_type, date(2026, 10, 5), day,
                              on_updated=quotes.notify_data_updated)
         threading.Event().wait(0.05)
         release.set()

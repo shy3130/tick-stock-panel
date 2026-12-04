@@ -9,24 +9,22 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import * as echarts from 'echarts'
 import {
-  Activity, RefreshCw, Loader2, Gauge, TrendingUp, TrendingDown, Minus,
-  Pencil, CalendarDays, Repeat, Rows3, LayoutGrid, Flame, Layers, Filter, X,
+  RefreshCw, Loader2, TrendingUp, TrendingDown, Minus,
+  Pencil, CalendarDays, Rows3, LayoutGrid, Filter, X, ChevronLeft, ChevronRight,
 } from 'lucide-react'
 import {
-  api, type RegimeRow, type RegimeState, type MarketPhase,
+  api, type RegimeRow, type MarketPhase,
   REGIME_STATE_LABELS, REGIME_STATE_COLORS,
-  MARKET_PHASE_LABELS, MARKET_PHASE_COLORS, MARKET_PHASE_ORDER,
+  MARKET_PHASE_LABELS, MARKET_PHASE_COLORS,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { useChartTheme, useTheme } from '@/lib/theme'
+import { useTheme } from '@/lib/theme'
 import { toast } from '@/components/Toast'
 import { Modal } from '@/components/Modal'
 import { cn } from '@/lib/cn'
+import { HistoryChart, REGIME_DIMENSIONS, SCORE_LEVELS, STATE_ORDER } from './HistoryChart'
 import './Regime.css'
-
-const STATE_ORDER: RegimeState[] = ['strong', 'lean_strong', 'range', 'lean_weak', 'weak']
 
 /** 阶段含义与应对提示 — meaning 与后端 market_phase.py 判定规则对齐, 供当前阶段卡展示 */
 const MARKET_PHASE_GUIDE: Record<MarketPhase, { meaning: string; action: string }> = {
@@ -76,74 +74,11 @@ function isPresetKey(p: RangePreset, k: '1y' | '2y' | 'all'): boolean {
   return p === k
 }
 
-// ── EChart hook ───────────────────────────────────────────
-function useEChart(
-  option: echarts.EChartsOption | null,
-  deps: unknown[],
-  onReady?: (inst: echarts.ECharts | null) => void,
-) {
-  const ref = useRef<HTMLDivElement>(null)
-  const instRef = useRef<echarts.ECharts | null>(null)
-  const observerRef = useRef<ResizeObserver | null>(null)
-  const appliedOptionRef = useRef<echarts.EChartsOption | null>(null)
-  useEffect(() => {
-    const onResize = () => instRef.current?.resize()
-    window.addEventListener('resize', onResize)
-    return () => {
-      window.removeEventListener('resize', onResize)
-      observerRef.current?.disconnect()
-      instRef.current?.dispose()
-      instRef.current = null
-    }
-  }, [])
-  useEffect(() => {
-    if (!ref.current) {
-      observerRef.current?.disconnect()
-      if (instRef.current) {
-        instRef.current.dispose()
-        instRef.current = null
-        appliedOptionRef.current = null
-        onReady?.(null)
-      }
-      return
-    }
-    if (instRef.current && instRef.current.getDom() !== ref.current) {
-      observerRef.current?.disconnect()
-      instRef.current.dispose()
-      instRef.current = null
-      appliedOptionRef.current = null
-    }
-    // 惰性 init: 图表容器可能条件渲染晚于组件挂载 (如情绪周期图依赖异步查询结果,
-    // 冷加载时首帧 rows 为空 → div 不在 DOM, 仅挂载时跑一次的 init 会扑空)。
-    // 数据到达后 option 变化触发本 effect, 此时 div 已挂载 — 补建实例再 setOption。
-    if (!instRef.current) {
-      instRef.current = echarts.init(ref.current, undefined, { renderer: 'canvas' })
-      appliedOptionRef.current = null
-      if (typeof ResizeObserver !== 'undefined') {
-        observerRef.current = new ResizeObserver(() => instRef.current?.resize())
-        observerRef.current.observe(ref.current)
-      }
-      onReady?.(instRef.current)
-    }
-    if (option) {
-      if (appliedOptionRef.current !== option) {
-        instRef.current.setOption(option, { notMerge: true })
-        appliedOptionRef.current = option
-      }
-      // 容器可能经历 display:none(tab 隐藏) → 可见的切换, 画布尺寸需要按当前
-      // 容器实际尺寸重算; 调用方把 view 等显隐依赖传入 deps 以触发本 effect。
-      instRef.current.resize()
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [option, ...deps])
-  return ref
-}
-
 // ── 页内标题 ──────────────────────────────────────────────
-function SectionTitle({ icon: Icon, title, hint }: { icon: typeof Activity; title: string; hint?: ReactNode }) {
+function SectionTitle({ title, hint }: { title: string; hint?: ReactNode }) {
   return (
     <div className="regime-section-heading">
-      <div className="regime-section-title"><Icon aria-hidden="true" /><h2>{title}</h2></div>
+      <h2>{title}</h2>
       {hint != null && <div className="regime-section-hint">{hint}</div>}
     </div>
   )
@@ -161,7 +96,6 @@ export function Regime() {
   const [customOpen, setCustomOpen] = useState(false)
   // 日历热力图显示模式: false=单行(月份网格横向排列+滚动条, 默认), true=展开(换行完整网格)
   const [calendarExpanded, setCalendarExpanded] = useState(false)
-  const ct = useChartTheme()
   const theme = useTheme()
 
   // coverage: "全部"模式 + 标题展示依赖
@@ -242,6 +176,7 @@ export function Regime() {
     () => (selDate ? rows.find(r => r.date === selDate) ?? null : null),
     [rows, selDate],
   )
+  const snapshotIndex = selRow ? rows.indexOf(selRow) : rows.length - 1
   const selMainlines = useMemo(() => {
     if (!selDate) return []
     return (mainline.data?.rows ?? []).filter(r => r.date === selDate && r.rank <= 3)
@@ -332,308 +267,29 @@ export function Regime() {
 
 
 
-  // 阶段时间轴: 高度折线 + 2板以上宽度柱 + 晋级率曲线, 背景色带=情绪周期阶段
-  const phaseOption = useMemo<echarts.EChartsOption | null>(() => {
-    if (rows.length === 0 || !hasPhaseData) return null
-    const dates = rows.map(r => r.date)
-    const heights = rows.map(r => r.max_consecutive)
-    const firstBoard = rows.map(r => r.first_board ?? null)
-    const ge2 = rows.map(r => r.ge2_count ?? null)
-    const promo = rows.map(r => (r.promo_rate != null ? Math.round(r.promo_rate * 100) : null))
-    const seal = rows.map(r => (r.seal_rate != null ? Math.round(r.seal_rate * 100) : null))
-    // 阶段色带: 连续同阶段为一带; ≥6 天的宽带标阶段名(窄带不标避免糊作一团)
-    const phaseBands: any[] = []
-    let bandStartIdx = 0
-    let prevPhase = rows[0]?.phase
-    rows.forEach((r, i) => {
-      if (r.phase !== prevPhase || i === rows.length - 1) {
-        const endIdx = i === rows.length - 1 ? i : i - 1
-        if (prevPhase && MARKET_PHASE_COLORS[prevPhase as MarketPhase]) {
-          const color = MARKET_PHASE_COLORS[prevPhase as MarketPhase]
-          const bandDays = endIdx - bandStartIdx + 1
-          phaseBands.push([
-            {
-              xAxis: rows[bandStartIdx].date,
-              itemStyle: { color, opacity: 0.045 },
-              label: {
-                show: bandDays >= 6,
-                formatter: MARKET_PHASE_LABELS[prevPhase as MarketPhase],
-                position: 'insideTopLeft', distance: 6,
-                color: ct.text, fontSize: 11, fontWeight: 600,
-              },
-            },
-            { xAxis: rows[endIdx].date },
-          ])
-        }
-        bandStartIdx = i
-        prevPhase = r.phase
-      }
-    })
-    // 阶段切换点: 当日 phase ≠ 前日 → 在高度线上标一枚新阶段颜色的小三角
-    const switchPoints: any[] = []
-    for (let i = 1; i < rows.length; i++) {
-      if (rows[i].phase && rows[i].phase !== rows[i - 1].phase) {
-        switchPoints.push({
-          coord: [rows[i].date, heights[i]],
-          itemStyle: { color: MARKET_PHASE_COLORS[rows[i].phase as MarketPhase] },
-          label: { show: false },
-        })
-      }
-    }
-    return {
-      backgroundColor: 'transparent',
-      tooltip: {
-        trigger: 'axis', confine: true, backgroundColor: ct.tooltipBg, borderColor: ct.tooltipBorder,
-        textStyle: { color: ct.tooltipText },
-        axisPointer: { type: 'line', snap: true, lineStyle: { color: ct.grid } },
-        formatter: (params: any) => {
-          const p0 = Array.isArray(params) ? params[0] : params
-          const i = dates.indexOf(p0.axisValue)
-          const r = rows[i]
-          if (!r) return ''
-          const phase = r.phase ? MARKET_PHASE_LABELS[r.phase] : '—'
-          // 该日处于阶段段的第几天 (与"当前阶段第 N 天"同口径)
-          let dayN = 1
-          for (let j = i; j > 0; j--) {
-            if (rows[j - 1].phase === r.phase) dayN++
-            else break
-          }
-          const pct = (v: number | null | undefined) =>
-            v != null ? (v * 100).toFixed(1) + '%' : '—'
-          return [
-            `<b>${r.date}</b> · ${phase} 第${dayN}天`,
-            `高度 ${r.max_consecutive}板 · 完整度 ${r.ladder_completeness != null ? (r.ladder_completeness * 100).toFixed(0) + '%' : '—'}`,
-            `涨停 ${r.limit_up ?? '—'}家 = 首板 ${r.first_board ?? '—'} + 2板+ ${r.ge2_count ?? '—'}`,
-            `晋级率 ${pct(r.promo_rate)} · 封板率 ${pct(r.seal_rate)}`,
-          ].join('<br/>')
-        },
-      },
-      legend: {
-        type: 'scroll', itemWidth: 12, itemHeight: 7, itemGap: 16, inactiveColor: ct.text,
-        data: ['首板', '2板+', '高度', '晋级率', '封板率'],
-        selected: { 封板率: false },
-        textStyle: { color: ct.text, fontSize: 11 }, top: 0,
-      },
-      grid: { left: 40, right: 44, top: 52, bottom: 52 },
-      xAxis: {
-        type: 'category', data: dates, boundaryGap: false,
-        axisLabel: { color: ct.text, fontSize: 10, formatter: (v: string) => v.slice(5) },
-        axisLine: { lineStyle: { color: ct.grid } },
-      },
-      yAxis: [
-        { type: 'value', name: '板/家', position: 'left', axisLabel: { color: ct.text, fontSize: 10 }, splitLine: { show: false }, nameTextStyle: { color: ct.text } },
-        { type: 'value', name: '比率%', min: 0, max: 100, position: 'right', axisLabel: { color: ct.text, fontSize: 10 }, splitLine: { lineStyle: { color: ct.grid } }, nameTextStyle: { color: ct.text } },
-      ],
-      dataZoom: [
-        { type: 'inside', start: Math.max(0, 100 - (60 / days) * 100) },
-        { type: 'slider', bottom: 6, height: 20, borderColor: ct.border, fillerColor: ct.zoomFill, textStyle: { color: ct.text } },
-      ],
-      series: [
-        // 首板/2板+ 堆叠柱: 两段之和 = 当日涨停总数 (首板宽度=底部, 2板+=顶段),
-        // 总高看涨停宽度、顶段看连板厚度; 高度线在其上穿行
-        { name: '首板', type: 'bar', stack: 'lu', data: firstBoard, yAxisIndex: 0,
-          barMaxWidth: 5, itemStyle: { color: theme === 'dark' ? '#f97316' : '#b45309', opacity: theme === 'dark' ? 0.4 : 0.85 }, z: 1 },
-        { name: '2板+', type: 'bar', stack: 'lu', data: ge2, yAxisIndex: 0,
-          barMaxWidth: 5, itemStyle: { color: theme === 'dark' ? '#f59e0b' : '#d97706', opacity: theme === 'dark' ? 0.7 : 1 }, z: 1 },
-        { name: '高度', type: 'line', itemStyle: { color: '#ef4444' }, data: heights, smooth: true, symbol: 'none', yAxisIndex: 0,
-          lineStyle: { width: 1.6, color: '#ef4444' }, z: 3,
-          markArea: { silent: true, data: phaseBands },
-          // 定位竖线: 今日(淡白) + 选中日(蓝虚线, 点击图表日期出现)
-          markLine: {
-            silent: true, symbol: 'none',
-            data: [
-              {
-                xAxis: dates[dates.length - 1],
-                lineStyle: { color: ct.text, opacity: 0.35, width: 1 },
-                label: { show: true, position: 'end', formatter: '今日', color: ct.text, fontSize: 9 },
-              },
-              ...(selDate && selDate !== dates[dates.length - 1]
-                ? [{
-                    xAxis: selDate,
-                    lineStyle: { color: '#3b82f6', type: 'dashed' as const, width: 1.2, opacity: 0.9 },
-                    label: { show: true, position: 'end' as const, formatter: selDate.slice(5), color: '#3b82f6', fontSize: 9 },
-                  } as const]
-                : []),
-            ],
-          },
-          // 阶段切换点: 小三角=当日切换, 颜色=新阶段
-          markPoint: {
-            silent: true, symbol: 'triangle', symbolSize: 7,
-            data: switchPoints,
-          } },
-        { name: '晋级率', type: 'line', itemStyle: { color: '#3b82f6' }, data: promo, smooth: true, symbol: 'none', yAxisIndex: 1,
-          lineStyle: { width: 1.2, color: '#3b82f6', type: 'dotted' }, z: 2 },
-        { name: '封板率', type: 'line', itemStyle: { color: '#10b981' }, data: seal, smooth: true, symbol: 'none', yAxisIndex: 1,
-          lineStyle: { width: 1.2, color: '#10b981', type: 'dashed' }, z: 2 },
-      ],
-    }
-  }, [rows, days, ct, theme, hasPhaseData, selDate])
-  const [phaseChartInst, setPhaseChartInst] = useState<echarts.ECharts | null>(null)
-  const phaseChartRef = useEChart(phaseOption, [phaseOption, view], setPhaseChartInst)
-  // 点击图表任意位置 → 选中最近的交易日 (zrender 级监听, 命中区为整个网格,
-  // 不依赖细线/窄柱的精确点击); 点击图例/dataZoom 不在网格内, 自动忽略
-  useEffect(() => {
-    if (!phaseChartInst || phaseChartInst.isDisposed() || !phaseOption) return
-    const zr = phaseChartInst.getZr()
-    if (!zr) return
-    const onClick = (e: { offsetX: number; offsetY: number }) => {
-      if (!phaseChartInst.containPixel('grid', [e.offsetX, e.offsetY])) return
-      const dates = rows.map(r => r.date)
-      const idx = Math.round(phaseChartInst.convertFromPixel({ seriesIndex: 0 }, [e.offsetX, e.offsetY])[0])
-      if (Number.isFinite(idx) && idx >= 0 && idx < dates.length) setSelDate(dates[idx])
-    }
-    zr.on('click', onClick)
-    return () => { if (!phaseChartInst.isDisposed()) zr.off('click', onClick) }
-  }, [phaseChartInst, phaseOption, rows])
-
-  // 趋势图: 综合分主线 + 4 子维度曲线(可切换) + 状态背景色带 + 涨停数柱状
-  const trendOption = useMemo<echarts.EChartsOption | null>(() => {
-    if (rows.length === 0) return null
-    const dates = rows.map(r => r.date)
-    const scores = rows.map(r => r.score)
-    const limitUps = rows.map(r => r.limit_up)
-    const profit = rows.map(r => r.profit_score ?? null)
-    const speculation = rows.map(r => r.speculation_score ?? null)
-    const resilience = rows.map(r => r.resilience_score ?? null)
-    const trend = rows.map(r => r.trend_score ?? null)
-
-    // 状态背景色带: 合并连续同状态日期段, 每段用状态色低透明度着色
-    const stateBands: any[] = []
-    let bandStart = rows[0]?.date
-    let prevState = rows[0]?.state
-    rows.forEach((r, i) => {
-      if (r.state !== prevState || i === rows.length - 1) {
-        const bandEnd = i === rows.length - 1 ? r.date : rows[i - 1].date
-        if (prevState && REGIME_STATE_COLORS[prevState as RegimeState]) {
-          stateBands.push([
-            { xAxis: bandStart, itemStyle: { color: REGIME_STATE_COLORS[prevState as RegimeState], opacity: 0.025 } },
-            { xAxis: bandEnd },
-          ])
-        }
-        bandStart = r.date
-        prevState = r.state
-      }
-    })
-
-    const subLineStyle = { width: 1.2, type: 'dotted' as const, opacity: 0.8 }
-
-    return {
-      backgroundColor: 'transparent',
-      tooltip: { trigger: 'axis', confine: true, backgroundColor: ct.tooltipBg, borderColor: ct.tooltipBorder, textStyle: { color: ct.tooltipText } },
-      legend: {
-        type: 'scroll', itemWidth: 12, itemHeight: 7, itemGap: 16, inactiveColor: ct.text,
-        data: ['综合分', '涨停数', '赚钱', '投机', '抗跌', '趋势'],
-        textStyle: { color: ct.text, fontSize: 11 }, top: 0,
-        // 综合分与低强调涨停柱同屏, 四维指标可按需叠加
-        selected: { '综合分': true, '涨停数': true, '赚钱': false, '投机': false, '抗跌': false, '趋势': false },
-      },
-      grid: { left: 40, right: 68, top: 52, bottom: 56 },
-      xAxis: {
-        type: 'category', data: dates, boundaryGap: false,
-        axisLabel: { color: ct.text, fontSize: 11, formatter: (v: string) => v.slice(5) },
-        axisLine: { lineStyle: { color: ct.grid } },
-      },
-      yAxis: [
-        { type: 'value', name: '综合分', min: 0, max: 100, position: 'left', axisLabel: { color: ct.text, fontSize: 11 }, splitLine: { lineStyle: { color: ct.grid } }, nameTextStyle: { color: ct.text } },
-        { type: 'value', position: 'right', axisLabel: { color: ct.text, fontSize: 11, formatter: '{value}家' }, splitLine: { show: false } },
-      ],
-      dataZoom: [
-        { type: 'inside', start: Math.max(0, 100 - (60 / days) * 100) },
-        { type: 'slider', bottom: 8, height: 20, borderColor: ct.border, fillerColor: ct.zoomFill, textStyle: { color: ct.text } },
-      ],
-      series: [
-        // 涨停数柱状(辅助右轴, 单位为家)
-        { name: '涨停数', type: 'bar', data: limitUps, yAxisIndex: 1, barMaxWidth: 6,
-          itemStyle: { color: REGIME_STATE_COLORS.strong, opacity: 0.22 }, z: 1 },
-        // 4 子维度与综合分共用左轴 0–100, 点图例可切换。
-        { name: '赚钱', type: 'line', itemStyle: { color: '#f59e0b' }, data: profit, smooth: true, symbol: 'none', yAxisIndex: 0,
-          lineStyle: { ...subLineStyle, color: '#f59e0b' }, z: 2 },
-        { name: '投机', type: 'line', itemStyle: { color: '#a855f7' }, data: speculation, smooth: true, symbol: 'none', yAxisIndex: 0,
-          lineStyle: { ...subLineStyle, color: '#a855f7' }, z: 2 },
-        { name: '抗跌', type: 'line', itemStyle: { color: '#10b981' }, data: resilience, smooth: true, symbol: 'none', yAxisIndex: 0,
-          lineStyle: { ...subLineStyle, color: '#10b981' }, z: 2 },
-        { name: '趋势', type: 'line', itemStyle: { color: '#3b82f6' }, data: trend, smooth: true, symbol: 'none', yAxisIndex: 0,
-          lineStyle: { ...subLineStyle, color: '#3b82f6' }, z: 2 },
-        // 综合分主线 + 状态背景色带 + 阈值横虚线
-        { name: '综合分', type: 'line', data: scores, smooth: true, symbol: 'none', yAxisIndex: 0,
-          itemStyle: { color: ct.textStrong }, lineStyle: { width: 2.2, color: ct.textStrong }, areaStyle: { color: ct.textStrong, opacity: 0.035 }, z: 3,
-          markArea: { silent: true, data: stateBands },
-          markLine: {
-            silent: true,
-            symbol: 'none',
-            lineStyle: { type: 'dashed', width: 1 },
-            label: { position: 'insideEndTop', fontSize: 10, color: ct.textStrong, padding: [2, 4] },
-            data: [
-              { yAxis: 70, lineStyle: { color: REGIME_STATE_COLORS.strong, opacity: 0.55 },
-                label: { formatter: '强势 70', color: ct.textStrong, backgroundColor: REGIME_STATE_COLORS.strong + '20', borderRadius: 3 } },
-              { yAxis: 55, lineStyle: { color: REGIME_STATE_COLORS.lean_strong, opacity: 0.55 },
-                label: { formatter: '偏强 55', color: ct.textStrong, backgroundColor: REGIME_STATE_COLORS.lean_strong + '20', borderRadius: 3 } },
-              { yAxis: 45, lineStyle: { color: REGIME_STATE_COLORS.range, opacity: 0.55 },
-                label: { formatter: '震荡 45', color: ct.textStrong, backgroundColor: REGIME_STATE_COLORS.range + '20', borderRadius: 3 } },
-              { yAxis: 30, lineStyle: { color: REGIME_STATE_COLORS.lean_weak, opacity: 0.55 },
-                label: { formatter: '偏弱 30', color: ct.textStrong, backgroundColor: REGIME_STATE_COLORS.lean_weak + '20', borderRadius: 3 } },
-            ],
-          } },
-      ],
-    }
-  }, [rows, days, ct])
-  const trendRef = useEChart(trendOption, [trendOption, view])
-
-  const distribution = STATE_ORDER.map(state => states.data?.distribution.find(d => d.state === state))
-    .filter((item): item is NonNullable<typeof item> => !!item)
+  const distribution = STATE_ORDER.map(state => ({
+    state, count: states.data?.distribution.find(item => item.state === state)?.count ?? 0,
+  }))
   const distributionTotal = distribution.reduce((sum, item) => sum + item.count, 0)
-  const distributionOption = useMemo<echarts.EChartsOption | null>(() => {
-    const items = states.data?.distribution ?? []
-    if (!items.some(item => item.count > 0)) return null
-    return {
-      backgroundColor: 'transparent', animation: false,
-      tooltip: { trigger: 'item', confine: true, backgroundColor: ct.tooltipBg, borderColor: ct.tooltipBorder, textStyle: { color: ct.tooltipText }, formatter: '{b}：{c} 天（{d}%）' },
-      series: [{
-        type: 'pie', radius: ['60%', '81%'], center: ['50%', '50%'],
-        label: { show: false }, labelLine: { show: false },
-        itemStyle: { borderColor: ct.tooltipBg, borderWidth: 2, borderRadius: 2 },
-        emphasis: { scaleSize: 3 },
-        data: STATE_ORDER.map(state => items.find(item => item.state === state)).filter((item): item is NonNullable<typeof item> => !!item)
-          .map(item => ({ name: item.label, value: item.count, itemStyle: { color: REGIME_STATE_COLORS[item.state] } })),
-      }],
-    }
-  }, [states.data, ct])
-  const distributionRef = useEChart(distributionOption, [view, rows.length])
-
-  // 日历热力图数据: 按月分组(纯 CSS 渲染, 不依赖 echarts calendar 的跨年怪异行为)。
-  // 结构: [{ year, month, label, weeks: [[cell|gap]×7]×N }]
-  // 每个 cell = { date, score, state } 或 null(该位置无交易日, 如月初前的空位)
+  const leaders = mainline.data?.leaders ?? []
+  const maxLeadDays = leaders.reduce((max, leader) => Math.max(max, leader.top1_days), 1)
   const calendarMonths = useMemo(() => {
-    if (rows.length === 0) return []
     const byMonth = new Map<string, RegimeRow[]>()
-    for (const r of rows) {
-      const ym = r.date.slice(0, 7) // YYYY-MM
-      if (!byMonth.has(ym)) byMonth.set(ym, [])
-      byMonth.get(ym)!.push(r)
+    for (const row of rows) {
+      const month = row.date.slice(0, 7)
+      const group = byMonth.get(month)
+      if (group) group.push(row)
+      else byMonth.set(month, [row])
     }
-    const MONTH_LABELS = ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月']
-    return [...byMonth.entries()].sort().map(([ym, monthRows]) => {
-      const [y, m] = ym.split('-')
-      const year = Number(y), month = Number(m)
-      // 按自然日铺格子: 只有该日为交易日且有数据才填 RegimeRow, 其余日子填 null。
-      // 这样每个格子都对其正确的周几列, 不会因月内数据不连续而把交易日错位到周末列。
-      const dateToRow = new Map<string, RegimeRow>()
-      for (const r of monthRows) dateToRow.set(r.date, r)
-      // 月首的星期偏移(周一=0..周日=6), 与表头 ['一'..'日'] 列顺序一致
-      const firstDow = new Date(year, month - 1, 1).getDay()
-      const leadOffset = firstDow === 0 ? 6 : firstDow - 1
-      const cells: (RegimeRow | null)[] = Array(leadOffset).fill(null)
-      const dayCount = new Date(year, month, 0).getDate()
-      for (let day = 1; day <= dayCount; day++) {
-        const ds = `${y}-${m.padStart(2, '0')}-${String(day).padStart(2, '0')}`
-        cells.push(dateToRow.has(ds) ? dateToRow.get(ds)! : null)
-      }
-      // 补齐到 7 的倍数(完整周)
-      while (cells.length % 7 !== 0) cells.push(null)
-      // 切成每周一组
-      const weeks: (RegimeRow | null)[][] = []
-      for (let i = 0; i < cells.length; i += 7) weeks.push(cells.slice(i, i + 7))
-      return { year, month, label: `${y}年${MONTH_LABELS[month - 1]}`, weeks }
+
+    return [...byMonth].map(([month, monthRows]) => {
+      const [year, monthNumber] = month.split('-').map(Number)
+      const firstDay = (new Date(year, monthNumber - 1, 1).getDay() + 6) % 7
+      const dayCount = new Date(year, monthNumber, 0).getDate()
+      const byDay = new Map(monthRows.map(row => [Number(row.date.slice(8)), row]))
+      const average = Math.round(monthRows.reduce((sum, row) => sum + row.score, 0) / monthRows.length)
+      const days = Array.from({ length: dayCount }, (_, index) => byDay.get(index + 1))
+      return { month, label: `${year}年${monthNumber}月`, firstDay, average, days }
     })
   }, [rows])
 
@@ -675,7 +331,7 @@ export function Regime() {
       <header className="regime-heading">
         <div className="regime-heading-copy">
           <h1>市场环境</h1>
-          {latest && <p>盘后数据 · <time dateTime={latest.date}>{latest.date}</time></p>}
+          {latest && <p><CalendarDays aria-hidden="true" /> <time dateTime={latest.date}>{latest.date}</time>盘后</p>}
         </div>
         <button type="button" onClick={handleRecompute} disabled={recomputing} className="regime-action">
           {recomputing ? <Loader2 aria-hidden="true" className="size-4 animate-spin" /> : <RefreshCw aria-hidden="true" className="size-4" />}
@@ -789,54 +445,43 @@ export function Regime() {
       {/* ── 情绪周期时间轴 (阶段色带 + 高度/宽度/晋级率 + 点击回看) ── */}
       {hasPhaseData && rows.length > 0 && (
         <div className={cardCls}>
-          <SectionTitle icon={Flame} title="情绪周期时间轴" hint="点击日期查看当天梯队和主线" />
-          {/* 当日快照: 点击图表日期出现 — 阶段/梯队指标/当日主线 top3 一屏回看 */}
-          {selRow && (
-            <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-md border border-accent/25 bg-accent/5 px-2.5 py-1.5">
-              <span className="flex items-center gap-1.5">
-                <span className="font-mono text-xs font-semibold text-foreground">{selRow.date}</span>
-                <span className="regime-history-tag">
-                  <span className="regime-state-dot" style={{ backgroundColor: MARKET_PHASE_COLORS[selRow.phase as MarketPhase] }} />
-                  {selRow.phase ? MARKET_PHASE_LABELS[selRow.phase] : '—'}
-                </span>
-                {selStreak != null && <span className="text-[12px] text-muted">第 {selStreak} 天</span>}
-              </span>
-              <span className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[12px] text-secondary">
-                <span>高度 <b className="text-foreground">{selRow.max_consecutive}板</b></span>
-                <span>涨停 <b className="text-foreground">{selRow.limit_up ?? '—'}</b>
-                  <span className="text-muted"> = 首板{selRow.first_board ?? '—'} + 2板+{selRow.ge2_count ?? '—'}</span></span>
-                <span>晋级 <b className="text-foreground">{selRow.promo_rate != null ? (selRow.promo_rate * 100).toFixed(0) + '%' : '—'}</b></span>
-                <span>封板 <b className="text-foreground">{selRow.seal_rate != null ? (selRow.seal_rate * 100).toFixed(0) + '%' : '—'}</b></span>
-              </span>
-              <span className="flex flex-wrap items-center gap-1">
-                {selMainlines.length > 0 ? selMainlines.map(m => (
-                  <span key={m.member} className="regime-history-tag"
-                    title={`涨停${m.limit_up_count}家 · 最高${m.max_boards}板 · 梯队${m.rungs_filled}档`}>
-                    {m.member}
-                  </span>
-                )) : <span className="text-[11px] text-muted">当日无主线数据</span>}
-              </span>
-              <button type="button" onClick={() => setSelDate(null)}
-                className="ml-auto flex min-h-8 items-center gap-1 rounded px-1.5 text-xs text-secondary hover:bg-elevated hover:text-foreground">
-                <X aria-hidden="true" className="h-3 w-3" /> 回到最新
-              </button>
+          <SectionTitle title="情绪周期时间轴" hint="点选图表日期，回看梯队和主线" />
+          <HistoryChart rows={rows} mode="phase" theme={theme} visible={view === 'phase'}
+            selectedDate={selRow?.date} onSelectDate={setSelDate} />
+          <div className="regime-phase-readout">
+            <div className="regime-phase-readout-head">
+              <div className="regime-date-stepper" role="group" aria-label="情绪交易日">
+                <button type="button" aria-label="上一个交易日" disabled={snapshotIndex === 0}
+                  onClick={() => setSelDate(rows[snapshotIndex - 1].date)}><ChevronLeft aria-hidden="true" /></button>
+                <time dateTime={rows[snapshotIndex].date} aria-live="polite">{rows[snapshotIndex].date}</time>
+                <button type="button" aria-label="下一个交易日" disabled={snapshotIndex === rows.length - 1}
+                  onClick={() => setSelDate(rows[snapshotIndex + 1].date)}><ChevronRight aria-hidden="true" /></button>
+              </div>
+              {selRow ? <button type="button" className="regime-reset-date" onClick={() => setSelDate(null)}>
+                <X aria-hidden="true" /> 回到最新
+              </button> : <span className="regime-card-note">最新交易日</span>}
             </div>
-          )}
-          <div ref={phaseChartRef} className="regime-chart regime-phase-chart" role="img" aria-label="情绪周期高度、宽度与晋级率历史趋势图" />
-          <div className="regime-state-strip" role="img" aria-label="情绪阶段时间轴">
-            {rows.map(r => (
-              <div key={r.date} title={`${r.date} ${MARKET_PHASE_LABELS[r.phase as MarketPhase]}`}
-                className="min-w-0 flex-1"
-                style={{ backgroundColor: MARKET_PHASE_COLORS[r.phase as MarketPhase] }} />
-            ))}
-          </div>
-          <div className="regime-legend">
-            {MARKET_PHASE_ORDER.map(p => (
-              <span key={p} className="flex items-center gap-1">
-                <span className="inline-block h-2.5 w-2.5 rounded" style={{ backgroundColor: MARKET_PHASE_COLORS[p] }} />
-                {MARKET_PHASE_LABELS[p]}
-              </span>
-            ))}
+            {selRow && (
+              <div className="regime-phase-readout-data">
+                <span className="regime-history-tag">
+                  {selRow.phase && <span className="regime-state-dot" style={{ backgroundColor: MARKET_PHASE_COLORS[selRow.phase] }} />}
+                  {selRow.phase ? MARKET_PHASE_LABELS[selRow.phase] : '暂无阶段'}
+                  {selStreak != null && <span className="text-muted">第 {selStreak} 天</span>}
+                </span>
+                <span>高度 <b>{selRow.max_consecutive} 板</b></span>
+                <span>涨停 <b>{selRow.limit_up ?? '—'} 家</b>（首板 {selRow.first_board ?? '—'}、2板+ {selRow.ge2_count ?? '—'}）</span>
+                <span>晋级率 <b>{selRow.promo_rate != null ? (selRow.promo_rate * 100).toFixed(1) + '%' : '—'}</b></span>
+                <span>封板率 <b>{selRow.seal_rate != null ? (selRow.seal_rate * 100).toFixed(1) + '%' : '—'}</b></span>
+                <span className="regime-readout-mainlines">
+                  {selMainlines.length > 0 ? selMainlines.map(m => (
+                    <span key={m.member} className="regime-history-tag"
+                      title={`涨停 ${m.limit_up_count} 家 · 最高 ${m.max_boards} 板 · 梯队 ${m.rungs_filled} 档`}>
+                      {m.member}
+                    </span>
+                  )) : '当日无主线数据'}
+                </span>
+              </div>
+            )}
           </div>
           {phaseStats && phaseStreak && (
             <div className="regime-phase-patterns">
@@ -868,12 +513,12 @@ export function Regime() {
       {/* ── 阶段 × 主线 (什么阶段走什么主升) ── */}
       {segments.length > 0 && (
         <div className={cardCls}>
-          <SectionTitle icon={Layers} title="阶段 × 主线"
+          <SectionTitle title="阶段 × 主线"
             hint={`${segments.length} 段 · 主线按段内 top5 天数排序`} />
           {/* 最大高度内滚动: 段数多时不再拉长页面; 表头吸顶保证滚动时列名可见。
               border-separate 是 sticky 前提 — Chromium 在 border-collapse:collapse
               (preflight 默认) 下表格元素 sticky 失效; spacing-0 保持视觉不变。 */}
-          <div className="regime-table-scroll" role="region" aria-label="阶段与主线历史记录" tabIndex={0}>
+          <div className="regime-table-scroll regime-segment-scroll" role="region" aria-label="阶段与主线历史记录" tabIndex={0}>
             <table aria-label="阶段与主线" className="w-full min-w-[840px] border-separate border-spacing-0 text-left text-[12px]">
               <thead>
                 <tr className="text-[12px] text-muted">
@@ -929,7 +574,7 @@ export function Regime() {
       {/* ── 主线排行 (窗口内持续性 + 过滤设置) ── */}
       {rows.length > 0 && (
       <div className={cardCls}>
-        <SectionTitle icon={Layers} title="主线排行"
+        <SectionTitle title="主线排行"
           hint={<button type="button" aria-expanded={filterOpen} aria-controls="regime-mainline-filter"
             onClick={() => setFilterOpen(v => !v)} className="regime-action">
             <Filter aria-hidden="true" className="h-3.5 w-3.5" /> 过滤设置
@@ -956,28 +601,32 @@ export function Regime() {
             />
           )}
         </div>
-        <div className="mt-2 overflow-x-auto">
-          <table className="w-full min-w-[560px] text-left text-[12px]">
+        <div className="regime-table-scroll" role="region" aria-label="主线排行记录" tabIndex={0}>
+          <table className="regime-leader-table w-full text-left text-[12px]" aria-label="主线排行">
             <thead>
               <tr className="border-b border-border text-[12px] text-muted">
                 <th className="py-1.5 pr-3 font-medium">#</th>
                 <th className="py-1.5 pr-3 font-medium">主线</th>
-                <th className="py-1.5 pr-3 font-medium text-right">榜首天数</th>
+                <th className="py-1.5 pr-3 font-medium">榜首天数</th>
                 <th className="py-1.5 pr-3 font-medium text-right">日均分</th>
                 <th className="py-1.5 pr-3 font-medium text-right">最高板</th>
               </tr>
             </thead>
             <tbody>
-              {(mainline.data?.leaders ?? []).map((l, i) => (
+              {leaders.map((l, i) => (
                 <tr key={l.member} className="border-b border-border/50 last:border-0">
                   <td className="py-1.5 pr-3 font-mono text-muted">{i + 1}</td>
                   <td className="py-1.5 pr-3 font-medium text-foreground">{l.member}</td>
-                  <td className="py-1.5 pr-3 text-right font-mono">{l.top1_days}</td>
+                  <td className="regime-leader-days py-1.5 pr-3">
+                    <div><span aria-hidden="true" className="regime-leader-bar"><i style={{ width: `${100 * l.top1_days / maxLeadDays}%` }} /></span>
+                      <span className="font-mono">{l.top1_days}</span>
+                    </div>
+                  </td>
                   <td className="py-1.5 pr-3 text-right font-mono">{l.avg_score}</td>
                   <td className="py-1.5 pr-3 text-right font-mono">{l.max_boards} 板</td>
                 </tr>
               ))}
-              {(mainline.data?.leaders ?? []).length === 0 && (
+              {leaders.length === 0 && (
                 <tr><td colSpan={5} className="py-4 text-center text-[12px]">
                   {mainline.isLoading ? <span className="text-muted">加载中…</span>
                     : mainline.isError ? (
@@ -1004,12 +653,20 @@ export function Regime() {
         {latest ? (
           <div className={cn(cardCls, 'regime-snapshot-grid')}>
             <section className="regime-current-summary" aria-label="最新环境状态" style={{ '--metric-color': REGIME_STATE_COLORS[latest.state] } as CSSProperties}>
-              <h2 className="regime-card-heading">最新状态</h2>
+              <h2 className="regime-card-heading">最新综合分</h2>
               <div className="regime-status-value">
-                <strong className="regime-tone">{REGIME_STATE_LABELS[latest.state]}</strong>
                 <span className="regime-score" aria-label={`综合分 ${latest.score}，满分 100`}>{latest.score}<small>/ 100</small></span>
+                <strong className="regime-status-label regime-tone"><i aria-hidden="true" />{REGIME_STATE_LABELS[latest.state]}</strong>
               </div>
-              <div className="regime-score-meter" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, latest.score))}%` }} /></div>
+              <div className="regime-score-meter" aria-hidden="true">
+                {SCORE_LEVELS.slice(0, -1).map((level, index) => (
+                  <span key={level} style={{
+                    width: `${SCORE_LEVELS[index + 1] - level}%`,
+                    backgroundColor: REGIME_STATE_COLORS[STATE_ORDER[STATE_ORDER.length - 1 - index]],
+                  }} />
+                ))}
+                <i style={{ left: `${Math.max(0, Math.min(100, latest.score))}%` }} />
+              </div>
               {momentum && (
                 <p className="regime-momentum-value">
                   <span>连续 {momentum.streak} 个交易日{REGIME_STATE_LABELS[latest.state]}</span>
@@ -1026,18 +683,13 @@ export function Regime() {
             <section className="regime-dimension-summary" aria-label="环境四维拆解">
               <h2 className="regime-card-heading">综合分构成</h2>
               <dl className="regime-dimensions">
-                {([
-                  { label: '赚钱', val: latest.profit_score, color: '#f59e0b' },
-                  { label: '投机', val: latest.speculation_score, color: '#a855f7' },
-                  { label: '抗跌', val: latest.resilience_score, color: '#10b981' },
-                  { label: '趋势', val: latest.trend_score, color: '#3b82f6' },
-                ] as const).map(d => (
-                  <div key={d.label} className="regime-dimension" style={{ '--metric-color': d.color } as CSSProperties}>
-                    <dt>{d.label}</dt>
-                    <dd>{d.val ?? '—'}</dd>
-                    <div className="regime-track" aria-hidden="true"><span style={{ width: `${Math.max(0, Math.min(100, d.val ?? 0))}%`, backgroundColor: d.color }} /></div>
+                {REGIME_DIMENSIONS.map(metric => {
+                  const value = latest[metric.field]
+                  return <div key={metric.field} className="regime-dimension" style={{ '--metric-color': metric[theme] } as CSSProperties}>
+                    <dt>{metric.name}</dt>
+                    <dd>{value ?? '—'}<span className="regime-track" aria-hidden="true"><i style={{ width: `${Math.max(0, Math.min(100, value ?? 0))}%` }} /></span></dd>
                   </div>
-                ))}
+                })}
               </dl>
             </section>
           </div>
@@ -1055,42 +707,32 @@ export function Regime() {
         {rows.length > 0 && (
           <div className="regime-trend-grid">
             <section className={cardCls} aria-label="市场环境历史趋势">
-              <SectionTitle icon={Activity} title="环境综合分趋势" hint="点图例可叠加四维指标与涨停数" />
-              <div ref={trendRef} className="regime-chart" role="img" aria-label="环境综合分及四维指标历史趋势图" />
-              <div className="regime-timeline">
-                <div className="regime-timeline-header">
-                  <h3>状态时间轴</h3>
-                  <span>{detailStart} 至 {detailEnd}</span>
-                </div>
-                <div className="regime-state-strip" role="img" aria-label={`${rows.length} 个交易日的环境状态分布时间轴`}>
-                  {rows.map(r => <span key={r.date} title={`${r.date} ${REGIME_STATE_LABELS[r.state]}(${r.score})`} style={{ backgroundColor: REGIME_STATE_COLORS[r.state] }} />)}
-                </div>
-                <div className="regime-legend">
-                  {STATE_ORDER.map(state => <span key={state}><i className="regime-state-dot" style={{ backgroundColor: REGIME_STATE_COLORS[state] }} />{REGIME_STATE_LABELS[state]}</span>)}
-                </div>
-              </div>
+              <SectionTitle title="环境综合分趋势" />
+              <HistoryChart rows={rows} mode="overview" theme={theme} visible={view === 'regime'} />
             </section>
-            <section className={cardCls} aria-label="历史环境状态分布">
-              <SectionTitle icon={Gauge} title="状态分布" />
+            <section className={cn(cardCls, 'regime-distribution')} aria-label="历史环境状态分布">
+              <SectionTitle title="状态分布" />
               {states.isLoading ? <div className="regime-placeholder regime-placeholder-compact" role="status">正在加载状态分布…</div>
                 : states.isError ? <div className="regime-placeholder regime-placeholder-compact" role="alert"><p>状态分布加载失败</p><button type="button" onClick={() => states.refetch()} disabled={states.isFetching}>重试</button></div>
                 : distributionTotal === 0 ? <div className="regime-placeholder regime-placeholder-compact">所选范围内暂无状态分布</div>
                 : <>
-                  <div className="regime-distribution-graphic">
-                    <div ref={distributionRef} className="regime-distribution-chart" role="img" aria-label="历史环境状态占比环形图" />
-                    <p className="regime-distribution-center" aria-hidden="true"><strong>{distributionTotal}</strong><span>交易日</span></p>
-                  </div>
+                  <p className="regime-distribution-total">所选范围 · {distributionTotal} 个交易日</p>
                   <dl className="regime-distribution-list">
-                    {distribution.map(item => {
-                      const percent = item.count / distributionTotal * 100
-                      return <div key={item.state}>
-                        <div className="regime-distribution-label"><span className="regime-state-dot" style={{ backgroundColor: REGIME_STATE_COLORS[item.state] }} /><dt>{item.label}</dt><dd className="regime-distribution-count">{item.count} 天<small>{percent.toFixed(1)}%</small></dd></div>
+                    {distribution.map(({ state, count }) => {
+                      const percent = count / distributionTotal * 100
+                      return <div key={state} className="regime-distribution-row">
+                        <dt>{REGIME_STATE_LABELS[state]}</dt>
+                        <dd className="regime-distribution-count">
+                          <span>{count} 天</span><strong>{percent.toFixed(1)}%</strong>
+                          <span className="regime-distribution-bar" aria-hidden="true"><span style={{ width: `${percent}%`, backgroundColor: REGIME_STATE_COLORS[state] }} /></span>
+                        </dd>
                       </div>
                     })}
                   </dl>
+                  <div className="regime-distribution-scale" aria-hidden="true"><span>0%</span><span>50%</span><span>100%</span></div>
                 </>}
               <div className="regime-transition" aria-label="环境运行节奏">
-                <h3 className="regime-card-heading"><Repeat aria-hidden="true" />状态切换</h3>
+                <h3 className="regime-card-heading">状态切换</h3>
                 <p className="regime-transition-value">{transitions.count}<small>次 · {transitions.label}</small></p>
                 {rows.length > 1 && <p className="regime-card-note">交易日间切换率 {(transitions.rate * 100).toFixed(0)}%</p>}
               </div>
@@ -1100,7 +742,7 @@ export function Regime() {
 
         {calendarMonths.length > 0 && (
           <section className={cardCls}>
-            <SectionTitle icon={CalendarDays} title="日历热力图" hint={
+            <SectionTitle title="日历热力图" hint={
               <button type="button" onClick={() => setCalendarExpanded(v => !v)} aria-expanded={calendarExpanded} aria-controls="regime-calendar"
                 className="inline-flex min-h-8 items-center gap-1.5 rounded-btn border border-border px-2.5 text-xs text-secondary hover:bg-elevated">
                 {calendarExpanded ? <><Rows3 className="h-3.5 w-3.5" />收起月份</> : <><LayoutGrid className="h-3.5 w-3.5" />展开全部月份</>}
@@ -1108,23 +750,28 @@ export function Regime() {
             } />
             <div ref={calendarScrollRef} id="regime-calendar" role="region" aria-label="市场环境日历" tabIndex={0}
               className={cn('regime-calendar', calendarExpanded && 'regime-calendar-expanded')}>
-              {calendarMonths.map(month => {
-                const monthRows = month.weeks.flat().filter((cell): cell is RegimeRow => !!cell)
-                const average = monthRows.length > 0 ? Math.round(monthRows.reduce((sum, row) => sum + row.score, 0) / monthRows.length) : null
-                return <div key={`${month.year}-${month.month}`} className="regime-calendar-month">
-                  <div className="regime-calendar-month-title"><span>{month.label}</span><strong title="月均综合分">{average ?? '—'}</strong></div>
+              {calendarMonths.map(month => (
+                <div key={month.month} className="regime-calendar-month">
+                  <div className="regime-calendar-month-title">
+                    <span>{month.label}</span><small>均分 <strong>{month.average}</strong></small>
+                  </div>
                   <div className="regime-calendar-grid regime-calendar-weekdays" aria-hidden="true">
                     {['一', '二', '三', '四', '五', '六', '日'].map(day => <span key={day}>{day}</span>)}
                   </div>
                   <div className="regime-calendar-grid">
-                    {month.weeks.flat().map((cell, index) => cell ?
-                      <div key={index} className="regime-calendar-day" title={`${cell.date} ${REGIME_STATE_LABELS[cell.state]}(${cell.score})`} style={{ backgroundColor: REGIME_STATE_COLORS[cell.state] }} />
-                      : <div key={index} className="regime-calendar-day" />)}
+                    {month.days.map((cell, index) => (
+                      <div key={index} className="regime-calendar-day" data-trading={!!cell}
+                        data-latest={!!cell && cell.date === latest?.date}
+                        title={cell ? `${cell.date} · ${REGIME_STATE_LABELS[cell.state]} · 综合分 ${cell.score}` : undefined}
+                        style={{
+                          gridColumnStart: index === 0 ? month.firstDay + 1 : undefined,
+                          '--metric-color': cell ? REGIME_STATE_COLORS[cell.state] : undefined,
+                        } as CSSProperties}>{index + 1}</div>
+                    ))}
                   </div>
                 </div>
-              })}
+              ))}
             </div>
-            <p className="mt-3 text-xs text-secondary">颜色表示每日环境状态，月份右侧为月均综合分。</p>
           </section>
         )}
       </div>

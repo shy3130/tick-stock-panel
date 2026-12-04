@@ -12,7 +12,12 @@ import pytest
 from tivelo_backtest.legacy.daily_optimization import optimize_daily_matrix
 from tivelo_backtest.legacy.factor_rank import FactorRankResearchMatrixStrategy
 from tivelo_backtest.legacy.panel_strategy import LegacyPolarsStrategy
-from tivelo_backtest.legacy.simulator import LegacySimulator, MatcherConfig, SimulationOptions
+from tivelo_backtest.legacy.simulator import (
+    LegacySimulator,
+    MatcherConfig,
+    SimulationOptions,
+    TradeRecord,
+)
 from tivelo_backtest.research.matrix import (
     build_market_data_matrix,
     build_market_matrix,
@@ -22,6 +27,23 @@ from tivelo_backtest.research.matrix import (
 from tivelo_backtest.research.scoring import apply_matrix_selection
 
 DAYS = [date(2025, 1, day) for day in (2, 3, 6, 7, 8, 9)]
+
+
+@pytest.mark.parametrize(("count", "expected"), [(1, -0.1), (3, -0.271)])
+@pytest.mark.parametrize("include_curves", [True, False])
+def test_initial_losses_count_towards_drawdown(count, expected, include_curves):
+    trades = [
+        TradeRecord("600001.SH", DAYS[0], day, 10, 9, -0.1, 1, "signal")
+        for day in DAYS[1 : count + 1]
+    ]
+    result = LegacySimulator._calc_independent_candidate_result(
+        trades, count, {}, options=SimulationOptions(include_curves=include_curves)
+    )
+    assert result.stats["max_drawdown"] == expected
+    if include_curves:
+        assert result.drawdown_curve[-1]["value"] == expected
+    if count == 3:
+        assert result.stats["mc_maxdd_p50"] == result.stats["mc_maxdd_p95"] == expected
 
 
 def panel(symbols=("600001.SH",)):

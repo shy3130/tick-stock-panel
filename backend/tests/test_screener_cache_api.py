@@ -268,3 +268,22 @@ def test_cached_result_overlays_live_quotes(monkeypatch, tmp_path):
     assert row["change_pct"] == 0.04483
     assert row["score"] == 50.0
     assert payload["today_ever_rows"]["002543.SZ"]["close"] == 8.39
+
+
+def test_daily_candle_events_follow_the_live_quote_without_changing_strategy_signals(monkeypatch, tmp_path):
+    data = _cached_payload([{**_cached_row(), "signal_limit_up": True}])
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_: data)
+    live = _live_frame().with_columns(pl.lit(False).alias("signal_limit_up"), pl.lit(True).alias("signal_broken_limit_up"))
+    req = _request(tmp_path, live=live, live_date="2026-10-20")
+    assert "candle_events" not in screener_api.get_cached(req, None)["results"]["everbloom_qibao"]["rows"][0]
+    full = screener_api.get_cached(req, None, include_events=True)
+    single = screener_api.get_cached_result("everbloom_qibao", req, None, include_events=True)
+    for row in (full["results"]["everbloom_qibao"]["rows"][0], single["result"]["rows"][0]):
+        assert row["signal_limit_up"] is True
+        assert row["candle_events"]["signal_limit_up"] is False
+        assert row["candle_events"]["signal_broken_limit_up"] is True
+        assert row["candle_events"]["date"] == "2026-10-20"
+
+    older = live.with_columns(pl.lit("2026-10-19").alias("date"))
+    stale = screener_api.get_cached(_request(tmp_path, live=older, live_date="2026-10-20"), None, include_events=True)
+    assert stale["results"]["everbloom_qibao"]["rows"][0]["candle_events"] is None

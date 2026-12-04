@@ -106,6 +106,8 @@ export interface CandleColumnConfig {
   days?: number
   /** 日k底部量带; 默认 false。本列自管 — 与分时副图各自独立开关 */
   volume?: boolean
+  /** 使用个股详情的涨跌停、炸板和翘板实体色。 */
+  eventColors?: boolean
 }
 
 /** 日k列配置默认值（与改造前 MiniCandlestick 硬编码值一致） */
@@ -116,6 +118,7 @@ export const DEFAULT_CANDLE_CONFIG: Required<CandleColumnConfig> = {
   disabledHeight: 40,
   days: 12,
   volume: false,
+  eventColors: false,
 }
 
 /** 日k / 分时联动配置。唯一持久化位置：builtin:intraday 列的 intradayConfig.link。
@@ -281,6 +284,7 @@ export interface ResolvedCandleConfig {
   days: number
   /** c.volume === true 归一 (本列自管, 与日k独立) */
   volume: boolean
+  eventColors: boolean
 }
 
 /**
@@ -297,8 +301,9 @@ export function resolveCandleConfig(cfg: CandleColumnConfig | undefined, link?: 
     enabledHeight:  linkH ?? clampNum(c.enabledHeight, CANDLE_BOUNDS.enabledHeight, DEFAULT_CANDLE_CONFIG.enabledHeight),
     disabledWidth:  clampNum(c.disabledWidth,    CANDLE_BOUNDS.disabledWidth,   DEFAULT_CANDLE_CONFIG.disabledWidth),
     disabledHeight: clampNum(c.disabledHeight,   CANDLE_BOUNDS.disabledHeight,  DEFAULT_CANDLE_CONFIG.disabledHeight),
-    days:           clampNum(c.days,             CANDLE_BOUNDS.days,            DEFAULT_CANDLE_CONFIG.days),
+    days:           Math.trunc(clampNum(c.days, CANDLE_BOUNDS.days, DEFAULT_CANDLE_CONFIG.days)),
     volume:         c.volume === true,
+    eventColors:    c.eventColors === true,
   }
 }
 

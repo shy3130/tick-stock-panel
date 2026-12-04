@@ -146,6 +146,20 @@ def _order_sort_key(order: dict) -> tuple:
 
 # ── 账户 ────────────────────────────────────────────────
 def get_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+    with PAPER_LOCK:
+        acc = _read_account(data_dir, account_id)
+        if acc is not None:
+            size = _ledger_size(data_dir, account_id)
+            checkpoint = acc.get("projected_fill_bytes", 0)
+            if size < checkpoint:
+                raise ValueError("模拟盘成交台账短于账户记录，请核对台账备份")
+            if size > checkpoint:
+                rebuild_positions(data_dir, account_id)
+                return _read_account(data_dir, account_id)
+        return acc
+
+
+def _read_account(data_dir: Path, account_id: str) -> dict | None:
     p = _root(data_dir, account_id) / "account.json"
     if not p.exists():
         return None
@@ -242,6 +256,8 @@ def update_settings(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, **fiel
         acc = get_account(data_dir, account_id)
         if acc is None:
             raise ValueError("尚未创建模拟账户")
+        if fields.get("frozen") is not None:
+            acc["status"] = "frozen" if fields["frozen"] else "active"
         if "queue_limit_orders" in fields and fields["queue_limit_orders"] is not None:
             acc["queue_limit_orders"] = bool(fields["queue_limit_orders"])
         for key, lo, hi in (
@@ -341,13 +357,15 @@ def qty_from_amount(amount: float, ref_price: float) -> int:
 
 # ── 订单 ────────────────────────────────────────────────
 def load_orders(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
-    out: list[dict] = []
-    for f in sorted(_orders_dir(data_dir, account_id).glob("order_*.json")):
-        try:
-            out.append(json.loads(f.read_text(encoding="utf-8")))
-        except Exception as e:
-            logger.warning("paper order load failed %s: %s", f.name, e)
-    return out
+    with PAPER_LOCK:
+        get_account(data_dir, account_id)
+        out: list[dict] = []
+        for f in sorted(_orders_dir(data_dir, account_id).glob("order_*.json")):
+            try:
+                out.append(json.loads(f.read_text(encoding="utf-8")))
+            except Exception as e:
+                logger.warning("paper order load failed %s: %s", f.name, e)
+        return out
 
 
 def save_order(data_dir: Path, order: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
@@ -356,13 +374,15 @@ def save_order(data_dir: Path, order: dict, account_id: str = DEFAULT_ACCOUNT_ID
 
 
 def get_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
-    p = _orders_dir(data_dir, account_id) / f"{order_id}.json"
-    if not p.exists():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    with PAPER_LOCK:
+        get_account(data_dir, account_id)
+        p = _orders_dir(data_dir, account_id) / f"{order_id}.json"
+        if not p.exists():
+            return None
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None
 
 
 def create_order(
@@ -484,32 +504,41 @@ def _fills_path(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> Path:
     return _root(data_dir, account_id) / "fills.jsonl"
 
 
+def _ledger_size(data_dir: Path, account_id: str) -> int:
+    try:
+        return _fills_path(data_dir, account_id).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
 def load_fills(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
     p = _fills_path(data_dir, account_id)
     if not p.exists():
         return []
     out: list[dict] = []
-    for line in p.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            out.append(json.loads(line))
-        except Exception as e:
-            logger.warning("paper fill line skipped: %s", e)
+    with p.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            try:
+                out.append(json.loads(line))
+            except ValueError as e:
+                logger.warning("paper fill line skipped: %s", e)
     return out
 
 
 def load_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
     """读物化持仓 (无文件时从台账重建)。"""
-    p = _root(data_dir, account_id) / "positions.json"
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return data.get("positions", {})
-        except Exception as e:
-            logger.warning("paper positions load failed, rebuilding: %s", e)
-    return replay_positions(data_dir, account_id=account_id)[0]
+    with PAPER_LOCK:
+        get_account(data_dir, account_id)
+        p = _root(data_dir, account_id) / "positions.json"
+        if p.exists():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                return data.get("positions", {})
+            except Exception as e:
+                logger.warning("paper positions load failed, rebuilding: %s", e)
+        return replay_positions(data_dir, account_id=account_id)[0]
 
 
 def replay_positions(
@@ -523,7 +552,7 @@ def replay_positions(
                         lots: [{date: 'YYYY-MM-DD', qty}]}}
     corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
     """
-    acc = get_account(data_dir, account_id)
+    acc = _read_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
     positions: dict[str, dict] = {}
     for f in fills if fills is not None else load_fills(data_dir, account_id):
@@ -605,40 +634,55 @@ def _available_of(pos: dict, today: str | None = None) -> int:
 
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     p = _fills_path(data_dir, account_id)
-    with PAPER_LOCK, p.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(fill, ensure_ascii=False) + "\n")
+    record = json.dumps(fill, ensure_ascii=False).encode("utf-8") + b"\n"
+    with PAPER_LOCK, p.open("a+b") as stream:
+        if stream.tell():
+            stream.seek(-1, 2)
+            if stream.read(1) != b"\n":
+                # 上次追加只留下半行；保留原始字节，让新成交仍可独立重放。
+                record = b"\n" + record
+        stream.write(record)
 
 
-def _materialize(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
-    """由台账重建 positions.json (每次成交后调用, 保持物化缓存与台账一致)。"""
-    positions, _cash = replay_positions(data_dir, account_id=account_id)
-    acc = get_account(data_dir, account_id)
-    if acc is not None:
-        today = cn_today().isoformat()
-        for pos in positions.values():
-            pos["available_qty"] = _available_of(pos, today)
+def _materialize(
+    data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, fills: list[dict] | None = None,
+) -> dict[str, dict]:
+    """订单落盘后重放持仓，最后将现金和已处理的台账长度一起提交。调用方持锁。"""
+    positions, cash = replay_positions(data_dir, fills, account_id)
+    today = cn_today().isoformat()
+    for pos in positions.values():
+        pos["available_qty"] = _available_of(pos, today)
     atomic_write_text(
         _root(data_dir, account_id) / "positions.json",
         json.dumps({"updated_at": _now_iso(), "positions": positions}, ensure_ascii=False, indent=2),
     )
+    acc = _read_account(data_dir, account_id)
+    if acc is not None:
+        acc["cash"] = cash
+        acc["projected_fill_bytes"] = _ledger_size(data_dir, account_id)
+        save_account(data_dir, acc, account_id)
+    return positions
+
+
+def _complete_order(data_dir: Path, order: dict, fill: dict, account_id: str) -> None:
+    order.update(status="filled", filled_at=fill["ts"], fill_price=fill["price"], fees=fill.get("fee", 0))
+    save_order(data_dir, order, account_id)
 
 
 def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, dict]:
-    """修复兜底: 强制由台账重建物化持仓。"""
+    """按已入账的成交修复订单、持仓和现金，允许中断后重复执行。"""
     with PAPER_LOCK:
-        positions, cash = replay_positions(data_dir, account_id=account_id)
-        acc = get_account(data_dir, account_id)
-        if acc is not None:
-            acc["cash"] = cash
-            save_account(data_dir, acc, account_id)
-        today = cn_today().isoformat()
-        for pos in positions.values():
-            pos["available_qty"] = _available_of(pos, today)
-        atomic_write_text(
-            _root(data_dir, account_id) / "positions.json",
-            json.dumps({"updated_at": _now_iso(), "positions": positions}, ensure_ascii=False, indent=2),
-        )
-        return positions
+        fills = load_fills(data_dir, account_id)
+        by_order = {f["order_id"]: f for f in fills if f.get("order_id") and f.get("kind", "fill") == "fill"}
+        for path in _orders_dir(data_dir, account_id).iterdir():
+            fill = by_order.get(path.stem)
+            if fill is None or path.suffix != ".json":
+                continue
+            # 读取异常必须上抛：检查点不能越过一张尚未确认状态的成交单。
+            order = json.loads(path.read_text(encoding="utf-8"))
+            if order["status"] != "filled":
+                _complete_order(data_dir, order, fill, account_id)
+        return _materialize(data_dir, account_id, fills)
 
 
 # ── 撮合 ────────────────────────────────────────────────
@@ -715,17 +759,7 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
         "kind": "fill",
     }
     _append_fill(data_dir, fill, account_id)
-
-    order["status"] = "filled"
-    order["filled_at"] = fill["ts"]
-    order["fill_price"] = price
-    order["fees"] = fee
-    save_order(data_dir, order, account_id)
-
-    # 现金按台账重放结果定版 (重放是权威, 避免双写不一致)
-    _cash = replay_positions(data_dir, account_id=account_id)[1]
-    acc["cash"] = _cash
-    save_account(data_dir, acc, account_id)
+    _complete_order(data_dir, order, fill, account_id)
     _materialize(data_dir, account_id)
 
     # 成交落告警记录 (监控中心触发历史可见; source=paper 走前端通用渲染)

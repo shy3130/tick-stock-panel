@@ -288,8 +288,19 @@ def iter_custom_daily_frames(provider, symbols, *, asset_type="stock", **kwargs)
             yield frame
 
 
-class DailySourceUnavailableError(RuntimeError):
+class DailySourceUnavailableError(ProviderRequestError):
     """有效日K路由没有可用数据能力。"""
+
+
+def _selected_custom_daily_provider(name: str, asset_type: str = "stock"):
+    from app.data_providers import custom
+
+    if not custom.provider_has_dataset(name, "daily"):
+        if asset_type != "stock":
+            logger.warning("日K源 %s 未提供 daily 能力，%s 回退 TickFlow", name, asset_type)
+            return None
+        raise DailySourceUnavailableError(f"日K数据源 {name} 未提供日线数据，请检查数据源配置")
+    return custom.get_provider(name)
 
 
 def iter_daily_frames(
@@ -299,15 +310,14 @@ def iter_daily_frames(
     """只取标准日K帧, 不写正式数据、不计算指标; 调用方决定校验和发布边界。"""
     if asset_type not in {"stock", "etf", "index"}:
         raise ValueError("不支持的日K资产类型")
-    from app.data_providers import custom
-
     provider_name = preferences.get_daily_data_provider()
     logger.info("日K修补取数: provider=%s asset=%s symbols=%d start=%s end=%s",
                 provider_name, asset_type, len(symbols), start_time.isoformat(), end_time.isoformat())
-    if provider_name != "tickflow" and custom.provider_has_dataset(provider_name, "daily"):
+    provider = _selected_custom_daily_provider(provider_name, asset_type) if provider_name != "tickflow" else None
+    if provider is not None:
         found = False
         for frame in iter_custom_daily_frames(
-            custom.get_provider(provider_name), symbols, asset_type=asset_type,
+            provider, symbols, asset_type=asset_type,
             start_time=start_time, end_time=end_time, on_chunk_done=on_chunk_done,
         ):
             if not frame.is_empty():
@@ -317,8 +327,6 @@ def iter_daily_frames(
         if found or asset_type == "stock":
             return
         logger.warning("日K源 %s 未返回 %s 数据, 修补回退 TickFlow", provider_name, asset_type)
-    elif provider_name != "tickflow":
-        logger.warning("数据源 %s 未提供 daily 能力, 修补回退 TickFlow", provider_name)
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         raise DailySourceUnavailableError("当前日K数据源不可用, 请检查数据源配置")
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
@@ -385,45 +393,42 @@ def sync_and_persist_daily_batch(
 
     provider_name = preferences.get_daily_data_provider()
     if provider_name != "tickflow":
-        from app.data_providers import custom as custom_sources
-        if custom_sources.provider_has_dataset(provider_name, "daily"):
-            provider = custom_sources.get_provider(provider_name)
-            end_time = end_date or datetime.now()
-            days = count or 365
-            start_time = start_date or (end_time - timedelta(days=days))
-            iter_daily = getattr(provider, "iter_daily", None)
-            if callable(iter_daily):
+        provider = _selected_custom_daily_provider(provider_name)
+        end_time = end_date or datetime.now()
+        days = count or 365
+        start_time = start_date or (end_time - timedelta(days=days))
+        iter_daily = getattr(provider, "iter_daily", None)
+        if callable(iter_daily):
 
-                def _tracking_chunks(chunks):
-                    for df in chunks:
-                        if not df.is_empty() and "symbol" in df.columns:
-                            seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-                        yield df
+            def _tracking_chunks(chunks):
+                for df in chunks:
+                    if not df.is_empty() and "symbol" in df.columns:
+                        seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
+                    yield df
 
-                return _finalize(_persist_daily_chunks(
-                    _tracking_chunks(iter_daily(
-                        symbols,
-                        start_time=start_time,
-                        end_time=end_time,
-                        on_chunk_done=on_chunk_done,
-                    )),
-                    repo,
-                ))
-            df = provider.get_daily(
-                symbols,
-                start_time=start_time,
-                end_time=end_time,
-                on_chunk_done=on_chunk_done,
-            )
-            if df.is_empty():
-                return _finalize(0)
-            if "symbol" in df.columns:
-                seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
-            repo.append_daily(df)
-            d = repo.store.data_dir
-            repo.refresh_view("kline_daily", parquet_glob(d / "kline_daily"))
-            return _finalize(df.height)
-        # 自定义源未配置 daily → 回退 TickFlow
+            return _finalize(_persist_daily_chunks(
+                _tracking_chunks(iter_daily(
+                    symbols,
+                    start_time=start_time,
+                    end_time=end_time,
+                    on_chunk_done=on_chunk_done,
+                )),
+                repo,
+            ))
+        df = provider.get_daily(
+            symbols,
+            start_time=start_time,
+            end_time=end_time,
+            on_chunk_done=on_chunk_done,
+        )
+        if df.is_empty():
+            return _finalize(0)
+        if "symbol" in df.columns:
+            seen.update(df["symbol"].cast(pl.Utf8).unique().to_list())
+        repo.append_daily(df)
+        d = repo.store.data_dir
+        repo.refresh_view("kline_daily", parquet_glob(d / "kline_daily"))
+        return _finalize(df.height)
 
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         _log_cap_unavailable("daily", "日K同步")

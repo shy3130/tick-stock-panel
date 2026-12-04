@@ -19,7 +19,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
 
@@ -1258,15 +1258,15 @@ class KlineRepository:
         if root is not None:
             assert_usable(root, asset_type, symbols=symbols, end=end, enriched_only=True)
 
-    def get_enriched_latest(self, *, symbols=None, end=None) -> tuple[pl.DataFrame, date | None]:
-        """返回缓存的 enriched 最新日 DataFrame + 日期。如无缓存则懒加载。
+    def get_enriched_latest(self, *, symbols=None, end=None, refresh: bool = True) -> tuple[pl.DataFrame, date | None]:
+        """返回缓存的 enriched 最新日 DataFrame + 日期。refresh=False 仅读已有快照。
 
         后台预热期间 (_enriched_warming=True) 返回空表, 不触发同步重算 ——
         否则首次访问会把异步化想避免的 50s+ 计算拉回同步路径。
         """
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_cache is None:
-            if self._enriched_warming:
+            if not refresh or self._enriched_warming:
                 return pl.DataFrame(), None
             self._refresh_enriched()
         if self._enriched_cache is None:
@@ -1587,8 +1587,10 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        *,
+        refresh_latest: bool = True,
     ) -> pl.DataFrame:
-        """单股日K查询 — 从14列parquet读取后即时计算指标。"""
+        """单股日K查询。refresh_latest=False 时只叠加已就绪的最新日快照。"""
         from datetime import timedelta
         self._assert_daily_usable(symbols=[symbol], end=end)
 
@@ -1619,7 +1621,7 @@ class KlineRepository:
             scan_cols = list(columns) if "date" in columns else ["date", *columns]
             df = self._scan_daily_symbol(symbol, start, end, scan_cols)
             if not df.is_empty() and all(c in df.columns for c in scan_cols):
-                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
+                cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end, refresh=refresh_latest)
                 if (
                     cached is not None
                     and not cached.is_empty()
@@ -1642,20 +1644,19 @@ class KlineRepository:
             df = self._scan_daily_symbol(symbol, warmup_start, end, None)
             if not df.is_empty():
                 df = self._compute_enriched_range(df)
+        if df.is_empty():
+            return df
 
         # 尝试用缓存数据覆盖最新日 (盘中更准确)
-        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end)
-        if not df.is_empty() and cached is not None and not cached.is_empty() and cache_date:
+        cached, cache_date = self.get_enriched_latest(symbols=[symbol], end=end, refresh=refresh_latest)
+        if cached is not None and not cached.is_empty() and cache_date:
             if start <= cache_date <= end:
                 cached_part = self._filter_cached(cached, symbol, None)
                 if not cached_part.is_empty():
-                    df = df.filter(pl.col("date") != cache_date)
-                    common_cols = [c for c in df.columns if c in cached_part.columns]
-                    df = pl.concat([df.select(common_cols), cached_part.select(common_cols)])
+                    df = pl.concat([df.filter(pl.col("date") != cache_date), cached_part], how="diagonal_relaxed")
 
         # 裁剪到请求范围
-        if not df.is_empty():
-            df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
+        df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
 
         if columns and not df.is_empty():
             existing = [c for c in columns if c in df.columns]
@@ -1681,8 +1682,10 @@ class KlineRepository:
         # 自选迷你蜡烛窗口 (days≤60) 完全落在缓存内, 免整树 glob 扫描;
         # 覆盖不足 (窗口早于缓存起点 / symbol 不在缓存) 时回退扫描路径。
         df = pl.DataFrame()
+        runtime_cols = set(columns or ()) - ENRICHED_STORAGE_SCHEMA.keys()
         hist = self._enriched_history_cache
-        if hist is not None and not hist.is_empty() and "date" in hist.columns:
+        if (hist is not None and not hist.is_empty() and "date" in hist.columns
+                and (not runtime_cols or not runtime_cols.isdisjoint(hist.columns))):
             hist_min = self._enriched_history_start
             hist_max = hist["date"].max()
             if hist_min is not None and hist_min <= start and hist_max >= start:
@@ -1692,22 +1695,26 @@ class KlineRepository:
                     & (pl.col("date") <= end)
                 )
 
-        if not df.is_empty():
-            # 用实时缓存覆盖最新日 (与单股 get_daily 的覆盖逻辑同口径)
-            if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
-                cached_part = self._filter_cached_batch(cached, symbols, None)
-                if not cached_part.is_empty():
-                    df = df.filter(pl.col("date") != cache_date)
-                    common_cols = [c for c in df.columns if c in cached_part.columns]
-                    df = pl.concat([df.select(common_cols), cached_part.select(common_cols)])
-            if columns and not df.is_empty():
-                existing = [c for c in columns if c in df.columns]
-                df = df.select(existing)
+        if df.is_empty():
+            if not runtime_cols:
+                return self._scan_daily_batch(symbols, start, end, columns)
+            # 窄表不存异动信号。冷缓存按个股详情的预热窗口批量计算，保留用户信号定义。
+            raw = self._scan_daily_batch(symbols, start - timedelta(days=150), end, None)
+            df = self._compute_enriched_range(raw)
             if not df.is_empty():
-                return df.sort(["symbol", "date"])
+                df = df.filter(pl.col("date").is_between(start, end))
 
-        # 回退 scan_parquet
-        return self._scan_daily_batch(symbols, start, end, columns)
+        if columns and not df.is_empty():
+            df = df.select(c for c in columns if c in df.columns)
+        if cached is not None and not cached.is_empty() and cache_date and start <= cache_date <= end:
+            latest = self._filter_cached_batch(cached, symbols, columns)
+            if not latest.is_empty():
+                if df.is_empty():
+                    return latest
+                # 只替换有报价的标的。盘中快照缺某个异动字段时仅当日留空。
+                covered = (pl.col("date") == cache_date) & pl.col("symbol").is_in(latest["symbol"].to_list())
+                df = pl.concat([df.filter(~covered), latest], how="diagonal_relaxed")
+        return df if df.is_empty() else df.sort(["symbol", "date"])
 
     def get_backtest_raw_daily(self, symbols, start: date, end: date) -> pl.DataFrame:
         """Read original OHLC from the date partitions, never from enriched prices."""
@@ -1807,9 +1814,11 @@ class KlineRepository:
         start: date,
         end: date,
         columns: list[str] | None = None,
+        *,
+        refresh_latest: bool = True,
     ) -> pl.DataFrame:
         if asset_type == "stock":
-            return self.get_daily(symbol, start, end, columns)
+            return self.get_daily(symbol, start, end, columns, refresh_latest=refresh_latest)
         if asset_type == "index":
             return self.get_index_daily(symbol, start, end, columns)
         if asset_type == "etf":

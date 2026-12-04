@@ -5,6 +5,7 @@ import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles,
 import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
 import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
+import { extendDailyTail } from '@/lib/dailyTailExtend'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
 import { toast } from '@/components/Toast'
 import { useDataStatus, usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
@@ -69,6 +70,8 @@ export function Screener() {
   const [activeStrategy, setActiveStrategy] = useState<string | null>(null)
   const [result, setResult] = useState<ScreenerResult | null>(null)
   const [asOf, setAsOf] = useState<string>('')
+  const selectedDateRef = useRef(asOf)
+  selectedDateRef.current = asOf
   const [batchMsg, setBatchMsg] = useState<string>('')
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const [previewName, setPreviewName] = useState<string>('')
@@ -139,6 +142,10 @@ export function Screener() {
   const [columns, setColumns] = useState<ColumnConfig[]>([...SCREENER_BUILTIN_COLUMNS])
   const [customizerOpen, setCustomizerOpen] = useState(false)
   const columnsLoaded = useRef(false)
+  const candleColumn = columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible)
+  const { days: candleDays, eventColors } = resolveCandleConfig(candleColumn?.candleConfig)
+  const dailyKVisible = !!candleColumn && dailyKChartVisible
+  const includeCandleEvents = dailyKVisible && eventColors
 
   useEffect(() => {
     if (columnsLoaded.current) return
@@ -239,23 +246,23 @@ export function Screener() {
   })
 
   const fullCachedQuery = useQuery({
-    queryKey: QK.screenerCached(asOf, extColumnsParam),
-    queryFn: () => api.screenerCached(extColumnsParam || undefined),
+    queryKey: QK.screenerCached(asOf, extColumnsParam, includeCandleEvents),
+    queryFn: () => api.screenerCached(extColumnsParam || undefined, includeCandleEvents),
     enabled: assetType === 'stock' && tfFilter !== '1m' && showAll,
-    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[1] === asOf ? prev : undefined,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
   const singleCachedQuery = useQuery({
-    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam),
-    queryFn: () => api.screenerCachedResult(activeStrategy!, extColumnsParam || undefined),
+    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam, includeCandleEvents),
+    queryFn: () => api.screenerCachedResult(activeStrategy!, extColumnsParam || undefined, includeCandleEvents),
     enabled: assetType === 'stock'
       && activeStrategyTimeframe === '1d'
       && !showAll
       && !!activeStrategy
       && summaryQuery.data?.results[activeStrategy]?.as_of === asOf,
     placeholderData: (prev, prevQuery) =>
-      prevQuery?.queryKey[1] === (activeStrategy ?? '') && prevQuery?.queryKey[2] === asOf ? prev : undefined,
+      prevQuery?.queryKey[2] === (activeStrategy ?? '') && prevQuery?.queryKey[3] === asOf ? prev : undefined,
     refetchInterval: resultPollInterval,
   })
 
@@ -412,8 +419,12 @@ export function Screener() {
         '1d',
         ensure,
       ),
-    onSuccess: (data) => {
-      if (data.as_of) setAsOf(data.as_of)
+    onSuccess: (data, vars) => {
+      qc.invalidateQueries({ queryKey: QK.screenerCachedPrefix })
+      const selected = selectedDateRef.current
+      // 批量计算可能在切换日期后才完成。它可以更新缓存，但不可切回旧日期或写入旧命中数。
+      if (selected && ((vars?.date && vars.date !== selected) || data.as_of !== selected)) return
+      if (!selected && data.as_of) setAsOf(data.as_of)
       const counts: Record<string, number> = {}
       for (const [id, item] of Object.entries(data.results)) {
         counts[id] = item.total
@@ -433,7 +444,6 @@ export function Screener() {
         for (const id of data.skipped_unknown) removeFromPool(id)
         toast(`已跳过 ${data.skipped_unknown.length} 个不存在的策略，并从策略池移除`, 'success')
       }
-      qc.invalidateQueries({ queryKey: ['screener-cached'] })
     },
   })
 
@@ -634,32 +644,43 @@ export function Screener() {
     return mainRows
   }, [showAll, allRows, filteredRows, filter, extTables, activeStrategy, strategyLimits, expiredRows, sort, sortRows, columns])
 
-  // 日k列是否启用 → 决定是否加载批量 kline 数据
-  const candleColumn = useMemo(() =>
-    columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible),
-    [columns],
-  )
-  const candleColumnEnabled = !!candleColumn
-  // 日k天数（来自列配置，已钳制边界）
-  const candleDays = useMemo(() => resolveCandleConfig(candleColumn?.candleConfig).days, [candleColumn])
-  // 真正请求/渲染蜡烛图：列可见 且 眼睛开关开启
-  const dailyKVisible = candleColumnEnabled && dailyKChartVisible
-
   // 批量日k数据 (仅当蜡烛图可见时加载，省请求)
   const dailyKSymbols = useMemo(
     () => [...new Set(displayRows.map((r: any) => r.symbol as string))].sort(),
     [displayRows],
   )
   const resultSymbolsKey = dailyKSymbols.join(',')
+  const candleDate = showAll ? asOf : result?.as_of ?? ''
+  const hasDailyBatch = dailyKVisible && !!candleDate && dailyKSymbols.length > 0
   const klineBatch = useQuery({
-    queryKey: QK.screenerKlineBatch(`${resultSymbolsKey}|${candleDays}`),
-    // 后端单次 symbols 上限 400, 千级行结果按 300/块分块拉取合并
-    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, candleDays),
-    enabled: dailyKVisible && dailyKSymbols.length > 0,
+    queryKey: QK.screenerKlineBatch(candleDate, resultSymbolsKey, candleDays, eventColors),
+    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, candleDays, eventColors, { asOf: candleDate }),
+    enabled: hasDailyBatch,
     staleTime: 5 * 60_000,
-    placeholderData: previousData => previousData,
+    placeholderData: (prev, query) => query?.queryKey[1] === candleDate && query.queryKey[2] === candleDays
+      && query.queryKey[3] === eventColors ? prev : undefined,
   })
-  const klineData = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
+  // 分钟策略行描述命中的分钟，日 K 末根单独读取同日行情快照。
+  // 与策略明细共用行情推送的节流刷新，只回传当前一根 OHLCV。
+  const minuteResult = !showAll && activeStrategyTimeframe === '1m'
+  const dailyTail = useQuery({
+    queryKey: QK.screenerDailyTail(candleDate, resultSymbolsKey, eventColors),
+    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, 1, eventColors, { asOf: candleDate, latestOnly: true }),
+    enabled: hasDailyBatch && minuteResult,
+    refetchInterval: resultPollInterval,
+  })
+  const klineData = useMemo(() => {
+    const base = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
+    if (minuteResult) {
+      const live = Object.entries(dailyTail.data?.data ?? {}).flatMap(([symbol, bars]) => {
+        const bar = bars.at(-1)
+        return bar?.date === candleDate ? [{ ...bar, symbol, candle_events: bar }] : []
+      })
+      return extendDailyTail(base, live, undefined, eventColors, candleDays)
+    }
+    if (!includeCandleEvents) return base
+    return extendDailyTail(base, displayRows.filter(row => row.candle_events?.date === candleDate), undefined, true, candleDays)
+  }, [dailyKVisible, klineBatch.data, minuteResult, dailyTail.data, candleDate, candleDays, eventColors, includeCandleEvents, displayRows])
 
   // 分时列是否启用 → 决定是否加载批量分时数据 (需 kline.minute.batch 能力)
   const intradayColumn = useMemo(() =>
@@ -800,13 +821,19 @@ export function Screener() {
     mutationFn: ({ id, date, timeframe: tf, ensure = false }: { id: string; date: string; timeframe: '1d' | '1m'; ensure?: boolean }) =>
       api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure),
     onSuccess: (data, vars) => {
-      setResult(data)
       // 同步更新卡片上的命中数
-      setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
+      if (!vars.date || vars.date === selectedDateRef.current) {
+        setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
+      }
       // 单策略重跑后刷新摘要和当前按需明细，避免参数保存后回退到旧缓存。
       qc.invalidateQueries({ queryKey: ['screener-cached'] })
     },
   })
+  // 仅当前订阅的运行结果可更新表格。离开卡片或日期后的迟到响应仍可刷新缓存。
+  useEffect(() => {
+    if (run.data && run.variables?.id === activeStrategy && !showAll
+      && (!run.variables.date || run.variables.date === asOf)) setResult(run.data)
+  }, [run.data, run.variables, activeStrategy, asOf, showAll])
 
   // ETF / 分钟策略走实时单跑 (不经过 singleCachedQuery): 新增扩展字段过滤条件时自动补拉一次
   useEffect(() => {
@@ -850,6 +877,7 @@ export function Screener() {
 
   // 日期变化交给统一 effect 计算一次，避免这里与 effect 重复请求。
   const handleDateChange = (newDate: string) => {
+    run.reset()
     setAsOf(newDate)
     runAllDateRef.current = null
     setResult(null)

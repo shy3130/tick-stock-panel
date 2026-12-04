@@ -20,9 +20,13 @@ vi.mock('echarts', () => ({
       setOption: vi.fn((option: any) => {
         instance.option = { ...option, legend: { ...option.legend, selected: { ...option.legend?.selected } } }
       }),
+      dispatchAction: vi.fn(({ type, name }: { type: string; name: string }) => {
+        if (type === 'legendSelect' || type === 'legendUnSelect') instance.option.legend.selected[name] = type === 'legendSelect'
+      }),
       dispose: () => { instance.disposed = true },
       isDisposed: () => instance.disposed,
       getDom: () => dom,
+      getOption: () => instance.option,
       getZr: () => instance.disposed ? null : { on: vi.fn(), off: vi.fn() },
     }
     fixtures.charts.push(instance)
@@ -33,7 +37,7 @@ vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
 
 const rows: RegimeRow[] = ['2026-10-26', '2026-10-27', '2026-10-28', '2026-10-29', '2026-10-30'].map((date, index) => ({
   date, state: index < 2 ? 'strong' : 'weak', score: index < 2 ? 80 : 6,
-  limit_up: 47, limit_down: 10, broken_limit: 12, max_consecutive: 5, seal_rate: .7,
+  limit_up: 47, limit_down: index * 7, broken_limit: 12, max_consecutive: 5, seal_rate: .7,
   up_count: 1000, down_count: 4000, up_ratio: .2, index_pct: -.01,
   above_ma20_pct: .3, total_amount: 100000, avg_turnover: .02,
   profit_score: 0, speculation_score: 17, resilience_score: 0, trend_score: 10,
@@ -96,8 +100,8 @@ it('当前状态与分布直接显示真实数值, 切换范围同步刷新原�
   const distribution = panel().querySelector('[aria-label="历史环境状态分布"]')!
   expect(distribution.textContent).toContain('2 天40.0%')
   expect(distribution.textContent).toContain('3 天60.0%')
-  const ring = fixtures.charts.find(chart => chart.option?.series?.some((series: any) => series.type === 'pie'))
-  expect(ring?.option.series[0].data.map((item: { value: number }) => item.value)).toEqual([2, 3])
+  const bars = [...distribution.querySelectorAll<HTMLElement>('.regime-distribution-bar > span')]
+  expect(bars.map(bar => bar.style.width)).toEqual(['40%', '0%', '0%', '0%', '60%'])
   await click('2年')
   expect(api.regimeHistory).toHaveBeenLastCalledWith(undefined, undefined, 500)
   expect(api.regimeStates).toHaveBeenLastCalledWith(500)
@@ -106,7 +110,7 @@ it('当前状态与分布直接显示真实数值, 切换范围同步刷新原�
 it('键盘切换页签后保留图例选择和图表窗口', async () => {
   await render()
   const chart = trendChart()
-  chart.option.legend.selected.赚钱 = true
+  await click('赚钱')
   const writes = chart.setOption.mock.calls.length
   const overview = host.querySelector<HTMLButtonElement>('#regime-tab-regime')!
   await act(async () => overview.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })))
@@ -118,6 +122,7 @@ it('键盘切换页签后保留图例选择和图表窗口', async () => {
   expect(panel().id).toBe('regime-panel-regime')
   expect(chart.setOption).toHaveBeenCalledTimes(writes)
   expect(chart.option.legend.selected.赚钱).toBe(true)
+  expect([...panel().querySelectorAll('button[aria-pressed="true"]')].some(button => button.textContent === '赚钱')).toBe(true)
 })
 
 it('阶段和主线统计跟随主图的真实交易日范围, 不混入全部历史', async () => {
@@ -151,14 +156,43 @@ it('自定义范围仍按交易日提交, 日历展开可收回', async () => {
   expect(panel().querySelector('[aria-controls="regime-calendar"]')?.getAttribute('aria-expanded')).toBe('false')
 })
 
-it('综合分和四维保持 0–100 左轴, 涨停数使用独立数量轴', async () => {
+it('综合分与涨跌停同图同日对照，左右轴分别显示分数和家数', async () => {
   await render()
   const option = trendChart().option
-  expect(option.yAxis[0]).toMatchObject({ min: 0, max: 100, position: 'left' })
+  expect(option.yAxis[0]).toMatchObject({ gridIndex: 0, min: 0, max: 100, position: 'left' })
+  expect(option.yAxis[1]).toMatchObject({ gridIndex: 0, min: 0, position: 'right' })
   const series = option.series as { name: string; data: number[]; yAxisIndex: number }[]
-  expect(series.find(item => item.name === '综合分')).toMatchObject({ data: rows.map(row => row.score), yAxisIndex: 0 })
-  expect(series.find(item => item.name === '涨停数')).toMatchObject({ data: rows.map(row => row.limit_up), yAxisIndex: 1 })
-  expect(series.filter(item => item.name !== '涨停数').every(item => item.yAxisIndex === 0)).toBe(true)
+  expect(series.find(item => item.name === '综合分')).toMatchObject({ type: 'line', data: rows.map(row => row.score), xAxisIndex: 0, yAxisIndex: 0 })
+  expect(series.find(item => item.name === '涨停数')).toMatchObject({ type: 'bar', data: rows.map(row => row.limit_up), xAxisIndex: 0, yAxisIndex: 1 })
+  expect(series.find(item => item.name === '跌停数')).toMatchObject({ type: 'bar', data: rows.map(row => row.limit_down), xAxisIndex: 0, yAxisIndex: 1 })
+  for (const name of ['赚钱', '投机', '抗跌', '趋势']) expect(series.find(item => item.name === name)?.yAxisIndex).toBe(0)
+  expect(option.xAxis.map((axis: { data: string[] }) => axis.data)).toEqual(Array(2).fill(rows.map(row => row.date)))
+  expect(series.find(item => item.name === '状态色带')).toMatchObject({ xAxisIndex: 1, yAxisIndex: 2 })
+  const tooltip = option.tooltip.formatter([{ dataIndex: 0 }])
+  expect(tooltip).toContain('综合分 80')
+  expect(tooltip).toContain('涨停 47 家   跌停 0 家')
+})
+
+it('情绪周期按板数、家数和比率分区，缺失晋级率保持断点', async () => {
+  vi.mocked(api.regimeHistory).mockResolvedValue({ rows: [{ ...rows[0], promo_rate: null }, ...rows.slice(1)], total: 5 })
+  await render()
+  await click('情绪周期')
+  const chart = fixtures.charts.find(item => item.dom.getAttribute('aria-label') === '情绪周期高度、宽度与晋级率历史趋势图')!
+  expect(chart.option.series.find((series: { name: string }) => series.name === '高度')).toMatchObject({ yAxisIndex: 0 })
+  expect(chart.option.series.find((series: { name: string }) => series.name === '首板')).toMatchObject({ yAxisIndex: 1, stack: 'limit-up' })
+  expect(chart.option.series.find((series: { name: string }) => series.name === '晋级率')).toMatchObject({ yAxisIndex: 2, data: [null, 23, 23, 23, 23] })
+})
+
+it('情绪周期回看按数据里的交易日移动，并可回到最新', async () => {
+  await render()
+  await click('情绪周期')
+  const previous = panel().querySelector<HTMLButtonElement>('button[aria-label="上一个交易日"]')!
+  const date = () => panel().querySelector('.regime-date-stepper time')?.textContent
+  expect(date()).toBe(rows[4].date)
+  await act(async () => previous.click())
+  expect(date()).toBe(rows[3].date)
+  await click('回到最新')
+  expect(date()).toBe(rows[4].date)
 })
 
 it('容器尺寸变化触发图表重排, 空数据后重新挂载不引用已销毁实例', async () => {

@@ -5,13 +5,14 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Screener } from './Screener'
-import { api } from '@/lib/api'
+import { api, type KlineRow } from '@/lib/api'
 import { useQuoteStream } from '@/lib/useQuoteStream'
 
 const state = vi.hoisted(() => ({
   pool: ['minute', 'daily'],
   prune: vi.fn(),
   builderSaved: null as null | ((id: string, researchOnly?: boolean) => Promise<void>),
+  showCandle: false,
   prefs: { screener_auto_run: false },
   status: { enriched: { latest_date: '2026-11-06', earliest_date: '2026-01-01' } },
 }))
@@ -19,7 +20,7 @@ vi.mock('@/lib/api', async importOriginal => {
   const original = await importOriginal<typeof import('@/lib/api')>()
   return { ...original, api: { ...original.api,
     screenerStrategies: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
-    screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(),
+    screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(), klineDailyBatch: vi.fn(),
     extDataSchemaAll: vi.fn(async () => ({ items: [] })),
     watchlistList: vi.fn(async () => ({ symbols: [] })),
     monitorRulesList: vi.fn(async () => ({ rules: [] })),
@@ -51,7 +52,10 @@ vi.mock('@/lib/useStrategyPool', () => ({ useStrategyPool: () => ({
 vi.mock('@/lib/useSharedMutations', () => ({ useWatchlistBatchAdd: () => ({ mutate: vi.fn(), isPending: false }) }))
 vi.mock('@/lib/screener-columns', () => ({
   SCREENER_BUILTIN_COLUMNS: [], SCREENER_COLUMN_GROUPS: [],
-  buildExtColumnsParam: () => '', loadScreenerColumnConfig: async () => [],
+  buildExtColumnsParam: () => '', loadScreenerColumnConfig: async () => state.showCandle ? [{
+    id: 'builtin:candle', visible: true, source: { type: 'builtin', key: 'candle' }, label: '日K',
+    candleConfig: { days: 2, eventColors: true },
+  }] : [],
   saveScreenerColumnConfig: vi.fn(), refreshExtColumns: (columns: unknown) => columns,
 }))
 vi.mock('@/components/ListColumnCustomizer', () => ({ ListColumnCustomizer: () => null }))
@@ -61,8 +65,8 @@ vi.mock('@/components/screener/StrategyBuilderDialog', () => ({ StrategyBuilderD
 } }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/screener/ScreenerTable', () => ({
-  ScreenerTable: ({ rows }: { rows: { symbol: string; close?: number; change_pct?: number }[] }) => (
-    <output>{rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}</output>
+  ScreenerTable: ({ rows, klineData }: { rows: { symbol: string; close?: number; change_pct?: number }[]; klineData: Record<string, KlineRow[]> }) => (
+    <output data-candles={JSON.stringify(klineData)}>{rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}</output>
   ),
 }))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
@@ -97,6 +101,9 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.useFakeTimers()
   vi.clearAllMocks()
+  state.showCandle = false
+  state.pool = ['minute', 'daily']
+  state.prefs.screener_auto_run = false
   localStorage.clear()
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} unobserve() {} })
   vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected network request in Screener test') }))
@@ -159,6 +166,98 @@ async function clickCard(name: string) {
   await tick()
 }
 
+const candleSymbol = '000001.SZ'
+const sealed: KlineRow = { date: day, open: 10, high: 11, low: 9.9, close: 11, volume: 10, signal_limit_up: true }
+function displayedCandles(): KlineRow[] {
+  return JSON.parse(host.querySelector('output')?.dataset.candles ?? '{}')[candleSymbol] ?? []
+}
+
+async function selectHistoricalDay() {
+  await clickCard(day)
+  const button = [...document.body.querySelectorAll('button')].find(el => el.textContent === '4' && !el.disabled)!
+  await act(async () => button.click())
+  await tick()
+}
+
+it('keeps a previous trading day out of the historical view while and after its candles load', async () => {
+  state.showCandle = true
+  const earlier = '2026-11-04'
+  const historical = { ...sealed, date: earlier, close: 10.1, signal_limit_up: false }
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  vi.mocked(api.klineDailyBatch).mockImplementation(async (_symbols, _days, _events, window) => {
+    if (window?.asOf === earlier) await pending
+    // 旧服务忽略 as_of 时，也不能把随后交易日的颜色带进当前结果。
+    return { data: { [candleSymbol]: window?.asOf === earlier ? [historical, sealed] : [sealed] } }
+  })
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: earlier, strategy: 'daily', total: 1, elapsed_ms: 0,
+    rows: [{ symbol: candleSymbol, score: 1, ...sealed, candle_events: sealed }],
+  })
+  await render()
+  await clickCard('日线策略')
+  await tick()
+  expect(displayedCandles()).toEqual([sealed])
+
+  await selectHistoricalDay()
+  await clickCard('日线策略')
+  await tick()
+  expect(host.querySelector('output')?.textContent).toContain(candleSymbol)
+  expect(displayedCandles()).toEqual([])
+  expect(api.klineDailyBatch).toHaveBeenLastCalledWith([candleSymbol], 2, true, { asOf: earlier })
+  await act(async () => release())
+  await tick()
+  expect(displayedCandles()).toEqual([historical])
+})
+
+it('keeps the selected historical date when an earlier batch run returns late', async () => {
+  state.pool = ['daily']
+  state.prefs.screener_auto_run = true
+  vi.mocked(api.screenerCachedSummary).mockResolvedValue({
+    as_of: null, results: {}, today_ever_counts: {}, updated_at: null,
+  })
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  vi.mocked(api.screenerRunAll).mockImplementation(async date => {
+    if (date === day) await pending
+    return { as_of: date!, results: { daily: { as_of: date!, total: 1 } } }
+  })
+  await render()
+  await tick()
+  expect(api.screenerRunAll).toHaveBeenCalledWith(day, ['daily'], 'stock', '1d', true)
+  await selectHistoricalDay()
+  await act(async () => release())
+  await tick()
+  expect(host.textContent).toContain('2026-11-04')
+  expect(api.screenerRunAll).toHaveBeenLastCalledWith('2026-11-04', ['daily'], 'stock', '1d', true)
+})
+
+it('updates a minute strategy from sealed to broken with daily OHLCV, without reloading history or rerunning the strategy', async () => {
+  state.showCandle = true
+  vi.stubGlobal('EventSource', MockQuoteSource)
+  // 分钟分区和页面日线日期可不同，日 K 以策略实际结果日为准。
+  const minuteDate = '2026-11-05'
+  const initial = { ...sealed, date: minuteDate }
+  let latest = initial
+  vi.mocked(api.klineDailyBatch).mockImplementation(async (_symbols, _days, _events, window) =>
+    ({ data: { [candleSymbol]: [window?.latestOnly ? latest : initial] } }))
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    as_of: minuteDate, strategy: 'minute', total: 1, elapsed_ms: 0,
+    rows: [{ symbol: candleSymbol, score: 1, open: 10.98, high: 11, low: 10.97, close: 11, volume: 2 }],
+  })
+  await render(true)
+  await clickCard('分钟策略')
+  await tick()
+  expect(displayedCandles().at(-1)).toMatchObject(initial)
+  latest = { ...initial, close: 10.7, high: 11, signal_limit_up: false, signal_broken_limit_up: true, volume: 45 }
+  await act(async () => MockQuoteSource.current.emit('quotes_updated', 'opened'))
+  await tick()
+  expect(displayedCandles().at(-1)).toMatchObject(latest)
+  expect(api.klineDailyBatch).toHaveBeenLastCalledWith([candleSymbol], 1, true, { asOf: minuteDate, latestOnly: true })
+  expect(vi.mocked(api.klineDailyBatch).mock.calls.filter(call => !call[3]?.latestOnly)).toEqual([[[candleSymbol], 2, true, { asOf: minuteDate }]])
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+})
+
 it('clears a failed minute run when opening a counted daily card, without recalculating the cached strategy', async () => {
   await render()
   await clickCard('分钟策略')
@@ -166,7 +265,7 @@ it('clears a failed minute run when opening a counted daily card, without recalc
 
   await clickCard('日线策略')
 
-  expect(api.screenerCachedResult).toHaveBeenCalledWith('daily', undefined)
+  expect(api.screenerCachedResult).toHaveBeenCalledWith('daily', undefined, false)
   expect(host.textContent).toContain('000001.SZ')
   expect(host.textContent).not.toContain(errorMessage)
   expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
@@ -288,7 +387,7 @@ it('loads referenced ext_columns automatically and filters strategy rows via con
   await act(async () => addBtn.click())
   await tick()
 
-  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'ext_tdxrq.rank')
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'ext_tdxrq.rank', false)
 
   const input = host.querySelector<HTMLInputElement>('input[aria-label="条件 1 比较值"]')!
   await act(async () => {

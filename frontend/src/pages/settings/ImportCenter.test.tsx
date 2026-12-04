@@ -5,9 +5,10 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { SettingsImportCenterPanel } from './ImportCenter'
+import * as transfer from '@/lib/resourceTransfer'
 
 const mocks = vi.hoisted(() => ({
-  inspect: vi.fn(), install: vi.fn(), backup: vi.fn(), resources: vi.fn(), source: vi.fn(),
+  inspect: vi.fn(), install: vi.fn(), backup: vi.fn(), exportBackup: vi.fn(), resources: vi.fn(), source: vi.fn(),
   packages: vi.fn(), pages: vi.fn(), sources: vi.fn(), namespaces: vi.fn(), matrix: vi.fn(),
   manage: vi.fn(), loadErrors: vi.fn(), stageEngine: vi.fn(), candidates: vi.fn(), switchEngine: vi.fn(),
   uninstallPro: vi.fn(),
@@ -16,7 +17,7 @@ const mocks = vi.hoisted(() => ({
 }))
 vi.mock('@/lib/api', () => ({ api: {
   importCenterInspect: mocks.inspect, installExtensionPackage: mocks.install,
-  configBackupApply: mocks.backup, resourcesApply: mocks.resources, installSourcePackage: mocks.source,
+  configBackupExport: mocks.exportBackup, configBackupApply: mocks.backup, resourcesApply: mocks.resources, installSourcePackage: mocks.source,
   extensionPackages: mocks.packages, extPagesList: mocks.pages, dataSources: mocks.sources,
   extPagesSourceNamespaces: mocks.namespaces,
   capabilityMatrix: mocks.matrix,
@@ -45,6 +46,24 @@ let qc: QueryClient
 const node = document.createElement('div')
 document.body.appendChild(node)
 const button = (text: string) => [...node.querySelectorAll('button')].find(el => el.textContent?.trim() === text)!
+
+it('shows a backup export failure and downloads the successful retry with its server filename', async () => {
+  const blob = new Blob(['archive'], { type: 'application/zip' })
+  mocks.exportBackup.mockRejectedValueOnce(new Error('备份解压总量超过上限'))
+    .mockResolvedValueOnce({ blob, filename: 'tsp-config-backup-20261204-1000.zip' })
+  const download = vi.spyOn(transfer, 'downloadBlob').mockImplementation(() => {})
+  try {
+    await render()
+    await click(button('创建配置备份'))
+    await click(button('导出 .zip'))
+    await vi.waitFor(() => expect(node.querySelector('[role="alert"]')?.textContent).toContain('超过上限'))
+    expect(download).not.toHaveBeenCalled()
+    await click(button('导出 .zip'))
+    expect(download).toHaveBeenCalledWith(blob, 'tsp-config-backup-20261204-1000.zip')
+  } finally {
+    download.mockRestore()
+  }
+})
 
 it('stores a signed engine candidate and shows its pending status without requesting code execution', async () => {
   const preview = { manifest: { id: 'demo.price', version: '1.0.0', issuer: 'demo', kind: 'backtest-extension',

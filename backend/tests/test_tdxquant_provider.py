@@ -581,6 +581,7 @@ def test_availability_missing_module(monkeypatch):
 
 def test_availability_missing_key(monkeypatch):
     monkeypatch.setattr(tp, "_module_available", lambda: True)
+    monkeypatch.setattr(tp, "platform_problem", lambda: None)
     monkeypatch.setattr(tp, "get_api_key", lambda: "")
     ok, reason = tp.availability()
     assert not ok and tp.API_KEY_ENV in reason
@@ -588,6 +589,7 @@ def test_availability_missing_key(monkeypatch):
 
 def test_availability_ok(monkeypatch):
     monkeypatch.setattr(tp, "_module_available", lambda: True)
+    monkeypatch.setattr(tp, "platform_problem", lambda: None)
     monkeypatch.setattr(tp, "get_api_key", lambda: "TDX-xxx")
     assert tp.availability() == (True, "ok")
 
@@ -858,9 +860,9 @@ def test_loader_manifest_parses_and_entry_importable():
 def test_loader_probe_plugin_key_dispatch(monkeypatch):
     from app.data_providers.custom import loader
 
-    monkeypatch.setattr(tp, "probe_api_key", lambda key: (key == "good", "ok" if key == "good" else "bad"))
+    monkeypatch.setattr(tp, "probe_api_key", lambda key: (key == "good", "ok" if key == "good" else f"rejected {key}"))
     assert loader.probe_plugin_key("tdxquant", "good") == (True, "ok")
-    assert loader.probe_plugin_key("tdxquant", "bad") == (False, "bad")
+    assert loader.probe_plugin_key("tdxquant", "bad") == (False, "rejected [已隐藏]")
 
 
 def test_close_resets_client():
