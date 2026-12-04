@@ -412,7 +412,9 @@ def test_loader_probe_plugin_key_dispatch(monkeypatch):
         provider_mod, "probe_api_key", lambda key: (True, "ok") if key == "good" else (False, "bad")
     )
     assert loader.probe_plugin_key("fuyao", "good") == (True, "ok")
-    assert loader.probe_plugin_key("fuyao", "bad") == (False, "bad")
+    assert loader.probe_plugin_key("fuyao", "rejected-key") == (False, "bad")
+    monkeypatch.setattr(provider_mod, "probe_api_key", lambda key: (True, None))
+    assert loader.probe_plugin_key("fuyao", "good") == (True, "")
 
 
 def test_loader_probe_plugin_key_unsupported_plugin(monkeypatch):
@@ -424,9 +426,9 @@ def test_loader_probe_plugin_key_unsupported_plugin(monkeypatch):
         lambda name: {"name": name} if name == "no_key_plugin" else None,
     )
     ok, reason = loader.probe_plugin_key("no_key_plugin", "x")
-    assert ok is False and "不支持" in reason
+    assert ok is None and "不支持" in reason
     ok, reason = loader.probe_plugin_key("no_such_plugin", "x")
-    assert ok is False and "不存在" in reason
+    assert ok is None and "不存在" in reason
 
 
 # ---- 保存/清除端点 (直接调用 handler, 先探后存语义) ----

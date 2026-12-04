@@ -2367,6 +2367,7 @@ export interface PluginKeyResult {
   ok: boolean
   reason?: string
   error?: string
+  probe_message?: string | null
   api_key_masked?: string
   plugin_available?: boolean
   plugin?: PluginDataSourceItem | null

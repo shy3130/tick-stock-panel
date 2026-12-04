@@ -785,7 +785,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     with packages.mutation() if external else nullcontext():
         ok, message = custom_sources.probe_plugin_key(name, key)
         if not ok:
-            return {"ok": False, "reason": "invalid", "error": message}
+            return {"ok": False, "reason": "probe_failed" if ok is None else "invalid", "error": message}
         previous = secrets_store.load().get(f"{name}_api_key") if external else None
         secrets_store.save({f"{name}_api_key": key})
         try:
@@ -803,6 +803,7 @@ def save_plugin_key(req: PluginKeyIn) -> dict:
     return {
         "ok": True,
         "api_key_masked": secrets_store.mask(key),
+        "probe_message": message if message and message != "ok" else None,
         "plugin_available": bool(status and status.get("available")),
         "plugin": status,
     }

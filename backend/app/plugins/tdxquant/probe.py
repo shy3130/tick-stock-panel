@@ -17,13 +17,27 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import platform
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from datetime import date
 from pathlib import Path
+
+from tivelo_data.legacy.tdx_runtime import (
+    TdxQuantAuthError,
+    TdxQuantError,
+    TdxQuantRateLimitError,
+    _raise_response_error,
+    historical_arguments,
+)
+
+from app.market_time import cn_today
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +50,92 @@ _PROBE_ENV_WORKER = "TDX_PROBE_WORKER"
 
 # dev 模式子进程入口: 直接调用本模块的 run_worker, 与 frozen 哨兵共用同一份实现
 _SCRIPT = "from app.plugins.tdxquant.probe import run_worker; run_worker()"
+_SYMBOL = "600519.SH"
+
+
+def platform_problem() -> str | None:
+    # 项目锁定的 tdxaidata wheel 只为 Linux 提供 x86-64 ELF。macOS 是通用二进制。
+    if sys.platform == "linux" and (machine := platform.machine().lower()) not in {"x86_64", "amd64"}:
+        return (
+            f"通达信 Linux 行情库仅支持 x86_64，当前后端架构为 {machine}。"
+            "请使用 x86_64 后端，或在支持 amd64 仿真的 Docker 中使用 --platform linux/amd64。"
+        )
+    return None
+
+
+def _safe_detail(text: str, key: str, limit: int = 300) -> str:
+    if key:
+        text = text.replace(key, "[redacted]")
+    text = re.sub(r"TDX-[\w-]+", "[redacted]", text, flags=re.IGNORECASE)
+    return " ".join(text.split())[:limit]
+
+
+def _has_price(value) -> bool:
+    if isinstance(value, list):
+        value = next(iter(value), None)
+    if isinstance(value, bool):
+        return False
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(price) and price > 0
+
+
+def _market_fields(raw, key: str) -> dict:
+    from tdxaidata import tqs
+
+    _raise_response_error(raw, key)
+    data = tqs._clean(raw)
+    if isinstance(data, dict):
+        data = data.get("Value", data)
+    return data if isinstance(data, dict) else {}
+
+
+def _has_daily_bar(data: dict) -> bool:
+    dates, closes = data.get("Date"), data.get("Close")
+    if not isinstance(dates, list) or not dates or not isinstance(closes, list) or len(closes) != len(dates):
+        return False
+    try:
+        date.fromisoformat(str(dates[0]).strip()[:10])
+    except ValueError:
+        return False
+    return _has_price(closes[0])
+
+
+def _check_market(native, key: str, stage) -> str:
+    stage("snapshot")
+    snapshot_ok = False
+    snapshot_issue = "行情快照未返回有效价格"
+    for attempt in range(3):
+        try:
+            raw = native.get_market_snapshot_batch(_SYMBOL, "Now")
+            data = _market_fields(raw, key)
+            row = data.get(_SYMBOL, data)
+            if isinstance(row, dict) and _has_price(row.get("Now")):
+                snapshot_ok = True
+                break
+        except (TdxQuantAuthError, TdxQuantRateLimitError):
+            raise
+        except Exception as exc:  # noqa: BLE001 — SDK 冷启动或暂时不可用，保留原因
+            snapshot_issue = f"行情快照请求失败（{_safe_detail(str(exc) or type(exc).__name__, key, 120)}）"
+        if attempt < 2:
+            time.sleep(1.2)
+
+    # 沿用原有的一次日 K 探测。快照暂时无数据时，一条真实日 K 也能确认连接。
+    stage("daily")
+    daily_issue = "日 K 未返回有效记录"
+    try:
+        raw = native.get_his_dats(*historical_arguments(_SYMBOL, cn_today(), 1, "1d"))
+        if _has_daily_bar(_market_fields(raw, key)):
+            return "his_ok" if snapshot_ok else "daily_only"
+    except (TdxQuantAuthError, TdxQuantRateLimitError):
+        raise
+    except Exception as exc:  # noqa: BLE001 — 同时报告两个接口的失败原因
+        daily_issue = f"日 K 请求失败（{_safe_detail(str(exc) or type(exc).__name__, key, 120)}）"
+    if snapshot_ok:
+        return "snapshot_only"
+    raise TdxQuantError(f"{snapshot_issue}。{daily_issue}。请检查后端与通达信的连接后重试。")
 
 
 def run_worker() -> int:
@@ -59,8 +159,8 @@ def run_worker() -> int:
             pass
 
     def report(payload: dict) -> None:
-        if key and payload.get("reason"):
-            payload["reason"] = str(payload["reason"]).replace(key, "[redacted]")
+        if payload.get("reason"):
+            payload["reason"] = _safe_detail(str(payload["reason"]), key)
         encoded = json.dumps(payload)
         # Windows console=False 下 stdout 被 _guard_streams 替换为空流,
         # 即使父进程 capture_output 也收不到 print, 必须用文件回传结论。
@@ -79,59 +179,27 @@ def run_worker() -> int:
         os.environ[tc.LIB_ENV] = str(dll)
 
         stage("load_dll")
-        from tdxaidata.tdxaidata import _NativeTdxAiData
-
-        native = _NativeTdxAiData.get_instance()
-
-        # 连通性判定: 快照端点不依赖 token 鉴权, 拿到数据即证明
-        # 服务器可达 + DLL 正常。轮询容忍 DLL 冷启动的未就绪窗口。
-        stage("start")
-        reachable = False
-        for _ in range(3):
-            try:
-                raw = native.get_market_snapshot_batch("600519.SH", "Now")
-                tc._raise_response_error(raw, key)
-                from tdxaidata import tqs
-
-                if tqs._clean(raw):
-                    reachable = True
-                    break
-            except tc.TdxQuantAuthError as exc:
-                stage("done", ok=False)
-                report({"ok": False, "reason": str(exc)})
-                return 0
-            except Exception:  # noqa: BLE001
-                pass
-            time.sleep(1.2)
-        if not reachable:
-            stage("done", ok=False)
-            report({"ok": False, "reason": "行情服务器连接失败(网络不可达)"})
-            return 0
-
-        # 日K成功仅作辅助信号(会话按 IP 复用时错误 Key 也能通过), 明确拒绝则保留原因。
-        stage("auth")
-        aux = ""
         try:
-            raw = native.get_his_dats(
-                "600519.SH", "", "2026-01-01 00:00:00", "1d", "none", 3
-            )
-            from tdxaidata import tqs
+            from tdxaidata.tdxaidata import _NativeTdxAiData
 
-            tc._raise_response_error(raw, key)
-            v = tqs._clean(raw)
-            aux = "his_ok" if isinstance(v, dict) and v.get("Date") else "his_empty"
-        except tc.TdxQuantAuthError as exc:
-            stage("done", ok=False)
-            report({"ok": False, "reason": str(exc)})
-            return 0
-        except Exception:  # noqa: BLE001
-            aux = "his_exc"
-
+            native = _NativeTdxAiData.get_instance()
+        except (OSError, AttributeError, ImportError) as exc:
+            raise TdxQuantError(f"通达信原生行情库加载失败，请检查后端安装与运行依赖（{exc}）") from exc
+        if native._dll is None:  # SDK 捕获加载错误后仍返回单例
+            raise TdxQuantError("通达信原生行情库加载失败，请检查后端架构、安装包和系统运行依赖。")
+        aux = _check_market(native, key, stage)
         stage("done", ok=True)
         report({"ok": True, "reason": "", "aux": aux})
+    except TdxQuantAuthError as exc:
+        stage("done", ok=False)
+        report({"ok": False, "rejected": True, "reason": str(exc)})
+    except TdxQuantRateLimitError:
+        stage("done", ok=False)
+        report({"ok": False, "reason": "通达信请求频率已达上限，请稍后重试。"})
     except Exception as exc:  # noqa: BLE001
-        stage("exception", reason=str(exc)[:300])
-        report({"ok": False, "reason": str(exc)[:300]})
+        reason = _safe_detail(str(exc) or type(exc).__name__, key)
+        stage("exception", reason=reason)
+        report({"ok": False, "reason": reason})
     return 0
 
 
@@ -146,18 +214,23 @@ def _read_stage(tmp_dir: str) -> str:
     return stage
 
 
-def _tail(text: str, limit: int = 150) -> str:
+def _tail(text: str, key: str) -> str:
     lines = (text or "").strip().splitlines()
-    return lines[-1][:limit] if lines else "(空)"
+    return _safe_detail(lines[-1], key, 150) if lines else "(空)"
 
 
 # 留出时间让后端在前端 75s 截止前回传阶段诊断, 避免浏览器先报笼统超时。
-def run(api_key: str, timeout_s: float = 60.0) -> tuple[bool, str]:
-    """子进程探测候选 Key: 格式由调用方把关, 这里验证连通性(快照可达)。"""
+def run(api_key: str, timeout_s: float = 60.0) -> tuple[bool | None, str]:
+    """True 表示行情可达，False 表示凭据被拒绝，None 表示未能完成验证。"""
     if not api_key:
         return False, "Key 为空"
+    if problem := platform_problem():
+        return None, problem
     backend_root = Path(__file__).resolve().parents[3]
-    tmp_dir = tempfile.mkdtemp(prefix="tdx_probe_")
+    try:
+        tmp_dir = tempfile.mkdtemp(prefix="tdx_probe_")
+    except OSError:
+        return None, "无法创建通达信验证临时目录，请检查后端临时目录的写入权限。"
     env = {
         **os.environ,
         _PROBE_ENV_KEY: api_key,
@@ -178,15 +251,16 @@ def run(api_key: str, timeout_s: float = 60.0) -> tuple[bool, str]:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                errors="replace",
                 timeout=timeout_s,
                 cwd=str(backend_root),
                 env=env,
             )
         except subprocess.TimeoutExpired:
-            stage = _read_stage(tmp_dir)
-            return False, f"探测超时({timeout_s:.0f}s, 停在阶段[{stage}]) — 原生握手约需 30s, 请检查网络后重试"
+            stage = _safe_detail(_read_stage(tmp_dir), api_key)
+            return None, f"探测超时({timeout_s:.0f}s, 停在阶段[{stage}])，请检查后端连接后重试"
         except OSError:
-            return False, "探测进程启动失败，请检查客户端安装与运行权限"
+            return None, "探测进程启动失败，请检查客户端安装与运行权限"
         if proc.returncode == 0:
             try:
                 result = (Path(tmp_dir) / "result.json").read_text(encoding="utf-8")
@@ -200,14 +274,17 @@ def run(api_key: str, timeout_s: float = 60.0) -> tuple[bool, str]:
                 if not isinstance(payload, dict) or not isinstance(payload.get("ok"), bool):
                     continue
                 if payload["ok"]:
-                    return True, "ok(连通正常; Key 有效性以首次拉取为准)"
-                reason = str(payload.get("reason") or "未知原因").replace(api_key, "[redacted]")
-                return False, f"探测失败: {reason}"
+                    if payload.get("aux") == "daily_only":
+                        return True, "日 K 连接正常，实时快照暂未验证。"
+                    return True, "快照连通正常。"
+                reason = _safe_detail(str(payload.get("reason") or "未知原因"), api_key)
+                return (False if payload.get("rejected") is True else None), f"探测失败: {reason}"
         # 无有效结论或非零退出: 原生层直接死亡或入口即崩, 用进度文件定位死点。
         stage = _read_stage(tmp_dir)
-        return False, (
+        message = (
             f"探测失败: 子进程死在阶段[{stage}], exit={proc.returncode}, "
-            f"stderr={_tail(proc.stderr)}"
-        ).replace(api_key, "[redacted]")
+            f"stderr={_tail(proc.stderr, api_key)}"
+        )
+        return None, _safe_detail(message, api_key)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

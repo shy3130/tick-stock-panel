@@ -17,6 +17,11 @@ import app.desktop as desktop
 from app.plugins.tdxquant import probe
 
 
+@pytest.fixture(autouse=True)
+def supported_machine(monkeypatch):
+    monkeypatch.setattr(probe.platform, "machine", lambda: "x86_64")
+
+
 class _FakeProc:
     def __init__(self, stdout: str = "", returncode: int = 0):
         self.stdout = stdout
@@ -64,21 +69,21 @@ def test_run_frozen_reexecs_self_with_sentinel(monkeypatch):
 def test_frozen_probe_returns_result_without_console(monkeypatch, reachable):
     """Windows windowed 的 stdout/stderr 为 None, 仍须回传成功或失败原因。"""
     import tdxaidata.tdxaidata as tdxmod
-    from tdxaidata import tqs
 
     class Native:
+        _dll = object()
+
         def get_market_snapshot_batch(self, *args):
             if not reachable:
                 raise RuntimeError("offline")
-            return {"price": 1}
+            return '{"Now": [123]}'
 
         def get_his_dats(self, *args):
-            return {"Date": ["2026-01-02"]}
+            return ""
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr("app.plugins.tdxquant.client.materialize_lib", lambda key, tmp: tmp / "fake.dll")
     monkeypatch.setattr(tdxmod._NativeTdxAiData, "get_instance", classmethod(lambda cls: Native()))
-    monkeypatch.setattr(tqs, "_clean", lambda raw: raw)
     monkeypatch.setattr(probe.time, "sleep", lambda _: None)
     monkeypatch.setattr(desktop, "_setup_logging", lambda: None)
 
@@ -92,8 +97,8 @@ def test_frozen_probe_returns_result_without_console(monkeypatch, reachable):
 
     monkeypatch.setattr(probe.subprocess, "run", fake_run)
     ok, message = probe.run("TDX-SMOKE-KEY")
-    assert ok is reachable
-    assert ("连通正常" if reachable else "网络不可达") in message
+    assert ok is (True if reachable else None)
+    assert ("连通正常" if reachable else "offline") in message
 
 
 def test_probe_redirects_stdin_without_console(monkeypatch):
@@ -117,7 +122,7 @@ def test_probe_rejects_invalid_result_file(monkeypatch, content):
 
     monkeypatch.setattr(probe.subprocess, "run", fake_run)
     ok, message = probe.run("TDX-SMOKE-KEY")
-    assert ok is False
+    assert ok is None
     assert "load_dll" in message and "exit=0" in message
 
 
@@ -129,7 +134,7 @@ def test_probe_rejects_success_result_after_worker_crash(monkeypatch):
 
     monkeypatch.setattr(probe.subprocess, "run", fake_run)
     ok, message = probe.run("TDX-SMOKE-KEY")
-    assert ok is False
+    assert ok is None
     assert "exit=1" in message
 
 
@@ -142,7 +147,7 @@ def test_probe_timeout_reports_stage_before_browser_deadline(monkeypatch):
 
     monkeypatch.setattr(probe.subprocess, "run", fake_run)
     ok, message = probe.run("TDX-SMOKE-KEY")
-    assert ok is False
+    assert ok is None
     assert "探测超时" in message and "load_dll" in message
 
 
@@ -152,7 +157,7 @@ def test_probe_reports_unavailable_worker(monkeypatch):
 
     monkeypatch.setattr(probe.subprocess, "run", fake_run)
     ok, message = probe.run("TDX-SMOKE-KEY")
-    assert ok is False
+    assert ok is None
     assert "进程启动失败" in message
 
 
@@ -171,8 +176,13 @@ def test_run_worker_unreachable_reports_json(monkeypatch, tmp_path, capsys):
     _patch_worker_env(monkeypatch, tmp_path)
 
     class _FakeNative:
+        _dll = object()
+
         def get_market_snapshot_batch(self, *a, **kw):
-            raise RuntimeError("down")
+            raise ConnectionError("connection refused")
+
+        def get_his_dats(self, *args):
+            raise TimeoutError("timeout")
 
     import tdxaidata.tdxaidata as tdxmod
 
@@ -184,28 +194,28 @@ def test_run_worker_unreachable_reports_json(monkeypatch, tmp_path, capsys):
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8")) == payload
     assert payload["ok"] is False
-    assert "连接失败" in payload["reason"]
+    assert "connection refused" in payload["reason"] and "timeout" in payload["reason"]
     progress = json.loads((tmp_path / "progress.json").read_text(encoding="utf-8"))
-    assert progress["stage"] == "done" and progress["ok"] is False
+    assert progress["stage"] == "exception"
 
 
 def test_run_worker_ok_path(monkeypatch, tmp_path, capsys):
     _patch_worker_env(monkeypatch, tmp_path)
 
     class _FakeNative:
+        _dll = object()
+
         def get_market_snapshot_batch(self, *a, **kw):
-            return {"price": 1.0}
+            return '{"ErrorId": 0, "Now": ["123.45"]}'
 
         def get_his_dats(self, *a, **kw):
-            return "raw"
+            return '{"Date": ["20260102"], "Close": [122.1]}'
 
     import tdxaidata.tdxaidata as tdxmod
-    from tdxaidata import tqs
 
     monkeypatch.setattr(
         tdxmod._NativeTdxAiData, "get_instance", classmethod(lambda cls: _FakeNative())
     )
-    monkeypatch.setattr(tqs, "_clean", lambda raw: {"Date": ["2026-01-02"]})
 
     assert probe.run_worker() == 0
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
@@ -234,22 +244,107 @@ def test_run_worker_exception_reports_stage(monkeypatch, tmp_path, capsys):
 def test_run_worker_rejects_explicit_auth_denial_after_reachable_snapshot(monkeypatch, tmp_path, capsys):
     _patch_worker_env(monkeypatch, tmp_path)
     import tdxaidata.tdxaidata as tdxmod
-    from tdxaidata import tqs
 
     class Native:
+        _dll = object()
+
         def get_market_snapshot_batch(self, *args):
-            return {"price": 1}
+            return '{"Now": [123.45]}'
 
         def get_his_dats(self, *args):
             return json.dumps({"ErrorId": -1, "Error": "TokenKey Insufficient Or Key Error"})
 
     monkeypatch.setattr(tdxmod._NativeTdxAiData, "get_instance", classmethod(lambda cls: Native()))
-    monkeypatch.setattr(tqs, "_clean", lambda raw: raw if isinstance(raw, dict) else None)
     assert probe.run_worker() == 0
     payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8")) == payload
     assert payload["ok"] is False
+    assert payload["rejected"] is True
     assert "凭据" in payload["reason"] or "额度" in payload["reason"]
+
+
+@pytest.mark.parametrize(("snapshot", "daily", "reason", "detail", "counts"), [
+    ({"Now": []}, {"Value": {"Date": ["20261127"], "Close": [123.0]}}, None, "实时快照暂未验证", (3, 1)),
+    ({"Value": {"600519.SH": {"Now": 123}}}, {}, None, "快照连通正常", (1, 1)),
+    ({"Now": [None]}, {"Date": ["2026-11-27 00:00:00"], "Close": ["123.0"]}, None, "实时快照暂未验证", (3, 1)),
+    ({"Now": [0]}, {"Date": ["invalid"], "Close": [123]}, "probe_failed", "日 K 未返回有效记录", (3, 1)),
+    ({"Now": [False]}, {"Date": ["20261127"], "Close": ["NaN"]}, "probe_failed", "日 K 未返回有效记录", (3, 1)),
+    ({"TotalNum": 0}, {"Date": [], "Close": []}, "probe_failed", "日 K 未返回有效记录", (3, 1)),
+    ({"ErrorId": 429, "Error": "Too many requests"}, {}, "probe_failed", "频率", (1, 0)),
+    ({"ErrorId": 13, "Error": "TokenKey Insufficient Or Key Error"}, {}, "invalid", "凭据", (1, 0)),
+    ({"Now": [123]}, {"ErrorId": 429, "Error": "rate limit"}, "probe_failed", "频率", (1, 1)),
+    ({"error": "upstream busy TDX-TEST-CANDIDATE"}, {}, "probe_failed", "upstream busy", (3, 1)),
+    (None, {}, "probe_failed", "原生行情库加载失败", (0, 0)),
+])
+def test_save_candidate_through_plugin_key_endpoint(monkeypatch, tmp_path, snapshot, daily, reason, detail, counts):
+    import tdxaidata.tdxaidata as tdxmod
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app import secrets_store
+    from app.api.settings import router
+    from app.config import settings
+    from app.data_providers import custom
+
+    candidate = "TDX-TEST-CANDIDATE"
+    previous = "TDX-OLD-CREDENTIAL"
+    calls = []
+
+    class Native:
+        _dll = None if snapshot is None else object()
+
+        def get_market_snapshot_batch(self, code, field):
+            assert (code, field) == ("600519.SH", "Now")
+            calls.append("snapshot")
+            return json.dumps(snapshot)
+
+        def get_his_dats(self, *args):
+            assert args == ("600519.SH", "", f"{probe.cn_today()} 00:00:00", "1d", "none", 1)
+            calls.append("daily")
+            return json.dumps(daily)
+
+    def spawn(cmd, **kwargs):
+        with monkeypatch.context() as worker:
+            for name in (probe._PROBE_ENV_KEY, probe._PROBE_ENV_TMP):
+                worker.setenv(name, kwargs["env"][name])
+            return _FakeProc(returncode=probe.run_worker())
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(tdxmod._NativeTdxAiData, "get_instance", classmethod(lambda cls: Native()))
+    monkeypatch.setattr("app.plugins.tdxquant.client.materialize_lib", lambda key, root: root / "fake")
+    monkeypatch.setattr(probe.subprocess, "run", spawn)
+    monkeypatch.setattr(probe.time, "sleep", lambda _: None)
+    refreshed = []
+    monkeypatch.setattr(custom, "refresh_plugin", refreshed.append)
+    secrets_store.save({"tdxquant_api_key": previous})
+    app = FastAPI()
+    app.include_router(router)
+    with TestClient(app) as client:
+        response = client.post("/api/settings/plugin-key", json={"plugin": "tdxquant", "api_key": candidate})
+    assert response.status_code == 200
+    result = response.json()
+    assert result["ok"] is (reason is None)
+    assert result.get("reason") == reason
+    assert detail in (result.get("error") or result["probe_message"])
+    assert candidate not in response.text
+    assert (calls.count("snapshot"), calls.count("daily")) == counts
+    assert refreshed == (["tdxquant"] if result["ok"] else [])
+    assert secrets_store.load()["tdxquant_api_key"] == (candidate if result["ok"] else previous)
+
+
+def test_linux_arm_reports_compatible_backend_before_probing(monkeypatch):
+    from app.plugins.tdxquant import provider
+
+    monkeypatch.setattr(probe.sys, "platform", "linux")
+    monkeypatch.setattr(probe.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(provider, "_module_available", lambda: True)
+    monkeypatch.setattr(provider, "get_api_key", lambda: "TDX-OLD-CREDENTIAL")
+    monkeypatch.setattr(probe.subprocess, "run", lambda *a, **kw: pytest.fail("unexpected native probe"))
+    available, message = provider.availability()
+    assert available is False and "linux/amd64" in message
+    assert provider.probe_api_key("TDX-TEST-CANDIDATE") == (None, message)
+    monkeypatch.setattr(probe.sys, "platform", "darwin")
+    assert probe.platform_problem() is None
 
 
 def test_desktop_main_dispatches_probe_worker(monkeypatch):

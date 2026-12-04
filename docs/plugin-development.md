@@ -66,7 +66,7 @@ TickFlow。不要声明做不了的数据集(粒度含义见下文"能力声明�
 TickFlow 的「先探后存」语义:
 
 1. entry 模块需提供模块级 `probe_api_key(key) -> (ok, reason)`,
-   后端用候选 Key 实探一次, **无效不落盘**
+   后端用候选 Key 实探。返回 `(False, 原因)` 表示拒绝，返回 `(None, 原因)` 表示探测未完成。保存接口分别返回 `reason=invalid` 和 `reason=probe_failed`，均保留原凭据。成功时可通过 `probe_message` 向界面说明已验证的能力。
 2. 有效则写入 `data/user_data/secrets.json` 的 `{name}_api_key` 字段
    (0600 权限, 优先级高于 `.env` / 环境变量)
 3. 保存后自动重载数据源注册表, 插件即刻变为可切换

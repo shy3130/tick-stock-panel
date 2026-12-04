@@ -404,6 +404,8 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
     onSuccess: (data) => {
       invalidate()
       if (data.ok) {
+        save.reset()
+        setSaved(false)
         toast(
           data.plugin_available
             ? '已清除界面配置的 Key(.env 中的同名变量仍然生效)'
@@ -487,7 +489,11 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
             type={revealing ? 'text' : 'password'}
             placeholder={plugin.available ? '粘贴新 Key 替换当前' : `粘贴 ${plugin.display_name} API Key`}
             value={keyInput}
-            onChange={(e) => { setKeyInput(e.target.value); if (saved) setSaved(false) }}
+            onChange={(e) => {
+              setKeyInput(e.target.value)
+              if (saved) setSaved(false)
+              if (save.isSuccess || save.isError) save.reset()
+            }}
             autoComplete="off"
             className="w-full px-3 py-2 pr-9 rounded-input bg-base border border-border text-sm font-mono focus:outline-none focus:border-accent transition-colors duration-150 ease-smooth"
           />
@@ -511,11 +517,13 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
         </button>
       </form>
 
-      {/* 无效 Key —— 先探后存: 探测失败时不存储 */}
+      {save.data?.ok && save.data.probe_message && (
+        <p className="mt-3 text-xs text-secondary" role="status">{save.data.probe_message}</p>
+      )}
       {save.data && !save.data.ok && (
-        <div className="mt-3 text-xs text-danger flex items-center gap-1.5">
+        <div className="mt-3 text-xs text-danger flex items-center gap-1.5" role="alert">
           <AlertCircle className="h-3 w-3 shrink-0" />
-          {save.data.error || 'Key 无效,未保存'}
+          {save.data.error || '验证失败，Key 未保存'}
         </div>
       )}
       {save.isError && (

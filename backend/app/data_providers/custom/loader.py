@@ -141,39 +141,41 @@ def plugin_dir_of(name: str) -> Path:
     return plugins_dir() / (name or "")
 
 
-def probe_plugin_key(name: str, api_key: str) -> tuple[bool, str]:
+def probe_plugin_key(name: str, api_key: str) -> tuple[bool | None, str]:
     """调用插件的 probe_api_key(key) 探测候选 Key(不落盘)。
 
     约定: 声明了 api_key_env 的插件, 其 entry 模块提供模块级
-    probe_api_key(key) -> (ok, reason)。未声明或未提供 → (False, 原因)。
+    probe_api_key(key) -> (ok, reason)。插件可返回 None 表示验证未完成。
     """
     manifest = plugin_manifest(name)
     if manifest is None:
-        return False, f"插件 '{name}' 不存在"
+        return None, f"插件 '{name}' 不存在"
     if not manifest.get("api_key_env"):
-        return False, f"插件 '{name}' 不支持在界面配置 Key"
+        return None, f"插件 '{name}' 不支持在界面配置 Key"
     entry = str(manifest.get("entry") or "")
     if ":" not in entry:
-        return False, f"插件 '{name}' entry 非法"
+        return None, f"插件 '{name}' entry 非法"
     try:
         if _PLUGIN_STATUS.get(name, {}).get("origin") == "external":
             from . import packages
             if not packages.read_state(name).get("enabled", True):
-                return False, "请先启用插件"
+                return None, "请先启用插件"
             module = packages.import_module(manifest, entry.split(":", 1)[0])
         else:
             module = importlib.import_module(entry.split(":", 1)[0])
     except Exception:  # noqa: BLE001 — do not disclose plugin exception payloads
-        return False, "插件模块加载失败，请检查依赖与兼容范围"
+        return None, "插件模块加载失败，请检查依赖与兼容范围"
     probe = getattr(module, "probe_api_key", None)
     if probe is None:
-        return False, f"插件 '{name}' 未提供 Key 探测"
+        return None, f"插件 '{name}' 未提供 Key 探测"
     try:
         ok, reason = probe(api_key)
-        return bool(ok), (str(reason).replace(api_key, "[已隐藏]")
-                          if _PLUGIN_STATUS.get(name, {}).get("origin") == "external" else str(reason))
+        message = str(reason) if reason is not None else ""
+        if api_key:
+            message = message.replace(api_key, "[已隐藏]")
+        return (None if ok is None else bool(ok)), message
     except Exception:  # noqa: BLE001 — plugin exceptions may contain credentials
-        return False, "Key 探测失败，请检查凭据、网络与接口权限"
+        return None, "Key 探测未完成，请检查数据源依赖与连接"
 
 
 def install_plugin(name: str) -> tuple[bool, str]:

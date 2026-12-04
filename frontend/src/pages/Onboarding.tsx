@@ -403,7 +403,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
           setSaved('fuyao Key 已保存:实时行情与除权因子已切换到 fuyao,其余数据集保持 TickFlow')
         } else if (vars.name === 'tdxquant' && data.plugin_available) {
           // 积分计费源不自动切路由: 消耗积分的选择权留给用户
-          setSaved('TdxQuant Key 已保存。该源按积分计费,请在「设置 → 数据源」按需启用')
+          setSaved(`TdxQuant Key 已保存。${data.probe_message || ''}该源按积分计费，请在「设置 → 数据源」按需启用。`)
         } else if (data.plugin_available) {
           setSaved('Key 已保存,该数据源已就绪')
         }
@@ -617,13 +617,13 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
                       )}
 
                       {err && (
-                        <p className="mt-1.5 flex items-center gap-1 text-[11px] text-danger">
+                        <p className="mt-1.5 flex items-center gap-1 text-[11px] text-danger" role="alert">
                           <AlertCircle className="h-3 w-3 shrink-0" />
                           {err}
                         </p>
                       )}
                       {msg && (
-                        <p className="mt-1.5 flex items-center gap-1 text-[11px] text-bear">
+                        <p className="mt-1.5 flex items-center gap-1 text-[11px] text-bear" role="status">
                           <CheckCircle2 className="h-3 w-3 shrink-0" />
                           {msg}
                         </p>

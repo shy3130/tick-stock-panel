@@ -47,6 +47,7 @@ from app.plugins.tdxquant.client import (
     TdxQuantClient,
     TdxQuantError,
 )
+from app.plugins.tdxquant.probe import platform_problem
 
 logger = logging.getLogger(__name__)
 
@@ -108,12 +109,14 @@ def availability() -> tuple[bool, str]:
     """loader 启动自检: tdxaidata 已安装 + Key 已配置才注册。不抛异常。"""
     if not _module_available():
         return False, "tdxaidata 未安装(默认依赖, 请检查 uv sync)"
+    if problem := platform_problem():
+        return False, problem
     if not get_api_key():
         return False, f"缺少 API Key(可在下方输入框直接填写,或配置环境变量 {API_KEY_ENV})"
     return True, "ok"
 
 
-def probe_api_key(api_key: str) -> tuple[bool, str]:
+def probe_api_key(api_key: str) -> tuple[bool | None, str]:
     """候选 Key 探测: 格式校验 + 子进程连通性实探。
 
     TDX 会话按 IP 复用(同 IP 活跃好 Key 会话时错误 Key 也能拉到日K, 实测),
