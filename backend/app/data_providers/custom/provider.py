@@ -634,6 +634,38 @@ class GenericHTTPProvider(CheckedDailyClient):
 
 
     def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
+        # depth5: tdxapi 嵌套挂单量是 JSON int 形态(double 最短表示去掉 .0),
+        # 与价格 float 同数组混合, 泛型推断的 List/Int64 builder 冲突 →
+        # depth5 走显式 schema 特化构造(strict=False 容忍类型偏差)
+        if rows and isinstance(rows[0], dict) and "asks" in rows[0]:
+            # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
+            # 会因取不到 symbol 而被丢弃。
+            rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
+            wanted = (
+                "symbol", "asks", "bids", "ask_prices", "ask_volumes",
+                "bid_prices", "bid_volumes", "timestamp",
+            )
+            mapped: list[dict] = []
+            for r in rows:
+                item = {rename.get(k, k): v for k, v in r.items()} if rename else r
+                mapped.append({k: item.get(k) for k in wanted})
+            for r in mapped:
+                for k in ("asks", "bids"):
+                    v = r.get(k)
+                    if isinstance(v, list):
+                        r[k] = [[float(x[0]), float(x[1])] for x in v
+                                if isinstance(x, (list, tuple)) and len(x) >= 2]
+            df = pl.DataFrame(mapped, schema={
+                "symbol": pl.Utf8,
+                "asks": pl.List(pl.List(pl.Float64)),
+                "bids": pl.List(pl.List(pl.Float64)),
+                "ask_prices": pl.List(pl.Float64),
+                "ask_volumes": pl.List(pl.Float64),
+                "bid_prices": pl.List(pl.Float64),
+                "bid_volumes": pl.List(pl.Float64),
+                "timestamp": pl.Float64,
+            }, strict=False)
+            return df
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
