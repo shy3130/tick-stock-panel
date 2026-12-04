@@ -36,7 +36,7 @@ CAPABILITY_REGISTRY: list[dict] = [
     },
     {
         "id": "instruments",
-        "label": "标的维表",
+        "label": "个股维表",
         "desc": "代码、名称、股本与交易规则",
         "field": "instruments_data_provider",
         "default": "tickflow",

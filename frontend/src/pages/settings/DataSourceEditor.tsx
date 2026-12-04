@@ -14,7 +14,7 @@ type DatasetKey = typeof DATASETS[number]
 
 const DATASET_LABEL: Record<DatasetKey, string> = {
   daily: '日K',
-  instruments: '标的维表',
+  instruments: '个股维表',
   adj_factor: '除权因子',
   realtime: '实时行情',
   minute: '分钟K',
@@ -469,8 +469,8 @@ function DatasetDetail({
   const [testSymbols, setTestSymbols] = useState('000001.SZ,600000.SH')
   const [showParams, setShowParams] = useState(false)
   // realtime 为全市场快照不注入任何参数; depth5/financial 逐批注入代码参数但无起止时间
-  const showSymbolsParam = datasetKey !== 'realtime'
-  const showTimeParams = datasetKey !== 'realtime' && datasetKey !== 'depth5' && datasetKey !== 'financial'
+  const showSymbolsParam = datasetKey !== 'realtime' && datasetKey !== 'instruments'
+  const showTimeParams = datasetKey !== 'realtime' && datasetKey !== 'depth5' && datasetKey !== 'financial' && datasetKey !== 'instruments'
   const test = useMutation({
     mutationFn: () => api.testDataSource(
       providerName,
@@ -696,6 +696,11 @@ function DatasetDetail({
                           实时行情为全市场快照接口，不逐标的拉取，无需配置请求参数名。
                         </div>
                       )}
+                      {datasetKey === 'instruments' && (
+                        <div className="col-span-full text-[10px] text-muted/50">
+                          个股维表为全表接口，一次返回全市场标的，无需配置请求参数名。
+                        </div>
+                      )}
                     </div>
                   </motion.div>
                 )}
@@ -715,13 +720,16 @@ function DatasetDetail({
                 </a>
               </div>
               <div className="text-[10px] text-muted/50 mb-1.5">
-                外部字段 → 内部字段 · 不知道怎么填? 点上方链接用 AI 整理
+                {datasetKey === 'instruments'
+                  ? '个股维表行结构原样透传 (symbol/name/code/exchange/region/type + ext 子字典), 无需映射; 仅当上游字段命名不同时才需要在此对齐标准列'
+                  : '外部字段 → 内部字段 · 不知道怎么填? 点上方链接用 AI 整理'}
               </div>
               <FieldMapEditor
                 key={datasetKey}
                 fieldMap={cfg.field_map}
                 targets={TARGET_FIELDS[datasetKey]}
                 options={TARGET_OPTIONS[datasetKey]}
+                autoPrefill={datasetKey !== 'instruments'}
                 onChange={onFieldMap}
               />
             </div>
@@ -785,12 +793,15 @@ function FieldMapEditor({
   fieldMap,
   targets,
   options,
+  autoPrefill = true,
   onChange,
 }: {
   fieldMap: Record<string, string>
   targets: string[]
   // 下拉可选列; 缺省 = targets。财务预填仅骨架三列, 下拉给五表全列。
   options?: string[]
+  // fieldMap 为空时是否预填全部内部字段的空行; 透传型数据集(instruments)无需映射, 关掉避免误导
+  autoPrefill?: boolean
   onChange: (fm: Record<string, string>) => void
 }) {
   const choices = options ?? targets
@@ -808,7 +819,7 @@ function FieldMapEditor({
       ]
     }
     // fieldMap 为空时自动预填该数据集的所有内部字段 (外部字段名留空待填)
-    return targets.map((target, i) => ({ src: '', target, id: i + 1 }))
+    return autoPrefill ? targets.map((target, i) => ({ src: '', target, id: i + 1 })) : []
   })
   const nextId = useRef(targets.length + 1)
 

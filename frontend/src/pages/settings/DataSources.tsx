@@ -50,7 +50,7 @@ import { TickFlowKeySection, TierHelpPopover, useInvalidateTierRelated } from '.
 const DATASET_LABEL: Record<string, string> = {
   realtime: '实时',
   daily: '日K',
-  instruments: '维表',
+  instruments: '个股维表',
   minute: '分钟',
   adj_factor: '除权',
   depth5: '五档',
