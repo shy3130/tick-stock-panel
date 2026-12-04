@@ -1948,6 +1948,8 @@ export interface ResearchCandidate {
   metrics: Record<string, number | string | boolean | null>
   data_as_of: string | null
   status: ResearchCandidateStatus
+  /** 挖掘候选发布成策略后回填的真实策略 id; 未发布为 null, 此时 config.strategy_id 只是预计算占位 */
+  published_strategy_id?: string | null
   created_at: string
   updated_at: string
 }
