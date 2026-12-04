@@ -321,6 +321,30 @@ class GenericHTTPProvider(CheckedDailyClient):
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+
+        与试拉 (test_dataset) 共用同一套 field_map 与股票筛选, 避免「试拉看到
+        映射后的列、正式同步拿到原始行」的不一致:
+        - YAML 声明了 field_map → 走 _mapped_frame 映射成标准列名
+        - 未声明 field_map → 源行原样返回 (要求本身就是 symbol/name/... + ext 形态)
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源。
+        """
+        if "instruments" not in self.config.datasets:
+            raise LookupError("数据源未声明 instruments 数据集")
+        cfg = self._dataset("instruments")
+        rows = self._request_rows_retry(cfg, symbols=[])
+        if not rows:
+            return None
+        if cfg.field_map:
+            items = self._mapped_frame(cfg, rows).to_dicts()
+        else:
+            items = rows
+        if asset_type and items:
+            typed = [r for r in items if (r.get("type") or "stock") == asset_type]
+            items = typed
+        return items or None
+
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
         asset_type: AssetType = "stock", freq: str = "1m", on_chunk_done=None,

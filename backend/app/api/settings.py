@@ -556,6 +556,7 @@ class MinuteSyncPrefs(BaseModel):
 
 class DataProvidersIn(BaseModel):
     daily_data_provider: str | None = None
+    instruments_data_provider: str | None = None
     adj_factor_provider: str | None = None
     minute_data_provider: str | None = None
     full_minute_data_provider: str | None = None
@@ -655,6 +656,7 @@ def get_preferences() -> dict:
         "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
         "minute_refresh_interval": preferences.get_minute_refresh_interval(),
         "daily_data_provider": preferences.get_daily_data_provider(),
+        "instruments_data_provider": preferences.get_instruments_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
@@ -755,6 +757,7 @@ def get_capability_matrix() -> dict:
         {
             "realtime_data_provider": preferences.get_realtime_data_provider(),
             "daily_data_provider": preferences.get_daily_data_provider(),
+            "instruments_data_provider": preferences.get_instruments_data_provider(),
             "minute_data_provider": preferences.get_minute_data_provider(),
             "full_minute_data_provider": preferences.get_full_minute_data_provider(),
             "depth5_data_provider": preferences.get_depth5_data_provider(),
@@ -869,6 +872,7 @@ def uninstall_plugin(name: str) -> dict:
     # 卸载后若该插件正被使用, 回退 tickflow
     for getter, key, default in [
         (preferences.get_daily_data_provider, "daily_data_provider", "tickflow"),
+        (preferences.get_instruments_data_provider, "instruments_data_provider", "tickflow"),
         (preferences.get_minute_data_provider, "minute_data_provider", "tickflow"),
         (preferences.get_realtime_data_provider, "realtime_data_provider", "tickflow"),
         (preferences.get_financial_provider, "financial_data_provider", "tickflow"),
@@ -991,6 +995,7 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
         request.app.state.capabilities = detect_capabilities()
     return {
         "daily_data_provider": preferences.get_daily_data_provider(),
+        "instruments_data_provider": preferences.get_instruments_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
