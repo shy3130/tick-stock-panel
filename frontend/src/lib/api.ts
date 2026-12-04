@@ -1957,6 +1957,8 @@ export interface ResearchCandidate {
   metrics: Record<string, number | string | boolean | null>
   data_as_of: string | null
   status: ResearchCandidateStatus
+  /** 挖掘候选发布成策略后回填的真实策略 id; 未发布为 null, 此时 config.strategy_id 只是预计算占位 */
+  published_strategy_id?: string | null
   created_at: string
   updated_at: string
 }
@@ -2403,6 +2405,8 @@ export interface CustomSourceConfig {
   display_name: string
   auth: AuthConfig
   datasets: Record<string, DatasetConfig>
+  /** 配置内容哈希 (GET 回填时下发); 保存时带回, 后端不匹配返回 409 防过期页面覆盖 */
+  rev?: string
 }
 
 export interface WecomBotStatus {
@@ -2538,6 +2542,8 @@ export interface Preferences {
   minute_refresh_enabled: boolean
   minute_refresh_interval: number
   daily_data_provider?: string
+  /** 标的维表生效源; 默认 tickflow, 自定义源声明 instruments 数据集后可独立路由 */
+  instruments_data_provider?: string
   adj_factor_provider?: string
   minute_data_provider?: string
   /** 全量分钟 (盘中全市场分钟落盘) 生效源; 默认 tickflow (需 Expert 档) */

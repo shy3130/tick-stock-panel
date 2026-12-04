@@ -15,6 +15,7 @@ from app.data_providers.capabilities import CAPABILITY_REGISTRY, build_capabilit
 
 DEFAULT_CURRENT = {
     "daily_data_provider": "tickflow",
+    "instruments_data_provider": "tickflow",
     "adj_factor_provider": "tickflow",
     "minute_data_provider": "tickflow",
     "full_minute_data_provider": "tickflow",
@@ -40,7 +41,7 @@ def test_registry_covers_all_routing_fields():
     assert sorted(routable) == sorted(DEFAULT_CURRENT)
     assert len(set(routable)) == len(routable)
     assert {c["id"] for c in CAPABILITY_REGISTRY} == {
-        "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
+        "realtime", "daily", "instruments", "minute", "full_minute", "depth5", "adj_factor", "financial",
     }
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
@@ -56,7 +57,7 @@ def test_matrix_without_third_party_sources(monkeypatch):
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 8
     for cap in matrix["capabilities"]:
         names = [c["name"] for c in cap["candidates"]]
         assert names == ["tickflow"]
@@ -284,6 +285,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     getter_values = {
         "realtime_data_provider": "rt-src",
         "daily_data_provider": "daily-src",
+        "instruments_data_provider": "inst-src",
         "minute_data_provider": "min-src",
         "full_minute_data_provider": "fm-src",
         "depth5_data_provider": "d5-src",
@@ -293,6 +295,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     getter_names = {
         "realtime_data_provider": "get_realtime_data_provider",
         "daily_data_provider": "get_daily_data_provider",
+        "instruments_data_provider": "get_instruments_data_provider",
         "minute_data_provider": "get_minute_data_provider",
         "full_minute_data_provider": "get_full_minute_data_provider",
         "depth5_data_provider": "get_depth5_data_provider",
