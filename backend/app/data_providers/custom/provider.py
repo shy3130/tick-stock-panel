@@ -623,7 +623,13 @@ class GenericHTTPProvider(CheckedDailyClient):
             )
         else:
             rows = self._request_rows(cfg, symbols=test_symbols)
-        df = self._mapped_frame(cfg, rows)
+        if not cfg.field_map:
+            # 无 field_map 的数据集(instruments: 行结构原样透传, 无需映射)没有
+            # 可过滤的目标列集, map_rows 对空 field_map 返回空表, 试拉面板会
+            # 显示 0 列 0 行, 看起来像没拉到数据。这里直接展示原始行。
+            df = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
+        else:
+            df = self._mapped_frame(cfg, rows)
         return {
             "provider": self.name,
             "dataset": dataset,
