@@ -188,7 +188,18 @@ class MinuteRefreshService:
         return (provider, name)
 
     def _custom_supports_increment(self, provider: object) -> bool:
-        """自定义源是否实现 get_intraday_latest (稳态增量); 否则仅修复轮。"""
+        """自定义源能否提供稳态增量; 否则仅修复轮。
+
+        优先用源自己的能力声明 (声明式源只有能枚举全市场标的、且上游接受 count
+        时才算支持), 没有声明方法的插件沿用「实现了 get_intraday_latest 即可」。
+        """
+        checker = getattr(provider, "supports_intraday_latest", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception as e:  # noqa: BLE001 — 声明失败按不支持处理, 退回修复轮
+                logger.warning("自定义源增量能力声明失败, 按仅修复轮处理: %s", e)
+                return False
         return callable(getattr(provider, "get_intraday_latest", None))
 
     def repair_only(self) -> bool:
