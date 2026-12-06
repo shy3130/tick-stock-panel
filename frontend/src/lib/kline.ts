@@ -24,7 +24,7 @@ export function klineDailyQueryOptions(
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
-      return prevKey?.[1] === symbol ? prev : undefined
+      return prevKey?.[1] === symbol && prevKey[3] === dateRange.end ? prev : undefined
     },
   }
 }

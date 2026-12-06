@@ -96,6 +96,23 @@ def daily_dirname(asset_type: str) -> str:
     return {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
 
 
+def enriched_partition_dates(
+    data_dir: Path, asset_type: str, start: date | None = None, end: date | None = None,
+) -> list[date]:
+    """枚举已发布策略行情文件的日期，不扫描行情行。"""
+    dates: set[date] = set()
+    for partition in (data_dir / enriched_dirname(asset_type)).glob("date=*"):
+        try:
+            day = date.fromisoformat(partition.name.removeprefix("date="))
+        except ValueError:
+            continue
+        if (start is not None and day < start) or (end is not None and day > end):
+            continue
+        if (partition / "part.parquet").is_file():
+            dates.add(day)
+    return sorted(dates)
+
+
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
 _LIVE_AGG_WINDOW_BARS = 60
 

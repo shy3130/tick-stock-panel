@@ -79,7 +79,7 @@ export function StockMultiDayIntradayChart({
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['kline-minute-range', symbol] }),
         queryClient.invalidateQueries({ queryKey: ['kline-minute', symbol] }),
-        queryClient.resetQueries({ queryKey: QK.minuteBatch(), exact: true }),
+        queryClient.resetQueries({ queryKey: QK.minuteBatch() }),
       ])
     },
     onError: (e: Error) => {

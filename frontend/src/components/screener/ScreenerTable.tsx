@@ -43,11 +43,13 @@ interface ScreenerTableProps {
   watchlistPending: boolean
   /** symbol → 日k 数据，仅当启用日k列时传入 */
   klineData?: Record<string, KlineRow[]>
+  historicalCandleDate?: string
   /** 日k蜡烛图是否显示（表头眼睛开关） */
   dailyKChartVisible?: boolean
   onToggleDailyKChart?: () => void
   /** symbol → 分时数据，仅当启用分时列时传入 */
   minuteData?: Record<string, MinuteKlineRow[]>
+  minuteEmptyLabel?: (symbol: string) => string
   /** 分时图是否显示（表头眼睛开关） */
   intradayChartVisible?: boolean
   onToggleIntradayChart?: () => void
@@ -179,8 +181,8 @@ function renderExtValue(
 export function ScreenerTable({
   rows, columns, strategyIdToName, symbolStrategyMap, activeStrategy,
   watchlistSet, onPreview, onAddToWatchlist, onRemoveFromWatchlist, watchlistPending, klineData = {},
-  dailyKChartVisible = true, onToggleDailyKChart,
-  minuteData = {}, intradayChartVisible = true, onToggleIntradayChart,
+  dailyKChartVisible = true, onToggleDailyKChart, historicalCandleDate,
+  minuteData = {}, minuteEmptyLabel, intradayChartVisible = true, onToggleIntradayChart,
   intradayAutoRefresh = false, onRefreshIntraday, intradayRefreshing = false,
   intradayYMode = 'adaptive', onToggleIntradayYMode, assetType = 'stock',
   strategyTagsExpanded = false, onToggleStrategyTags,
@@ -401,7 +403,9 @@ export function ScreenerTable({
             className="pl-2 pr-3 py-1.5"
             style={{ width: candleSize.width + 4, minWidth: candleSize.width + 4, maxWidth: candleSize.width + 4, height: candleSize.height }}
           >
-            <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />
+            {dailyKChartVisible && historicalCandleDate && candleRows.at(-1)?.date !== historicalCandleDate
+              ? <span className="block text-center text-[11px] text-muted">当日暂无日 K</span>
+              : <MiniCandlestick rows={candleRows} width={candleSize.width} height={candleSize.height} volume={candleVolume} eventTheme={eventTheme} />}
           </td>
         )
       }
@@ -417,7 +421,9 @@ export function ScreenerTable({
             style={{ width: iw + 4, minWidth: iw + 4, maxWidth: iw + 4, height: ih }}
           >
             <div className="flex items-center justify-center">
-              {intradayChartVisible
+              {intradayChartVisible && minuteEmptyLabel && rows.length < 2 && !auctionData[r.symbol]?.price?.length
+                ? <span className="text-[11px] text-muted">{rows.length === 1 ? '当日仅 1 根分时' : minuteEmptyLabel(r.symbol)}</span>
+                : intradayChartVisible
                 ? <MiniIntraday
                     rows={rows}
                     prevClose={r.prev_close}

@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback, useMemo, memo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
-import { X, Settings2, RotateCcw, Save, Filter, Star, TrendingUp, Sparkles, Layers, Plus, Trash2, SlidersHorizontal } from 'lucide-react'
+import { X, Settings2, RotateCcw, Save, Filter, Star, TrendingUp, Sparkles, Layers, ListMinus, Plus, Trash2, SlidersHorizontal } from 'lucide-react'
 import { api, type StrategyDetail, type StrategyParamDef, type CompositeChildInfo, type ScoringDirection, type CustomSignalCondition } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
@@ -37,6 +37,7 @@ interface Props {
   strategyId: string | null
   onClose: () => void
   onSaved?: (displayLimit: number | null) => void
+  onRemoveFromPool?: () => Promise<void>
   onAiModify?: () => void
   onDeleted?: () => void
 }
@@ -299,11 +300,22 @@ const BACKEND_LABEL: Record<string, string> = {
 }
 const TF_LABEL: Record<string, string> = { '1d': '日线', '1m': '分钟' }
 
-export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModify, onDeleted }: Props) {
+export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveFromPool, onAiModify, onDeleted }: Props) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
   const [detail, setDetail] = useState<StrategyDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const [removalStep, setRemovalStep] = useState<'idle' | 'confirming' | 'pending'>('idle')
+  const removing = removalStep === 'pending'
+  const showRemoveConfirm = removalStep === 'confirming' && !!onRemoveFromPool
+  const selectionWithdrawn = removalStep === 'confirming' && !onRemoveFromPool
+
+  useEffect(() => {
+    if (selectionWithdrawn) setRemovalStep('idle')
+    // 提交或其他窗口先移出时，原按钮已禁用或消失，焦点回到配置窗口。
+    if (removing || selectionWithdrawn) closeButtonRef.current?.focus()
+  }, [removing, selectionWithdrawn])
 
   // 编辑状态
   const [strategyName, setStrategyName] = useState('')
@@ -520,6 +532,16 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
     }
   }
 
+  const handleRemoveFromPool = async () => {
+    if (!onRemoveFromPool || removalStep !== 'confirming') return
+    setRemovalStep('pending')
+    try {
+      await onRemoveFromPool()
+    } finally {
+      setRemovalStep('idle')
+    }
+  }
+
   const handleDelete = async () => {
     if (!strategyId) return
     setDeleting(true)
@@ -563,32 +585,40 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
   return (
     <>
     <Modal
-      active={!editingChildId}
+      active={!editingChildId && !showRemoveConfirm}
       onClose={() => {
-        // 子策略编辑弹窗打开期间(Esc 会同时到达两层的 document 监听), 只关最上层的子编辑
-        if (editingChildId) return
+        if (editingChildId || showRemoveConfirm) return
         onClose()
       }}
       labelledBy="strategy-settings-title"
+      initialFocusRef={onRemoveFromPool ? closeButtonRef : undefined}
       overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
       panelClassName="w-[1200px] max-w-[95vw] max-h-[88vh] bg-surface/95 border border-border/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
     >
           {/* 标题 */}
-          <div className="flex items-center justify-between px-5 py-3 border-b border-border/50">
-            <div className="flex items-center gap-2.5">
-              <Settings2 className="h-4 w-4 text-accent" />
-              <span id="strategy-settings-title" className="text-sm font-semibold text-foreground">{detail?.name ?? strategyId}</span>
-              {detail && <span className="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ custom: '自定义', ai: 'AI', composite: '叠加' }[detail.source] ?? detail.source}</span>}
-              <span className="text-[10px] text-muted/40 font-mono">{strategyId}</span>
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/50 px-3 py-3 sm:px-5">
+            <div className="flex min-w-0 max-w-full items-center gap-2.5">
+              <Settings2 className="h-4 w-4 shrink-0 text-accent" />
+              <span id="strategy-settings-title" title={detail?.name ?? strategyId} className="truncate text-sm font-semibold text-foreground">{detail?.name ?? strategyId}</span>
+              {detail && <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ custom: '自定义', ai: 'AI', composite: '叠加' }[detail.source] ?? detail.source}</span>}
+              <span title={strategyId} className="max-w-[32vw] truncate text-[10px] text-muted/40 font-mono sm:max-w-60">{strategyId}</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {onRemoveFromPool && (
+                <button type="button" onClick={() => setRemovalStep('confirming')} disabled={removing} aria-busy={removing} aria-haspopup="dialog"
+                  aria-label={`将「${detail?.name ?? strategyId}」移出已选策略`} title="移出后可在策略库重新勾选"
+                  className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded border border-border/60 bg-surface px-2 text-xs text-secondary transition-colors enabled:hover:bg-elevated enabled:hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-wait disabled:opacity-60">
+                  <ListMinus aria-hidden="true" className="h-3.5 w-3.5" />
+                  {removing ? '移出中…' : '移出已选'}
+                </button>
+              )}
               {detail && (
                 <StrategyExportButton strategyId={strategyId} disabled={dirtyAny || saving || resetting}
                   disabledHint="请先保存修改，再导出策略包" className="h-7 w-7 border border-border/60 bg-surface" />
               )}
-              <button aria-label="关闭" onClick={onClose} className="p-1.5 rounded-lg hover:bg-elevated transition-colors cursor-pointer"><X className="h-4 w-4 text-muted" /></button>
+              <button ref={closeButtonRef} aria-label="关闭" onClick={onClose} className="p-1.5 rounded-lg hover:bg-elevated transition-colors cursor-pointer"><X className="h-4 w-4 text-muted" /></button>
             </div>
-          </div>
+          </header>
 
           {loading ? (
             <div className="flex flex-1 items-center justify-center py-16"><div className="w-6 h-6 border-2 border-accent/30 border-t-accent rounded-full animate-spin" /></div>
@@ -986,6 +1016,30 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
             </div>
           </div>
     </Modal>
+
+    {showRemoveConfirm && (
+      <Modal
+        onClose={() => setRemovalStep('idle')}
+        labelledBy="strategy-remove-confirm-title"
+        overlayClassName="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+        panelClassName="w-full max-w-sm rounded-xl border border-border bg-surface p-5 shadow-xl"
+      >
+        <h2 id="strategy-remove-confirm-title" className="break-words text-base font-semibold leading-6 text-foreground">
+          将「{detail?.name ?? strategyId}」移出已选？
+        </h2>
+        <p className="mt-2 text-sm text-secondary">策略会保留在策略库，随时可以重新勾选。</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={() => setRemovalStep('idle')}
+            className="h-9 rounded-btn border border-border px-3 text-sm text-secondary hover:bg-elevated focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            取消
+          </button>
+          <button type="button" onClick={handleRemoveFromPool}
+            className="h-9 rounded-btn border border-accent/50 bg-accent/15 px-3 text-sm font-medium text-foreground hover:bg-accent/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            确认移出
+          </button>
+        </div>
+      </Modal>
+    )}
 
     {/* 删除确认弹窗 — 必须放 Modal 外: Modal 面板有 backdrop-blur (为 fixed 后代建立定位上下文)
         + overflow-hidden, 放里面会导致本应全屏居中的确认框相对面板定位并被裁剪/错位。 */}

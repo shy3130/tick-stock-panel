@@ -24,6 +24,7 @@ interface Props {
   className?: string
   dateRange?: { start: string; end: string }
   markers?: ChartMarker[]
+  strategyDate?: string
   ranges?: ChartRange[]
   priceLines?: ChartPriceLine[]
   showLimitMarkers?: boolean
@@ -132,6 +133,7 @@ export function StockDailyKChart({
   className,
   dateRange: externalDateRange,
   markers,
+  strategyDate,
   ranges,
   priceLines,
   showLimitMarkers = true,
@@ -305,6 +307,7 @@ export function StockDailyKChart({
             ? { indicatorRows: kline.data?.rows, indicatorRevision: kline.dataUpdatedAt }
             : { activeIndicators, showMA, volumeCompare })}
           markers={allMarkers}
+          strategyDate={strategyDate}
           ranges={ranges}
           priceLines={priceLines}
           height={chartHeight - (renderer === 'lightweight' ? CHART_LAYOUT.toolbar : 22)}

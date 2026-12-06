@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
+import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
 import type { ChartRenderer } from '@/lib/chart-types'
 
@@ -14,6 +14,7 @@ const CustomIntraday = lazy(() => import('./charts/CustomChart').then(m => ({ de
 interface Props {
   alignedLayout?: boolean
   customIndicators?: boolean
+  strategyReview?: boolean
   symbol: string
   renderer?: ChartRenderer
   date: string | null
@@ -34,6 +35,7 @@ export function StockIntradayChart({
   symbol,
   renderer = 'echarts',
   customIndicators = false,
+  strategyReview = false,
   date,
   height = 520,
   prevClose,
@@ -47,13 +49,15 @@ export function StockIntradayChart({
 }: Props) {
   const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
+  const historical = !!date && date < cnToday()
+  const reviewingHistory = strategyReview && historical
 
   const minute = useQuery({
     // 轮询上下文 (个股详情) 传 live: 当日盘中后端直接实时拉取最新K,
     // 避免读到分钟增量落盘的上一轮本地分区; 历史日期后端自行忽略 live。
-    ...klineMinuteQueryOptions(symbol, date ?? undefined, refetchIntervalMs != null),
+    ...klineMinuteQueryOptions(symbol, date ?? undefined, !historical && refetchIntervalMs != null),
     enabled: !!symbol && !!date,
-    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+    refetchInterval: historical ? false : minuteRefetchInterval(refetchIntervalMs),
   })
 
   const fetchMinute = useMutation({
@@ -61,12 +65,15 @@ export function StockIntradayChart({
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['kline-minute', symbol] })
       qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, date ?? '') })
-      qc.resetQueries({ queryKey: QK.minuteBatch(), exact: true })
+      qc.resetQueries({ queryKey: QK.minuteBatch() })
       setMinuteDismissed(false)
     },
   })
 
-  const minuteRows: MinuteKlineRow[] = useMemo(() => minute.data?.rows ?? [], [minute.data?.rows])
+  const minuteRows: MinuteKlineRow[] = useMemo(
+    () => minute.data?.rows.filter(row => row.datetime.slice(0, 10) === date) ?? [],
+    [minute.data?.rows, date],
+  )
   // source=none 表示本地无数据且 TickFlow 也拉不到 (停牌/复牌延迟/非交易日)
   // 此时不弹"是否获取"询问窗, 只做静态提示, 避免误导用户去拉明知拉不到的数据
   const sourceIsNone = minute.data?.source === 'none'
@@ -78,10 +85,10 @@ export function StockIntradayChart({
   const partialNotice = minute.data?.source === 'local_partial' ? (
     <div className={`${customChart ? '' : 'mb-1'} flex flex-wrap items-center gap-2 rounded border border-warning/30 bg-warning/5 px-2 py-1 text-[10px] text-warning`}>
       <span>该日分钟数据不完整：{minute.data.actual ?? minuteRows.length}/{minute.data.expected ?? 240} 根</span>
-      <button type="button" onClick={() => fetchMinute.mutate()} disabled={fetchMinute.isPending}
+      {reviewingHistory ? <span>可在数据页补齐该交易日</span> : <button type="button" onClick={() => fetchMinute.mutate()} disabled={fetchMinute.isPending}
         className="ml-auto shrink-0 rounded border border-warning/40 px-1.5 py-0.5 hover:bg-warning/10 disabled:opacity-50">
         {fetchMinute.isPending ? '补齐中…' : '尝试补齐'}
-      </button>
+      </button>}
     </div>
   ) : undefined
 
@@ -98,7 +105,13 @@ export function StockIntradayChart({
       {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
       {!minute.isLoading && minuteRows.length === 0 && (
         <>
-          {fetchMinute.isPending ? (
+          {reviewingHistory ? (
+            <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-secondary">
+              <span>{date} {minute.isError ? '分时加载失败' : '暂无分时数据'}</span>
+              <button type="button" className="rounded-btn px-2 py-1 text-accent hover:bg-elevated"
+                disabled={minute.isFetching} onClick={() => void minute.refetch()}>重新加载</button>
+            </div>
+          ) : fetchMinute.isPending ? (
             <div className="flex items-center justify-center h-full gap-2 text-xs text-accent">
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
               <span>正在获取分钟K数据…</span>

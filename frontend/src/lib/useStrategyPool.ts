@@ -143,9 +143,9 @@ export function useStrategyPool() {
     void run(() => api.strategyPoolAdd(id), '加入策略池失败')
   }, [run])
 
-  const removeFromPool = useCallback((id: string) => {
-    void run(() => api.strategyPoolRemove(id), '移出策略池失败')
-  }, [run])
+  const removeFromPool = useCallback((id: string, successMessage?: string) => (
+    run(() => api.strategyPoolRemove(id), '移出策略池失败', successMessage)
+  ), [run])
 
   const reorderPool = useCallback((newOrder: string[]) => {
     void run(() => {

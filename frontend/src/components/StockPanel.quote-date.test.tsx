@@ -7,9 +7,16 @@ import { StockPanel } from './StockPanel'
 const data = vi.hoisted(() => ({ rows: [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }], isLoading: false, isSuccess: true }))
 vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: data.rows.length ? data : undefined, isLoading: data.isLoading, isPending: data.isLoading, isSuccess: data.isSuccess }), useQueryClient: () => ({}) }))
 vi.mock('@/lib/useQuoteSubscription', () => ({ useQuoteSubscription: () => {} }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({}), usePreferences: () => ({}) }))
-vi.mock('@/lib/useFinancials', () => ({ useFinancialMetrics: () => ({}), financialMetricsQueryOptions: () => ({}) }))
-vi.mock('./StockInfoBar', () => ({ StockInfoBar: () => null }))
+vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: { capabilities: { financial: {} } } }), usePreferences: () => ({}) }))
+vi.mock('@/lib/useFinancials', () => ({
+  useFinancialMetrics: () => ({}), financialMetricsQueryOptions: () => ({}),
+  useFinancialShares: () => ({ data: { data: [
+    { period_end: '2026-09-30', announce_date: '2026-11-06', total_shares: 300 },
+    { period_end: '2026-03-31', announce_date: '2026-04-16', total_shares: 100 },
+    { period_end: '2026-06-30', announce_date: '2026-08-16', total_shares: 200 },
+  ] } }),
+}))
+vi.mock('./StockInfoBar', () => ({ StockInfoBar: ({ stockInfo }: { stockInfo?: { total_shares?: number } }) => <span data-quote data-shares={stockInfo?.total_shares} /> }))
 vi.mock('./StockDailyKChart', () => ({
   getDefaultRange: () => ({ start: '2026-05-06', end: '2026-11-06' }),
   toOHLC: (rows: unknown) => rows,
@@ -34,6 +41,31 @@ it('an automatically selected yesterday follows the newly published today', asyn
   data.rows = [...data.rows, { ...data.rows[0], date: '2026-11-06' }]
   await render()
   expect(host.querySelector('output')?.textContent).toBe('2026-11-06')
+})
+
+it('uses the last disclosed share count and keeps a missing strategy session selected', async () => {
+  const day = '2026-11-05'
+  const range = { start: '2026-10-01', end: day }
+  await render('600000.SH', { strategyDate: day, dateRange: range })
+  expect(host.querySelector('[data-shares]')?.getAttribute('data-shares')).toBe('200')
+  data.rows = [{ ...data.rows[0], date: '2026-11-04' }]
+  await render('600000.SH', { strategyDate: day, dateRange: range })
+  expect(host.textContent).toContain(day + ' 暂无日 K 行情')
+  expect(host.querySelector('output')?.textContent).toBe(day)
+})
+
+it('keeps intraday at the strategy date when later candles arrive and reports a missing strategy candle', async () => {
+  const day = '2026-11-05'
+  const props = { strategyDate: day, dateRange: { start: '2026-10-01', end: '2026-11-10' } }
+  data.rows = ['2026-11-04', day, '2026-11-09'].map((date, i) => ({ ...data.rows[0], date, close: 10 + i }))
+  await render('600000.SH', props)
+  expect(host.querySelector('output')?.textContent).toBe(day)
+  expect(host.querySelector('output')?.getAttribute('data-prev-close')).toBe('10')
+  data.rows = data.rows.filter(row => row.date !== day)
+  await render('000001.SZ', props)
+  expect(host.textContent).toContain(day + ' 暂无日 K 行情')
+  expect(host.querySelector('[data-quote]')).not.toBeNull()
+  expect(host.querySelector('output')?.textContent).toBe(day)
 })
 
 it('explicit history selection survives a live update, then resets on symbol change', async () => {

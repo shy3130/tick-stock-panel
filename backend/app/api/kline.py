@@ -546,7 +546,7 @@ def get_daily(
         resp["quote_freshness"] = _daily_freshness(request, rows, end)
         return _gzip_payload(
             request,
-            _attach_ext(resp, repo, symbol, ext_columns),
+            _attach_ext(resp, repo, symbol, ext_columns, end),
             pref_key="daily_batch_compress",
         )
 
@@ -560,7 +560,7 @@ def get_daily(
     resp["quote_freshness"] = _daily_freshness(request, rows, end)
     return _gzip_payload(
         request,
-        _attach_ext(resp, repo, symbol, ext_columns),
+        _attach_ext(resp, repo, symbol, ext_columns, end),
         pref_key="daily_batch_compress",
     )
 
@@ -571,7 +571,7 @@ def _daily_freshness(request: Request, rows: list[dict], end: date) -> dict:
     return QuoteFreshness.for_request(request).describe(rows[-1] if rows else None, historical=end < cn_today())
 
 
-def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> dict:
+def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str], end: date | None = None) -> dict:
     """按 ext_columns 规格为单只股票 LEFT JOIN 扩展数据，平铺到 stock_info['ext']。
 
     key 形如 "{config_id}__{field_name}"，与自选列表 enriched 接口保持一致。
@@ -595,7 +595,7 @@ def _attach_ext(resp: dict, repo, symbol: str, ext_columns: Optional[str]) -> di
 
     try:
         from app.api.screener import _load_ext_value_maps
-        value_maps = _load_ext_value_maps(repo, ext_columns)
+        value_maps = _load_ext_value_maps(repo, ext_columns, as_of=str(end) if end and end < cn_today() else None)
     except Exception:  # noqa: BLE001
         value_maps = {}
 
