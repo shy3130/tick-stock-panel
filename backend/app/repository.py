@@ -673,14 +673,19 @@ class KlineRepository:
 
                 from app.indicators.pipeline import compute_enriched_history_window
                 start_full = latest - timedelta(days=300)
-                read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low"]
-                             if c in df_latest.columns]
                 lf = (
                     scan_enriched_parquet(self._enriched_glob)
                     .filter(pl.col("date") >= start_full)
                     .sort(["symbol", "date"])
                 )
+                lf_cols = set(lf.collect_schema().names())
+                # 换手率/连板是存储列: 必须随行透传, 无 instruments 无从重算时
+                # 历史帧仍可用 (有 instruments 时由 compute_limit_signals 重算);
+                # 按扫描 schema 筛选而非仅看最新日分区, 避免最新日缺列拖累历史分区 (#622)
+                read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
+                                         "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low",
+                                         "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
+                             if c in lf_cols]
 
                 step = time.perf_counter()
                 logger.info("enriched refresh step start: collect history from %s", start_full)

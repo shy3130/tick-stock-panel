@@ -25,9 +25,10 @@ def _trading_days(n: int) -> list[date]:
     return days
 
 
-def _bars(symbol: str, days: list[date]) -> pl.DataFrame:
+def _bars(symbol: str, days: list[date], **stored: list) -> pl.DataFrame:
     close = [round(10 + i * 0.05, 2) for i in range(len(days))]
     raw = pl.DataFrame({
+        **stored,
         "symbol": [symbol] * len(days),
         "date": days,
         "open": close,
@@ -47,9 +48,9 @@ def _bars(symbol: str, days: list[date]) -> pl.DataFrame:
     )
 
 
-def _write_store(tmp_path, *, with_instruments: bool) -> date:
+def _write_store(tmp_path, *, with_instruments: bool, stored: dict | None = None) -> date:
     days = _trading_days(40)
-    bars = pl.concat([_bars("600000.SH", days), _bars("000001.SZ", days)])
+    bars = pl.concat([_bars("600000.SH", days, **(stored or {})), _bars("000001.SZ", days)])
     for day in days:
         part = tmp_path / "kline_daily_enriched" / f"date={day.isoformat()}" / "part.parquet"
         part.parent.mkdir(parents=True)
@@ -107,3 +108,50 @@ def test_lazy_enriched_refresh_without_instruments_still_builds_history(tmp_path
     assert history is not None
     assert history["date"].max() == latest
     assert "limit_up_price" not in history.columns
+
+
+def test_refresh_without_instruments_keeps_stored_turnover_and_boards(tmp_path, monkeypatch):
+    """#622: 无 instruments 无从重算时, 已落盘的换手率/连板列必须随行透传。"""
+    n = 40
+    stored = {
+        "turnover_rate": [1.5 + i * 0.01 for i in range(n)],
+        "consecutive_limit_ups": [0] * (n - 2) + [1, 2],
+        "consecutive_limit_downs": [0] * n,
+    }
+    latest = _write_store(tmp_path, with_instruments=False, stored=stored)
+    repo = KlineRepository(DataStore(tmp_path))
+
+    _refresh_after_clear_cache(repo, latest, monkeypatch)
+
+    row = repo._enriched_history_cache.filter(
+        (pl.col("symbol") == "600000.SH") & (pl.col("date") == latest)
+    ).row(0, named=True)
+    assert row["turnover_rate"] == stored["turnover_rate"][-1]
+    assert row["consecutive_limit_ups"] == 2
+    assert row["consecutive_limit_downs"] == 0
+
+
+def test_refresh_keeps_history_stored_cols_when_latest_partition_lacks_them(tmp_path, monkeypatch):
+    """#622: 最新日分区本身缺少换手/连板列时, 不得连带丢掉历史分区里已落盘的列。"""
+    n = 40
+    stored = {
+        "turnover_rate": [2.0 + i * 0.01 for i in range(n)],
+        "consecutive_limit_ups": [0] * (n - 3) + [1, 2, 0],
+        "consecutive_limit_downs": [0] * n,
+    }
+    latest = _write_store(tmp_path, with_instruments=False, stored=stored)
+    latest_part = tmp_path / "kline_daily_enriched" / f"date={latest.isoformat()}" / "part.parquet"
+    pl.read_parquet(latest_part).drop(
+        ["turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
+    ).write_parquet(latest_part)
+
+    repo = KlineRepository(DataStore(tmp_path))
+    _refresh_after_clear_cache(repo, latest, monkeypatch)
+
+    prev_day = _trading_days(n)[-2]
+    row = repo._enriched_history_cache.filter(
+        (pl.col("symbol") == "600000.SH") & (pl.col("date") == prev_day)
+    ).row(0, named=True)
+    assert row["turnover_rate"] == stored["turnover_rate"][-2]
+    assert row["consecutive_limit_ups"] == 2
+    assert row["consecutive_limit_downs"] == 0
