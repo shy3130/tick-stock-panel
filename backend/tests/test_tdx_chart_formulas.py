@@ -5,6 +5,7 @@ These are deterministic algorithm references, not exported client results.
 """
 
 import math
+from pathlib import Path
 
 import numpy as np
 import polars as pl
@@ -395,3 +396,60 @@ def test_draw_above_circle_style_custom_candles_and_band_null_breaks():
     assert [point["break_before"] for point in points] == [True, True, False]
     with pytest.raises(ValueError, match="文字栏"):
         outputs("DRAWTEXT(ISLASTBAR,C,'文字'),NODRAW;")
+
+
+def test_ported_tdx_main_indicator_compiles_evaluates_and_imports():
+    from app.indicators.chart import compile_indicator
+    from app.indicators.tdx_syntax import statements
+    from app.services.chart_indicators import DefinitionsPackage
+
+    root = Path(__file__).resolve().parents[2]
+    source_path = root / "examples/tdx-indicators/tdx-main-v21-tsp.txt"
+    package_path = root / "examples/tdx-indicators/tdx-main-v21-tsp.json"
+    source = source_path.read_text(encoding="utf-8")
+    package = DefinitionsPackage.model_validate_json(package_path.read_bytes())
+
+    assert len(list(statements(source))) <= 80
+    assert "FINANCE" not in source.upper()
+    assert "INDEXC" not in source.upper()
+    assert len(package.definitions) == 1
+    definition = package.definitions[0]
+    assert definition.source == source
+    assert definition.pane == "main"
+    assert compile_indicator(definition)[0]
+
+    frame = bars(160)
+    result = evaluate_frame(definition, frame, "daily")
+    assert len(result["outputs"]) == 6
+    assert {shape["kind"] for shape in result["drawings"]} >= {
+        "stick",
+        "text",
+        "icon",
+        "fixed_text",
+    }
+    fixed = [shape for shape in result["drawings"] if shape["kind"] == "fixed_text"]
+    texts = [point["text"] for shape in fixed for point in shape["points"]]
+    assert any(text.startswith("涨停统计 共涨停0次") for text in texts)
+    assert any(text.startswith("强度") for text in texts)
+    assert any(text.startswith("【") for text in texts)
+    assert all(len(text) <= 250 for text in texts)
+
+    changed = frame.with_columns(
+        pl.when(pl.int_range(pl.len()) >= 100)
+        .then(999.0)
+        .otherwise(pl.col("close"))
+        .alias("close")
+    )
+    for original, updated in zip(
+        result["outputs"], evaluate_frame(definition, changed, "daily")["outputs"], strict=True
+    ):
+        assert original["values"][:100] == updated["values"][:100]
+
+    market = definition.model_copy(update={"source": source.replace("模式:=0;", "模式:=1;")})
+    market_drawings = evaluate_frame(market, frame, "daily")["drawings"]
+    assert any(
+        point["text"].startswith("【大盘")
+        for shape in market_drawings
+        if shape["kind"] == "fixed_text"
+        for point in shape["points"]
+    )
