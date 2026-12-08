@@ -280,7 +280,8 @@
         "pnl_pct": 0.1,
         "position_pct": 1.0,
         "shares": 1000.0,
-        "symbol": "600000.SH"
+        "symbol": "600000.SH",
+        "total_candidates": 1
       }
     ]
   },

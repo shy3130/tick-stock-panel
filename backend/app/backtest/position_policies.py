@@ -328,6 +328,7 @@ TEMPLATE_BLANK = {
     "code": (
         "def compute(ctx):\n"
         "    # ctx.selected: 当日候选 [(symbol, score), ...] 按信号强度降序\n"
+        "    # ctx.total_candidates: 当日入场信号总数（含已持仓、涨停不可买、分数过滤前的标的），ctx.selected 是按名额截断后的子集\n"
         "    # ctx.recent_returns: {symbol: 最近60日收益率} (仅当日选中标的)\n"
         "    # ctx.closed_trades: 已平仓交易快照 (pnl_pct/duration/exit_reason)\n"
         "    # ctx.portfolio: cash/equity/drawdown(≤0)/open_positions\n"
