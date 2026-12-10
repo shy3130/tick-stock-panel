@@ -75,6 +75,18 @@ def test_valid_empty_sdk_frame_means_no_events(make_client, payload):
     assert client.divid_factors("000002.SZ") == []
 
 
+# Native get_cw_data answers a symbol without events (e.g. 000004.SZ) with only
+# an empty Value column; that must not fail the whole adj_factor stage.
+@pytest.mark.parametrize("payload", [
+    {"ErrorId": 0, "Value": []},
+    {"ErrorId": 0, "Date": [], "Value": []},
+    {"ErrorId": 0, "Type": [], "Value": []},
+])
+def test_value_only_empty_payload_means_no_events(make_client, payload):
+    client, _ = make_client([payload])
+    assert client.divid_factors("000004.SZ") == []
+
+
 def test_auth_failure_is_preserved_without_retry_or_secret_output(make_client, capsys):
     client, calls = make_client([AUTH_ERROR])
     with pytest.raises(tc.TdxQuantAuthError, match=r"凭据|额度") as caught:
@@ -92,6 +104,9 @@ def test_transient_server_error_retries_and_recovers(make_client):
 
 @pytest.mark.parametrize("payload", [None, [], {"unexpected": 1},
     {"Date": ["20240619"], "Type": ["1"], "Value": []},
+    {"Value": [["2", "5", "1", "2"]]},
+    {"Date": None, "Value": []},
+    {"Value": None},
     {"Date": ["20240619"], "Type": ["1"], "Value": [["invalid", 0, 0, 0]]},
     {"Date": ["20240619"], "Type": ["1"], "Value": [["NaN", 0, 0, 0]]},
     {"Date": ["20240619"], "Type": ["1"], "Value": [["Infinity", 0, 0, 0]]},
@@ -143,6 +158,18 @@ def test_events_flow_to_parquet_with_existing_per_share_formula(make_client, mon
     assert row["allot_price"] == 5.0
     assert row["prev_close"] == 10.0
     assert row["ex_factor"] == pytest.approx(10.0 / 8.31)
+
+
+def test_symbol_without_events_does_not_abort_adj_sync(make_client, monkeypatch, tmp_path):
+    client, calls = make_client([EVENT, {"ErrorId": 0, "Value": []}])
+    route_to(client, monkeypatch)
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    added, affected = kline_sync.sync_adj_factor(
+        ["600000.SH", "000004.SZ"], repo, SimpleNamespace(has=lambda _: False),
+        start_time=datetime(2024, 1, 1), end_time=datetime(2024, 12, 31),
+    )
+    assert len(calls) == 2
+    assert added == 1 and affected == ["600000.SH"]
 
 
 def test_partial_failure_keeps_existing_factors_and_stops_remaining_symbols(make_client, monkeypatch, tmp_path):
