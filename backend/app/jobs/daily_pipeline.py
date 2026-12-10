@@ -561,6 +561,8 @@ def run_now(
             _types.append("ETF")
         emit("sync_index", 88, f"同步{'+'.join(_types)}日K…")
         # 子阶段进度分配: 88.0(开始) → 89.0(完成), 指数占前半, ETF 占后半
+        # 指数与 ETF 存储、开关都独立, 各自 try: 一侧失败不能连带跳过另一侧, 错误也要可区分
+        sync_failed = False
         try:
             if pull_index:
                 emit("sync_index", 88, "同步指数维表…")
@@ -596,7 +598,13 @@ def run_now(
                 _invalidate("index_instruments")
                 _invalidate("index_daily")
                 _invalidate("index_enriched")
+        except Exception as e:  # noqa: BLE001
+            sync_failed = True
+            logger.warning("sync_index failed: %s", e)
+            emit("sync_index", 88, f"指数同步失败:{e}")
+            stage_errors.append(f"index sync: {e}")
 
+        try:
             if pull_etf:
                 emit("sync_index", 88, "同步 ETF 维表…")
                 etf_count = index_sync.sync_etf_instruments(repo)
@@ -653,18 +661,26 @@ def run_now(
                 emit("sync_index", 88, f"ETF 日K完成,{written_etf_daily} 行")
                 _invalidate("etf_instruments")
                 _invalidate("etf_daily")
+        except Exception as e:  # noqa: BLE001
+            sync_failed = True
+            logger.warning("sync_etf failed: %s", e)
+            emit("sync_index", 88, f"ETF 同步失败:{e}")
+            stage_errors.append(f"etf sync: {e}")
 
+        try:
+            # 视图同时覆盖指数与 ETF, 任一侧有新数据都要刷新
             repo.refresh_index_views()
             emit(
                 "sync_index",
                 89,
-                f"同步完成,指数 {index_count} 只/{written_index_daily} 行, ETF {etf_count} 只/{written_etf_daily} 行"
+                ("同步部分失败" if sync_failed else "同步完成")
+                + f",指数 {index_count} 只/{written_index_daily} 行, ETF {etf_count} 只/{written_etf_daily} 行"
                 + (f", ETF复权 {etf_adj_symbols} 只" if etf_adj_symbols else ""),
             )
         except Exception as e:  # noqa: BLE001
-            logger.warning("sync_index/etf failed: %s", e)
-            emit("sync_index", 89, f"指数/ETF同步失败:{e}")
-            stage_errors.append(f"index/etf sync: {e}")
+            logger.warning("refresh index/etf views failed: %s", e)
+            emit("sync_index", 89, f"指数/ETF视图刷新失败:{e}")
+            stage_errors.append(f"index/etf views: {e}")
     else:
         skipped.append("sync_index")
 
