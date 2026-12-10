@@ -86,6 +86,23 @@ CAPABILITY_REGISTRY: list[dict] = [
         # TickFlow 侧需 Expert 档; 插件/自定义源声明 full_minute 数据集即可提供
         # (插件实现 get_intraday_batch / 可选 get_intraday_latest, YAML 仅修复轮)
     },
+    {
+        "id": "auction_process",
+        "label": "竞价过程",
+        "desc": "单标的某交易日 09:15-09:25 秒级竞价过程 + 09:25 撮合",
+        "field": "auction_process_data_provider",
+        "default": "tickflow",
+        # TickFlow 不提供竞价数据集, 任何档位都不进候选 (tf_tier="never")
+        "tf_tier": "never",
+    },
+    {
+        "id": "auction_match",
+        "label": "竞价撮合",
+        "desc": "标的列表某交易日 09:25 竞价撮合终态 (价/量/订单数)",
+        "field": "auction_match_data_provider",
+        "default": "tickflow",
+        "tf_tier": "never",
+    },
 ]
 
 _TICKFLOW_CANDIDATE = {
@@ -97,8 +114,9 @@ _TICKFLOW_CANDIDATE = {
     "note": None,
 }
 
-# 档位排序: none 最低 (无 Key/无效 Key, 仅免费通道历史日K), 未知档按 none 处理 (fail-closed)
-_TIER_RANK = {"none": -1, "free": 0, "starter": 1, "pro": 2, "expert": 3}
+# 档位排序: none 最低 (无 Key/无效 Key, 仅免费通道历史日K), 未知档按 none 处理 (fail-closed)。
+# "never" = TickFlow 任何档位都不提供 (竞价等插件专属数据集), 档位永不达标。
+_TIER_RANK = {"none": -1, "free": 0, "starter": 1, "pro": 2, "expert": 3, "never": 1 << 30}
 
 
 def _tier_base(tier: str) -> str:
@@ -224,6 +242,8 @@ def _current_routing() -> dict[str, str]:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "auction_process_data_provider": preferences.get_auction_process_provider(),
+        "auction_match_data_provider": preferences.get_auction_match_provider(),
     }
 
 

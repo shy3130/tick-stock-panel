@@ -297,6 +297,26 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 > `full_minute`。YAML 声明式源同样支持(数据集配置与 `minute` 同形,仅提供
 > 修复轮语义,见 [custom-data-source.md](./custom-data-source.md))。
 
+> **竞价数据集 (auction_process / auction_match) 契约**:集合竞价是插件专属
+> 数据集 —— TickFlow 不提供,能力注册表 `tf_tier` 为 `never`(任何档位都不
+> 进候选),无可用源时 API 返回 503 明说,不静默空。声明 `auction_process`
+> 或 `auction_match` 并把 `auction_process_data_provider` /
+> `auction_match_data_provider` 路由到你的源,即提供
+> `Cap.AUCTION_PROCESS` / `Cap.AUCTION_MATCH` 能力。需实现:
+>
+> - `get_auction_process(symbol, date=None) -> list[dict]` — 单标的某交易日
+>   完整竞价过程。`date=None` 当日,`"YYYY-MM-DD"` 历史日。行结构:
+>   `symbol / time("HH:MM:SS") / kind("process"|"match") / price / matched_volume /
+>   unmatched_volume / unmatched_dir(-1卖盘过剩,+1买盘过剩) / order_count /
+>   collected_at`。撮合未到是独立状态:过程行照返、撮合行(kind="match",
+>   time="09:25:00")缺失,不伪造。
+> - `get_auction_match(symbols, date=None) -> list[dict]` — 标的列表 09:25
+>   撮合终态,每票一行(同上结构,kind="match");撮合未到的票缺行。
+>
+> API 暴露:`GET /api/auction/process?symbol=&date=` 与
+> `GET /api/auction/match?symbols=&date=`(逗号分隔),经 preferences 路由。
+> 参考实现:eltdx_rpc 插件(通达信 0x056A 竞价过程 + 09:25 撮合)。
+
 ### 异常语义
 
 | 方法 | 失败行为 |

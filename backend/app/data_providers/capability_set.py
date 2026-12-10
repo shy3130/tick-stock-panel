@@ -26,6 +26,9 @@ class Cap(StrEnum):
     WEBSOCKET              = "websocket"
     FINANCIAL              = "financial"
     ADJ_FACTOR             = "adj_factor"
+    # 竞价数据集 (TickFlow 不提供, 仅插件/自定义源声明; tf_tier="never")
+    AUCTION_PROCESS        = "auction.process"
+    AUCTION_MATCH          = "auction.match"
 
 
 @dataclass(slots=True, frozen=True)

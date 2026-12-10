@@ -15,6 +15,7 @@ from app.api import (
     abnormal,
     alerts,
     analysis,
+    auction,
     backtest,
     chart_indicators,
     config_backup,
@@ -730,6 +731,7 @@ app.include_router(mining.router)
 app.include_router(guardian.router)
 app.include_router(lab.router)
 app.include_router(intraday.router)
+app.include_router(auction.router)
 app.include_router(indices.router)
 app.include_router(overview.router)
 app.include_router(pages_admin.router)
