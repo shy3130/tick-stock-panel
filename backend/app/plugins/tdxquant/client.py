@@ -273,7 +273,11 @@ class TdxQuantClient:
             raise TdxQuantError(f"get_cw_data({code}) 返回异常结构: {type(out)!r}")
         if not out:
             return []
-        dates, values, types = out.get("Date"), out.get("Value"), out.get("Type", [])
+        values = out.get("Value")
+        if values == [] and all(out.get(k, []) == [] for k in ("Date", "Type")):
+            # 无除权事件的标的原生层只回 {'Value': []}，不带 Date/Type 列。
+            return []
+        dates, types = out.get("Date"), out.get("Type", [])
         if (not all(isinstance(v, list) for v in (dates, values, types))
                 or len(dates) != len(values)):
             raise TdxQuantError(f"get_cw_data({code}) Date/Value/Type 列结构异常")
