@@ -21,6 +21,8 @@ DEFAULT_CURRENT = {
     "depth5_data_provider": "tickflow",
     "realtime_data_provider": "tickflow",
     "financial_data_provider": "tickflow",
+    "auction_process_data_provider": "tickflow",
+    "auction_match_data_provider": "tickflow",
 }
 
 
@@ -41,23 +43,30 @@ def test_registry_covers_all_routing_fields():
     assert len(set(routable)) == len(routable)
     assert {c["id"] for c in CAPABILITY_REGISTRY} == {
         "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
+        "auction_process", "auction_match",
     }
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
     assert full_minute["tf_tier"] == "expert"
     for cap in CAPABILITY_REGISTRY:
         assert cap["default"] == "tickflow"
-        assert cap["tf_tier"] in ("none", "starter", "pro", "expert")
+        assert cap["tf_tier"] in ("none", "starter", "pro", "expert", "never")
         assert "follow" not in cap
 
 
 def test_matrix_without_third_party_sources(monkeypatch):
-    """无插件无自定义源: 每个能力只剩 TickFlow 候选, 默认路由全部生效。"""
+    """无插件无自定义源: 常规能力只剩 TickFlow 候选; 竞价能力 (tf_tier=never)
+    无任何候选 → usable=False (API 层 503 语义)。"""
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 9
     for cap in matrix["capabilities"]:
+        if cap["id"] in ("auction_process", "auction_match"):
+            assert cap["candidates"] == []
+            assert cap["tf_available"] is False
+            assert cap["usable"] is False
+            continue
         names = [c["name"] for c in cap["candidates"]]
         assert names == ["tickflow"]
         assert cap["candidates"][0]["kind"] == "builtin"
@@ -289,6 +298,8 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "depth5_data_provider": "d5-src",
         "adj_factor_provider": "adj-src",
         "financial_data_provider": "fin-src",
+        "auction_process_data_provider": "auc-src",
+        "auction_match_data_provider": "auc-src",
     }
     getter_names = {
         "realtime_data_provider": "get_realtime_data_provider",
@@ -298,6 +309,8 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
         "depth5_data_provider": "get_depth5_data_provider",
         "adj_factor_provider": "get_adj_factor_provider",
         "financial_data_provider": "get_financial_provider",
+        "auction_process_data_provider": "get_auction_process_provider",
+        "auction_match_data_provider": "get_auction_match_provider",
     }
     for field, getter in getter_names.items():
         monkeypatch.setattr(preferences, getter, lambda f=field: getter_values[f])

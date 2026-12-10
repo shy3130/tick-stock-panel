@@ -318,6 +318,9 @@ _DATASET_CAP_MAP: tuple[tuple[str, Cap], ...] = (
     ("depth5", Cap.DEPTH5_BATCH),
     ("financial", Cap.FINANCIAL),
     ("full_minute", Cap.INTRADAY_UNIVERSE),
+    # 竞价数据集: 仅插件/自定义源可声明, TickFlow 无对应能力键
+    ("auction_process", Cap.AUCTION_PROCESS),
+    ("auction_match", Cap.AUCTION_MATCH),
 )
 
 
@@ -336,6 +339,8 @@ def _augment_custom_sources(capset: CapabilitySet) -> None:
             "depth5": preferences.get_depth5_data_provider(),
             "financial": preferences.get_financial_provider(),
             "full_minute": preferences.get_full_minute_data_provider(),
+            "auction_process": preferences.get_auction_process_provider(),
+            "auction_match": preferences.get_auction_match_provider(),
         }
         for dataset, cap in _DATASET_CAP_MAP:
             provider = active_providers[dataset]
