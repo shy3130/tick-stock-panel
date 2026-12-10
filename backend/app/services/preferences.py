@@ -501,6 +501,19 @@ def get_financial_provider() -> str:
     return _validated_provider(provider, "financial_data_provider")
 
 
+def get_auction_process_provider() -> str:
+    """竞价过程数据集的生效源。TickFlow 不提供竞价, 未路由插件时回退 tickflow
+    (API 层据此返回 503 明示无源, 不静默空数据)。"""
+    provider = str(load().get("auction_process_data_provider", "tickflow") or "tickflow").lower()
+    return _validated_provider(provider, "auction_process_data_provider")
+
+
+def get_auction_match_provider() -> str:
+    """竞价撮合终态数据集的生效源 (语义同 get_auction_process_provider)。"""
+    provider = str(load().get("auction_match_data_provider", "tickflow") or "tickflow").lower()
+    return _validated_provider(provider, "auction_match_data_provider")
+
+
 # ===== 盘后管道拉取内容开关 (A股 / ETF / 指数 独立控制) =====
 
 def get_pipeline_pull_a_share() -> bool:
