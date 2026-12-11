@@ -535,12 +535,14 @@ def run_now(
     _refresh_single_view(repo, "kline_enriched")
     _invalidate("enriched")
 
-    # Step 2.0.5: 分红因子补列 (2026-12-02) — 股息率/股利支付率/年度分红次数
-    # (adj_factor 分红事件 + income 年报 EPS → enriched 最新分区追加 3 列)
+    # Step 2.0.5: 分红因子补列 (2026-12-02) — 股息率/股利支付率/分红次数
+    # (2026-12-11 起 3 列并入 enriched 标准 schema; 每日全量回填替代只补最新
+    # 分区, 顺带自愈 enriched 修复/重算路径抹掉的分红值, 实测约 80 秒)
     try:
-        from app.services.dividend_factors import apply_dividend_factors
-        _n = apply_dividend_factors(repo.store.data_dir)
-        logger.info("dividend factors: %d 行补列", _n)
+        from app.services.dividend_factors import backfill_dividend_factors
+        _r = backfill_dividend_factors(repo.store.data_dir)
+        logger.info("dividend factors: %d/%d 分区补列, %d 跳过",
+                    _r["updated"], _r["partitions"], _r["skipped"])
     except Exception as e:  # noqa: BLE001
         logger.warning("dividend factors 补列失败(不影响主流程): %s", e)
 

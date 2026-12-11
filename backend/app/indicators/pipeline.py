@@ -1,7 +1,7 @@
 """enriched 表计算流水线(§7.5 / §7.7 Step 2)。
 
 存储层 (enriched parquet):
-  仅存储基础行情窄表 (14 列), 指标和信号由各服务即时计算。
+  仅存储基础行情窄表 (18 列, 含分红因子 3 列), 指标和信号由各服务即时计算。
 
   存储列: symbol, date, OHLCV(前复权), volume, amount,
           raw_close, raw_high, raw_low, turnover_rate,
@@ -110,7 +110,9 @@ def invalidate_custom_signals() -> None:
     _custom_prev_fields_cache = None
 
 
-# enriched parquet 仅存储的列 (14 列)
+# enriched parquet 仅存储的列 (18 列)
+# 分红因子 3 列 (2026-12-11 并入标准 schema): 值由 dividend_factors 低频补齐
+# (每日管道全量回填 + 实时写入路径 carry-forward), compute 阶段恒为 null
 ENRICHED_STORAGE_COLS = [
     "symbol", "date",
     "open", "high", "low", "close",          # 前复权
@@ -120,6 +122,9 @@ ENRICHED_STORAGE_COLS = [
     "consecutive_limit_ups",                   # 递推状态, 需从历史 cum_sum
     "consecutive_limit_downs",
     "quote_ts",                                # 行情时间戳(ms): 盘后校验/量比折算/跨天完整性
+    "dividend_yield",                          # 近 12 个月股息率 (%)
+    "dividend_count",                          # 近 12 个月分红事件次数
+    "payout_ratio",                            # 股利支付率 (%)
 ]
 
 # 长任务等待实时发布让出的上限。实时行情每轮持有发布几毫秒到几百毫秒,
@@ -148,6 +153,9 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "turnover_rate":           "换手率",
     "consecutive_limit_ups":   "连板数",
     "consecutive_limit_downs": "连跌数",
+    "dividend_yield":          "股息率 (近12个月每股分红/收盘×100, %)",
+    "dividend_count":          "近12个月分红事件次数",
+    "payout_ratio":            "股利支付率 (近12个月每股分红/最近年报EPS×100, %)",
     # ── 基础指标 ─────────────────────────────────────────
     "prev_close":              "前收盘价",
     "change_pct":              "日涨跌幅(小数, 如 0.05 = 5%)",
@@ -1091,9 +1099,21 @@ def compute_enriched(
 
 
 def _select_storage_cols(df: pl.DataFrame) -> pl.DataFrame:
-    """写入 parquet 前裁剪到存储列 (14 列)。"""
+    """写入 parquet 前裁剪到存储列 (18 列); 分红因子列缺失时以 null 补齐,
+    保证 enriched 分区 schema 与写入方无关地统一。"""
     cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-    return df.select(cols)
+    out = df.select(cols)
+    null_fills = {
+        "dividend_yield": pl.Float64,
+        "dividend_count": pl.Int64,
+        "payout_ratio": pl.Float64,
+    }
+    missing = [c for c, dtype in null_fills.items() if c not in out.columns]
+    if missing:
+        out = out.with_columns(
+            [pl.lit(None, dtype=null_fills[c]).alias(c) for c in missing]
+        )
+    return out
 
 
 # ================================================================
@@ -1613,7 +1633,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                        publication: EnrichedPublication) -> int:
     """运行盘后管道:读 kline_daily + adj_factor → 前复权 + 计算存储列 → 写 enriched。
 
-    enriched 表仅存储 14 列基础行情窄表 (OHLCV + raw_close/high/low + turnover_rate + 连板数)。
+    enriched 表仅存储 18 列基础行情窄表 (OHLCV + raw_close/high/low + turnover_rate + 连板数 + 分红因子)。
 
     模式:
       - 全量 (symbols=None, new_dates_only=False):

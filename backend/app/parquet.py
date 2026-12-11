@@ -38,6 +38,11 @@ ENRICHED_STORAGE_SCHEMA: dict[str, pl.DataType] = {
     "consecutive_limit_ups": pl.UInt32,
     "consecutive_limit_downs": pl.UInt32,
     "quote_ts": pl.Int64,
+    # 分红因子 (2026-12-11 并入标准 schema): 旧分区缺列由 missing_columns=
+    # 'insert' 补 null, 与 ENRICHED_STORAGE_COLS / _select_storage_cols 对齐
+    "dividend_yield": pl.Float64,
+    "dividend_count": pl.Int64,
+    "payout_ratio": pl.Float64,
 }
 
 

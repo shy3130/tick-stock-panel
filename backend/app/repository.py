@@ -96,6 +96,32 @@ def daily_dirname(asset_type: str) -> str:
     return {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
 
 
+# 分红因子 3 列: enriched 存储列的一部分 (schema 18 列, 2026-12-11 并入标准
+# schema), 值由 dividend_factors 每日全量回填; 实时写入路径对这些列做
+# carry-forward, 防止行情覆写抹掉已补的值
+DIVIDEND_FACTOR_COLS = ("dividend_yield", "dividend_count", "payout_ratio")
+
+
+def _carry_forward_dividend_cols(incoming: pl.DataFrame, existing: pl.DataFrame) -> pl.DataFrame:
+    """incoming 分红因子列为空时从 existing 按 symbol 带值 (coalesce 语义)。
+
+    实时行情路径只重算行情/指标列, 分红列必然为 null —— 不带值会抹掉每日
+    管道补进分区的值。incoming 已有非空值的行以 incoming 为准。
+    """
+    if incoming.is_empty() or existing.is_empty():
+        return incoming
+    have = [c for c in DIVIDEND_FACTOR_COLS if c in incoming.columns and c in existing.columns]
+    if not have:
+        return incoming
+    lookup = existing.select(["symbol"] + have).unique(subset=["symbol"], keep="last")
+    incoming = incoming.join(lookup, on="symbol", how="left", suffix="_carry")
+    for c in have:
+        incoming = incoming.with_columns(
+            pl.coalesce(pl.col(c), pl.col(f"{c}_carry")).alias(c)
+        ).drop(f"{c}_carry")
+    return incoming
+
+
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
 _LIVE_AGG_WINDOW_BARS = 60
 
@@ -627,7 +653,7 @@ class KlineRepository:
     def _refresh_enriched_impl(self) -> None:
         """从 parquet 加载 enriched 最新日到内存 + 构建聚合表。
 
-        enriched parquet 仅存 14 列基础数据。启动时读入历史数据并即时计算完整指标，
+        enriched parquet 仅存 18 列基础数据。启动时读入历史数据并即时计算完整指标，
         将结果缓存在内存中供各服务使用。
 
         优化: 扩大历史读取范围, 同时缓存完整历史 (含指标), 供 filter_history 策略直接复用。
@@ -649,7 +675,7 @@ class KlineRepository:
                 logger.info("enriched refresh skipped: no latest date (%.2fs)", time.perf_counter() - started)
                 return
 
-            # Step 1: 直接读最新日期的分区文件 (仅 14 列)
+            # Step 1: 直接读最新日期的分区文件 (仅 18 列)
             enriched_dir = self.store.data_dir / "kline_daily_enriched"
             ds = latest.isoformat() if hasattr(latest, "isoformat") else str(latest)
             target_parquet = enriched_dir / f"date={ds}" / "part.parquet"
@@ -666,7 +692,7 @@ class KlineRepository:
                 logger.info("enriched refresh skipped: latest parquet empty (%.2fs)", time.perf_counter() - started)
                 return
 
-            # Step 2: 读近 300 天 14 列数据 → compute → filter(latest) → 缓存
+            # Step 2: 读近 300 天 18 列数据 → compute → filter(latest) → 缓存
             # 300 日历天 ≈ 210 交易日, 覆盖 filter_history 最大 lookback(90) + warmup(60)
             try:
                 from datetime import timedelta
@@ -753,9 +779,9 @@ class KlineRepository:
             except EnrichedGenerationUnavailableError:
                 raise
             except Exception as e:  # noqa: BLE001
-                logger.warning("enriched 即时计算失败, 使用原始 14 列缓存: %s", e)
+                logger.warning("enriched 即时计算失败, 使用原始存储列缓存: %s", e)
 
-            # 降级: 直接使用 14 列数据 + 构建 live_agg
+            # 降级: 直接使用存储列数据 + 构建 live_agg
             self._enriched_cache = df_latest
             self._enriched_cache_date = latest
             step = time.perf_counter()
@@ -1640,7 +1666,7 @@ class KlineRepository:
         warmup_start = start - timedelta(days=150)
 
         if df.is_empty():
-            # 扫描14列 parquet
+            # 扫描存储列 parquet
             df = self._scan_daily_symbol(symbol, warmup_start, end, None)
             if not df.is_empty():
                 df = self._compute_enriched_range(df)
@@ -2532,12 +2558,11 @@ class KlineRepository:
         self._write_daily_partition(df, "kline_daily")
 
     def append_enriched(self, df: pl.DataFrame) -> None:
-        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
+        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 18 列存储列。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_daily_enriched")
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
@@ -2547,12 +2572,11 @@ class KlineRepository:
         self._write_daily_partition(df, "kline_index_daily")
 
     def append_index_enriched(self, df: pl.DataFrame) -> None:
-        """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
+        """按日分区写入指数 enriched 数据 (统一 18 列存储 schema, 分红列恒 null)。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_index_enriched")
 
     def append_etf_daily(self, df: pl.DataFrame) -> None:
@@ -2562,12 +2586,11 @@ class KlineRepository:
         self._write_daily_partition(df, "kline_etf_daily")
 
     def append_etf_enriched(self, df: pl.DataFrame) -> None:
-        """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
+        """按日分区写入 ETF enriched 数据 (统一 18 列存储 schema, 分红列恒 null)。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_etf_enriched")
 
     def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
@@ -2762,6 +2785,11 @@ class KlineRepository:
             keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
             incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
             merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
+            # schema 归一化: 修复重算行不带分红列时 (分区可能只剩被修复股票,
+            # diagonal 拼不出 18 列), 补 null 保持与标准存储 schema 一致
+            # (分红值由每日管道 backfill_dividend_factors 自愈)
+            from app.indicators.pipeline import _select_storage_cols
+            merged = _select_storage_cols(merged)
             if merged.equals(existing) and len(paths) <= 1:
                 continue
             with self._write_lock:
@@ -2932,7 +2960,8 @@ class KlineRepository:
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
                 return incoming.sort(["symbol", "date"])
-            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+            inc = _carry_forward_dividend_cols(incoming, existing)
+            return pl.concat([existing, inc], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             ).sort(["symbol", "date"])
 
@@ -3037,9 +3066,8 @@ class KlineRepository:
             )
         merged_cache = merged_cache.sort(["symbol"])
 
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols).sort(["symbol"])
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df).sort(["symbol"])
         base = self.store.data_dir / table
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
@@ -3110,9 +3138,8 @@ class KlineRepository:
         else:
             return
 
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols).sort(["symbol"])
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df).sort(["symbol"])
         base = self.store.data_dir / table
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
         out = base / f"date={ds}" / "part.parquet"
@@ -3125,6 +3152,8 @@ class KlineRepository:
         # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
         # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
         existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+        # 分红列 carry-forward: 实时重算的行情行不带分红值, 防止覆写抹掉每日管道补的值
+        df_storage = _carry_forward_dividend_cols(df_storage, existing)
         with self._write_lock:
             self._write_partition_locked(out, df_storage, existing, publication)
 
