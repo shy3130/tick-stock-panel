@@ -62,7 +62,8 @@ export function useAuctionSeries(
     },
     enabled: !!cfg && symbolsKey.length > 0,
     staleTime: 5 * 60_000,
-    placeholderData: prev => prev,
+    placeholderData: (prev, query) => query?.queryKey[1] === `auction:intraday:${cfgKey}`
+      && query.queryKey[2] === (date ?? '') ? prev : undefined,
   })
 
   return cfg ? (query.data ?? {}) : {}

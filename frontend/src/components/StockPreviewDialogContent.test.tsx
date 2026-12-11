@@ -11,10 +11,11 @@ import type { Props } from './StockPreviewDialogContent'
 
 vi.mock('./StockPanel', () => ({
   StockPanel: ({
-    symbol, dateRange, infoBarOnly, customIndicators, visibleBars, onCustomizeInfoBar, showInfoBarCustomizer,
+    symbol, dateRange, strategyDate, infoBarOnly, customIndicators, visibleBars, onCustomizeInfoBar, showInfoBarCustomizer,
   }: {
     symbol: string
-    dateRange: { start: string }
+    dateRange: { start: string; end: string }
+    strategyDate?: string
     infoBarOnly?: boolean
     customIndicators?: boolean
     visibleBars?: number | 'all'
@@ -22,8 +23,8 @@ vi.mock('./StockPanel', () => ({
     showInfoBarCustomizer?: boolean
   }) => (
     <>
-      {infoBarOnly ? <span>行情</span> : (
-        <span data-custom-indicators={!!customIndicators} data-visible-bars={visibleBars}>日线 {symbol} {dateRange.start}</span>
+      {infoBarOnly ? <span data-quote-end={dateRange.end}>行情</span> : (
+        <span data-end={dateRange.end} data-strategy-date={strategyDate} data-custom-indicators={!!customIndicators} data-visible-bars={visibleBars}>日线 {symbol} {dateRange.start}</span>
       )}
       {showInfoBarCustomizer !== false && onCustomizeInfoBar && (
         <button type="button" aria-label="自定义信息条" onClick={onCustomizeInfoBar} />
@@ -34,6 +35,9 @@ vi.mock('./StockPanel', () => ({
 vi.mock('./StockMultiDayIntradayChart', () => ({
   StockMultiDayIntradayChart: ({ symbol, days, customIndicators }: { symbol: string; days: number; customIndicators?: boolean }) =>
     <span data-custom-indicators={!!customIndicators}>分钟线 {symbol} {days}日</span>,
+}))
+vi.mock('./StockIntradayChart', () => ({
+  StockIntradayChart: ({ symbol, date }: { symbol: string; date: string }) => <span>当日分时 {symbol} {date}</span>,
 }))
 vi.mock('./monitor/RuleEditor', () => ({ RuleEditor: () => null }))
 
@@ -63,7 +67,7 @@ afterEach(() => {
   vi.resetModules()
 })
 
-async function setup(slots: FrontendSlotRegistration[] = []) {
+async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: string) {
   const registry = await import('@/extensions/registry')
   if (slots.length) {
     await registry.loadFrontendExtensions({
@@ -75,7 +79,7 @@ async function setup(slots: FrontendSlotRegistration[] = []) {
   const { StockPreviewDialogContent } = await import('./StockPreviewDialogContent')
   const render = (stock: Pick<Props, 'symbol' | 'name'>) => {
     root.render(<QueryClientProvider client={client}>
-      <StockPreviewDialogContent {...stock} onClose={() => {}} navList={[first, second]}
+      <StockPreviewDialogContent {...stock} strategyDate={strategyDate} onClose={() => {}} navList={[first, second]}
         onNavigate={(symbol, name) => render({ symbol, name })} />
     </QueryClientProvider>)
   }
@@ -100,6 +104,41 @@ function tabs() {
 function panel() {
   return host.querySelector<HTMLElement>('[role=tabpanel]')!
 }
+
+it('策略详情的日 K 覆盖较早的策略日并延伸到最新，切股和切换标签后分时仍使用策略日', async () => {
+  const date = '2025-11-04'
+  const today = '2026-11-06'
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(today + 'T04:00:00Z'))
+  const render = await setup([], date)
+  expect(panel().querySelector('[data-end]')?.getAttribute('data-end')).toBe(today)
+  const start = panel().querySelector('[data-end]')!.textContent!.split(' ').at(-1)!
+  expect(start <= date).toBe(true)
+  expect(button('半年').getAttribute('aria-pressed')).toBe('false')
+  expect(panel().querySelector('[data-strategy-date]')?.getAttribute('data-strategy-date')).toBe(date)
+  click('分时')
+  expect(panel().querySelector('[data-quote-end]')?.getAttribute('data-quote-end')).toBe(date)
+  expect(panel().textContent).toContain('当日分时 ' + first.symbol + ' ' + date)
+  await render(second)
+  expect(panel().textContent).toContain('当日分时 ' + second.symbol + ' ' + date)
+  click('日 K')
+  expect(panel().querySelector('[data-end]')?.getAttribute('data-end')).toBe(today)
+  expect(panel().textContent).toContain(second.symbol + ' ' + start)
+  click('半年')
+  expect(panel().textContent).toContain(second.symbol + ' 2026-05-06')
+  expect(button('半年').getAttribute('aria-pressed')).toBe('true')
+  click('分时')
+  expect(panel().querySelector('[data-quote-end]')?.getAttribute('data-quote-end')).toBe(date)
+})
+
+it('近期的策略保留半年日 K 窗口，当天的策略也只打开单日分时', async () => {
+  const date = '2026-11-06'
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(date + 'T04:00:00Z'))
+  await setup([], date)
+  expect(button('半年').getAttribute('aria-pressed')).toBe('true')
+  expect(panel().textContent).toContain(first.symbol + ' 2026-05-06')
+  click('分时')
+  expect(panel().textContent).toContain('当日分时 ' + first.symbol + ' ' + date)
+})
 
 it('没有扩展时，日 K 和分时正常切换，保留各自区间并刷新对应行情', async () => {
   await setup()

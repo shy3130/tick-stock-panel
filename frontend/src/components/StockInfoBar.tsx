@@ -169,11 +169,14 @@ export function StockInfoBar({
 
   const totalShares = stockInfo?.total_shares
   const floatShares = stockInfo?.float_shares
-  const marketCap = totalShares ? close * totalShares : null
-  const floatMarketCap = floatShares ? close * floatShares : null
-  const turnoverRate = floatShares && latest.volume
+  const historical = freshness?.state === 'historical'
+  const marketPrice = historical ? (latest.raw_close ?? close) : close
+  const marketCap = totalShares ? marketPrice * totalShares : null
+  const floatMarketCap = floatShares ? marketPrice * floatShares : null
+  const estimatedTurnover = floatShares && latest.volume
     ? (Number(latest.volume) * 100 / floatShares * 100)
     : null
+  const turnoverRate = historical ? (latest.turnover_rate ?? estimatedTurnover) : estimatedTurnover
 
   const displayName = stockInfo?.name ?? name ?? ''
   const extData = stockInfo?.ext ?? {}

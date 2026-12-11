@@ -41,16 +41,19 @@ const eventTextColor = (event: EventMarker, row: OHLC, theme: Theme) => event.ev
   : event.event === 'limit_down' ? EVENT_COLORS.limit_down.label[theme] : eventBodyColor(event.event, row, theme)
 
 export function LightweightDaily({ data, assetType, symbol = '', height = 480, activeIndicators = [], showMA = true, showInfoBar = true,
-  markers = [], ranges, priceLines, showMarkers = true, markerStyle = 'label', volumeCompare = { enabled: true, days: 1 }, addedDate,
+  markers = [], ranges, priceLines, showMarkers = true, markerStyle = 'label', volumeCompare = { enabled: true, days: 1 }, addedDate, strategyDate,
   linkedPrice, onDateClick, onPriceDoubleClick, visibleBars, stockInfo, customIndicatorValues, customVolumeCompare, alignedLayout = false, mainTimeAxis = false, reservedBottomSpace }: DailyChartProps) {
   const rows = useMemo(() => validDailyRows(data), [data])
+  const strategyIndex = useMemo(() => strategyDate ? rows.findIndex(row => row.date === strategyDate) : -1, [rows, strategyDate])
+  const markedDate = strategyIndex >= 0 ? strategyDate : undefined
+  const minimumInitialBars = strategyIndex >= 0 ? rows.length - Math.max(0, strategyIndex - 1) : undefined
   const precision = pricePrecision(assetType)
   const theme = useTheme()
   const color = (key: keyof typeof LINE_COLORS) => LINE_COLORS[key][theme]
   const volumeMAs = useMemo(() => ({ 5: volMaN(rows, 5), 10: volMaN(rows, 10) }), [rows])
   // 完整区间的截止日改变时重新适配，同一交易日的实时更新保留用户视口。
   const fitEnd = visibleBars === 'all' ? rows.at(-1)?.date ?? '' : ''
-  const scope = `${symbol}:${rows[0]?.date ?? ''}:${fitEnd}:${visibleBars ?? ''}:${ranges?.map(range => `${range.start}:${range.end}`).join(';') ?? ''}`
+  const scope = `${symbol}:${rows[0]?.date ?? ''}:${fitEnd}:${visibleBars ?? ''}:${markedDate ?? ''}:${ranges?.map(range => `${range.start}:${range.end}`).join(';') ?? ''}`
   const [hover, setHover] = useState<{ scope: string; time: string } | null>(null)
   const index = hover?.scope === scope ? rows.findIndex(d => d.date === hover.time) : -1
   const i = index >= 0 ? index : rows.length - 1
@@ -120,10 +123,17 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
   const paneDrawings = useMemo(() => indicatorPaneDrawings(customIndicatorValues, 'daily', selected.length + 1), [customIndicatorValues, selected.length])
   const annotations = useMemo(() => {
     const addedRow = addedDate ? rows.filter(r => r.date <= addedDate).at(-1) : null
-    return { dates: rows.map(r => r.date), ranges, priceLines, drawings: paneDrawings[0],
-      verticals: addedRow ? [{ time: addedRow.date, label: '自选', color: '#3B82F6' }] : [],
+    const dates = rows.map(r => r.date)
+    const verticals = []
+    if (markedDate) {
+      const label = addedRow?.date === markedDate ? '策略日 · 自选' : '策略日'
+      verticals.push({ time: markedDate, label, color: C.purple })
     }
-  }, [rows, ranges, priceLines, addedDate, paneDrawings])
+    if (addedRow && addedRow.date !== markedDate) {
+      verticals.push({ time: addedRow.date, label: '自选', color: C.blue })
+    }
+    return { dates, ranges, priceLines, drawings: paneDrawings[0], verticals }
+  }, [rows, ranges, priceLines, addedDate, markedDate, paneDrawings])
   const volumeLabels = useMemo(() => selected.includes('vol') && volumeCompare.enabled ? rows.flatMap((row, idx) => {
     const ratio = volumeRatioAt(rows, idx, volumeCompare.days)
     return ratio == null ? [] : [{ time: row.date, value: row.volume ?? 0, text: `${ratio.toFixed(1)}x` }]
@@ -184,7 +194,7 @@ export function LightweightDaily({ data, assetType, symbol = '', height = 480, a
     </div>}
     <FinancialPlot scope={scope} series={model} height={plotHeight} reservedBottomSpace={reservedBottomSpace} paneHeights={paneHeights} pricePrecision={precision} lockPaneHeights={alignedLayout} mainTimeAxis={mainTimeAxis}
       markers={chartMarkers} annotations={annotations} volumeLabels={volumeLabels} paneLabels={paneLabels} paneTitles={paneTitles} paneReadouts={paneReadouts} paneDrawings={paneDrawings}
-      linkedPrice={linkedPrice} visibleBars={visibleBars} currentPrice={rows.at(-1)?.close}
+      linkedPrice={linkedPrice} visibleBars={visibleBars} minimumInitialBars={minimumInitialBars} currentPrice={rows.at(-1)?.close}
       onHover={time => setHover(time ? { scope, time } : null)} onSelect={onDateClick} onPriceDoubleClick={onPriceDoubleClick} />
   </div>
 }

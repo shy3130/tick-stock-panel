@@ -27,6 +27,8 @@ interface Props {
   lockPaneHeights?: boolean
   mainTimeAxis?: boolean
   visibleBars?: number | 'all'
+  /** 日线首屏至少显示的根数，以容纳较早的标记和最新行情。 */
+  minimumInitialBars?: number
   intraday?: boolean
   markers?: SeriesMarker<Time>[]
   annotations?: AnnotationData
@@ -61,6 +63,7 @@ export function FinancialPlot(props: Props) {
   const chartRef = useRef<IChartApi | null>(null)
   const seriesRef = useRef(new Map<string, { api: ISeriesApi<SeriesType>; data: PlotData[]; pane: number; type: PlotSeries['type']; scale?: string }>())
   const propsRef = useRef(props); propsRef.current = props
+  const minBarSpacing = props.intraday || props.minimumInitialBars ? 0.01 : 0.5
   const scopeRef = useRef<string | null>(null)
   const initialRange = useRef({ pending: false, frame: 0 })
   const markerRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null)
@@ -98,8 +101,8 @@ export function FinancialPlot(props: Props) {
         timeVisible: !!propsRef.current.intraday,
         ...(propsRef.current.rightOffsetPixels ? { rightOffsetPixels: propsRef.current.rightOffsetPixels } : {}),
         lockVisibleTimeRangeOnResize: propsRef.current.visibleBars !== undefined,
-        // 20 日约 4820 个分钟位置，窄屏也要能完整适配所选时段。
-        minBarSpacing: propsRef.current.intraday ? 0.01 : 0.5,
+        // 多日分时或跨度较长的策略复盘在窄屏也要能完整适配。
+        minBarSpacing: propsRef.current.intraday || propsRef.current.minimumInitialBars ? 0.01 : 0.5,
         tickMarkFormatter: (time: Time, kind: number) => {
           const key = timeKey(time)
           return typeof time === 'number' && kind >= 3 ? intradayTimeLabel(time).slice(11) : key.slice(5, 10)
@@ -195,9 +198,9 @@ export function FinancialPlot(props: Props) {
       rightPriceScale: { ...(intraday ? { autoScale: true } : {}), entireTextOnly: intraday,
         scaleMargins: intraday ? PRICE_MARGINS.intraday : PRICE_MARGINS.daily },
       timeScale: { visible: !props.mainTimeAxis, timeVisible: intraday, fixRightEdge: !intraday && !props.rightOffsetPixels, rightOffset: 0,
-        minBarSpacing: intraday ? 0.01 : 0.5, lockVisibleTimeRangeOnResize: props.visibleBars !== undefined },
+        minBarSpacing, lockVisibleTimeRangeOnResize: props.visibleBars !== undefined },
     })
-  }, [props.intraday, props.visibleBars, props.lockPaneHeights, props.mainTimeAxis])
+  }, [props.intraday, props.visibleBars, props.lockPaneHeights, props.mainTimeAxis, minBarSpacing])
 
   useEffect(() => {
     const chart = chartRef.current
@@ -321,7 +324,8 @@ export function FinancialPlot(props: Props) {
       if (props.visibleBars === 'all') chart.timeScale().fitContent()
       else if (count > 0) {
         // 默认每格约 12 px；宽窗不画粗柱，窄窗也保留可读的实体和间隔。
-        const bars = props.visibleBars ?? Math.max(32, Math.min(90, Math.round(chart.timeScale().width() / 12)))
+        const preferredBars = props.visibleBars ?? Math.max(32, Math.min(90, Math.round(chart.timeScale().width() / 12)))
+        const bars = Math.max(preferredBars, props.minimumInitialBars ?? 0)
         const offsetPixels = props.rightOffsetPixels
         if (offsetPixels && chart.timeScale().width() > offsetPixels) {
           // 右侧像素留白按比例换算成额外的空白 bar，保证标签带出现后可见蜡烛数不变。
@@ -342,7 +346,7 @@ export function FinancialPlot(props: Props) {
     } else if (view) chart.timeScale().setVisibleLogicalRange(view)
     if (reset) props.onHover?.(null)
     scopeRef.current = props.scope
-  }, [props.scope, props.series, props.paneHeights, props.intraday, props.visibleBars, props.pricePrecision, props.mainTimeAxis, props.paneLabels])
+  }, [props.scope, props.series, props.paneHeights, props.intraday, props.visibleBars, props.minimumInitialBars, props.pricePrecision, props.mainTimeAxis, props.paneLabels])
 
   useEffect(() => {
     if (props.mainTimeAxis) {

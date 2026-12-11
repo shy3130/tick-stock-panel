@@ -130,6 +130,23 @@ it('fits a newly selected trade of the same symbol without resetting the viewpor
   expect(native.createChart).toHaveBeenCalledOnce()
 })
 
+it('marks the exact strategy candle even with event markers hidden and handles a missing session', async () => {
+  const rows = ['2026-11-04', '2026-11-06'].map(date => ({ date, open: 10, high: 11, low: 9, close: 10 }))
+  const updates = vi.spyOn(ChartAnnotations.prototype, 'update')
+  try {
+    const render = (strategyDate: string, addedDate?: string) => act(async () => root.render(
+      <LightweightDaily data={rows} strategyDate={strategyDate} addedDate={addedDate} showMarkers={false} />))
+    const lines = () => updates.mock.calls.map(([annotations]) => annotations)
+      .filter(annotations => annotations.verticals).at(-1)?.verticals
+    await render('2026-11-06')
+    expect(lines()).toEqual([expect.objectContaining({ time: '2026-11-06', label: '策略日' })])
+    await render('2026-11-06', '2026-11-06')
+    expect(lines()).toEqual([expect.objectContaining({ time: '2026-11-06', label: '策略日 · 自选' })])
+    await render('2026-11-05')
+    expect(lines()).toEqual([])
+  } finally { updates.mockRestore() }
+})
+
 it('draws bounded replay prices across the selected minute session and omits them outside the holding period', async () => {
   const updates = vi.spyOn(ChartAnnotations.prototype, 'update')
   try {
@@ -620,6 +637,27 @@ it('starts daily candles at a readable density and keeps the viewport when chang
   await render()
   expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 0, to: 10 })
   expect(native.chart.addCustomSeries).toHaveBeenCalledTimes(2)
+})
+
+it('fits the strategy candle and the latest bar together on open and preserves subsequent manual zoom', async () => {
+  const rows = Array.from({ length: 120 }, (_, i) => ({
+    date: new Date(Date.UTC(2026, 0, i + 1)).toISOString().slice(0, 10),
+    open: 10, high: 12, low: 9, close: 11,
+  }))
+  const render = (strategyDate: string, activeIndicators: string[] = [], data = rows) => act(async () => root.render(
+    <LightweightDaily symbol="A" data={data} strategyDate={strategyDate} visibleBars={60} activeIndicators={activeIndicators} />))
+  await render(rows[10].date)
+  const initial = native.timeScale.setVisibleLogicalRange.mock.lastCall![0]
+  expect(initial.from).toBeLessThanOrEqual(10)
+  expect(initial.to).toBe(119)
+  native.timeScale.getVisibleLogicalRange.mockReturnValueOnce({ from: 45, to: 82 })
+  await render(rows[10].date, ['vol'])
+  expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 45, to: 82 })
+  native.timeScale.getVisibleLogicalRange.mockReturnValueOnce({ from: 45, to: 82 })
+  await render(rows[10].date, ['vol'], [...rows, { ...rows[119], date: '2026-05-01' }])
+  expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 45, to: 82 })
+  await render(rows[100].date, ['vol'])
+  expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 60, to: 119 })
 })
 
 it('keeps the initial 60 bars when indicators update before the first draw', async () => {

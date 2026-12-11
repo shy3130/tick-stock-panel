@@ -122,6 +122,23 @@ def _carry_forward_dividend_cols(incoming: pl.DataFrame, existing: pl.DataFrame)
     return incoming
 
 
+def enriched_partition_dates(
+    data_dir: Path, asset_type: str, start: date | None = None, end: date | None = None,
+) -> list[date]:
+    """枚举已发布策略行情文件的日期，不扫描行情行。"""
+    dates: set[date] = set()
+    for partition in (data_dir / enriched_dirname(asset_type)).glob("date=*"):
+        try:
+            day = date.fromisoformat(partition.name.removeprefix("date="))
+        except ValueError:
+            continue
+        if (start is not None and day < start) or (end is not None and day > end):
+            continue
+        if (partition / "part.parquet").is_file():
+            dates.add(day)
+    return sorted(dates)
+
+
 # 盘中递推状态的最长窗口 (交易日): MA60 部分和 tail(59)、60 日动量 tail(60)
 _LIVE_AGG_WINDOW_BARS = 60
 
@@ -699,14 +716,19 @@ class KlineRepository:
 
                 from app.indicators.pipeline import compute_enriched_history_window
                 start_full = latest - timedelta(days=300)
-                read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
-                                         "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low"]
-                             if c in df_latest.columns]
                 lf = (
                     scan_enriched_parquet(self._enriched_glob)
                     .filter(pl.col("date") >= start_full)
                     .sort(["symbol", "date"])
                 )
+                lf_cols = set(lf.collect_schema().names())
+                # 换手率/连板是存储列: 必须随行透传, 无 instruments 无从重算时
+                # 历史帧仍可用 (有 instruments 时由 compute_limit_signals 重算);
+                # 按扫描 schema 筛选而非仅看最新日分区, 避免最新日缺列拖累历史分区 (#622)
+                read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
+                                         "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low",
+                                         "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
+                             if c in lf_cols]
 
                 step = time.perf_counter()
                 logger.info("enriched refresh step start: collect history from %s", start_full)

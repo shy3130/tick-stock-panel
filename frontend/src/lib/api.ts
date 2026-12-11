@@ -2884,10 +2884,11 @@ export interface LabReport {
 }
 
 // ===== API surface =====
-function listQuoteParams(extColumns?: string, includeEvents = false): string {
+function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
   const params = new URLSearchParams()
   if (extColumns) params.set('ext_columns', extColumns)
   if (includeEvents) params.set('include_events', 'true')
+  if (asOf) params.set('as_of', asOf)
   return params.size ? `?${params}` : ''
 }
 
@@ -3863,6 +3864,8 @@ export const api = {
   ),
   dataVersions: () => request<{ versions: Record<string, string> }>('/api/intraday/data-versions', { quiet: true }),
 
+  screenerTradingDates: (assetType: 'stock' | 'etf') =>
+    request<{ available_dates: string[]; holiday_dates: string[] }>(`/api/screener/trading-dates?asset_type=${assetType}`, { quiet: true }),
   // timeframe='all' 时不传参数 → 后端不过滤周期, 返回日线+分钟合并列表
   screenerStrategies: async (assetType?: 'stock' | 'etf' | 'index', timeframe: '1d' | '1m' | 'all' = '1d') => {
     const data = await request<{
@@ -3890,15 +3893,19 @@ export const api = {
     request<ScreenerRunAllSummary>(
       '/api/screener/run_all', { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS, body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe, summary_only: true, ensure }) },
     ),
-  screenerCachedSummary: (taskId?: string) =>
-    request<ScreenerCachedSummary>('/api/screener/cached-summary' + (taskId ? `?task_id=${encodeURIComponent(taskId)}` : '')),
-  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false) =>
+  screenerCachedSummary: (taskId?: string, asOf?: string) => {
+    const params = new URLSearchParams()
+    if (taskId) params.set('task_id', taskId)
+    if (asOf) params.set('as_of', asOf)
+    return request<ScreenerCachedSummary>(`/api/screener/cached-summary${params.size ? `?${params}` : ''}`)
+  },
+  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false, asOf?: string) =>
     request<ScreenerCachedResult>(
-      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents)}`,
+      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents, asOf)}`,
     ),
-  screenerCached: (extColumns?: string, includeEvents = false) =>
+  screenerCached: (extColumns?: string, includeEvents = false, asOf?: string) =>
     request<{ as_of: string | null; results: Record<string, { total: number; as_of: string; rows: any[] }>; today_ever_matched: Record<string, string[]> | null; today_ever_rows: Record<string, Record<string, any>> | null; updated_at: number | null }>(
-      `/api/screener/cached${listQuoteParams(extColumns, includeEvents)}`,
+      `/api/screener/cached${listQuoteParams(extColumns, includeEvents, asOf)}`,
     ),
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),

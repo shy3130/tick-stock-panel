@@ -808,12 +808,15 @@ def compute_limit_signals(
 
     # 计算换手率(%) = volume(手) * 10000 / float_shares(股)
     if "turnover_rate" in want and "float_shares" in df.columns and "volume" in df.columns:
-        df = df.with_columns(
+        computed = (
             pl.when(pl.col("float_shares") > 0)
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
-              .alias("turnover_rate")
         )
+        # 股本缺失算不出时保留已落盘的换手率 (同为百分数口径), 不把有效值冲成空 (#622)
+        if "turnover_rate" in df.columns:
+            computed = pl.coalesce(computed, pl.col("turnover_rate").cast(pl.Float64, strict=False))
+        df = df.with_columns(computed.alias("turnover_rate"))
     elif "turnover_rate" in want and "turnover_rate" not in df.columns:
         df = df.with_columns(pl.lit(None).cast(pl.Float64).alias("turnover_rate"))
 
@@ -2300,6 +2303,18 @@ def compute_enriched_today(
     # ---- 涨跌停判定价 + 换手率 + 连板 (信号布尔列由定义注入) ----
     if instruments is not None and not instruments.is_empty():
         df = _compute_limit_signals_today(df, instruments)
+    else:
+        # 无 instruments 时无法可靠算换手率与连板: 补显式空值列保持存储 schema 完整,
+        # 绝不伪装为 0, 同时避免下游策略按列名引用直接 ColumnNotFoundError (#622)
+        missing_storage: list[pl.Expr] = []
+        if "turnover_rate" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
+        if "consecutive_limit_ups" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_ups"))
+        if "consecutive_limit_downs" not in df.columns:
+            missing_storage.append(pl.lit(None, dtype=pl.UInt32).alias("consecutive_limit_downs"))
+        if missing_storage:
+            df = df.with_columns(missing_storage)
 
     # ---- 清理内部列 ----
     drop_cols = [
@@ -2381,15 +2396,22 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
 
     df = df.join(inst_subset, on="symbol", how="left", suffix="_inst")
 
-    # 换手率: API 有则直接用, 无则从 float_shares 计算
-    if "turnover_rate" not in df.columns:
-        if "float_shares" in df.columns and "volume" in df.columns:
+    # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
+    if "float_shares" in df.columns and "volume" in df.columns:
+        computed = (
+            pl.when(pl.col("float_shares") > 0)
+              .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
+              .otherwise(None)
+        )
+        if "turnover_rate" in df.columns:
             df = df.with_columns(
-                pl.when(pl.col("float_shares") > 0)
-                  .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
-                  .otherwise(None)
+                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
                   .alias("turnover_rate")
             )
+        else:
+            df = df.with_columns(computed.alias("turnover_rate"))
+    elif "turnover_rate" not in df.columns:
+        df = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("turnover_rate"))
 
     # 涨跌停 (用 raw_close / raw_high 和前一日原始收盘价)
     # 历史复权因子无法证明当日的除权参考价。缺少行情参考价时，仅采用当日权威限价。

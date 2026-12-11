@@ -18,7 +18,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.4.3'
+        default: 'v0.4.4'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -467,6 +467,8 @@ jobs:
           generate_release_notes: true   # 自动从 commit 生成 changelog
           body: |
             ## 桌面客户端 ${{ github.event.inputs.version }}
+
+            [本版变化与升级说明](https://github.com/${{ github.repository }}/blob/${{ github.event.inputs.version }}/docs/release-${{ github.event.inputs.version }}.md)
 
             ### ⬇️ 下载
 

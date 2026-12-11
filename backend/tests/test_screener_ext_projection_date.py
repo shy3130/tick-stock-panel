@@ -6,12 +6,13 @@
 是「过滤了人气<=1000, 结果里却有 1300 多」的假故障。
 
 修复: `_load_ext_value_maps` 增加 as_of; 扫描结果类调用方 (run/run_preset/run_all/
-cached/cached-result) 按结果日期取分区, 该日期无分区时回退最新; as_of=None 的
+cached/cached-result) 按结果日期取分区, 该日期无分区时留空; as_of=None 的
 实时/自选/个股详情场景维持「最新分区」的当前值语义。
 """
 from __future__ import annotations
 
-from datetime import date
+import os
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,11 +25,11 @@ D1 = date(2026, 10, 9)
 D2 = date(2026, 10, 10)
 
 
-def _config() -> ExtConfig:
+def _config(mode="timeseries") -> ExtConfig:
     return ExtConfig(
         id="heat",
         label="人气",
-        mode="timeseries",
+        mode=mode,
         fields=[
             ExtField("symbol", "string", "代码"),
             ExtField("rank", "int", "人气"),
@@ -56,6 +57,17 @@ def _repo(data_dir: Path):
     return SimpleNamespace(store=SimpleNamespace(db=None, data_dir=data_dir))
 
 
+def test_only_the_day_of_a_saved_snapshot_can_use_its_values_for_history(data_dir):
+    cfg = _config("snapshot")
+    ExtConfigStore(data_dir).upsert(cfg)
+    rows_to_parquet([{"symbol": "A.SZ", "rank": 13}], cfg, data_dir)
+    timestamp = datetime(2026, 10, 9, 17, 30, tzinfo=UTC).timestamp()  # 北京时间 10 日
+    os.utime(data_dir / "ext_data" / cfg.id / "part.parquet", (timestamp, timestamp))
+    repo = _repo(data_dir)
+    assert screener._load_ext_value_maps(repo, "heat.rank", str(D1))["heat__rank"] == {}
+    assert screener._load_ext_value_maps(repo, "heat.rank", str(D2))["heat__rank"] == {"A.SZ": 13}
+
+
 def test_ext_projection_uses_result_date_partition(data_dir):
     """as_of 给定时取结果日分区 (与叠加条件过滤同一天), 与最新分区互不串用。"""
     _write(data_dir, D1, {"000058.SZ": 779, "002617.SZ": 39})
@@ -73,13 +85,15 @@ def test_ext_projection_uses_result_date_partition(data_dir):
     assert again == same_day
 
 
-def test_ext_projection_falls_back_to_latest_when_date_missing(data_dir):
-    """结果日无分区 (扩展表上线前) → 回退最新分区, 避免整列空白。"""
+def test_missing_ext_partition_stays_empty_even_when_latest_is_cached(data_dir):
     _write(data_dir, D2, {"000058.SZ": 1316})
     repo = _repo(data_dir)
 
-    vmap = screener._load_ext_value_maps(repo, "heat.rank", as_of="2026-08-01")["heat__rank"]
-    assert vmap == {"000058.SZ": 1316}
+    maps = screener._ext_maps_for_dates(repo, "heat.rank", {None, "2026-08-01"})
+    assert maps[None]["heat__rank"] == {"000058.SZ": 1316}
+    row = {"symbol": "000058.SZ", "heat__rank": 1316}
+    projected = screener._row_with_ext(row, screener._maps_for_date(maps, "2026-08-01"))
+    assert projected["heat__rank"] is None
 
 
 def test_cached_payload_projection_matches_each_result_date(data_dir):

@@ -14,6 +14,7 @@ import { StockPreviewSettingsDialog } from '@/components/StockPreviewSettingsDia
 import { NavPager, NavWrapToast } from '@/components/NavPager'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import { StockMultiDayIntradayChart } from '@/components/StockMultiDayIntradayChart'
+import { StockIntradayChart } from '@/components/StockIntradayChart'
 import { DatePicker } from '@/components/DatePicker'
 import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { PriceAlertDialog } from '@/components/stock-analysis/PriceAlertDialog'
@@ -32,6 +33,8 @@ import { getFrontendSlotRegistrations } from '@/extensions/registry'
 export interface Props {
   symbol: string | null
   name?: string
+  /** 从策略结果进入时，日 K 标记该交易日，分时默认打开该交易日。 */
+  strategyDate?: string
   onClose: () => void
   /** 触发信息 (来自监控触发记录, 有值时在顶栏下方显示) */
   triggerInfo?: {
@@ -99,7 +102,7 @@ function fmtAbnormalCalcTime(asofSec: number): string {
 }
 
 
-export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
+export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose, triggerInfo, navList: navListSource, onNavigate }: Props) {
   const [view, setView] = useState<PreviewView>('daily')
   const panelId = useId()
   const extensionTabs = getFrontendSlotRegistrations('stock-preview.tabs')
@@ -111,12 +114,22 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const selectedTab = isChartView ? undefined : extensionTabs.find(tab => view === `extension:${tab.id}`)
   const TabContent = selectedTab?.component
   const [intradayDays, setIntradayDays] = useState<number | null>(loadIntradayDays)
-  const [dateSelection, setDateSelection] = useState<number | { start: string; end: string }>(PRESETS[0].months)
+  const [dateSelection, setDateSelection] = useState<number | { start: string; end: string } | null>(null)
   const clock = useQuoteClock()
   const today = cnToday(new Date(clock))
-  const dateRange = useMemo(
-    () => typeof dateSelection === 'number' ? klineDateRange(dateSelection, today) : dateSelection,
-    [dateSelection, today],
+  const historical = !!strategyDate && strategyDate < today
+  const dateRange = useMemo(() => {
+    if (dateSelection !== null && typeof dateSelection !== 'number') return dateSelection
+    const range = klineDateRange(dateSelection ?? PRESETS[0].months, today)
+    if (dateSelection === null && strategyDate && strategyDate <= range.start) {
+      // 较早的策略日也要落在首屏范围内，并留出此前的行情作对照。
+      return { start: klineDateRange(1, strategyDate).start, end: range.end }
+    }
+    return range
+  }, [dateSelection, strategyDate, today])
+  const intradayQuoteRange = useMemo(
+    () => strategyDate ? klineDateRange(PRESETS[0].months, strategyDate) : dateRange,
+    [strategyDate, dateRange],
   )
   const [showMonitorEditor, setShowMonitorEditor] = useState(false)
   const [settingsDialog, setSettingsDialog] = useState<'defaults' | 'info-bar' | null>(null)
@@ -146,9 +159,9 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const abnormal = useQuery({
     queryKey: QK.abnormalOverview(0.5, 300),
     queryFn: () => api.abnormalOverview(0.5, 300),
-    enabled: !!symbol && storage.abnormalEnabled.get(false),
+    enabled: !!symbol && !historical && storage.abnormalEnabled.get(false),
   })
-  const abRow = symbol
+  const abRow = symbol && !historical
     ? abnormal.data?.rows.find(r => r.symbol === symbol)
     : undefined
   // 接近度最高的窗口 (信息条中高亮)
@@ -169,8 +182,11 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const inWatchlist = !!watchlistEntry
   // 加入自选日 (北京时间)。该日不在当前K线区间内或恰是非交易日时竖线不画, 由工具栏文字兜底。
   const addedDate = useMemo(
-    () => cnDateFromUtc(watchlistEntry?.added_at) || null,
-    [watchlistEntry],
+    () => {
+      const added = cnDateFromUtc(watchlistEntry?.added_at)
+      return added && (!strategyDate || added <= strategyDate) ? added : null
+    },
+    [strategyDate, watchlistEntry],
   )
 
   const toggleWatchlist = useMutation({
@@ -222,7 +238,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
   const prevSymbolRef = useRef<string | null>(null)
   useEffect(() => {
     if (!symbol) {
-      setDateSelection(PRESETS[0].months)
+      setDateSelection(null)
       setSettingsDialog(null)
     } else if (prevSymbolRef.current == null) setView('daily')
     prevSymbolRef.current = symbol
@@ -255,6 +271,11 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
 
   const handleRefresh = () => {
     if (!symbol) return
+    if (strategyDate) {
+      qc.invalidateQueries({ queryKey: ['kline', symbol] })
+      qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, strategyDate) })
+      return
+    }
     if (view === 'daily') {
       qc.invalidateQueries({ queryKey: ['kline', symbol] })
     } else if (view === 'intraday') {
@@ -316,6 +337,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                 })()}
                 <span className="shrink-0 font-mono text-[15px] font-semibold tracking-tight text-foreground">{symbol}</span>
                 {name && <span className="max-w-48 truncate text-xs text-secondary" title={name}>{name}</span>}
+                {strategyDate && <span className="whitespace-nowrap text-xs text-secondary">策略日 <time dateTime={strategyDate}>{strategyDate}</time></span>}
 
                 {/* 切股导航: 上一只 / n·N / 下一只 */}
                 <NavPager nav={nav} prevLabel="上一只" nextLabel="下一只" />
@@ -421,7 +443,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   <div className="contents">
                     <div className="inline-flex shrink-0 items-center rounded border border-border/60 bg-base/60 p-0.5">
                     {PRESETS.map(p => {
-                      const isActive = dateSelection === p.months
+                      const isActive = dateRange.end === today && dateRange.start === klineDateRange(p.months, today).start
                       return (
                         <button
                           key={p.label}
@@ -453,7 +475,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                     />
                     </div>
                   </div>
-                ) : view === 'intraday' && (
+                ) : view === 'intraday' && !strategyDate && (
                   <div className="inline-flex items-center gap-2">
                     <div className="inline-flex shrink-0 items-center rounded border border-border/60 bg-base/60 p-0.5" aria-label="分时周期">
                       {dayOptions.map(days => (
@@ -575,11 +597,12 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   customIndicators
                   height={420}
                   showIntraday
+                  strategyDate={strategyDate}
                   dateRange={dateRange}
                   visibleBars={dailyVisibleBars}
                   priceLines={monitorPriceLines}
                   onPriceDoubleClick={openPriceAlert}
-                  refetchIntervalMs={intradayRefetchMs}
+                  refetchIntervalMs={historical ? undefined : intradayRefetchMs}
                   prefetchSymbols={prefetchSymbols}
                   intradayDays={effectiveIntradayDays}
                   addedDate={addedDate}
@@ -593,13 +616,24 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   showQuoteIdentity={!name}
                   showInfoBarCustomizer={!preferencesLoading}
                   onCustomizeInfoBar={openInfoBarSettings}
-                  dateRange={dateRange}
+                  dateRange={intradayQuoteRange}
                   infoBarOnly
+                  strategyDate={strategyDate}
                   prefetchSymbols={prefetchSymbols}
                   intradayDays={effectiveIntradayDays}
                   addedDate={addedDate}
                 />
-                <StockMultiDayIntradayChart
+                {strategyDate ? <StockIntradayChart
+                  customIndicators
+                  strategyReview
+                  symbol={symbol}
+                  date={strategyDate}
+                  renderer="lightweight"
+                  height={480}
+                  refetchIntervalMs={historical ? undefined : intradayRefetchMs}
+                  priceLines={monitorPriceLines}
+                  onPriceDoubleClick={openPriceAlert}
+                /> : <StockMultiDayIntradayChart
                   customIndicators
                   symbol={symbol}
                   renderer="lightweight"
@@ -608,7 +642,7 @@ export function StockPreviewDialogContent({ symbol, name, onClose, triggerInfo, 
                   refetchIntervalMs={intradayRefetchMs}
                   priceLines={monitorPriceLines}
                   onPriceDoubleClick={openPriceAlert}
-                />
+                />}
                 </div>
               ) : selectedTab && TabContent && (
                 <ExtensionBoundary key={`${selectedTab.id}:${symbol}`} extensionId={selectedTab.extensionId}>

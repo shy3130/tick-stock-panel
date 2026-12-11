@@ -5,21 +5,20 @@ import { QK } from './queryKeys'
 
 export function useMinuteBatchQuery(
   symbols: string[],
-  options: { enabled: boolean; preferLocal: boolean; refetchInterval: number | false | (() => number | false) },
+  options: { enabled: boolean; preferLocal: boolean; date?: string; refetchInterval: number | false | (() => number | false) },
 ) {
   const client = useQueryClient()
-  const scope = JSON.stringify([symbols, options.preferLocal])
+  const scope = JSON.stringify([symbols, options.preferLocal, options.date])
   const fetchedScope = useRef<string | null>(null)
   const enabled = options.enabled && symbols.length > 0
   const query = useQuery({
-    queryKey: QK.minuteBatch(),
+    queryKey: QK.minuteBatch(options.date),
     queryFn: () => {
       fetchedScope.current = scope
-      return fetchMinuteBatchIncremental(client, symbols, options.preferLocal)
+      return fetchMinuteBatchIncremental(client, symbols, options.preferLocal, options.date)
     },
     enabled,
     staleTime: 10_000,
-    placeholderData: previous => previous,
     refetchInterval: options.refetchInterval,
   })
 
