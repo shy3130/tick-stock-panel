@@ -20,57 +20,127 @@ from app.tickflow.client import get_client
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
+# 完整性要求覆盖的交易所 (缺任一即视为上游部分失败)
+_REQUIRED_EXCHANGES = ("SH", "SZ", "BJ")
+# 全市场有效股票行数下限: 上游部分失败时(如 2826/5584)拒绝写盘保护既有维表
+_MIN_VALID_ROWS = 3000
+# 涨跌停价的交易日字段: 只有带日期且等于目标交易日的限价才算当日权威价
+_LIMIT_DATE_FIELDS = ("limit_date", "trade_date", "date")
 
 
-def _flatten_instruments(items: list[dict], *, current_limits: bool = True) -> list[dict]:
-    """把 SDK 返回的 Instrument 列表 flatten 成扁平行。"""
+def _flatten_instruments(
+    items: list[dict], *, current_limits: bool = True, limit_date: str | None = None
+) -> list[dict]:
+    """把标的维表行 flatten 成扁平行。
+
+    兼容两种输入: TickFlow SDK 的 ``ext`` 嵌套形态, 以及声明式数据源经 field_map
+    映射后的平铺形态 (字段直接落在顶层)。平铺值优先, 缺省再取 ext。
+
+    ``current_limits`` 为 False 或行内限价日期不等于 ``limit_date`` 时, 限价置空:
+    上游可能返回上一交易日(甚至更早)的限价, 直接当当日权威价会让涨跌停判断失真,
+    置空后由既有涨跌停计算规则重算。
+    """
     rows = []
     for item in items:
-        row = {
-            "symbol": item.get("symbol"),
-            "name": item.get("name"),
-            "code": item.get("code"),
-            "exchange": item.get("exchange"),
-            "region": item.get("region"),
-            "type": item.get("type"),
-        }
         ext = item.get("ext") or {}
-        row["listing_date"] = ext.get("listing_date")
-        row["total_shares"] = ext.get("total_shares")
-        row["float_shares"] = ext.get("float_shares")
-        row["tick_size"] = ext.get("tick_size")
-        row["limit_up"] = ext.get("limit_up") if current_limits else None
-        row["limit_down"] = ext.get("limit_down") if current_limits else None
+
+        def pick(key: str):
+            value = item.get(key)
+            return ext.get(key) if value is None else value
+
+        row = {
+            "symbol": pick("symbol"),
+            "name": pick("name"),
+            "code": pick("code"),
+            "exchange": pick("exchange"),
+            "region": pick("region"),
+            "type": pick("type"),
+            "listing_date": pick("listing_date"),
+            "total_shares": pick("total_shares"),
+            "float_shares": pick("float_shares"),
+            "tick_size": pick("tick_size"),
+            "limit_up": None,
+            "limit_down": None,
+        }
+        if current_limits:
+            row_date = next(
+                (str(item[f])[:10] for f in _LIMIT_DATE_FIELDS if item.get(f)), None
+            )
+            if limit_date is None or row_date == limit_date:
+                row["limit_up"] = pick("limit_up")
+                row["limit_down"] = pick("limit_down")
         rows.append(row)
     return rows
 
 
-def _fetch_instruments_via_provider() -> list[dict] | None:
-    """若当前日K数据源不是 tickflow 且该 provider 提供 get_instruments, 用它拉标的维表。
+def _instrument_source_candidates() -> list[str]:
+    """维表取数候选源: 偏好源优先, 其后是其他声明了 instruments 数据集的自定义源。
 
-    返回 flatten 行列表; 未命中(仍应走 tickflow)时返回 None。
-    标的维表跟随日K数据源(二者天然耦合, 无独立偏好项)。
+    维表与行情源解耦: 日K用插件源(fuyao 等, 无维表能力)时, 由声明式源补位;
+    日K选 TickFlow 也能把维表单指到某个自定义源。
     """
+    from app.data_providers import custom as custom_sources
     from app.services import preferences
 
-    provider_name = preferences.get_daily_data_provider()
-    if provider_name == "tickflow":
-        return None
+    preferred = preferences.get_instruments_data_provider()
+    candidates: list[str] = []
+    if preferred != "tickflow" and custom_sources.is_custom_provider(preferred):
+        candidates.append(preferred)
+    for src in custom_sources.list_sources():
+        name = src.get("name")
+        if name in candidates:
+            continue
+        if not custom_sources.is_custom_provider(name):
+            continue
+        if "instruments" in (src.get("datasets") or []):
+            candidates.append(name)
+    return candidates
+
+
+def _fetch_instruments_via_provider() -> list[dict] | None:
+    """按候选顺序拉标的维表, 返回 flatten 行列表; 全部未命中返回 None(走 tickflow)。
+
+    首个候选抛错、返回空行、或没有任何有效股票时继续下一个 —— 空响应不能被当成
+    「这个源就是空的」而提前终止。
+    """
     from app.data_providers import custom as custom_sources
 
-    if not custom_sources.is_custom_provider(provider_name):
-        return None
-    provider = custom_sources.get_provider(provider_name)
-    if not hasattr(provider, "get_instruments"):
-        return None
-    try:
-        items = provider.get_instruments("stock") or []
-    except Exception as e:  # noqa: BLE001
-        logger.warning("provider %s get_instruments 失败: %s", provider_name, e)
-        return None
-    rows = _flatten_instruments(items)
-    logger.info("instruments via %s: %d stocks", provider_name, len(rows))
-    return rows
+    for name in _instrument_source_candidates():
+        provider = custom_sources.get_provider(name)
+        if not hasattr(provider, "get_instruments"):
+            continue
+        try:
+            items = provider.get_instruments("stock") or []
+        except Exception as e:  # noqa: BLE001
+            logger.warning("provider %s get_instruments 失败: %s", name, e)
+            continue
+        rows = _flatten_instruments(items, limit_date=cn_today().isoformat())
+        # 只有 ETF/指数的源不算命中: 与完整性校验同一「有效股票」口径
+        valid = [
+            r for r in rows
+            if r.get("symbol") and (r.get("type") or "stock") == "stock"
+        ]
+        if not valid:
+            logger.warning("provider %s 维表为空或无有效股票, 尝试下一个源", name)
+            continue
+        logger.info("instruments via %s: %d stocks", name, len(valid))
+        return valid
+    return None
+
+
+def _coverage_error(rows: list[dict]) -> str | None:
+    """完整性校验: 有效股票行数 + 交易所覆盖。返回拒绝原因, 通过则 None。
+
+    只按总行数判断会漏掉「行数够但整个交易所缺失」的残缺响应 (例如只剩沪市)。
+    """
+    valid = [r for r in rows if r.get("symbol") and (r.get("type") or "stock") == "stock"]
+    if len(valid) < _MIN_VALID_ROWS:
+        return f"有效股票 {len(valid)} 行 < {_MIN_VALID_ROWS}"
+    present = {str(r.get("exchange") or "").upper() for r in valid}
+    missing = [ex for ex in _REQUIRED_EXCHANGES if ex not in present]
+    if missing:
+        return f"缺少整个交易所: {'/'.join(missing)} (共 {len(valid)} 行)"
+    return None
 
 
 def sync_instruments(data_dir: Path) -> int:
@@ -80,21 +150,35 @@ def sync_instruments(data_dir: Path) -> int:
     """
     all_rows = _fetch_instruments_via_provider()
     if all_rows is None:
-        # 未命中非 tickflow provider → 走 tickflow 直连
+        # 未命中自定义源 → 走 tickflow 直连
         tf = get_client()
         # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
         current_limits = tf_client.current_mode() == "api_key"
+        limit_date = cn_today().isoformat()
         all_rows = []
         for ex in _EXCHANGES:
             try:
                 items = tf.exchanges.get_instruments(ex, instrument_type="stock")
                 if items:
-                    all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
+                    all_rows.extend(
+                        _flatten_instruments(
+                            items, current_limits=current_limits, limit_date=limit_date
+                        )
+                    )
                     logger.info("instruments %s: %d stocks", ex, len(items))
             except Exception as e:
                 logger.warning("get_instruments(%s) failed: %s", ex, e)
 
     if not all_rows:
+        return 0
+    # 完整性校验(fail-closed): 上游部分失败时残缺维表会污染全库
+    # (2026-12-01 实测 2826/5584 行写盘)。按有效股票数与交易所覆盖判断 ——
+    # 只看总行数会放过「行数够但整个交易所缺失」的残缺响应。
+    coverage_error = _coverage_error(all_rows)
+    if coverage_error:
+        logger.error(
+            "instruments 同步结果异常(%s), 疑似上游部分失败 —— "
+            "拒绝写盘以保护既有维表, 请排查数据源后重试", coverage_error)
         return 0
 
     df = pl.DataFrame(all_rows)
