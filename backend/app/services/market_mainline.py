@@ -165,7 +165,8 @@ def compute_mainline_range(repo, data_dir: Path, start: date, end: date,
     limit_rows = (
         # extra_columns='ignore': dividend_factors 会给最新分区追加 3 个财务列,
         # 全目录扫描的 schema 推断自首个文件, 不容错会每日报 schema 冲突 (#daily_pipeline)
-        pl.scan_parquet(parquet_glob(enriched_dir), extra_columns="ignore")
+        pl.scan_parquet(parquet_glob(enriched_dir),
+                        extra_columns="ignore", missing_columns="insert")
         .select(["date", "symbol", "consecutive_limit_ups", "amount"])
         .filter(
             (pl.col("date") >= start) & (pl.col("date") <= end)
