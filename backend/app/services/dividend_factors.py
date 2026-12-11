@@ -94,6 +94,33 @@ def _partition_date(path: Path) -> datetime.date | None:
         return None
 
 
+def _attach_columns(df: pl.DataFrame, metrics: pl.DataFrame, eps: pl.DataFrame) -> pl.DataFrame:
+    """把分红因子 3 列并进行情分区 DataFrame (apply 与 backfill 共用, 防逻辑漂移)。"""
+    if not eps.is_empty():
+        metrics = metrics.join(eps.select(["symbol", "basic_eps"]), on="symbol", how="left")
+    else:
+        metrics = metrics.with_columns(pl.lit(None, dtype=pl.Float64).alias("basic_eps"))
+
+    drop_cols = [c for c in ("dividend_yield", "dividend_count", "payout_ratio", "_psd_ltm", "_div_count", "basic_eps") if c in df.columns]
+    if drop_cols:
+        df = df.drop(drop_cols)
+    return df.join(metrics, on="symbol", how="left").with_columns([
+        (pl.col("_psd_ltm") / pl.col("close") * 100).round(2).alias("dividend_yield"),
+        pl.col("_div_count").fill_null(0).cast(pl.Int64).alias("dividend_count"),
+        pl.when(pl.col("basic_eps") > 0)
+          .then((pl.col("_psd_ltm") / pl.col("basic_eps") * 100).round(2))
+          .otherwise(None)
+          .alias("payout_ratio"),
+    ]).drop(["_psd_ltm", "_div_count", "basic_eps"])
+
+
+def _write_partition(df: pl.DataFrame, target: Path) -> None:
+    """原子覆盖写单个分区 parquet。"""
+    tmp = target.with_name(target.name + ".tmp")
+    df.write_parquet(tmp)
+    os.replace(tmp, target)
+
+
 def apply_dividend_factors(data_dir: Path) -> int:
     """enriched 最新日期分区追加分红因子 3 列, 返回行数。
 
@@ -114,26 +141,68 @@ def apply_dividend_factors(data_dir: Path) -> int:
     df = pl.read_parquet(latest, glob=False)
 
     eps = load_annual_eps(data_dir, as_of)
-    if not eps.is_empty():
-        metrics = metrics.join(eps.select(["symbol", "basic_eps"]), on="symbol", how="left")
-    else:
-        metrics = metrics.with_columns(pl.lit(None, dtype=pl.Float64).alias("basic_eps"))
+    df = _attach_columns(df, metrics, eps)
 
-    drop_cols = [c for c in ("dividend_yield", "dividend_count", "payout_ratio", "_psd_ltm", "_div_count", "basic_eps") if c in df.columns]
-    if drop_cols:
-        df = df.drop(drop_cols)
-    df = df.join(metrics, on="symbol", how="left")
-    df = df.with_columns([
-        (pl.col("_psd_ltm") / pl.col("close") * 100).round(2).alias("dividend_yield"),
-        pl.col("_div_count").fill_null(0).cast(pl.Int64).alias("dividend_count"),
-        pl.when(pl.col("basic_eps") > 0)
-          .then((pl.col("_psd_ltm") / pl.col("basic_eps") * 100).round(2))
-          .otherwise(None)
-          .alias("payout_ratio"),
-    ]).drop(["_psd_ltm", "_div_count", "basic_eps"])
-
-    tmp = latest.with_name(latest.name + ".tmp")
-    df.write_parquet(tmp)
-    os.replace(tmp, latest)
+    _write_partition(df, latest)
     logger.info("dividend factors: %d 行补列 (%s)", df.height, latest)
     return df.height
+
+
+def backfill_dividend_factors(data_dir: Path, on_progress=None) -> dict:
+    """历史分区补齐分红因子 3 列 (一次性维护操作)。
+
+    逐分区按该分区**交易日**截取近 12 个月分红事件与已公告年报 EPS
+    (point-in-time 正确, 与 apply_dividend_factors 同口径); 当日无 LTM
+    分红事件的分区跳过(保持标准 schema, 全目录扫描已有 extra_columns
+    容错, 混杂 schema 无害)。
+
+    性能: load_dividend_metrics / load_annual_eps 每次调用都全量读
+    adj_factor / income parquet, 逐分区循环 2000+ 次不可接受 —— 对两个
+    静态全量文件做读取缓存(DataFrame 不可变, 共享安全), 分区文件本身
+    不缓存(循环内会被覆写)。
+    """
+    enriched_dir = data_dir / "kline_daily_enriched"
+    parts = sorted(enriched_dir.glob("date=*/part.parquet"))
+    if not parts:
+        return {"partitions": 0, "updated": 0, "skipped": 0}
+
+    static_files = {
+        str(data_dir / "adj_factor" / "all.parquet"),
+        str(data_dir / "financials" / "income" / "part.parquet"),
+    }
+    memo: dict[str, pl.DataFrame] = {}
+    orig_read = pl.read_parquet
+
+    def _cached_read(source, *args, **kwargs):
+        s = str(source)
+        if s in static_files:
+            if s not in memo:
+                memo[s] = orig_read(source, *args, **kwargs)
+            return memo[s]
+        return orig_read(source, *args, **kwargs)
+
+    pl.read_parquet = _cached_read  # type: ignore[assignment]
+    updated = skipped = 0
+    try:
+        for i, p in enumerate(parts):
+            d = _partition_date(p)
+            if d is None:
+                continue
+            metrics = load_dividend_metrics(data_dir, d)
+            if metrics.is_empty():
+                skipped += 1
+                continue
+            df = orig_read(p, glob=False)
+            eps = load_annual_eps(data_dir, d)
+            df = _attach_columns(df, metrics, eps)
+            _write_partition(df, p)
+            updated += 1
+            if on_progress and i % 100 == 0:
+                on_progress(i, len(parts))
+    finally:
+        pl.read_parquet = orig_read  # type: ignore[assignment]
+    logger.info(
+        "dividend factors 回填完成: %d/%d 分区补列, %d 分区无 LTM 分红事件跳过",
+        updated, len(parts), skipped,
+    )
+    return {"partitions": len(parts), "updated": updated, "skipped": skipped}

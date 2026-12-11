@@ -347,7 +347,8 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
     warmup_start = batch_start - timedelta(days=warmup_days)
     # extra_columns='ignore': dividend_factors 给最新分区追加财务列后,
     # 混杂 schema 的全目录扫描会报 extra column 冲突, 与 market_mainline 同口径容错
-    df = pl.scan_parquet(parquet_glob(enriched_dir), extra_columns="ignore").filter(
+    df = pl.scan_parquet(parquet_glob(enriched_dir),
+                         extra_columns="ignore", missing_columns="insert").filter(
         (pl.col("date") >= warmup_start) & (pl.col("date") <= batch_end)
     ).collect()
     if df.is_empty():
