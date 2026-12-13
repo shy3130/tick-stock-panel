@@ -123,7 +123,7 @@ jobs:
           tests/test_main_mining_lifespan.py
           tests/test_desktop_startup.py tests/test_desktop_engine_bundle.py tests/test_spa_static_routes.py
           tests/test_data_dir_upgrade.py tests/test_macos_data_dir.py
-          tests/test_windows_installer_contract.py tests/test_docker_data_dir.py
+          tests/test_windows_installer_contract.py tests/test_docker_data_dir.py tests/test_dev_backend.py
           tests/test_enriched_generation.py -q
       - name: 桌面版 Polars 兼容内核分钟回测回归
         env:
@@ -139,3 +139,11 @@ jobs:
           uv run --frozen --python 3.13 --extra dev pytest -q
           tests/test_tivelo_backtest_bridge.py tests/backtest/test_engine_portfolio.py
           tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py
+      - name: 验证 Windows CPython 3.14 启动、锁定依赖和原生回测
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-314
+        run: >-
+          uv run --frozen --python 3.14 --extra dev pytest -q
+          tests/test_dev_backend.py tests/test_tivelo_backtest_bridge.py
+          tests/backtest/test_engine_portfolio.py tests/test_minute_adjust.py
+          tests/backtest/test_minute_backtest.py

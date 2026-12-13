@@ -2,7 +2,7 @@
 
 本项目的几种运行方式，按推荐程度排序。配置项详解见 [configuration.md](./configuration.md)。
 
-> 方式 D 需要标准 CPython 3.11、3.12 或 3.13、Node.js 20 以上版本、[`uv`](https://docs.astral.sh/uv/) 和 `pnpm`（`npm i -g pnpm`）。
+> 方式 D 需要 Node.js 20 以上版本、[`uv`](https://docs.astral.sh/uv/) 和 `pnpm`（`npm i -g pnpm`）。启动器通过 uv 选用标准 CPython 3.11 至 3.14。
 
 ---
 
@@ -83,14 +83,23 @@ cp .env.example .env       # 按需填 TICKFLOW_API_KEY(留空 = None 模式)
 - 后端 → <http://localhost:3018> · 前端 → <http://localhost:3011>
 - 自定义端口:`BACKEND_PORT=8000 FRONTEND_PORT=5173 ./dev.sh`
 
+### Python 版本和已有环境
+
+Windows x64、macOS Apple Silicon、Linux x64 和 Linux ARM64 支持标准 CPython 3.11 至 3.14。每个平台的回测引擎安装包可跨这四个版本使用。自由线程版（例如 `3.14t`）不在支持范围内。
+
+- 首次启动时，uv 优先使用本机合适的解释器。没有合适的版本时，默认自动下载，不替换系统 Python。禁用了自动下载时，可先运行 `uv python install 3.14`。
+- 已有兼容的 `backend/.venv` 时，继续使用该环境。启动器按锁文件更新依赖，并保留额外安装且无冲突的数据源 SDK。
+- 原环境版本不兼容或解释器损坏时，启动器保留原目录，改用 `backend/.uv/.venv`。旧环境的额外依赖不会自动迁移，按需在数据源页面重新安装。两个环境均不可用时，启动器会停止并提示检查。
+- 使用 3.14 遇到 `tivelo-backtest` 缺少安装包时，先更新源码和锁文件到包含 `0.1.0a8` 的版本，再重新启动。旧版 `0.1.0a7` 只提供 3.11 至 3.13 的包。
+
 ### 手动分别启动(不想用 dev.sh)
 
-使用 CPython 3.13 时，请先更新源码，确认 `backend/uv.lock` 中的 `tivelo-backtest` 至少为 `0.1.0a7`。原始 `v0.5.0` 标签锁定的 `0.1.0a5` 仅提供 3.11 和 3.12 安装包。若已有 3.13 环境额外安装了数据源 SDK，可用 `uv sync --frozen --python 3.13 --inexact` 代替下面的同步命令，保留锁文件之外的包。自动启动脚本重新同步时可能移除这些包。
+以下命令用于新环境或已有兼容的 `backend/.venv`。手动切换 Python 版本可能重建虚拟环境，需保留旧环境时请使用启动器。
 
 ```bash
 # 后端
-cd backend && uv sync --frozen
-# 老 CPU: uv sync --frozen --extra legacy-cpu
+cd backend && uv sync --frozen --inexact
+# 老 CPU: uv sync --frozen --inexact --extra legacy-cpu
 uv run --no-sync uvicorn app.main:app --reload --port 3018
 
 # 前端
@@ -110,7 +119,7 @@ cd frontend && pnpm install && pnpm dev   # http://localhost:3011
 BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
 ```
 
-手动启动源码时，也可以在 `backend/` 目录直接执行 `uv sync --extra legacy-cpu`。不要设置 `POLARS_SKIP_CPU_CHECK`，它只会隐藏警告，实际执行不支持的指令时仍可能崩溃。
+手动启动源码时，也可以在 `backend/` 目录直接执行 `uv sync --frozen --inexact --extra legacy-cpu`。不要设置 `POLARS_SKIP_CPU_CHECK`，它只会隐藏警告，实际执行不支持的指令时仍可能崩溃。
 
 ### 回测依赖说明
 
@@ -128,7 +137,7 @@ BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
 git pull
 ```
 
-`dev.sh` / `dev.ps1` 启动时会比对 `uv.lock`、`pyproject.toml`、`package.json`、`pnpm-lock.yaml` 与上次安装时的指纹，发现变化（例如拉取了带新依赖的版本）会自动重新执行 `uv sync --frozen` 和 `pnpm install`，不必手动删 `.venv` / `node_modules`。手动启动的用户仍需自行重新安装依赖。
+`dev.sh` / `dev.ps1` 启动时会检查 `uv.lock`、`pyproject.toml`、`package.json` 和 `pnpm-lock.yaml`。依赖变化时会按需执行 `uv sync --frozen --inexact` 或 `pnpm install`，不必手动删 `.venv` 或 `node_modules`。手动启动的用户仍需自行同步依赖。
 
 > 用方式 A 镜像直跑(无本地仓库)的用户:`docker pull ghcr.io/shy3130/tick-stock-panel:latest` 后删除旧容器重跑;compose 换 `image:` 的用户执行 `docker compose pull && docker compose up -d`。
 

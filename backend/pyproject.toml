@@ -2,14 +2,14 @@
 name = "tickflow-stock-panel-backend"
 version = "0.5.1"
 description = "A 股策略 + 监控 + 回测面板 — TickFlow 适配"
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"
 license = { text = "MIT" }
 dependencies = [
     "tivelo-extensions>=0.1.0a1,<0.2",
     "tivelo-contracts[signatures]>=0.1.0a1,<0.2",
     "tivelo-data[cn-fuyao,cn-tdxquant,cn-tickflow]>=0.1.0a1,<0.2",
     "tivelo-market-cn>=0.1.0a1,<0.2",
-    "tivelo-backtest>=0.1.0a7,<0.2",
+    "tivelo-backtest>=0.1.0a8,<0.2",
     "keyring>=25,<27; sys_platform == 'darwin' or sys_platform == 'win32'",
     # Web
     "fastapi>=0.115",

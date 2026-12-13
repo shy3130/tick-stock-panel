@@ -57,12 +57,9 @@ if [[ -z "${BACKEND_EXTRAS+x}" && -f "$ROOT/.env" ]]; then
   BACKEND_EXTRAS="$(read_dotenv_value BACKEND_EXTRAS)"
 fi
 BACKEND_EXTRAS="${BACKEND_EXTRAS:-}"
-BACKEND_EXTRA_ARGS=()
+backend_extras=()
 if [[ -n "$BACKEND_EXTRAS" ]]; then
   read -r -a backend_extras <<< "$BACKEND_EXTRAS"
-  for extra in "${backend_extras[@]}"; do
-    BACKEND_EXTRA_ARGS+=(--extra "$extra")
-  done
 fi
 
 BLUE='\033[0;34m'
@@ -123,7 +120,7 @@ free_port() {
 # 就多叠一套常驻 1GB+ 的后端。这里把父、子一起结束。
 # 只处理同一端口的实例: 换端口再起一个 (如临时开 8000 调试) 不该被顺手杀掉。
 kill_repo_backends() {
-  local pattern="$BACKEND_DIR/.venv/bin/python -m uvicorn app.main:app"
+  local pattern="$BACKEND_DIR/(\.uv/)?\.venv/bin/python -m uvicorn app.main:app"
   local pids others=""
   pids=$(pgrep -f "$pattern" 2>/dev/null || true)
   if [ -z "$pids" ]; then
@@ -166,9 +163,16 @@ free_port backend  "$BACKEND_PORT"
 free_port frontend "$FRONTEND_PORT"
 
 # ===== 3. 依赖安装 =====
-# .venv / node_modules 不在 git 里, 而 git pull 可能改依赖声明 (v0.4.1 把后端依赖
-# 拆成 packages/ 下的 tivelo-* 包): 只在首次启动装依赖, 旧环境一启动就 ImportError。
-# 装完把「依赖声明指纹」记在环境目录里, 下次启动指纹变了 (如 git pull 之后) 就重新同步。
+# 先在项目环境之外选出可用的解释器，避免 uv 在检查旧环境之前重建它。
+# macOS 自带的 Bash 3.2 在 set -u 下需要保护空数组展开。
+backend_env="$(
+  cd "$BACKEND_DIR"
+  uv run --no-project --no-config --python 'cpython>=3.11,<3.15' \
+    python -I "$ROOT/scripts/dev_backend.py" ${backend_extras[@]+"${backend_extras[@]}"}
+)" || { err "后端环境准备失败，请检查 uv 和 CPython 3.11 至 3.14 的安装。"; exit 1; }
+BACKEND_VENV="$BACKEND_DIR/$backend_env"
+
+# 前端依赖变化时重新安装 node_modules。
 if command -v sha256sum >/dev/null 2>&1; then
   sha256_cmd=(sha256sum)
 else
@@ -188,25 +192,6 @@ deps_stale() {
   local stamp="$1" label="$2"; shift 2
   [ "$(deps_fingerprint "$label" "$@")" != "$(cat "$stamp" 2>/dev/null || true)" ]
 }
-
-BACKEND_VENV="$BACKEND_DIR/.venv"
-BACKEND_DEPS_STAMP="$BACKEND_VENV/.tsp-deps-stamp"
-backend_sync_reason=""
-if [ ! -d "$BACKEND_VENV" ]; then
-  backend_sync_reason="后端首次启动 — 安装 Python 依赖(约 1-2 分钟)..."
-elif [ "${#BACKEND_EXTRA_ARGS[@]}" -gt 0 ]; then
-  backend_sync_reason="同步后端 Python 依赖，extras: $BACKEND_EXTRAS"
-elif deps_stale "$BACKEND_DEPS_STAMP" "$BACKEND_EXTRAS" "$BACKEND_DIR/uv.lock" "$BACKEND_DIR/pyproject.toml"; then
-  backend_sync_reason="后端 uv.lock / pyproject.toml 自上次安装后有变化 (git pull?) — 重新同步 Python 依赖..."
-fi
-if [ -n "$backend_sync_reason" ]; then
-  info "$backend_sync_reason"
-  # macOS 自带 bash 3.2 在 set -u 下展开空数组会报 unbound variable,
-  # ${arr[@]+"${arr[@]}"} 守卫:数组为空时展开为零个参数,非空时逐个带引号展开。
-  ( cd "$BACKEND_DIR" && uv sync --frozen ${BACKEND_EXTRA_ARGS[@]+"${BACKEND_EXTRA_ARGS[@]}"} )
-  deps_fingerprint "$BACKEND_EXTRAS" "$BACKEND_DIR/uv.lock" "$BACKEND_DIR/pyproject.toml" > "$BACKEND_DEPS_STAMP" 2>/dev/null || true
-  ok "后端依赖装好了"
-fi
 
 FRONTEND_MODULES="$FRONTEND_DIR/node_modules"
 FRONTEND_DEPS_STAMP="$FRONTEND_MODULES/.tsp-deps-stamp"
@@ -269,11 +254,8 @@ echo
 
 (
   cd "$BACKEND_DIR"
-  # --no-sync: 跳过依赖解析, 直接用已安装的 .venv。
-  # 比 --frozen 更彻底: 不校验 lockfile, 避免镜像源 403/网络抖动导致后端起不来。
-  # python -m uvicorn: 强制用 venv 的解释器和 uvicorn 模块, 防止 PATH 里
-  # 其他 Python(如 /usr/local/bin/uvicorn) 抢先, 导致用错误版本启动后端。
-  uv run --no-sync python -m uvicorn app.main:app ${UVICORN_ENV_ARGS[@]+"${UVICORN_ENV_ARGS[@]}"} --reload \
+  export VIRTUAL_ENV="$BACKEND_VENV" PATH="$BACKEND_VENV/bin:$PATH"
+  "$BACKEND_VENV/bin/python" -m uvicorn app.main:app ${UVICORN_ENV_ARGS[@]+"${UVICORN_ENV_ARGS[@]}"} --reload \
     --host "$BACKEND_HOST" --port "$BACKEND_PORT" 2>&1 \
     | prefix_awk "$(printf "${BLUE}[backend ]${NC} ")"
 ) &

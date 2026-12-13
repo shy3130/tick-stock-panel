@@ -70,12 +70,14 @@ if ($FrontendPort -le 0) { $FrontendPort = if ($env:FRONTEND_PORT) { [int]$env:F
 # 只匹配本仓库的 venv 解释器, 避免误伤其他项目里同名模块 app.main:app 的进程。
 function Stop-ExistingInstance {
     $venvPython = Join-Path $BackendDir '.venv\Scripts\python.exe'
+    $fallbackPython = Join-Path $BackendDir '.uv\.venv\Scripts\python.exe'
     $existing = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.ProcessId -ne $PID -and
             $_.CommandLine -and
             $_.CommandLine -like '*uvicorn*app.main:app*' -and
             ($_.CommandLine -like "*$venvPython*" -or
+             $_.CommandLine -like "*$fallbackPython*" -or
              ($_.CommandLine -like '*.venv\Scripts\python*' -and
               $_.ExecutablePath -like "$BackendDir*"))
         })
@@ -188,16 +190,21 @@ if (-not (Test-Path Env:BACKEND_EXTRAS)) {
     $BackendExtras = Read-DotEnvValue $EnvFile 'BACKEND_EXTRAS'
 }
 
-$BackendExtraArgs = @()
-if (-not [string]::IsNullOrWhiteSpace($BackendExtras)) {
-    foreach ($extra in ($BackendExtras -split '\s+' | Where-Object { $_ })) {
-        $BackendExtraArgs += '--extra', $extra
+$BackendExtraArgs = @($BackendExtras -split '\s+' | Where-Object { $_ })
+Push-Location $BackendDir
+try {
+    $BackendEnv = & uv run --no-project --no-config --python 'cpython>=3.11,<3.15' `
+        python -I (Join-Path $Root 'scripts\dev_backend.py') @BackendExtraArgs
+    if ($LASTEXITCODE -ne 0) {
+        Log-Err 'Backend setup failed. Check uv and standard CPython 3.11 through 3.14.'
+        exit 1
     }
+} finally {
+    Pop-Location
 }
+$BackendPython = Join-Path (Join-Path $BackendDir $BackendEnv) 'Scripts\python.exe'
 
-# .venv / node_modules 不在 git 里, 而 git pull 可能改依赖声明 (v0.4.1 把后端依赖
-# 拆成 packages/ 下的 tivelo-* 包): 只在首次启动装依赖, 旧环境一启动就 ImportError。
-# 装完把「依赖声明指纹」记在环境目录里, 下次启动指纹变了 (如 git pull 之后) 就重新同步。
+# Reinstall node_modules when the frontend dependency files change.
 function Get-DepsFingerprint([string]$Label, [string[]]$Files) {
     $parts = @("label:$Label")
     foreach ($f in $Files) {
@@ -218,29 +225,9 @@ function Write-DepsStamp([string]$Path, [string]$Value) {
     try { Set-Content -Path $Path -Value $Value -Encoding ASCII } catch {}
 }
 
-$VenvDir     = Join-Path $BackendDir '.venv'
-$BackendStamp  = Join-Path $VenvDir '.tsp-deps-stamp'
-$BackendDeps   = @((Join-Path $BackendDir 'uv.lock'), (Join-Path $BackendDir 'pyproject.toml'))
 $ModulesDir    = Join-Path $FrontendDir 'node_modules'
 $FrontendStamp = Join-Path $ModulesDir '.tsp-deps-stamp'
 $FrontendDeps  = @((Join-Path $FrontendDir 'package.json'), (Join-Path $FrontendDir 'pnpm-lock.yaml'))
-
-$BackendSyncReason = ''
-if (-not (Test-Path $VenvDir)) {
-    $BackendSyncReason = 'first run - installing Python deps (1-2 min)...'
-} elseif ($BackendExtraArgs.Count) {
-    $BackendSyncReason = "syncing Python deps with extras: $BackendExtras"
-} elseif ((Get-DepsFingerprint $BackendExtras $BackendDeps) -ne (Read-DepsStamp $BackendStamp)) {
-    $BackendSyncReason = 'backend uv.lock / pyproject.toml changed since last install (git pull?) - syncing Python deps...'
-}
-if ($BackendSyncReason) {
-    Log-Info $BackendSyncReason
-    Push-Location $BackendDir
-    try { & uv sync --frozen @BackendExtraArgs } finally { Pop-Location }
-    if ($LASTEXITCODE -ne 0) { Log-Err 'uv sync failed'; exit 1 }
-    Write-DepsStamp $BackendStamp (Get-DepsFingerprint $BackendExtras $BackendDeps)
-    Log-Ok 'backend deps installed'
-}
 
 $FrontendSyncReason = ''
 if (-not (Test-Path $ModulesDir)) {
@@ -402,7 +389,7 @@ function Read-NewLogLines($path, $prefix, $color) {
 $prevCtrlC = [Console]::TreatControlCAsInput
 try {
     $backendProc = Start-Process `
-        -FilePath (Join-Path $BackendDir '.venv\Scripts\python.exe') `
+        -FilePath $BackendPython `
         -ArgumentList $BackendArgs `
         -WorkingDirectory $BackendDir `
         -RedirectStandardOutput $BackendOutLog `
