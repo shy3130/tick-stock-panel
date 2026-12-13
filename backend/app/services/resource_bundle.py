@@ -196,6 +196,10 @@ def collect_resources(
                 raise StrategyBundleError(str(exc)) from exc
             summary.warnings.append(f"composite 子策略 {sid} 不存在, 未打包")
             return
+        from app.strategy_library import is_local
+
+        if is_local(child.file_path):
+            raise StrategyBundleError("本机策略及其组合不可打包导出")
         rel = _strategy_rel_path(data_dir, child)
         if rel is None:
             if root:

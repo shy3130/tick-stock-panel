@@ -207,4 +207,8 @@ def build(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    build(parser.parse_args().output.resolve())
+    output = parser.parse_args().output.resolve()
+    check = [sys.executable, str(ROOT / "scripts/check_distribution.py")]
+    subprocess.run([*check, "--sources"], check=True)
+    build(output)
+    subprocess.run([*check, str(output)], check=True)

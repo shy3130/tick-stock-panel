@@ -1979,6 +1979,11 @@ export interface StrategyBacktestTrade {
   name?: string
   entry_date: string
   entry_fill_time?: string
+  entry_signal_time?: string
+  entry_order_time?: string
+  exit_signal_time?: string
+  exit_fill_time?: string
+  exit_fills?: { date: string; time: string; price: number; shares: number; value: number }[]
   exit_date: string
   entry_price: number
   exit_price: number

@@ -518,6 +518,7 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
   const amount = isBuy ? trade.entry_value : trade.exit_value
   const signalId = isBuy ? trade.entry_signal_id : trade.exit_signal_id
   const signalLabel = signalId ? cnSignal(signalId, signalNames) : null
+  const signalMinute = isBuy ? trade.entry_signal_time : trade.exit_signal_time
   const signalDateLabel = isBuy || trade.exit_reason === 'signal' ? '信号' : '触发'
 
   return (
@@ -542,8 +543,16 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
       {signalLabel && (
         <div className="mt-0.5 text-[10px] text-accent/80 truncate" title={signalLabel}>{signalLabel}</div>
       )}
+      {!isBuy && trade.exit_fills && trade.exit_fills.length > 1 && (
+        <details className="mt-1 text-[10px] text-secondary" onClick={e => e.stopPropagation()}>
+          <summary className="cursor-pointer text-accent">分 {trade.exit_fills.length} 笔卖出</summary>
+          {trade.exit_fills.map(f => <div className="num whitespace-nowrap" key={f.date + f.time}>
+            {f.date.slice(5)} {f.time} · {f.shares} 股 × {fmtPrice(f.price)}
+          </div>)}
+        </details>
+      )}
       {signalDate && (
-        <div className="mt-0.5 text-[10px] text-muted">{signalDateLabel} {signalDate}</div>
+        <div className="mt-0.5 text-[10px] text-muted">{signalDateLabel} {signalDate} {signalMinute}</div>
       )}
     </div>
   )

@@ -196,7 +196,10 @@ def _strategy_detail(
     name = overrides.get("name", s.meta.get("name", "")) if overrides else s.meta.get("name", "")
     description = overrides.get("description", s.meta.get("description", "")) if overrides else s.meta.get("description", "")
 
+    from app.strategy_library import display_options
+
     return {
+        **display_options(s),
         "id": s.meta["id"],
         "name": name or s.meta.get("name", ""),
         "description": description or s.meta.get("description", ""),
@@ -870,6 +873,10 @@ def save_strategy_code_core(
     except ValueError:
         existing = None
 
+    from app.strategy_library import is_local
+
+    if existing is not None and is_local(existing.file_path):
+        raise ValueError("本机策略由外部目录维护，不能在这里修改源码")
     if not legacy_ai_path and req.mode == "create":
         if req.target_source == "ai" and not sid.startswith("ai_"):
             raise ValueError("AI 策略 ID 必须以 ai_ 开头")
@@ -975,7 +982,11 @@ def get_strategy_source(strategy_id: str, request: Request):
     engine = _get_engine(request)
     s = _get_public_strategy(engine, strategy_id)
 
+    from app.strategy_library import is_local
+
     path = s.file_path
+    if is_local(path):
+        raise HTTPException(status_code=403, detail="本机策略由外部目录维护，不提供源码下载")
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail="策略源文件不存在")
 

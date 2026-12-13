@@ -62,7 +62,7 @@ function fillMinute(recorded: string | undefined, mode: string | undefined, refi
 
 function fillCaption(day: string, minute: string | undefined, side: string) {
   if (!minute) return `${day} ${side} · 时间未记录`
-  const session = minute === '09:30' ? '开盘' : minute === '15:00' ? '收盘' : ''
+  const session = minute === '09:25' ? '竞价' : minute === '09:30' ? '开盘' : minute === '15:00' ? '收盘' : ''
   return `${day} ${minute} ${session}${side}`
 }
 
@@ -77,7 +77,7 @@ export function TradeKlineModal({ trade, config, minuteStrategy, assetType, pric
   const entryMinute = fillMinute(trade?.entry_fill_time ?? trade?.entry_date.slice(11),
     minuteStrategy ? undefined : config?.entry_fill ?? config?.matching, refined)
   const scheduledExit = !trade?.blocked_exit_days && (trade?.exit_reason === 'signal' || trade?.exit_reason === 'max_hold')
-  const exitMinute = fillMinute(trade?.exit_date.slice(11),
+  const exitMinute = fillMinute(trade?.exit_fill_time ?? trade?.exit_date.slice(11),
     scheduledExit ? config?.exit_fill ?? config?.matching : undefined, refined)
   const replayKey = JSON.stringify([currentKey, trade?.symbol, trade?.entry_date, trade?.exit_date])
   const selectedDate = selection?.key === replayKey ? selection.date : entryDay
@@ -133,7 +133,7 @@ export function TradeKlineModal({ trade, config, minuteStrategy, assetType, pric
     }
   }, [trade])
 
-  const hasRawFills = priceBasis === 'hfq' || priceBasis === 'dynamic'
+  const hasRawFills = priceBasis === 'hfq' || priceBasis === 'dynamic' || !!trade?.exit_fills?.length
   const replayBars = useQuery({
     ...klineDailyQueryOptions(tradeSymbol ?? '', dateRange ?? { start: '', end: '' }),
     enabled: hasRawFills && !!tradeSymbol && !!dateRange,
@@ -168,10 +168,27 @@ export function TradeKlineModal({ trade, config, minuteStrategy, assetType, pric
       const caption = projected ? `${fmtPrice(value, precision)} · 原价 ${priceText}` : priceText
       markers.push({ date, kind, label: `${side} ${caption}`, trade: { chartPrice: value } })
       if (!minute || value == null) return []
-      return [{ date, minute, kind, text: `${side} ${minute} ${caption}` }]
+      // 分时图将 09:25 的正式竞价画在 09:30 开盘点，文字保留实际撮合时间。
+      return [{ date, minute: minute === '09:25' ? '09:30' : minute, kind, text: `${side} ${minute} ${caption}` }]
     }
     const buys = annotate('buy', entryDay, entryMinute, trade.entry_price, entry)
     const sells = annotate('sell', exitDay, exitMinute, trade.exit_price, exit)
+    if (trade.exit_fills && trade.exit_fills.length > 1) {
+      sells.length = 0
+      for (const fill of trade.exit_fills) {
+        const value = chartPrice(fill.date, fill.price)
+        if (value == null) continue
+        const point = { date: fill.date, minute: fill.time === '09:25' ? '09:30' : fill.time, kind: 'sell' as const,
+          text: `卖 ${fill.time} ${fmtPrice(fill.price, precision)} × ${fill.shares}` }
+        if (value === exit) {
+          sells.push(point)
+        } else {
+          const line = priceLines.find(line => line.start === fill.date && line.value === value)
+          if (line) line.fills?.push(point)
+          else priceLines.push({ value, label: '分笔卖出', color: '#2D9B65', start: fill.date, end: fill.date, fills: [point] })
+        }
+      }
+    }
     const bounds = { start: entryDay, end: exitDay }
     if (entry !== undefined && entry === exit) {
       priceLines.push({ value: entry, label: `买卖价 ${fmtPrice(entry, precision)}`, color: '#3B82F6', ...bounds, fills: [...buys, ...sells] })
@@ -232,7 +249,7 @@ export function TradeKlineModal({ trade, config, minuteStrategy, assetType, pric
                     aria-pressed={showIntraday && selectedDate === exitDay}
                     onClick={() => selectDate(exitDay)}
                     className="rounded px-1 py-0.5 text-bear transition-colors hover:bg-bear/10 aria-pressed:bg-bear/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-                    {fillCaption(exitDay, exitMinute, '卖出')}
+                    {fillCaption(exitDay, exitMinute, (trade.exit_fills?.length ?? 0) > 1 ? '全部卖完' : '卖出')}
                   </button>
                   <span>· 持仓 {trade.duration ?? '—'} 天</span>
                 </div>
@@ -271,6 +288,21 @@ export function TradeKlineModal({ trade, config, minuteStrategy, assetType, pric
                 </button>
               </div>
             </div>
+
+            {trade.exit_fills && trade.exit_fills.length > 1 && (
+              <div role="group" aria-label="分笔卖出" className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-border px-4 py-2 text-xs sm:px-5">
+                <span className="text-secondary">分 {trade.exit_fills.length} 笔卖出</span>
+                {trade.exit_fills.map((fill, index) => (
+                  <button type="button" key={`${fill.date}-${fill.time}-${index}`}
+                    title={`查看 ${fill.date} 分时`}
+                    onClick={() => selectDate(fill.date)}
+                    className="num inline-flex items-center gap-2 rounded px-2 py-1 text-secondary hover:bg-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+                    <span>{fill.date !== exitDay && `${fill.date.slice(5)} `}{fill.time}</span>
+                    <span className="text-bear">{fmtPrice(fill.price, precision)} × {fill.shares} 股</span>
+                  </button>
+                ))}
+              </div>
+            )}
 
             <div className="min-h-0 flex-1 overflow-auto p-3 sm:p-4">
               <StockPanel

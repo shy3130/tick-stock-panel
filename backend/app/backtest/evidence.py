@@ -461,12 +461,24 @@ def runtime_version() -> dict:
         "backtest/evidence.py", "backtest/engine.py", "backtest/strategy.py",
         "backtest/dynamic_daily.py", "backtest/native_minute.py",
         "backtest/matrix.py", "backtest/fundamentals.py", "backtest/minute_replay.py",
+        "strategy_library.py", "strategy/market_data.py",
         "strategy/engine.py", "strategy/scoring.py", "indicators/pipeline.py",
     ]
     files = {
         name: _file_digest(root / name)  # 冻结发行版可能只携带字节码。
         for name in paths
     }
+    from app.strategy_library import library_root
+
+    library = library_root()
+    if library:
+        # A single digest covers helper code and model inputs without exporting paths.
+        resources = [library / "backend/app/custom", library / "data/strategies/support"]
+        files["local_library"] = json_digest({
+            str(path.relative_to(library)): _file_digest(path)
+            for folder in resources for path in sorted(folder.rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts and not path.is_symlink()
+        })
     return {
         "application": __version__, "python": sys.version.split()[0],
         "tivelo_backtest": tivelo_backtest.__version__,

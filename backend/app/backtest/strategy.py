@@ -1431,6 +1431,7 @@ class StrategyBacktestService:
         dynamic = config.price_basis == "dynamic"
         if dynamic:
             from app.backtest import dynamic_daily
+            from app.strategy.market_data import _reuse_historical_strategy_inputs
 
             if config.asset_type != "stock":
                 return _err("动态复权仅支持 A 股策略")
@@ -1448,6 +1449,7 @@ class StrategyBacktestService:
                     evidence.runtime["price_view_extension"] = replay.extension_reference.model_dump(mode="json")
             except ValueError as exc:
                 return _err(str(exc))
+            replay_scope.enter_context(_reuse_historical_strategy_inputs())
 
         snapshot = None
         if config.snapshot is not None:

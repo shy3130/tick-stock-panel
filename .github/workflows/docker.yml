@@ -26,6 +26,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: 检查发布输入
+        run: python3 scripts/check_distribution.py --sources
+
       # issue #513: 镜像内 VERSION / pyproject / _FALLBACK_VERSION 从
       # frontend/package.json 派生, 防止发版只改 package.json 时版本漂移。
       - name: 同步版本号 (从 frontend/package.json 派生)

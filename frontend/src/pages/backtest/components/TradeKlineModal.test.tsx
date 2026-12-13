@@ -219,3 +219,39 @@ it('closes with Escape or its labeled button, and starts a reopened trade at the
   expect(panel.selectedDate).toBe('2026-09-01')
   expect(panel.showIntraday).toBe(false)
 })
+
+it('keeps the auction execution time and maps it to the opening point, then shows every partial sale', async () => {
+  client.setQueryData(QK.kline(first.symbol, '2026-07-18', '2026-11-18'), {
+    symbol: first.symbol,
+    rows: [
+      { date: first.entry_date, close: 10, raw_close: 10 },
+      { date: first.exit_date, close: 10, raw_close: 10 },
+    ],
+  })
+  const leg = { date: first.exit_date, time: '09:25', price: first.exit_price, shares: 100, value: 1020 }
+  await render({ trade: { ...first, exit_fill_time: '09:25', exit_fills: [leg] }, minuteStrategy: true })
+  expect(host.textContent).toContain('09:25 竞价卖出')
+  expect(panel.priceLines[1].fills[0]).toMatchObject({ minute: '09:30', text: expect.stringContaining('09:25') })
+  await render({ trade: { ...first, exit_fill_time: '14:52', exit_fills: [
+    { ...leg, time: '14:51' }, { ...leg, time: '14:52', shares: 200 },
+  ] }, minuteStrategy: true })
+  expect(host.textContent).toContain('14:52 全部卖完')
+  expect(panel.priceLines[1].fills.map((f: { minute: string }) => f.minute)).toEqual(['14:51', '14:52'])
+})
+
+it('keeps every sell fill readable even when price markers overlap and opens the correct day', async () => {
+  const fills = Array.from({ length: 5 }, (_, i) => ({
+    date: i === 0 ? '2026-10-28' : first.exit_date, time: `14:5${i + 1}`,
+    price: first.exit_price, shares: i === 2 ? 200 : 100, value: 1020,
+  }))
+  await render({ trade: { ...first, exit_fills: fills, exit_fill_time: '14:55' }, minuteStrategy: true })
+  const buttons = host.querySelectorAll('[aria-label="分笔卖出"] button')
+  expect(buttons).toHaveLength(5)
+  expect(buttons[0].textContent).toContain('10-28 14:51')
+  expect(buttons[2].textContent).toContain('10.23 × 200 股')
+  await act(async () => (buttons[0] as HTMLButtonElement).click())
+  expect(panel.selectedDate).toBe('2026-10-28')
+  expect(panel.showIntraday).toBe(true)
+  await render({ trade: first })
+  expect(host.querySelector('[aria-label="分笔卖出"]')).toBeNull()
+})

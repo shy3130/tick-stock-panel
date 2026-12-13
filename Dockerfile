@@ -110,6 +110,9 @@ ENV STATIC_DIR=/app/static \
 
 # Frontend 静态产物
 COPY --from=frontend-builder /build/dist ./static
+# Check the actual image inputs without copying local fingerprints into any layer.
+RUN --mount=type=bind,source=scripts/check_distribution.py,target=/tmp/check_distribution.py \
+    python3 -B /tmp/check_distribution.py ./app ./static /packages
 
 # 升级保护清单: 全量程序文件 sha256 基线 (二次开发升级对比用)。
 # 必须在 app/ 与 static/ 都落位之后生成; .venv/data 等由脚本排除规则剔除。

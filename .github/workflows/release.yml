@@ -51,6 +51,9 @@ jobs:
         # 仅为校验版本一致性 (读 frontend/package.json), 浅检出足够
         uses: actions/checkout@v4
 
+      - name: 检查发布输入
+        run: python3 scripts/check_distribution.py --sources
+
       - id: filter
         run: |
           # 版本号唯一权威 = frontend/package.json (安装包、页面显示、更新检查同源)。

@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 from contextlib import asynccontextmanager
 from functools import partial
-from pathlib import Path
 
 from fastapi import FastAPI
 
@@ -339,15 +338,10 @@ def _bootstrap_strategies_and_monitors(
     except Exception as e:  # noqa: BLE001
         log.warning("strategy seeding failed (ignored): %s", e)
 
-    app_dir = Path(__file__).resolve().parent.parent
-    strategy_dirs = [
-        app_dir / "strategy" / "research",
-        store.data_dir / "strategies" / "custom",
-        store.data_dir / "strategies" / "ai",
-        store.data_dir / "strategies" / "composite",
-    ]
+    from app.strategy_library import strategy_dirs
+
     strategy_engine = StrategyEngine(
-        strategy_dirs=strategy_dirs,
+        strategy_dirs=strategy_dirs(store.data_dir),
         override_loader=lambda sid: strategy_config.load_override(store.data_dir, sid),
     )
 
