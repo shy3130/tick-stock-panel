@@ -1886,10 +1886,11 @@ async def clear_minute(request: Request):
     _refresh_single_view(repo, "kline_minute")
 
     from app.api.data import invalidate_storage_cache
-    from app.services import sector_rotation
+    from app.services import index_equal_weight, sector_rotation
 
     invalidate_storage_cache()
     sector_rotation.invalidate_cache()
+    index_equal_weight.clear_cache()
 
     logger.info("minute K cleared: %d rows removed", removed)
     return {"status": "ok", "removed": removed}

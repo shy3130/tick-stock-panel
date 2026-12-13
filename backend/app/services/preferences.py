@@ -51,6 +51,7 @@ def data_source_stamp() -> tuple:
     data.pop("stock_preview_daily_bars", None)
     data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("index_intraday_equal_weight_enabled", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -114,6 +115,11 @@ def save(updates: dict) -> dict:
 
 def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
+
+
+def get_index_intraday_equal_weight_enabled() -> bool:
+    """是否开启侧栏指数分时等权黄线计算 (默认 True)。"""
+    return bool(load().get("index_intraday_equal_weight_enabled", True))
 
 
 # ── 集合竞价策略评估窗口 ──────────────────────────────

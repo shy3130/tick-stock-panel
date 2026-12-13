@@ -175,8 +175,11 @@ export const QK = {
                              : ['kline-minute-range', symbol, days] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
-  indexMinute:          (symbol: string, date: string) =>
-                             ['index-minute', symbol, date] as const,
+  indexMinutes:         ['index-minute'] as const,
+  indexMinute:          (symbol: string, date: string, equalWeight = false) =>
+                             equalWeight
+                               ? ['index-minute', symbol, date, 'equal-weight'] as const
+                               : ['index-minute', symbol, date] as const,
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,

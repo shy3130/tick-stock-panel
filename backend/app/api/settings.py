@@ -713,6 +713,7 @@ def get_preferences() -> dict:
         "screener_auto_run": preferences.get_screener_auto_run(),
         "assistant_auto_approve_actions": preferences.get_assistant_auto_approve_actions(),
         "assistant_mask_enabled": preferences.get_assistant_mask_enabled(),
+        "index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled(),
         "limit_ladder_monitor_enabled": preferences.get_limit_ladder_monitor_enabled(),
         "depth_polling_interval": preferences.get_depth_polling_interval(),
         "depth_finalize_time": preferences.get_depth_finalize_time(),
@@ -1456,6 +1457,19 @@ def update_pipeline_regime_enabled(req: PipelineRegimeEnabledIn) -> dict:
     from app.services import preferences
     preferences.save({"pipeline_regime_enabled": bool(req.pipeline_regime_enabled)})
     return {"pipeline_regime_enabled": preferences.get_pipeline_regime_enabled()}
+
+
+class IndexIntradayEqualWeightIn(BaseModel):
+    """是否开启侧栏指数分时等权黄线计算。"""
+    index_intraday_equal_weight_enabled: bool
+
+
+@router.put("/preferences/index-intraday-equal-weight")
+def update_index_intraday_equal_weight(req: IndexIntradayEqualWeightIn) -> dict:
+    """更新侧栏指数分时等权黄线计算开关。"""
+    from app.services import preferences
+    preferences.save({"index_intraday_equal_weight_enabled": bool(req.index_intraday_equal_weight_enabled)})
+    return {"index_intraday_equal_weight_enabled": preferences.get_index_intraday_equal_weight_enabled()}
 
 
 class RegimeBatchParamsIn(BaseModel):

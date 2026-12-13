@@ -2627,6 +2627,8 @@ export interface Preferences {
   assistant_auto_approve_actions: boolean
   /** AI 助手打开时是否显示毛玻璃遮罩, 点击遮罩关闭 (默认 true) */
   assistant_mask_enabled: boolean
+  /** 侧栏指数分时是否计算并显示等权黄线 (默认 true) */
+  index_intraday_equal_weight_enabled?: boolean
   minute_intraday_refresh: boolean
   minute_intraday_refresh_interval: number
   monitor_ext_fields: { concept: MonitorExtFieldItem | null; industry: MonitorExtFieldItem | null }
@@ -3339,6 +3341,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify({ watchlist_groups_in_nav: enabled }),
     }),
+  updateIndexIntradayEqualWeight: (enabled: boolean) =>
+    request<{ index_intraday_equal_weight_enabled: boolean }>('/api/settings/preferences/index-intraday-equal-weight', {
+      method: 'PUT',
+      body: JSON.stringify({ index_intraday_equal_weight_enabled: enabled }),
+    }),
   quoteStatus: () =>
     request<{
       enabled: boolean
@@ -3701,15 +3708,18 @@ export const api = {
         ? `/api/index/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/index/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`,
     ),
-  indexMinute: (symbol: string, date?: string) =>
+  indexMinute: (symbol: string, date?: string, opts?: { equalWeight?: boolean }) =>
     request<{
       symbol: string
       name?: string
       date: string | null
       rows: MinuteKlineRow[]
       source?: string
+      equal_weight_enabled?: boolean
+      equal_weight_rows?: Array<{ datetime: string; pct: number }>
+      prev_close?: number | null
     }>(
-      `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}`,
+      `/api/index/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${opts?.equalWeight ? '&equal_weight=true' : ''}`,
     ),
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),
