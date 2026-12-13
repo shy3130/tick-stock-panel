@@ -280,6 +280,7 @@ function StockLink() {
 二次开发可使用以下已实现的接入点。
 
 - `NotificationFormatter` 在监控规则完成评估后统一调整通知文案，沿用现有事件结构和触发语义。
+- `FeishuCardFormatter` 仅处理已勾选飞书渠道的监控告警。由 `registrar.register_feishu_card_formatter(implementation_id, formatter)` 注册，在投递线程中调用。`format_card(event, context)` 接收告警和含 `data_dir` 的只读上下文，返回飞书卡片字典或 `None`。第一个返回卡片的扩展决定排版。全体跳过或格式化失败时沿用默认飞书文案。
 - 自定义仓位策略通过用户定义中的 `compute(ctx)` 函数按建仓日计算资金权重和预算。契约见 `app/backtest/position_sizing.py`。
 
 下列是可能适合的小粒度接口，但目前没有实现，不能直接导入：

@@ -173,7 +173,10 @@ def send_feishu(webhook_url: str, title: str, body: str, secret: str = "", max_a
     return _post_feishu(webhook_url, payload, secret, max_attempts)
 
 
-def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "") -> bool:
+def send_feishu_card(
+    webhook_url: str, title: str, subtitle: str, body_md: str, secret: str = "", *,
+    max_attempts: int = _FEISHU_MAX_ATTEMPTS,
+) -> bool:
     """推送一条 interactive 卡片消息到飞书群推送 Webhook —— 用 lark_md 渲染完整 markdown 报告。
 
     飞书「自定义机器人」webhook 不支持文件附件, 但 interactive 卡片的 lark_md 元素
@@ -185,14 +188,12 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
         subtitle:    副标题 (加粗显示, 如日期/情绪标签; 留空则省略)
         body_md:     卡片正文 markdown (报告全文)
         secret:      签名密钥 (启用签名校验时必填)
+        max_attempts: 发送尝试次数，限定发送时间的任务可设为 1。
 
     Returns:
         True=成功送达, False=失败或 URL 非法。
         失败静默, 不抛异常 (与 send_feishu 一致, 不阻断告警主流程)。
     """
-    if not is_valid_feishu_url(webhook_url):
-        return False
-
     body = _truncate_card(body_md)
     elements: list[dict] = []
     if subtitle.strip():
@@ -206,18 +207,24 @@ def send_feishu_card(webhook_url: str, title: str, subtitle: str, body_md: str, 
         "text": {"tag": "lark_md", "content": body},
     })
 
-    payload: dict = {
-        "msg_type": "interactive",
-        "card": {
-            "config": {"wide_screen_mode": True},
-            "header": {
-                "title": {"tag": "plain_text", "content": title},
-                "template": "blue",
-            },
-            "elements": elements,
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {"tag": "plain_text", "content": title},
+            "template": "blue",
         },
+        "elements": elements,
     }
-    return _post_feishu(webhook_url, payload, secret)
+    return send_feishu_interactive(webhook_url, card, secret, max_attempts=max_attempts)
+
+
+def send_feishu_interactive(
+    webhook_url: str, card: dict, secret: str = "", *, max_attempts: int = _FEISHU_MAX_ATTEMPTS,
+) -> bool:
+    """Send a structured card using the same webhook and retry handling as text."""
+    if not is_valid_feishu_url(webhook_url):
+        return False
+    return _post_feishu(webhook_url, {"msg_type": "interactive", "card": card}, secret, max_attempts)
 
 
 # ================================================================

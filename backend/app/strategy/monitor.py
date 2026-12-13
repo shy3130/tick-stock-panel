@@ -30,6 +30,13 @@ from app.strategy.monitor_rules import date_rule_in_window
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class _StrategyBatch:
+    message: str
+    members: list[dict[str, str]]
+
+
 # 字段中文名映射 — 与前端 lib/signals.ts 对齐, 用于告警 message / 推送文案。
 # 信号布尔列 (csg_/csgi_/迁移的 signal_*) 的中文名由 _signal_label 查用户定义,
 # 此处只保留技术指标/行情字段与盘中信号。
@@ -1138,10 +1145,9 @@ class MonitorRuleEngine:
                 continue  # 冷却期内, 跳过
             self._last_fire[key] = now
 
-            # 批量事件: name 存放预构建的消息文本
             if is_batch:
                 resolved_name = ""
-                message = name  # name 字段即批量消息
+                message = name.message if isinstance(name, _StrategyBatch) else name
             else:
                 resolved_name = name if name else self._name_map.get(sym)
                 message = rule.get("message", "") or self._default_message(
@@ -1170,6 +1176,8 @@ class MonitorRuleEngine:
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if isinstance(name, _StrategyBatch):
+                ev["strategy_members"] = name.members
             events.append(ev)
             if self._alert_handler:
                 try:
@@ -1448,7 +1456,8 @@ class MonitorRuleEngine:
                     for symbol in symbol_list
                     for signal in signal_map.get(event_type, {}).get(symbol, [])
                 })
-                results.append((event_type, "_batch", message, None, None, hit_signals))
+                members = [{"symbol": symbol, "name": name} for symbol, name in zip(symbol_list, names, strict=True)]
+                results.append((event_type, "_batch", _StrategyBatch(message, members), None, None, hit_signals))
                 continue
             for symbol in symbol_list:
                 row = row_map.get(symbol, {})

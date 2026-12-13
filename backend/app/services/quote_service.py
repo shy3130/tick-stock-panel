@@ -31,15 +31,21 @@ from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import polars as pl
 
+from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, FeishuCardContext
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
+
+if TYPE_CHECKING:
+    from app.extensions.contracts import FeishuCardFormatter
+    from app.extensions.registry import RegisteredImplementation
 
 # 告警来源 → 中文标签 (webhook 标题 / 系统通知标题共用)
 SOURCE_LABELS = {
@@ -94,6 +100,29 @@ def shutdown_delivery_executors() -> None:
     """
     _WEBHOOK_EXECUTOR.shutdown(wait=False, cancel_futures=True)
     _SYSNOTIFY_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+
+
+def _deliver_feishu_alert(
+    url: str, title: str, body: str, secret: str, event: dict, context: FeishuCardContext,
+    formatters: tuple[RegisteredImplementation[FeishuCardFormatter], ...],
+) -> None:
+    from copy import deepcopy
+
+    from app.services import webhook_adapter
+
+    for registered in formatters:
+        try:
+            card = registered.implementation.format_card(deepcopy(event), context)
+            if card is None:
+                continue
+            if not isinstance(card, dict) or not card:
+                raise TypeError("Feishu card formatter must return a non-empty dict or None")
+        except Exception as exc:  # noqa: BLE001 — a failed extension must not block delivery
+            logger.warning("Feishu card formatter failed %s: %s", registered.implementation_id, exc)
+            continue
+        webhook_adapter.send_feishu_interactive(url, card, secret)
+        return
+    webhook_adapter.send_feishu(url, title, body, secret)
 
 
 def _deliver_system_notify(title: str, body: str) -> None:
@@ -2007,6 +2036,13 @@ class QuoteService:
             if not any((feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config))):
                 return
 
+            registry = getattr(getattr(self, "_app_state", None), "extension_registry", None)
+            repo = getattr(self, "_repo", None)
+            card_formatters = (
+                registry.feishu_card_formatters()
+                if feishu_url and registry is not None and repo is not None else ()
+            )
+
             # 反查规则, 过滤出启用推送的事件
             rules = engine.rules if engine is not None else {}
             enqueued = 0
@@ -2031,19 +2067,27 @@ class QuoteService:
                 # 应用内 alerts.jsonl 记录与 SSE 已在前面完成, 不依赖 webhook 成败,
                 # 失败由 webhook_adapter 记 WARNING(可见)。
                 if feishu_url and "feishu" in channels:
-                    _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
+                    if card_formatters:
+                        context = FeishuCardContext(BACKEND_EXTENSION_API_VERSION, repo.store.data_dir)
+                        _WEBHOOK_EXECUTOR.submit(
+                            _deliver_feishu_alert, feishu_url, title, body, feishu_secret, ev, context, card_formatters,
+                        )
+                    else:
+                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
                     enqueued += 1
                 if wecom_url and "wecom" in channels:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, title, body)
                     enqueued += 1
                 if custom_url and "custom" in channels:
+                    # 合批标的供飞书卡片使用，第三方 webhook 沿用既有事件字段。
+                    custom_event = {key: value for key, value in ev.items() if key != "strategy_members"}
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom,
                         custom_url,
                         title,
                         body,
                         "monitor_alert",
-                        ev,
+                        custom_event,
                         custom_secret,
                     )
                     enqueued += 1

@@ -11,6 +11,7 @@ from app.extensions.contracts import (
     BACKEND_EXTENSION_API_VERSION,
     DefaultNotificationFormatter,
     ExtCollector,
+    FeishuCardFormatter,
     NotificationFormatter,
 )
 
@@ -34,6 +35,7 @@ class BackendExtensionRegistrar:
         self.api_version = api_version
         self.routers: list[APIRouter] = []
         self.notification_formatters: list[tuple[str, NotificationFormatter, int]] = []
+        self.feishu_card_formatters: list[tuple[str, FeishuCardFormatter, int]] = []
         self.ext_collectors: list[tuple[str, ExtCollector, int]] = []
 
     def include_router(self, router: APIRouter) -> None:
@@ -50,6 +52,15 @@ class BackendExtensionRegistrar:
     ) -> None:
         self.notification_formatters.append((implementation_id, formatter, order))
 
+    def register_feishu_card_formatter(
+        self,
+        implementation_id: str,
+        formatter: FeishuCardFormatter,
+        *,
+        order: int = 100,
+    ) -> None:
+        self.feishu_card_formatters.append((implementation_id, formatter, order))
+
     def register_ext_collector(
         self,
         collector_id: str,
@@ -64,6 +75,7 @@ class BackendExtensionRegistry:
     def __init__(self) -> None:
         self._extension_ids: set[str] = set()
         self._notification_formatters: list[RegisteredImplementation[NotificationFormatter]] = []
+        self._feishu_card_formatters: list[RegisteredImplementation[FeishuCardFormatter]] = []
         self._ext_collectors: list[RegisteredImplementation[ExtCollector]] = []
         self._frozen = False
 
@@ -118,6 +130,19 @@ class BackendExtensionRegistry:
                 RegisteredImplementation(extension_id, implementation_id, formatter, order)
             )
 
+        card_ids = {item.implementation_id for item in self._feishu_card_formatters}
+        staged_cards: list[RegisteredImplementation[FeishuCardFormatter]] = []
+        for implementation_id, formatter, order in registrar.feishu_card_formatters:
+            self._validate_id(implementation_id, "implementation_id")
+            if not isinstance(formatter, FeishuCardFormatter):
+                raise TypeError("formatter must inherit FeishuCardFormatter")
+            if formatter.api_version != BACKEND_EXTENSION_API_VERSION:
+                raise ValueError(f"Feishu card formatter {implementation_id!r} requires API v{formatter.api_version}")
+            if implementation_id in card_ids:
+                raise ValueError(f"duplicate Feishu card formatter id: {implementation_id}")
+            card_ids.add(implementation_id)
+            staged_cards.append(RegisteredImplementation(extension_id, implementation_id, formatter, order))
+
         known_collectors = {item.implementation_id for item in self._ext_collectors}
         staged_collector_ids: set[str] = set()
         staged_collectors: list[RegisteredImplementation[ExtCollector]] = []
@@ -139,12 +164,14 @@ class BackendExtensionRegistry:
 
         self._extension_ids.add(extension_id)
         self._notification_formatters.extend(staged)
+        self._feishu_card_formatters.extend(staged_cards)
         self._ext_collectors.extend(staged_collectors)
 
     def freeze(self) -> None:
         self._notification_formatters.sort(
             key=lambda item: (item.order, item.implementation_id)
         )
+        self._feishu_card_formatters.sort(key=lambda item: (item.order, item.implementation_id))
         self._ext_collectors.sort(
             key=lambda item: (item.order, item.implementation_id)
         )
@@ -155,6 +182,7 @@ class BackendExtensionRegistry:
         registry = BackendExtensionRegistry()
         registry._extension_ids = self._extension_ids.copy()
         registry._notification_formatters = self._notification_formatters.copy()
+        registry._feishu_card_formatters = self._feishu_card_formatters.copy()
         registry._ext_collectors = self._ext_collectors.copy()
         return registry
 
@@ -170,6 +198,11 @@ class BackendExtensionRegistry:
                 ),
             )
         return tuple(self._notification_formatters)
+
+    def feishu_card_formatters(self) -> tuple[RegisteredImplementation[FeishuCardFormatter], ...]:
+        if not self._frozen:
+            raise RuntimeError("backend extension registry must be frozen before use")
+        return tuple(self._feishu_card_formatters)
 
     def ext_collectors(
         self,
