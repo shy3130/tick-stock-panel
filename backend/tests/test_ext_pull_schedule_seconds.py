@@ -99,6 +99,129 @@ class _FakeStore:
         self._cfg = config
 
 
+async def test_interval_waits_for_window_instead_of_reporting_repeat_skips(monkeypatch, tmp_path):
+    cfg = ExtConfig(id="auction", label="t", mode="timeseries", fields=[], pull=PullConfig(
+        collector="example.auction", enabled=True, schedule_seconds=10,
+        time_window_start="09:26", time_window_end="09:30", last_status="success",
+    ))
+    store = _FakeStore(cfg)
+    now = datetime(2026, 12, 7, 9, 25, 13, tzinfo=CN_TZ)
+    start = now.replace(minute=26, second=0)
+    waits, pulls = [], []
+    scheduler = ext_pull.PullScheduler()
+    scheduler._running = True
+    scheduler._data_dir = tmp_path
+    monkeypatch.setattr(ext_pull, "cn_now", lambda: now)
+    monkeypatch.setattr(ext_pull, "ExtConfigStore", lambda _dir: store)
+
+    async def wait(seconds):
+        nonlocal now
+        waits.append(seconds)
+        assert cfg.pull.last_status == "success"
+        assert datetime.fromisoformat(cfg.pull.next_run) == start
+        now += timedelta(seconds=seconds)
+
+    async def fetch(config, _store):
+        pulls.append(now)
+        config.pull.enabled = False
+
+    async def no_wait(*_args):
+        pass
+
+    monkeypatch.setattr(ext_pull.asyncio, "sleep", wait)
+    monkeypatch.setattr(scheduler, "_execute_pull", fetch)
+    monkeypatch.setattr(scheduler, "_sleep_interval_reloading", no_wait)
+    await scheduler._run_loop(cfg)
+    assert pulls == [start]
+    assert waits[0] == 47
+
+
+def test_next_interval_window_skips_weekend_for_trading_day_only():
+    pull = PullConfig(collector="example.auction", time_window_start="09:26",
+                      time_window_end="09:30", schedule_trading_only=True)
+    friday = datetime(2026, 12, 4, 16, tzinfo=CN_TZ)
+    assert ext_pull._next_interval_window(friday, pull) == datetime(2026, 12, 7, 9, 26, tzinfo=CN_TZ)
+
+
+@pytest.mark.parametrize("last_status", ["success", "skipped"])
+async def test_completed_full_pull_waits_for_next_window(monkeypatch, tmp_path, last_status):
+    now = datetime(2026, 12, 8, 21, 52, 7, tzinfo=CN_TZ)
+    next_opening = datetime(2026, 12, 9, 9, 15, tzinfo=CN_TZ)
+    last_run = now.replace(hour=9, minute=42).isoformat()
+    cfg = ExtConfig(id="auction", label="集合竞价", mode="timeseries", fields=[], pull=PullConfig(
+        url="https://example.test", enabled=True, schedule_seconds=15, schedule_trading_only=True,
+        time_window_start="09:15", time_window_end="09:41", time_field="ts", since_param="since",
+        full_pull_after="09:41", last_run=last_run, last_status=last_status,
+    ))
+    store = _FakeStore(cfg)
+    writes, waits = [], []
+    scheduler = ext_pull.PullScheduler()
+    scheduler._running = True
+    scheduler._data_dir = tmp_path
+    monkeypatch.setattr(ext_pull, "cn_now", lambda: now)
+    monkeypatch.setattr(ext_pull, "_is_trading_day", lambda _now: pytest.fail("窗口外不需要探测交易日"))
+    monkeypatch.setattr(ext_pull, "ExtConfigStore", lambda _dir: store)
+    monkeypatch.setattr(store, "upsert", lambda config, **_kwargs: writes.append(config.pull.next_run))
+
+    async def unexpected_pull(*_args):
+        pytest.fail("当天全量补采已经处理，不应重复拉取")
+
+    async def wait(seconds):
+        nonlocal now
+        waits.append(seconds)
+        assert (cfg.pull.last_run, cfg.pull.last_status) == (last_run, last_status)
+        assert datetime.fromisoformat(cfg.pull.next_run) == next_opening
+        now += timedelta(seconds=seconds)
+        scheduler._running = len(waits) < 2
+
+    monkeypatch.setattr(scheduler, "_execute_pull", unexpected_pull)
+    monkeypatch.setattr(ext_pull, "asyncio", SimpleNamespace(
+        sleep=wait, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
+    ))
+    await scheduler._run_loop(cfg)
+    assert waits == [60, 60]
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize("full_pull_after", ["09:41", "09:42"])
+async def test_interval_runs_one_full_pull_after_window(monkeypatch, tmp_path, full_pull_after):
+    now = datetime(2026, 12, 8, 9, 41, tzinfo=CN_TZ)
+    full_target = now.replace(minute=int(full_pull_after[-2:]))
+    next_opening = datetime(2026, 12, 9, 9, 15, tzinfo=CN_TZ)
+    cfg = ExtConfig(id="auction", label="集合竞价", mode="timeseries", fields=[], pull=PullConfig(
+        url="https://example.test", enabled=True, schedule_seconds=15, schedule_trading_only=True,
+        time_window_start="09:15", time_window_end="09:41", time_field="ts", since_param="since",
+        full_pull_after=full_pull_after, last_run=now.replace(minute=40).isoformat(), last_status="success",
+    ))
+    store = _FakeStore(cfg)
+    pulls = []
+    scheduler = ext_pull.PullScheduler()
+    scheduler._running = True
+    scheduler._data_dir = tmp_path
+    monkeypatch.setattr(ext_pull, "cn_now", lambda: now)
+    monkeypatch.setattr(ext_pull, "_is_trading_day", lambda _now: True)
+    monkeypatch.setattr(ext_pull, "ExtConfigStore", lambda _dir: store)
+
+    async def fetch(config, _store):
+        pulls.append(now)
+        config.pull.last_run = now.isoformat()
+
+    async def wait(seconds):
+        nonlocal now
+        assert seconds == 60
+        assert datetime.fromisoformat(cfg.pull.next_run) == (next_opening if pulls else full_target)
+        if pulls:
+            scheduler._running = False
+        now += timedelta(seconds=seconds)
+
+    monkeypatch.setattr(scheduler, "_execute_pull", fetch)
+    monkeypatch.setattr(ext_pull, "asyncio", SimpleNamespace(
+        sleep=wait, to_thread=asyncio.to_thread, CancelledError=asyncio.CancelledError,
+    ))
+    await scheduler._run_loop(cfg)
+    assert pulls == [full_target]
+
+
 async def test_interval_loop_pulls_every_30_seconds(monkeypatch):
     """schedule_seconds=30 → 两次拉取间隔 ~30s; 分钟制下会是 ~61s, 断言可区分。"""
     cfg = ExtConfig(

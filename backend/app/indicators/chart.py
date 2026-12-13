@@ -225,7 +225,12 @@ def compile_indicator(definition: ChartIndicator):
     return _compile(definition.model_dump_json())
 
 
-def evaluate_frame(definition: ChartIndicator, frame: pl.DataFrame, timeframe: str) -> dict:
+def evaluate_frame(
+    definition: ChartIndicator,
+    frame: pl.DataFrame,
+    timeframe: str,
+    period_code: int | None = None,
+) -> dict:
     compiled, _, dependencies = compile_indicator(definition)
     missing = [
         name
@@ -256,6 +261,7 @@ def evaluate_frame(definition: ChartIndicator, frame: pl.DataFrame, timeframe: s
                 timeframe,
                 [(p.name, p.value) for p in definition.parameters],
                 definition.precision,
+                period_code=period_code,
             )
             group_outputs.append(result)
             drawings.extend(shapes)
@@ -282,9 +288,19 @@ def evaluate_frame(definition: ChartIndicator, frame: pl.DataFrame, timeframe: s
                 "{" + parameter.name + "}", f"{parameter.value:g}"
             )
         if output.color_mode == "candle" and {"open", "close"} <= set(work.columns):
+            close_col = pl.col("close").cast(pl.Float64)
+            open_col = pl.col("open").cast(pl.Float64)
+            prev_close = close_col.shift(1)
+            is_bear = (close_col < open_col) | (
+                (close_col == open_col)
+                & prev_close.is_not_null()
+                & prev_close.is_finite()
+                & (prev_close > 0)
+                & (close_col < prev_close)
+            )
             item["colors"] = (
                 work.select(
-                    pl.when(pl.col("close") < pl.col("open"))
+                    pl.when(is_bear)
                     .then(pl.lit(output.down_color))
                     .otherwise(pl.lit(output.color))
                 )

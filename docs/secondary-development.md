@@ -25,7 +25,7 @@
 - 后端源码扩展注册：`backend/app/custom/<module>.py`，支持 FastAPI 路由、启动钩子、通知格式化器和扩展数据采集器（`ExtCollector`）。
 - 核心 AI 工具调用（已实现）：`app.services.ai_provider.generate_ai_text_with_tools` 接收调用方的工具 schema 与异步执行回调，统一支持 OpenAI Chat Completions / Responses 与 Codex CLI 结构化输出。策略迭代与可选 AI 助手共用核心适配；核心不依赖 `app.custom.assistant`，其他扩展可传入自己的工具，无需注册进助手目录。接入示例见下文「复用核心 AI 工具调用」。
 - 外部后端扩展包及配套页面安装：`data/extensions/<id>/versions/<version>/`，复用现有注册契约，静态预览、重启生效、失败保留旧版本。入口为「设置 → 导入与备份」，见 [统一导入与外部后端扩展包](extension-packages.md)。
-- 当前前端插槽（9 个，context 契约见下文 §3.2；源码扩展与运行时 Page Pack 均可挂载）：`layout.navigation.extra`、`layout.header.quick`、`settings.system.section`、`settings.data-sources.toolbar`、`settings.data-sources.detail-actions`、`stock-preview.tabs`、`stock-preview.footer`、`watchlist.toolbar`、`abnormal.auction.extra`。
+- 当前前端插槽（11 个，context 契约见下文 §3.2；源码扩展与运行时 Page Pack 均可挂载）：`layout.navigation.extra`、`layout.header.quick`、`layout.market.extra`、`settings.system.section`、`settings.data-sources.toolbar`、`settings.data-sources.detail-actions`、`stock-preview.tabs`、`stock-preview.side-panels`、`stock-preview.footer`、`watchlist.toolbar`、`abnormal.auction.extra`。
 - 当前后端继承点：`NotificationFormatter`、`ExtCollector`（经 `registrar.register_ext_collector(collector_id, collector)` 注册，通过 `ExtCollectorContext.market` 只读行情门面与 `ExtCollectorContext.params` 接收 `PullConfig.collector_params`，支持 `params_schema` / `default_fields` 在「新建扩展数据 → 扩展采集器」界面零代码派生多张表，复用 `ext_data` 存储、查询与 `PullScheduler` 固定时刻/间隔制交易日调度；示例见 `backend/app/custom/auction_scan`）。
 - 个股详情公共入口（已实现）：源码扩展通过 `@/extensions/stockPreview` 的 `openStockPreview` / `closeStockPreview` 调用；运行时页面通过 `ctx.ui` 调用相同能力。复用原弹窗、查询和列表切股，不要求每个扩展自行挂载图表。
 - 自定义仓位策略（`PositionSizingPolicy`，已实现）：`data/user_data/position_policies/*.py`，在「设置 → 定义目录 → 仓位策略」创建（表单 META + 只写一个 `def compute(ctx)` 函数，模板起步）。契约见 `app/backtest/position_sizing.py`：ctx 只含当日及以前信息（候选评分/近 60 日收益/已平仓快照/组合状态/参数），输出 weights + budget_scale，引擎侧单仓上限/现金/敞口钳制不变。保存/备份导入均过「AST 安全校验 → 结构解析 → 合成冒烟」三关；回测在「买入权重 → 自定义策略」选用，引用失效 400 拒绝、运行期异常当日回退等权并计入统计。
@@ -83,13 +83,8 @@ AI 在开始任务前必须通过代码搜索确认能力是否已经实现。�
 
 ```tsx
 <ExtensionSlot
-  name="strategy.monitor.filters"
-  context={{
-    apiVersion: 1,
-    rule: draft,
-    updateRule,
-    readOnly,
-  }}
+  name="stock-preview.footer"
+  context={{ symbol, name: name ?? null, view: 'daily', periodId: 'daily' }}
 />
 ```
 
@@ -118,8 +113,8 @@ export default extension
 
 插槽设计必须满足：
 
-- `name` 和注册项 `id` 全局稳定、唯一。
-- `context` 使用明确的 TypeScript 类型，并包含契约版本。
+- 扩展清单的 `id` 全局唯一。注册项 `id` 在同名插槽内唯一，升级时保持稳定。
+- 注册清单声明 `apiVersion: 1`。组件收到的字段由对应插槽的 context 类型定义。
 - 只暴露完成该插槽职责所需的数据和操作，不传递整个页面状态。
 - 插槽通过公开回调修改状态，不直接访问父组件内部 store 或缓存。
 - 单个扩展渲染失败应由错误边界隔离，并显示可定位的扩展 ID。
@@ -131,31 +126,55 @@ export default extension
 ```text
 layout.navigation.extra
 layout.header.quick
+layout.market.extra
 settings.system.section
 settings.data-sources.toolbar
 settings.data-sources.detail-actions
 stock-preview.tabs
+stock-preview.side-panels
 stock-preview.footer
 watchlist.toolbar
 abnormal.auction.extra
 ```
 
-各插槽 context 契约（均要求 `apiVersion: 1`，定义见 `frontend/src/extensions/types.ts` 的 `FrontendSlotContextMap`）：
+各插槽的组件参数定义在 [FrontendSlotContextMap](../frontend/src/extensions/types.ts)。
 
 - `layout.navigation.extra`：`{ collapsed, pathname }`，侧边栏导航底部。
-- `stock-preview.tabs` 在个股详情顶部「日 K / 分时」右侧追加标签。组件接收当前证券的 `{ symbol: string, name: string | null }`。选中时挂载，离开时卸载。弹窗内切股会保留当前标签，并为新证券重新挂载组件。重新打开弹窗默认显示日 K。
-- `stock-preview.footer`：`{ symbol, name, view }`，个股详情对话框底部（日K/分时图表下方）；`view` 为 `'daily' | 'intraday'`。适合个股附加面板：龙虎榜、资金流、外部研究链接等。
+- `stock-preview.tabs`、`stock-preview.side-panels`、`stock-preview.footer` 见 [个股详情扩展契约](#个股详情扩展契约)。
 - `watchlist.toolbar`：`{ symbols, viewMode, selectedGroup, refresh }`，自选页工具栏末尾；`symbols` 为当前筛选视图中的标的，`refresh` 在扩展修改数据后调用以刷新自选增强数据。适合批量操作入口：自定义分析、导出、组合计算等。
 - `layout.header.quick`：无 context，侧栏头部「数据源 / AI 配置」行下方的快捷入口行，与核心数据入口 chip 同排（每行两个半宽 chip，行内自带顶部发丝线）。适合注册全局快捷方式。
+- `layout.market.extra`：`{ indexes, quoteMode, realtimeEnabled, isTrading, hasMinuteCap }`，侧栏底部「实时行情」指数展示区（默认降级为四只核心指数链接列表）。适合接入按需展开的指数分时等市场摘要小组件；扩展需按 `hasMinuteCap` 门控并仅在用户展开后按需加载分钟 K。
 - `settings.system.section`：无 context，「设置 → 系统」界面设置区尾部追加系统级设置行；样式应与核心设置行同款。
 - `settings.data-sources.toolbar`：`{ refresh, selectSource }`，数据源页头部工具栏右侧；`refresh` 刷新数据源清单，`selectSource(name)` 选中数据源并打开其详情。适合「安装 / 管理外部数据源包」类入口，完整契约见 [外部数据源插件安装](external-data-source-packages.md)。
 - `settings.data-sources.detail-actions`：`{ plugin, refresh }`，数据源插件详情页头部与主体配置区之间；`plugin` 为当前插件信息，`refresh` 在扩展修改后刷新。完整契约见 [外部数据源插件安装](external-data-source-packages.md)。
 
 新增插槽前必须有真实用例，并同时定义 context 类型、异常隔离和测试；不能只在类型表中预留名字。
 
+#### 个股详情扩展契约
+
+| 插槽 | 入口与用途 | 挂载时机 |
+| --- | --- | --- |
+| `stock-preview.tabs` | 顶栏标签，适合全宽研究页 | 选中时挂载，离开时卸载。弹窗内切股会保留标签选中状态，为新证券重新挂载组件。重新打开时使用默认主周期。 |
+| `stock-preview.side-panels` | K 线视图顶栏的「副面板」菜单，适合与主图并排对照 | 选中并展开时挂载。收起副面板、切到其他内容或离开 K 线视图时卸载。切股会为新证券重新挂载。 |
+| `stock-preview.footer` | 内置 K 线或分时视图底部，适合简短摘要和入口 | 在内置视图中按注册顺序显示所有注册项，切股或切周期时更新 props。切到扩展标签时卸载。 |
+
+三个插槽都接收证券完整代码 `symbol: string` 和简称 `name: string | null`。顶部标签与副面板还接收可选的 `strategyDate?: string`，表示策略结果的交易日。底部插槽另外接收 `view: 'daily' | 'intraday'` 和可选的 `periodId?: string`。`daily` 涵盖所有 K 线周期，具体周期从 `periodId` 读取，例如 `m15` 或 `weekly`。
+
+副面板专有字段由 [StockPreviewSidePanelContext](../frontend/src/extensions/types.ts) 定义。
+
+| 字段 | 含义 |
+| --- | --- |
+| `apiVersion: 1` | 副面板上下文版本。顶部标签和底部插槽使用各自的参数类型。 |
+| `selectedDate: string \| null` | 北京时间交易日，格式为 `YYYY-MM-DD`。优先使用主图点选日期，其次为策略日，再其次是主图最新交易日。行情还未就绪且无策略日时可为 `null`。 |
+| `linkedPrice: number \| null` | 主图悬停的价格，用于副面板的横向参考线。光标离开时为 `null`。 |
+| `onPriceHover(price: number \| null)` | 将副面板的悬停价格传回主图，离开时传 `null`。 |
+| `height: number`、`compact: true` | 宿主建议的像素高度和紧凑布局提示。副面板按实际容器宽度排版。 |
+
+顶部标签和副面板的 `label` 必须非空。同一组件可用相同的 `id` 和 `label` 注册到两个插槽。列表按 `order` 升序排列，省略时为 100，同序按 `id` 排列。`id` 由小写字母和数字组成，可用点、下划线或连字符分隔。副面板的默认选择按该槽位的 `id` 保存，发布升级时应保持它稳定。
+
 #### 给个股详情添加一个标签
 
-在源码扩展 `frontend/src/custom/<namespace>/extension.tsx` 的 `slots` 数组加入以下注册项，把 `StockResearchTab` 换成自己的 React 组件。也可以将[完整示例](../frontend/src/custom/_template/extension.tsx.example)复制到该路径，重新构建前端后点击「个股研究」查看当前证券的代码和简称。
+在源码扩展 `frontend/src/custom/<namespace>/extension.tsx` 的 `slots` 数组加入以下注册项，把 `StockResearchTab` 换成自己的 React 组件。也可复制[完整示例](../frontend/src/custom/_template/extension.tsx.example)到该路径并重新构建，从个股详情顶栏打开「个股研究」。
 
 ```tsx
 {
@@ -167,7 +186,25 @@ abnormal.auction.extra
 }
 ```
 
-`label` 是必填的非空标题，`id` 在本插槽内唯一。多个扩展标签按 `order` 升序排列（默认 100），同序按 `id` 排列。日期范围、分时周期、图表刷新和 `stock-preview.footer` 仅在内置图表视图显示。
+#### 给个股详情添加一个副面板
+
+将同一个组件再注册到 `stock-preview.side-panels`。组件以 `StockPreviewTabContext` 为公共参数，并将它需要的副面板字段声明为可选。[源码模板](../frontend/src/custom/_template/extension.tsx.example)演示了同一组件如何同时挂在两个位置。
+
+```tsx
+{
+  name: 'stock-preview.side-panels',
+  id: 'company-stock-research',
+  label: '个股研究',
+  order: 100,
+  component: StockResearchTab,
+}
+```
+
+重新构建后打开个股详情的 K 线视图，在顶栏「副面板」的下拉菜单中选择「个股研究」。收起时也可以直接选择，选择后会展开。运行时包可参考 [Page Pack 个股详情插槽示例](page-sdk.md#给个股详情添加运行时插槽)，通过「设置 → 导入与备份」上传。
+
+副面板偏好写入 `stock_preview_periods` 并随偏好备份。`side_intraday` 决定默认展开方式，默认仅在日 K 展开。`side_panel` 接受周期 ID、`auto` 或 `extension:<插槽实现 ID>`，默认为 `intraday`。以上例为准，保存值为 `extension:company-stock-research`。`side_indicator_mode` 支持 `compact`（默认均线和成交量）和 `custom`（自定义指标）。`side_auto_pairs` 可提供主副周期 ID 映射，缺省时使用内置规则。扩展暂时缺失时显示分时，保存的扩展 ID 在重新安装后可继续使用。
+
+验收时点选主图蜡烛、切股、收起再展开，并在窄窗口查看布局。扩展按当前 `symbol` 和 `selectedDate` 请求自己的数据，处理缺省日期和空结果，离开时清理监听器及定时器。宿主会在对应插槽内显示渲染失败的扩展 ID。
 
 ### 3.3 当前路由与导航契约
 
@@ -243,6 +280,7 @@ function StockLink() {
 二次开发可使用以下已实现的接入点。
 
 - `NotificationFormatter` 在监控规则完成评估后统一调整通知文案，沿用现有事件结构和触发语义。
+- `FeishuCardFormatter` 仅处理已勾选飞书渠道的监控告警。由 `registrar.register_feishu_card_formatter(implementation_id, formatter)` 注册，在投递线程中调用。`format_card(event, context)` 接收告警和含 `data_dir` 的只读上下文，返回飞书卡片字典或 `None`。第一个返回卡片的扩展决定排版。全体跳过或格式化失败时沿用默认飞书文案。
 - 自定义仓位策略通过用户定义中的 `compute(ctx)` 函数按建仓日计算资金权重和预算。契约见 `app/backtest/position_sizing.py`。
 
 下列是可能适合的小粒度接口，但目前没有实现，不能直接导入：
@@ -350,6 +388,16 @@ async def query_status() -> list[dict]:
 
 返回值为完整消息列表，保留 `assistant.tool_calls`、`tool_call_id` 与工具返回值；最后一条消息不保证是正文（轮次预算用尽时可能停在工具结果），调用方须检查是否得到最终答案。`supports_ai_tools` 只描述当前适配器的协议能力，模型或 CLI 不兼容时仍会明确报错。工具实际执行始终交给注入的回调；该接口不会替扩展授权动作，也不会自动发布策略或把无效工具响应当成成功。
 
+### 4.6 源码部署使用独立的本机策略库
+
+默认不加载外部代码。源码部署可将 `TSP_STRATEGY_LIBRARY` 指向项目目录以外、由当前用户独占维护的绝对路径。设为空字符串可显式关闭。也可使用 `app.strategy_library.library_config()` 返回的当前工作区专属配置文件，内容为只含 `root` 字段的 JSON 对象。配置应保存在用户配置目录，权限设为仅本人读写。
+
+- `data/strategies/custom/` 中的策略沿用原有安全检查和策略 ID。行情、用户参数和运行记录仍由 TSP 管理。主进程和回测子进程共用目录解析函数。
+- `backend/app/custom/` 使用后端扩展约定。它有完整的 Python 权限，仅放本人审查过的代码。禁止将下载或导入目录指定为策略库。可选的 `_strategy_provider.py` 属于本机源码适配接口，不能通过上传接口安装。修改扩展需重启进程。
+- 本机策略的源码下载与策略包导出关闭。包含这类子策略的组合也不能导出。个人配置备份和历史回测仍属于本机数据。
+- 运行 `python3 scripts/check_distribution.py --sources frontend/dist` 检查源码与已构建的静态资源。也可传入待发布的 ZIP 或 wheel。构建机可通过 `TSP_DISTRIBUTION_RULES` 指定独立的保护规则文件。使用工作区配置时，检查器还会读取库根目录的 `protection.json`。规则包含 `tokens`、`paths`、`blobs` 三个数组，分别保存敏感标记、路径和 Git 对象指纹。规则和本机策略库都不能加入版本控制或镜像。
+- 桌面打包阶段关闭外部发现，并检查实际模块来源。未配置本机规则的全新构建机仅检查目录边界、链接与压缩包结构。发布前在持有保护规则的机器上再检查一次。
+
 ## 5. 直接修改源码
 
 扩展点不是限制。核心流程必须变化时允许直接修改源码，但要把升级成本显式管理。
@@ -398,7 +446,13 @@ TSP 现有外置数据源继续使用 `plugin.yaml` 和原有 Provider 接口。
 
 独立数据引擎使用 `tivelo-data` 库或命令行采集、发布和读取数据。已有 TSP 数据源与独立引擎可分别接入同一家供应商，凭据沿用各自的配置入口。扩展表可先按原工作台方式写入，再按需固定为历史研究输入。[数据引擎接口和示例](../packages/tivelo-data/README.md) · [同源双端示例](../examples/dual-host-data-source/README.md)
 
-独立回测通过 `tivelo-backtest` 接收准备好的数据和策略。接入前复权或后复权时，应明确数据价格口径、因子和锚点，并用固定样本核对回测结果。[回测引擎接口](../packages/tivelo-backtest/README.md)
+独立回测通过 `tivelo-backtest` 接收准备好的数据和策略。接入前复权或后复权时，应明确数据价格口径、因子和锚点，并用固定样本核对回测结果。
+
+当前源码锁定 Tivelo Backtest 0.1.0a7。分钟回测使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`。TSP 提供逐日行情、选股回调、市场规则和证据记录。引擎控制历史窗口、确认成交、执行仓位或全量模拟。动态复权把同一个已授权的价格视图传给引擎，盘中使用原价，历史价格按交易日换算。
+
+本地联合开发时，用与 TSP 后端相同的平台和 Python 版本构建引擎 wheel。在 `backend` 目录同步依赖，再用 `uv pip install --no-deps --python .venv <wheel 路径>` 安装本机构建，执行 `uv pip check --python .venv` 检查依赖。运行时使用 `uv run --no-sync`，避免覆盖本机构建。通过回测报告中的 `runtime.tivelo_backtest` 核对实际版本。TSP 运行时不依赖引擎源码目录。
+
+若旧锁文件只包含 `cp311` 和 `cp312` 安装包，标准 CPython 3.13 联调需先执行 `uv sync --frozen --inexact --python 3.13 --no-install-package tivelo-backtest`，再按上文安装对应的 `cp313` wheel。使用已发布版本时直接按[部署指南](deployment.md)同步。
 
 从工作台的管理会话提交引擎研究任务时，AI 可先读取 `GET /api/engine-jobs/schema`，再调用 `POST /api/engine-jobs/preview` 检查输入，最后通过 `POST /api/engine-jobs` 提交。任务状态和结果通过相同前缀的任务接口读取。归档研究通过价格视图指定口径，使用已授权的动态复权视图时须提供匹配的归档和快照。[引擎研究使用说明](engine-platform/workbench-research-jobs.md#使用现有归档切换价格口径)
 

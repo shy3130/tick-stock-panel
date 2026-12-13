@@ -2,7 +2,7 @@
 
 本项目的几种运行方式，按推荐程度排序。配置项详解见 [configuration.md](./configuration.md)。
 
-> 📌 前置依赖(仅方式 D 需要):Python ≥ 3.11 · Node ≥ 20 · [`uv`](https://docs.astral.sh/uv/) · `pnpm`（`npm i -g pnpm`）
+> 方式 D 需要标准 CPython 3.11、3.12 或 3.13、Node.js 20 以上版本、[`uv`](https://docs.astral.sh/uv/) 和 `pnpm`（`npm i -g pnpm`）。
 
 ---
 
@@ -85,11 +85,13 @@ cp .env.example .env       # 按需填 TICKFLOW_API_KEY(留空 = None 模式)
 
 ### 手动分别启动(不想用 dev.sh)
 
+使用 CPython 3.13 时，请先更新源码，确认 `backend/uv.lock` 中的 `tivelo-backtest` 至少为 `0.1.0a7`。原始 `v0.5.0` 标签锁定的 `0.1.0a5` 仅提供 3.11 和 3.12 安装包。若已有 3.13 环境额外安装了数据源 SDK，可用 `uv sync --frozen --python 3.13 --inexact` 代替下面的同步命令，保留锁文件之外的包。自动启动脚本重新同步时可能移除这些包。
+
 ```bash
 # 后端
 cd backend && uv sync --frozen
 # 老 CPU: uv sync --frozen --extra legacy-cpu
-uv run uvicorn app.main:app --reload --port 3018
+uv run --no-sync uvicorn app.main:app --reload --port 3018
 
 # 前端
 cd frontend && pnpm install && pnpm dev   # http://localhost:3011
@@ -118,7 +120,7 @@ BACKEND_EXTRAS=legacy-cpu          # 兼容老 CPU
 
 ## 更新代码(已部署用户必读)
 
-升级到 0.4.4 前，请核对当前运行版本、数据目录和备份。[升级与回滚](./release-v0.4.4.md#升级与回滚)
+升级到 0.5.1 前，请核对当前运行版本、数据目录和备份。[升级与回滚](./release-v0.5.1.md#升级与回滚)
 
 拉取新版本只需一条命令(Dev / Compose 本地构建用户):
 

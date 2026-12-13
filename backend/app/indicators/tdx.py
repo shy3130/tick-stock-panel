@@ -17,18 +17,27 @@ def truth(value):
 
 
 class Evaluator:
-    def __init__(self, frame, timeframe, parameters, precision):
+    def __init__(self, frame, timeframe, parameters, precision, period_code: int | None = None):
         self.size = frame.height
         self.times = frame["time"].to_list()
         self.precision = precision
         self.indices = np.arange(self.size)
-        self.candle_colors = (
-            np.where(
-                frame["close"].to_numpy() < frame["open"].to_numpy(), "#2D9B65", "#C74040"
-            ).tolist()
-            if "open" in frame.columns
-            else ["#C74040"] * self.size
-        )
+        if "open" in frame.columns:
+            close_arr = frame["close"].cast(pl.Float64).to_numpy()
+            open_arr = frame["open"].cast(pl.Float64).to_numpy()
+            prev_close = np.empty_like(close_arr)
+            if self.size > 0:
+                prev_close[0] = np.nan
+                prev_close[1:] = close_arr[:-1]
+            is_bear = (close_arr < open_arr) | (
+                (close_arr == open_arr)
+                & np.isfinite(prev_close)
+                & (prev_close > 0)
+                & (close_arr < prev_close)
+            )
+            self.candle_colors = np.where(is_bear, "#2D9B65", "#C74040").tolist()
+        else:
+            self.candle_colors = ["#C74040"] * self.size
         self.env = {
             name: frame[column].cast(pl.Float64).to_numpy()
             if column in frame.columns
@@ -56,7 +65,9 @@ class Evaluator:
                     ]
                 ),
                 "WEEKDAY": (np.array(dates, dtype="datetime64[D]").astype(int) + 4) % 7,
-                "PERIOD": 5.0 if timeframe == "daily" else 0.0,
+                "PERIOD": float(period_code)
+                if period_code is not None
+                else (5.0 if timeframe == "daily" else 0.0),
                 "TIME": np.array(
                     [
                         int(str(value)[11:13]) * 100 + int(str(value)[14:16])
@@ -608,8 +619,15 @@ class Evaluator:
         return result
 
 
-def evaluate(program: Program, frame: pl.DataFrame, timeframe, parameters, precision):
-    worker = Evaluator(frame, timeframe, parameters, precision)
+def evaluate(
+    program: Program,
+    frame: pl.DataFrame,
+    timeframe,
+    parameters,
+    precision,
+    period_code: int | None = None,
+):
+    worker = Evaluator(frame, timeframe, parameters, precision, period_code=period_code)
     outputs = []
     drawings = []
     with np.errstate(all="ignore"):

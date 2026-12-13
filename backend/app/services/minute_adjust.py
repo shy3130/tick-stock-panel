@@ -37,6 +37,8 @@ from tivelo_data.legacy.minute_prices import (
     minute_dir as minute_dir,
 )
 
+from app.backtest.native_minute import partition_engine
+
 logger = logging.getLogger(__name__)
 
 PRICE_COLS = ("open", "high", "low", "close")
@@ -196,7 +198,12 @@ def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, floa
         .group_by("symbol")
         .agg(pl.col("close").last().alias("_last"))
     )
-    anchors = (
+    return _anchor_ratios(last_close, daily_close)
+
+
+def _anchor_ratios(last_close: pl.DataFrame, daily_close: dict[str, float]) -> pl.DataFrame:
+    """从每只证券的最后一分钟收盘价和原始日收盘价计算换算比例。"""
+    return (
         pl.DataFrame({"symbol": list(daily_close.keys()), "_raw": list(daily_close.values())})
         .join(last_close, on="symbol", how="inner")
         .with_columns((pl.col("_last") / pl.col("_raw")).alias("_k"))
@@ -207,7 +214,6 @@ def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, floa
         )
         .select("symbol", "_k")
     )
-    return anchors
 
 
 def migrate_minute_to_raw(
@@ -304,6 +310,18 @@ def legacy_minutes_at_trade_price(df: pl.DataFrame, data_dir: Path, asset_type: 
     if df.is_empty() or asset_type == "index":
         return df
     daily = data_dir / ("kline_etf_daily" if asset_type == "etf" else "kline_daily")
+    # The engine verifies the complete session and the per-symbol timestamp order.
+    # Invalid anchors must still reach the existing diagnostics below.
+    if partition_engine is not None and df.schema.get("datetime") == pl.Datetime("us"):
+        first = df["datetime"][0]
+        if first is not None:
+            closes = _daily_close_lookup(daily, first.date())
+            if closes:
+                restored = partition_engine.restore_prices(
+                    df, closes, (MIN_ANCHOR_RATIO, MAX_ANCHOR_RATIO)
+                )
+                if restored is not None:
+                    return restored
     parts = []
     for (day,), part in df.with_columns(pl.col("datetime").dt.date().alias("_day")).partition_by(
         "_day", as_dict=True, maintain_order=True,
@@ -311,10 +329,23 @@ def legacy_minutes_at_trade_price(df: pl.DataFrame, data_dir: Path, asset_type: 
         raw_close = _daily_close_lookup(daily, day)
         if not raw_close:
             raise MinutePriceBasisError(f"{day} 缺少原始日 K，无法还原旧分钟 K 的成交价格")
-        last = part.group_by("symbol").agg(pl.col("datetime").max().alias("_end"))
+        # 同一证券内时间严格递增时，收盘完整性检查可同时取得最后一分钟的价格。
+        stamp = pl.col("datetime")
+        summary = [stamp.max().alias("_end")]
+        can_check_order = "close" in part.columns and part["datetime"].null_count() == 0
+        if can_check_order:
+            summary.extend([
+                (stamp > stamp.shift()).all().alias("_ordered"),
+                pl.col("close").last().alias("_last"),
+            ])
+        last = part.group_by("symbol").agg(summary)
         if last.filter(pl.col("_end").dt.time() < wall_time(14, 59)).height:
             raise MinutePriceBasisError(f"{day} 的旧分钟 K 缺收盘锚点，请补齐该日分钟数据")
-        ratios = _partition_anchor_ratio(part, raw_close)
+        if can_check_order and last["_ordered"].all():
+            ratios = _anchor_ratios(last.select("symbol", "_last"), raw_close)
+        else:
+            # 乱序或时间重复时，沿用原来的排序逻辑，不删除任何行情记录。
+            ratios = _partition_anchor_ratio(part, raw_close)
         if ratios.height != last.height:
             raise MinutePriceBasisError(f"{day} 的旧分钟 K 缺少可靠原始价格锚点，请补齐行情")
         parts.append(part.join(ratios, on="symbol", how="left", maintain_order="left").with_columns(

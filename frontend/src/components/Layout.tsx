@@ -556,6 +556,15 @@ export function Layout() {
     enabled: sidebarIndexes.length > 0,
     placeholderData: (prev) => prev,
   })
+  const hasMinuteCap = Boolean(matrix?.capabilities?.find(c => c.id === 'minute')?.usable)
+  const sidebarIndexItems = useMemo(() => {
+    const bySymbol = new Map((sidebarIndexQuotes?.rows ?? []).map(q => [q.symbol, q]))
+    return sidebarIndexes.map(item => ({
+      symbol: item.symbol,
+      name: item.name,
+      quote: bySymbol.get(item.symbol) ?? null,
+    }))
+  }, [sidebarIndexes, sidebarIndexQuotes?.rows])
 
   // SSE: 行情更新时自动刷新相关 queries + 告警通知
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
@@ -972,7 +981,18 @@ export function Layout() {
                   </div>
                 )}
               {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
-                <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
+                <ExtensionSlot
+                  name="layout.market.extra"
+                  context={{
+                    indexes: sidebarIndexItems,
+                    quoteMode,
+                    realtimeEnabled,
+                    isTrading,
+                    hasMinuteCap,
+                  }}
+                  fallback={<SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />}
+                  compact
+                />
               )}
             </section>
           )}

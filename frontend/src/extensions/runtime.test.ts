@@ -44,6 +44,10 @@ describe('packToExtension: 契约校验与转换', () => {
     expect(() => packToExtension({
       id: 'demo.slot', apiVersion: 1, slots: [{ name: 'stock-preview.tabs', id: 'tab1', mount: () => {} }],
     })).toThrow('label')
+    expect(() => packToExtension({
+      id: 'demo.slot', apiVersion: 1,
+      slots: [{ name: 'stock-preview.side-panels', id: 'side', label: ' ', mount: () => {} }],
+    })).toThrow('label')
   })
 
   it('支持纯插槽 Page Pack（无需 routes/navigation）与混合包', () => {
@@ -53,15 +57,17 @@ describe('packToExtension: 契约校验与转换', () => {
       slots: [
         { name: 'abnormal.auction.extra', id: 's1', order: 20, mount: () => {} },
         { name: 'stock-preview.tabs', id: 't1', label: '自定义标签', mount: () => {} },
+        { name: 'stock-preview.side-panels', id: 'side', label: '竞价', mount: () => {} },
       ],
     })
     expect(pureSlot.routes).toBeUndefined()
     expect(pureSlot.navigation).toBeUndefined()
-    expect(pureSlot.slots).toHaveLength(2)
+    expect(pureSlot.slots).toHaveLength(3)
     expect(pureSlot.slots?.[0].name).toBe('abnormal.auction.extra')
     expect(pureSlot.slots?.[0].order).toBe(20)
     expect(typeof pureSlot.slots?.[0].component).toBe('function')
     expect((pureSlot.slots?.[1] as { label?: string }).label).toBe('自定义标签')
+    expect(pureSlot.slots?.[2]).toMatchObject({ name: 'stock-preview.side-panels', label: '竞价' })
   })
 })
 

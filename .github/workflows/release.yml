@@ -18,7 +18,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.4.4'
+        default: 'v0.5.1'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -50,6 +50,9 @@ jobs:
       - name: 检出代码
         # 仅为校验版本一致性 (读 frontend/package.json), 浅检出足够
         uses: actions/checkout@v4
+
+      - name: 检查发布输入
+        run: python3 scripts/check_distribution.py --sources
 
       - id: filter
         run: |
@@ -96,9 +99,9 @@ jobs:
           "
 
       - uses: astral-sh/setup-uv@v3
-      - name: 构建五份公开引擎 wheel
+      - name: 构建仓内四份公开引擎 wheel
         run: |
-          for package in tivelo-contracts tivelo-data tivelo-market-cn tivelo-backtest tivelo-extensions; do
+          for package in tivelo-contracts tivelo-data tivelo-market-cn tivelo-extensions; do
             uv build --wheel --out-dir dist/tivelo-public-wheels "packages/$package"
           done
       - uses: actions/upload-artifact@v4
@@ -178,7 +181,7 @@ jobs:
         run: >-
           uv run --no-sync python -c
           "import os, pathlib, subprocess, sys; wheels = sorted(pathlib.Path(os.environ['WHEELHOUSE']).glob('*.whl'));
-          assert len(wheels) == 5; subprocess.run(['uv', 'pip', 'install', '--python', sys.executable, '--no-deps', '--reinstall', *map(str, wheels)], check=True)"
+          assert len(wheels) == 4; subprocess.run(['uv', 'pip', 'install', '--python', sys.executable, '--no-deps', '--reinstall', *map(str, wheels)], check=True)"
 
       - name: 安装 GTK 和 WebKit (Linux)
         if: matrix.platform == 'linux'
@@ -489,7 +492,7 @@ jobs:
             - 内置 Polars 兼容内核, 新老 CPU (无 AVX2) 均可运行
             - 内置 Tivelo 回测引擎，支持策略回测和信号回测
             - 系统通知: 设置 → 实时监控 → 系统通知
-            - 检查更新: 设置 → 系统设置 → 关于
+            - 在「设置 → 关于」中检查更新
 
   # 第三步: 生成 latest.json 更新清单 (客户端「检查更新」的稳定契约)
   manifest:

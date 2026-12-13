@@ -216,6 +216,21 @@ def test_strategy_sell_and_pool_exit_are_independent_events():
     }
 
 
+def test_strategy_batch_keeps_symbols_for_card_details():
+    day = date(2026, 7, 24)
+    symbols = ("B", "C", "D", "E", "F", "G")
+    engine = MonitorRuleEngine()
+    engine.set_strategy_engine(_SequenceStrategyEngine([
+        _result(day, pool=("A",)), _result(day, pool=("A", *symbols)),
+    ]))
+    rule = _rule("pool_entry")
+    engine.set_rules([rule])
+
+    assert engine.evaluate(_quotes()) == []
+    [event] = engine.evaluate(_quotes())
+    assert [member["symbol"] for member in event["strategy_members"]] == list(symbols)
+
+
 def test_strategy_rule_reload_preserves_state_and_semantic_edit_resets_it():
     day = date(2026, 7, 24)
     engine = MonitorRuleEngine()
@@ -406,7 +421,7 @@ def test_quote_service_forwards_real_strategy_id(monkeypatch, tmp_path):
         def has_asset_rules(self, asset_type: str) -> bool:
             return False
 
-        def evaluate(self, df, asset_type: str):
+        def evaluate(self, df, asset_type: str, **kwargs):
             return [event]
 
         def consume_strategy_result_updates(self) -> bool:

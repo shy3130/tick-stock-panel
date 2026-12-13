@@ -559,3 +559,100 @@ def test_source_compiles_without_quotes_and_rejects_line_errors_before_save(clie
     )
     assert response.status_code == 400
     assert client.get("/api/chart-indicators/library").json() == original
+
+
+def test_tdx_period_code_maps_period_skips_warmup_and_isolates_cache(client, monkeypatch):
+    chart_indicators.clear_cache()
+    period_def = definition().model_dump()
+    period_def.update(
+        id="tdx_period_check",
+        syntax="tdx",
+        source="P:PERIOD;",
+        parameters=[],
+        outputs=[],
+    )
+    warmup_calls = []
+    monkeypatch.setattr(
+        chart_indicators, "_warmup", lambda *args, **kwargs: warmup_calls.append(args) or []
+    )
+    rows = [{"time": r["time"], "close": r["close"]} for r in frame().to_dicts()]
+    weekly = client.post(
+        "/api/chart-indicators/evaluate",
+        json={
+            "symbol": "000001.SZ",
+            "timeframe": "daily",
+            "period_code": 6,
+            "definitions": [period_def],
+            "rows": rows,
+        },
+    )
+    assert weekly.status_code == 200
+    assert weekly.json()["results"][0]["outputs"][0]["values"] == [6.0] * len(rows)
+
+    daily = client.post(
+        "/api/chart-indicators/evaluate",
+        json={
+            "symbol": "000001.SZ",
+            "timeframe": "daily",
+            "period_code": 5,
+            "definitions": [period_def],
+            "rows": rows,
+        },
+    )
+    assert daily.status_code == 200
+    assert not daily.json()["cache_hit"]
+    assert daily.json()["results"][0]["outputs"][0]["values"] == [5.0] * len(rows)
+    assert warmup_calls == [[], []] or len(warmup_calls) == 2
+
+    # Verify real _warmup skips repo queries when period_code is a resampled period (e.g. weekly=6)
+    from types import SimpleNamespace
+
+    monkeypatch.undo()
+    chart_indicators.clear_cache()
+    repo = SimpleNamespace(
+        resolve_asset_type=lambda _s: "stock",
+        get_daily_asset=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should skip warmup")),
+    )
+    direct = chart_indicators.evaluate(
+        chart_indicators.EvaluateRequest(
+            symbol="000001.SZ",
+            timeframe="daily",
+            period_code=6,
+            definitions=[chart_indicators.ChartIndicator.model_validate(period_def)],
+            rows=[chart_indicators.ChartBar.model_validate(r) for r in rows],
+        ),
+        repo=repo,
+    )
+    assert direct["results"][0]["outputs"][0]["values"] == [6.0] * len(rows)
+
+
+def test_candle_color_mode_marks_flat_limit_down_green_and_flat_limit_up_red():
+    vol_def = definition(
+        id="vol_candle_color",
+        pane="sub",
+        format="volume",
+        parameters=[],
+        outputs=[
+            {
+                "key": "VOLUME_BAR",
+                "label": "成交量",
+                "formula": "V",
+                "style": "volume",
+                "color": "#C74040",
+                "down_color": "#2D9B65",
+                "color_mode": "candle",
+            }
+        ],
+    )
+    df = pl.DataFrame(
+        {
+            "symbol": ["002036.SZ"] * 5,
+            "time": [f"2026-12-0{i}" for i in range(1, 6)],
+            "date": [f"2026-12-0{i}" for i in range(1, 6)],
+            "open": [10.0, 10.0, 9.9, 9.9, 10.89],
+            "close": [10.0, 11.0, 9.9, 9.9, 10.89],
+            "volume": [100.0, 200.0, 50.0, 40.0, 120.0],
+        }
+    )
+    colors = evaluate_frame(vol_def, df, "daily")["outputs"][0]["colors"]
+    assert colors == ["#C74040", "#C74040", "#2D9B65", "#C74040", "#C74040"]

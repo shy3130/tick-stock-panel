@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import logging
@@ -19,7 +20,10 @@ from typing import Literal
 
 import numpy as np
 import polars as pl
+from tivelo_backtest.legacy import minute_strategy
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
+from tivelo_backtest.research.panel_selection import apply_panel_score, panel_signal_mask
+from tivelo_contracts.errors import ErrorCode, TiveloError
 
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.engine import (
@@ -39,9 +43,7 @@ from app.backtest.matrix import (
     MatrixPrewarmCancelledError,
     MatrixStrategyPipeline,
     PanelMatrixEncoding,
-    SignalMatrix,
     apply_time_masks,
-    build_market_data_matrix,
     build_market_matrix,
     build_market_matrix_from_encoding,
     build_market_matrix_from_signals,
@@ -59,7 +61,9 @@ from app.backtest.minute_trigger import (
     unsupported_minute_exit_signals,
 )
 from app.backtest.price_basis import BacktestPriceBasis, BackwardAdjustment
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.config import settings
+from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.factors.registry import RAW_CLOSE_FACTORS, factor_dependencies
 from app.indicators.pipeline import (
     ENRICHED_STORAGE_COLS,
@@ -70,7 +74,6 @@ from app.indicators.pipeline import (
 from app.services.engine_jobs.daily_snapshot import DailySnapshotRef
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
-    SCORING_DIRECTION_LOW,
     effective_scoring,
     effective_scoring_directions,
     materialize_scoring_columns,
@@ -675,6 +678,7 @@ class StrategyBacktestConfig:
     filter_data_version: str | None = None
     price_basis: BacktestPriceBasis = "qfq"
     snapshot: DailySnapshotRef | None = None
+    audit_future_leak: bool = True
 
     def __post_init__(self) -> None:
         if self.price_basis not in ("qfq", "hfq", "dynamic"):
@@ -952,7 +956,7 @@ class StrategyBacktestService:
                     loaded = loader(child.strategy_id)
                     if isinstance(loaded, dict):
                         child_override = dict(loaded)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
             child_params = self.strategy_engine.resolve_params(child_def, overrides=child_override)
             child_plan = resolver.resolve(
@@ -1289,13 +1293,13 @@ class StrategyBacktestService:
                 column for column in feature_plan.matrix_columns | {LEGACY_PRICE_SCALE}
                 if column in panel.columns
             ]
-            sim_panel = panel.filter(sim_range).select(sorted(sim_columns))
+            sim_panel = panel.select(sorted(sim_columns)).filter(sim_range)
             sim_encoding = encode_panel_matrix(
                 sim_panel,
                 entry_signal_ids=list(entry_signals),
                 exit_signal_ids=list(exit_signals),
             )
-        except Exception as e:  # noqa: BLE001 — 编码是纯优化, 失败回退整建
+        except Exception as e:
             logger.warning("共享面板矩阵编码失败, 试算回退逐组建矩阵: %s", e)
 
         return PreparedPanelBacktest(
@@ -1318,7 +1322,14 @@ class StrategyBacktestService:
         except ValueError:
             return self.run(config, progress_cb, cancel_event)
         data_dir = self.engine.repo.store.data_dir
-        recorder = EvidenceRecorder(data_dir, config, strategy, self.strategy_engine, cancel_event)
+        recorder = EvidenceRecorder(
+            data_dir,
+            config,
+            strategy,
+            self.strategy_engine,
+            cancel_event,
+            audit_future_leak=config.audit_future_leak,
+        )
         # 每个正式回测 worker 拥有独立引擎；仅在本次运行内观察成交用分钟数据。
         previous = getattr(self.engine, "_evidence", None)
         previous_inputs = getattr(self.engine, "_entry_data", None)
@@ -1420,11 +1431,14 @@ class StrategyBacktestService:
         dynamic = config.price_basis == "dynamic"
         if dynamic:
             from app.backtest import dynamic_daily
+            from app.strategy.market_data import _reuse_historical_strategy_inputs
 
-            if config.asset_type != "stock" or s.execution_backend == "minute_filter":
-                return _err("动态复权支持 A 股日线策略")
-            if config.minute_fill or config.exit_fill == "signal_next_minute":
-                return _err("动态复权请使用日线成交口径")
+            if config.asset_type != "stock":
+                return _err("动态复权仅支持 A 股策略")
+            if config.minute_fill:
+                return _err("动态复权请关闭「分钟 K 成交」，分钟策略仍按自身规则盘中入场")
+            if config.exit_fill == "signal_next_minute":
+                return _err("动态复权暂不支持「信号触发卖出」，请使用日线成交口径清仓")
             if config.snapshot is not None or prepared is not None or prepared_panel is not None:
                 return _err("动态复权需要从普通回测直接准备本地日线数据")
             try:
@@ -1435,6 +1449,7 @@ class StrategyBacktestService:
                     evidence.runtime["price_view_extension"] = replay.extension_reference.model_dump(mode="json")
             except ValueError as exc:
                 return _err(str(exc))
+            replay_scope.enter_context(_reuse_historical_strategy_inputs())
 
         snapshot = None
         if config.snapshot is not None:
@@ -1513,6 +1528,18 @@ class StrategyBacktestService:
                 f"激活涨幅({trailing_take_profit_activate:.0%}), 请调整后再试"
             )
         max_hold_days = self._override_value(overrides, "max_hold_days", s.max_hold_days)
+        hold_limit_up = bool(
+            self._override_value(overrides, "hold_limit_up", getattr(s, "hold_limit_up", False))
+        )
+        raw_tp_mode = (
+            self._override_value(
+                overrides, "take_profit_mode", getattr(s, "take_profit_mode", "intraday")
+            )
+            or "intraday"
+        )
+        take_profit_mode = str(raw_tp_mode)
+        if take_profit_mode not in ("intraday", "close"):
+            return _err(f"不支持的止盈触发模式 {take_profit_mode!r}, 仅支持 intraday / close")
         score_min, score_max = self._normalize_score_range(
             overrides.get("score_min"),
             overrides.get("score_max"),
@@ -1520,11 +1547,13 @@ class StrategyBacktestService:
 
         if s.execution_backend == "minute_filter":
             # 分钟策略回测: 逐交易日回放 filter_minute_history (与实盘策略同源),
-            # 信号分钟收盘价入场, 之后复用日K矩阵模拟的离场与组合管理。
+            # 按策略声明的分钟成交规则入场，之后复用日K矩阵模拟离场与组合管理。
             return self._run_minute_backtest(
                 config, s, params, overrides,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
+                hold_limit_up=hold_limit_up,
+                take_profit_mode=take_profit_mode,
                 trailing_stop=trailing_stop,
                 trailing_take_profit_activate=trailing_take_profit_activate,
                 trailing_take_profit_drawdown=trailing_take_profit_drawdown,
@@ -1602,159 +1631,194 @@ class StrategyBacktestService:
             except ValueError as exc:
                 return _err(str(exc))
         sim_end = load_end if config.mode == "full" else config.end
+        base_config = config
+        load_attempts = 3 if dynamic else 1
         dynamic_quotes = None
-        if dynamic:
-            if progress_cb is not None:
-                progress_cb({"day": 0, "total": 0, "date": str(config.start), "equity": 0,
-                             "phase": "dynamic_prepare"})
-            try:
-                generation = self.engine.data_generation_await(config.asset_type)
-                dynamic_quotes = self.engine.repo.get_backtest_raw_daily(
-                    config.symbols, load_start, load_end,
-                )
-                replay.check()
-            except (ValueError, OSError) as exc:
-                return _err(str(exc))
-            basis_options = {"price_basis": "dynamic", "raw_execution_quotes": dynamic_quotes}
-            if evidence is not None:
-                evidence.record_frame("raw_execution_quotes", dynamic_quotes)
         panel: pl.DataFrame | None = None
         formal_range: pl.Series | None = None
         market_data: MarketDataMatrix | None = None
-        if prepared is not None:
-            if s.execution_backend != "matrix_native":
-                return _err("共享基础矩阵只能用于 matrix_native 策略")
-            if prepared.signature != self._matrix_prepare_signature(config):
-                return _err("共享基础矩阵与当前回测配置不匹配")
-            load_start = prepared.load_start
-            load_end = prepared.load_end
-            sim_end = prepared.sim_end
-            feature_width = prepared.feature_width
-            timing_ms["load_panel"] = 0.0
-            timing_ms["market_data_matrix_build"] = 0.0
-            matrix_data_cache_status = prepared.market_data.cache_status
-            matrix_data_cache_hit = matrix_data_cache_status in {"exact", "covering"}
-            matrix_data_cache_timing_ms = prepared.market_data.cache_timing_ms
-            # 环境过滤下正式起点=矩阵首日时顺延 (首日让渡为预热)
-            if config.regime_filter:
-                config = self._clamp_regime_formal_start(
-                    config, prepared.market_data.timestamp_labels
-                )
-        elif s.execution_backend in ("matrix_native", "composite"):
-            t_load = time.perf_counter()
-            cache_options = {}
-            if snapshot is None:
-                max_hold_for_profile = self._override_value(
-                    overrides,
-                    "max_hold_days",
-                    s.max_hold_days,
-                )
-                profile_forward = max(int(max_hold_for_profile or config.holding_days or 5), 1)
-                cache_profile = build_matrix_cache_profile(
-                    self.strategy_engine,
-                    config.asset_type,
-                    requested_plan=feature_plan,
-                    requested_forward_bars=profile_forward,
-                    max_disk_bytes=settings.backtest_matrix_cache_max_mb * 1024 * 1024,
-                )
-                coverage_start = history_load_start(self.engine, config.start, config.asset_type, cache_profile.warmup_bars)
-                coverage_end = config.end
-                if config.mode == "full":
-                    coverage_end = config.end + timedelta(
-                        days=(cache_profile.forward_bars + 5) * 2
-                    )
-                cache_options = {
-                    "cache_profile": cache_profile,
-                    "coverage_start": coverage_start,
-                    "coverage_end": coverage_end,
-                }
+        generation: str | None = None
+        for load_attempt in range(load_attempts):
+            config = base_config
+            dynamic_quotes = None
+            panel = None
+            formal_range = None
+            market_data = None
+            attempt_basis = basis_options
             try:
-                direct_basis = {"expected_generation": generation} if dynamic else basis_options
-                market_data = self.engine.load_market_data_matrix_for_backtest(
-                    config.symbols, load_start, load_end, feature_plan,
-                    asset_type=config.asset_type, **cache_options, **direct_basis,
-                )
                 if dynamic:
-                    market_data = replay.continuous_market(
-                        dynamic_daily.attach_exchange_matrix(market_data, dynamic_quotes),
-                        self.engine.repo.store.data_dir, config.asset_type,
+                    if progress_cb is not None:
+                        progress_cb({"day": 0, "total": 0, "date": str(config.start), "equity": 0,
+                                     "phase": "dynamic_prepare"})
+                    try:
+                        generation = self.engine.data_generation_await(
+                            config.asset_type, cancel_event=cancel_event,
+                        )
+                        dynamic_quotes = self.engine.repo.get_backtest_raw_daily(
+                            config.symbols, load_start, load_end,
+                        )
+                        replay.check()
+                    except (ValueError, OSError) as exc:
+                        return _err(str(exc))
+                    attempt_basis = {"price_basis": "dynamic", "raw_execution_quotes": dynamic_quotes}
+                    if evidence is not None:
+                        evidence.record_frame("raw_execution_quotes", dynamic_quotes)
+                if prepared is not None:
+                    if s.execution_backend != "matrix_native":
+                        return _err("共享基础矩阵只能用于 matrix_native 策略")
+                    if prepared.signature != self._matrix_prepare_signature(config):
+                        return _err("共享基础矩阵与当前回测配置不匹配")
+                    load_start = prepared.load_start
+                    load_end = prepared.load_end
+                    sim_end = prepared.sim_end
+                    feature_width = prepared.feature_width
+                    timing_ms["load_panel"] = 0.0
+                    timing_ms["market_data_matrix_build"] = 0.0
+                    matrix_data_cache_status = prepared.market_data.cache_status
+                    matrix_data_cache_hit = matrix_data_cache_status in {"exact", "covering"}
+                    matrix_data_cache_timing_ms = prepared.market_data.cache_timing_ms
+                    # 环境过滤下正式起点=矩阵首日时顺延 (首日让渡为预热)
+                    if config.regime_filter:
+                        config = self._clamp_regime_formal_start(
+                            config, prepared.market_data.timestamp_labels
+                        )
+                elif s.execution_backend in ("matrix_native", "composite"):
+                    t_load = time.perf_counter()
+                    cache_options = {}
+                    if snapshot is None:
+                        max_hold_for_profile = self._override_value(
+                            overrides,
+                            "max_hold_days",
+                            s.max_hold_days,
+                        )
+                        profile_forward = max(int(max_hold_for_profile or config.holding_days or 5), 1)
+                        cache_profile = build_matrix_cache_profile(
+                            self.strategy_engine,
+                            config.asset_type,
+                            requested_plan=feature_plan,
+                            requested_forward_bars=profile_forward,
+                            max_disk_bytes=settings.backtest_matrix_cache_max_mb * 1024 * 1024,
+                        )
+                        coverage_start = history_load_start(self.engine, config.start, config.asset_type, cache_profile.warmup_bars)
+                        coverage_end = config.end
+                        if config.mode == "full":
+                            coverage_end = config.end + timedelta(
+                                days=(cache_profile.forward_bars + 5) * 2
+                            )
+                        cache_options = {
+                            "cache_profile": cache_profile,
+                            "coverage_start": coverage_start,
+                            "coverage_end": coverage_end,
+                        }
+                    try:
+                        direct_basis = {"expected_generation": generation} if dynamic else attempt_basis
+                        market_data = self.engine.load_market_data_matrix_for_backtest(
+                            config.symbols, load_start, load_end, feature_plan,
+                            asset_type=config.asset_type, **cache_options, **direct_basis,
+                        )
+                        if dynamic:
+                            market_data = replay.continuous_market(
+                                dynamic_daily.attach_exchange_matrix(market_data, dynamic_quotes),
+                                self.engine.repo.store.data_dir, config.asset_type,
+                            )
+                            if dynamic_quotes is not None and not dynamic_quotes.is_empty():
+                                # 预热区间原始日 K 已并入 market_data，后续成交重算仅需正式模拟窗口。
+                                dynamic_quotes = dynamic_quotes.filter(
+                                    (pl.col("date") >= config.start) & (pl.col("date") <= sim_end)
+                                )
+                    except (ValueError, OSError) as e:
+                        return _err(f"回测矩阵准备失败: {e}")
+                    direct_load_ms = round((time.perf_counter() - t_load) * 1000, 1)
+                    timing_ms["load_panel"] = direct_load_ms
+                    timing_ms["market_data_matrix_build"] = 0.0
+                    timing_ms["market_data_direct_load"] = direct_load_ms
+                    matrix_data_cache_status = market_data.cache_status
+                    matrix_data_cache_hit = matrix_data_cache_status in {"exact", "covering"}
+                    matrix_data_cache_timing_ms = market_data.cache_timing_ms
+                    # 环境过滤下正式起点=矩阵首日时顺延 (首日让渡为预热)
+                    if config.regime_filter:
+                        config = self._clamp_regime_formal_start(
+                            config, market_data.timestamp_labels
+                        )
+                    formal_time_mask = self._matrix_date_range_mask(
+                        market_data.timestamp_labels,
+                        config.start,
+                        config.end,
                     )
-            except (ValueError, OSError) as e:
-                return _err(f"回测矩阵准备失败: {e}")
-            direct_load_ms = round((time.perf_counter() - t_load) * 1000, 1)
-            timing_ms["load_panel"] = direct_load_ms
-            timing_ms["market_data_matrix_build"] = 0.0
-            timing_ms["market_data_direct_load"] = direct_load_ms
-            matrix_data_cache_status = market_data.cache_status
-            matrix_data_cache_hit = matrix_data_cache_status in {"exact", "covering"}
-            matrix_data_cache_timing_ms = market_data.cache_timing_ms
-            # 环境过滤下正式起点=矩阵首日时顺延 (首日让渡为预热)
-            if config.regime_filter:
-                config = self._clamp_regime_formal_start(
-                    config, market_data.timestamp_labels
-                )
-            formal_time_mask = self._matrix_date_range_mask(
-                market_data.timestamp_labels,
-                config.start,
-                config.end,
-            )
-            if not formal_time_mask.any():
-                return _err("正式回测区间内无数据")
-            feature_width = len(feature_plan.matrix_columns)
-        else:
-            if prepared_panel is not None:
-                # P2a 共享面板: 优化器准备的超集面板直接复用, 跳过载盘/指标/信号注入。
-                if not _panel_backend(s.execution_backend):
-                    return _err("共享特征面板只能用于面板路径策略")
-                if prepared_panel.signature != self._matrix_prepare_signature(config):
-                    return _err("共享特征面板与当前回测配置不匹配")
-                required_columns = (
-                    set(feature_plan.base_columns) | set(feature_plan.instrument_columns)
-                    | set(feature_plan.signal_columns) | set(feature_plan.indicator_columns)
-                    | set(feature_plan.fundamental_columns)
-                )
-                missing_columns = required_columns - prepared_panel.columns
-                if missing_columns:
-                    return _err(f"共享特征面板缺少本参数组所需列: {sorted(missing_columns)}")
-                panel = prepared_panel.panel
-                load_start = prepared_panel.load_start
-                load_end = prepared_panel.load_end
-                sim_end = prepared_panel.sim_end
-                timing_ms["load_panel"] = 0.0
-            else:
-                t_load = time.perf_counter()
-                try:
-                    panel = self.engine.load_panel_for_backtest(
-                        config.symbols,
-                        load_start,
-                        load_end,
-                        feature_plan,
-                        asset_type=config.asset_type,
-                        **basis_options,
-                        **({"evidence": evidence} if evidence is not None else {}),
-                    )
-                except (ValueError, pl.exceptions.PolarsError) as e:
-                    return _err(f"回测特征准备失败: {e}")
-                timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
-            if panel.is_empty():
-                return _err("无数据，请检查日期范围或先运行盘后管道")
-            # 环境过滤下正式起点=面板首日时顺延 (首日让渡为预热)
-            if config.regime_filter:
-                date_labels = tuple(
-                    str(value)[:10]
-                    for value in panel.get_column("date").unique().sort().to_list()
-                )
-                config = self._clamp_regime_formal_start(config, date_labels)
-            formal_range = self._date_range_mask(panel, config.start, config.end)
-            if not formal_range.any():
-                return _err("正式回测区间内无数据")
-            feature_width = int(panel.width)
+                    if not formal_time_mask.any():
+                        return _err("正式回测区间内无数据")
+                    feature_width = len(feature_plan.matrix_columns)
+                else:
+                    if prepared_panel is not None:
+                        # P2a 共享面板: 优化器准备的超集面板直接复用, 跳过载盘/指标/信号注入。
+                        if not _panel_backend(s.execution_backend):
+                            return _err("共享特征面板只能用于面板路径策略")
+                        if prepared_panel.signature != self._matrix_prepare_signature(config):
+                            return _err("共享特征面板与当前回测配置不匹配")
+                        required_columns = (
+                            set(feature_plan.base_columns) | set(feature_plan.instrument_columns)
+                            | set(feature_plan.signal_columns) | set(feature_plan.indicator_columns)
+                            | set(feature_plan.fundamental_columns)
+                        )
+                        missing_columns = required_columns - prepared_panel.columns
+                        if missing_columns:
+                            return _err(f"共享特征面板缺少本参数组所需列: {sorted(missing_columns)}")
+                        panel = prepared_panel.panel
+                        load_start = prepared_panel.load_start
+                        load_end = prepared_panel.load_end
+                        sim_end = prepared_panel.sim_end
+                        timing_ms["load_panel"] = 0.0
+                    else:
+                        t_load = time.perf_counter()
+                        try:
+                            panel = self.engine.load_panel_for_backtest(
+                                config.symbols,
+                                load_start,
+                                load_end,
+                                feature_plan,
+                                asset_type=config.asset_type,
+                                **attempt_basis,
+                                **({"evidence": evidence} if evidence is not None else {}),
+                            )
+                        except (ValueError, pl.exceptions.PolarsError) as e:
+                            return _err(f"回测特征准备失败: {e}")
+                        if getattr(self.engine, "_evidence", None) is not None:
+                            # 交互单次 worker 任务不跨折复用原始面板，加载完特征后立即释放 PanelCache 中的原始副本。
+                            self.engine.clear_panel_cache()
+                        timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
+                    if panel.is_empty():
+                        return _err("无数据，请检查日期范围或先运行盘后管道")
+                    # 环境过滤下正式起点=面板首日时顺延 (首日让渡为预热)
+                    if config.regime_filter:
+                        date_labels = tuple(
+                            str(value)[:10]
+                            for value in panel.get_column("date").unique().sort().to_list()
+                        )
+                        config = self._clamp_regime_formal_start(config, date_labels)
+                    formal_range = self._date_range_mask(panel, config.start, config.end)
+                    if not formal_range.any():
+                        return _err("正式回测区间内无数据")
+                    feature_width = int(panel.width)
 
-        if dynamic:
-            self.engine.assert_data_generation(config.asset_type, generation)
-            if progress_cb is not None:
-                progress_cb({"day": 0, "total": 0, "date": str(config.start), "equity": 0,
-                             "phase": "dynamic_signals"})
+                if dynamic:
+                    self.engine.assert_data_generation(config.asset_type, generation)
+                break
+            except EnrichedGenerationUnavailableError:
+                attempt_basis = {}
+                dynamic_quotes = None
+                panel = None
+                market_data = None
+                if evidence is not None:
+                    evidence.raw_panel, evidence.prepare_panel = None, None
+                if getattr(self.engine, "_evidence", None) is not None:
+                    self.engine.clear_panel_cache()
+                if load_attempt + 1 >= load_attempts or (cancel_event is not None and cancel_event.is_set()):
+                    raise
+                gc.collect()
+
+        if dynamic and progress_cb is not None:
+            progress_cb({"day": 0, "total": 0, "date": str(config.start), "equity": 0,
+                         "phase": "dynamic_signals"})
 
         position_policy_compute, position_policy_params = _resolve_position_policy(config)
         # Fused and weighted scores retain their numerical value for thresholds and attribution.
@@ -1787,6 +1851,8 @@ class StrategyBacktestService:
             minute_fill=config.minute_fill,
             asset_type=config.asset_type,
             score_descending=bool(s.meta.get("descending", True)) if use_strategy_order else True,
+            hold_limit_up=hold_limit_up,
+            take_profit_mode=take_profit_mode,
         )
         t_signal = time.perf_counter()
         selection_stats: dict[str, int | bool]
@@ -2072,12 +2138,16 @@ class StrategyBacktestService:
                 )
             except ValueError as exc:
                 return _err(str(exc))
+
+            def audit_decisions(data):
+                return self._decision_frame(*self._evaluate_panel_decisions(
+                    data, s, params, overrides, basic_filter, entry_signals, exit_signals,
+                ))
+
             if evidence is not None:
                 evidence.check_panel(
                     self._decision_frame(panel, candidate_mask, entry_mask, raw_exit_mask),
-                    lambda data: self._decision_frame(*self._evaluate_panel_decisions(
-                        data, s, params, overrides, basic_filter, entry_signals, exit_signals,
-                    )),
+                    audit_decisions,
                 )
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = entry_mask & formal_range
@@ -2127,7 +2197,7 @@ class StrategyBacktestService:
                 column for column in feature_plan.matrix_columns | {LEGACY_PRICE_SCALE}
                 if column in panel.columns
             ]
-            sim_panel = panel.filter(sim_range).select(sorted(sim_columns))
+            sim_panel = panel.select(sorted(sim_columns)).filter(sim_range)
             sim_entry_mask = entry_mask.filter(sim_range)
             sim_exit_mask = exit_mask.filter(sim_range)
             if sim_panel.is_empty():
@@ -2195,6 +2265,10 @@ class StrategyBacktestService:
                 market_matrix = dynamic_daily.exact_execution_prices(market_matrix, dynamic_quotes)
             except ValueError as exc:
                 return _err(str(exc))
+            finally:
+                del dynamic_quotes
+        if prepared is None and prepared_panel is None and getattr(self.engine, "_evidence", None) is not None:
+            gc.collect()
         t_sim = time.perf_counter()
 
         # 撮合 — 两条生产路径共享同一只读 MarketMatrix。
@@ -2270,6 +2344,8 @@ class StrategyBacktestService:
             "exit_signals": exit_signals,
             "stop_loss": stop_loss,
             "take_profit": take_profit,
+            "hold_limit_up": hold_limit_up,
+            "take_profit_mode": take_profit_mode,
             "trailing_stop": trailing_stop,
             "trailing_take_profit_activate": trailing_take_profit_activate,
             "trailing_take_profit_drawdown": trailing_take_profit_drawdown,
@@ -2303,7 +2379,7 @@ class StrategyBacktestService:
                 factor_attribution = _factor_attribution_summary(
                     factor_snapshot["frame"], result.trades
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — 记录可选分析或用户表达式失败
                 logger.warning("factor attribution failed: %s", exc)
 
         elapsed = (time.perf_counter() - t0) * 1000
@@ -2341,6 +2417,8 @@ class StrategyBacktestService:
         *,
         stop_loss,
         take_profit,
+        hold_limit_up: bool = False,
+        take_profit_mode: Literal["intraday", "close"] = "intraday",
         trailing_stop,
         trailing_take_profit_activate,
         trailing_take_profit_drawdown,
@@ -2362,6 +2440,8 @@ class StrategyBacktestService:
                 elapsed_ms=(time.perf_counter() - t0) * 1000,
             )
 
+        if not hasattr(minute_strategy, "run_minute_backtest"):
+            return _err("分钟回测需要 Tivelo Backtest 0.1.0a5 或更高版本，请升级回测引擎")
         if config.asset_type != "stock":
             return _err("分钟策略回测当前仅支持 A 股 (stock)")
         if config.exit_fill == "signal_next_minute":
@@ -2382,108 +2462,39 @@ class StrategyBacktestService:
         full_horizon_days = int(max_hold_days or config.holding_days or 5)
         load_end = config.end
         if config.mode == "full":
-            load_end = config.end + timedelta(days=(full_horizon_days + 5) * 2)
+            try:
+                load_end = config.end + timedelta(days=(full_horizon_days + 5) * 2)
+            except OverflowError:
+                return _err("最长持仓天数超出可回测的日期范围")
         sim_end = load_end if config.mode == "full" else config.end
 
         timing_ms: dict[str, float] = {}
         t_load = time.perf_counter()
+        inputs = getattr(self.engine, "_entry_data", None)
+        dynamic = config.price_basis == "dynamic"
         try:
-            panel = self.engine.load_panel_for_backtest(
-                config.symbols,
-                load_start,
-                load_end,
-                feature_plan,
-                asset_type="stock",
-                **({"price_basis": config.price_basis} if config.price_basis == "hfq" else {}),
-                **({"evidence": evidence} if evidence is not None else {}),
-            )
+            if inputs is not None:
+                inputs.set_scope(load_start, load_end, config.symbols)
+            if dynamic:
+                from app.backtest import dynamic_daily
+
+                if progress_cb is not None:
+                    progress_cb({"phase": "dynamic_prepare", "day": 0, "total": 0, "date": str(config.start)})
+                panel = dynamic_daily.load_minute_panel(
+                    self.engine, config.symbols, load_start, load_end, feature_plan,
+                    evidence=evidence, cancel_event=cancel_event,
+                )
+            else:
+                panel = self.engine.load_panel_for_backtest(
+                    config.symbols, load_start, load_end, feature_plan, asset_type="stock",
+                    **({"price_basis": config.price_basis} if config.price_basis == "hfq" else {}),
+                    **({"evidence": evidence} if evidence is not None else {}),
+                )
         except (ValueError, OSError, pl.exceptions.PolarsError) as e:
             return _err(f"回测特征准备失败: {e}")
         timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
         if panel.is_empty():
             return _err("无日线数据, 请检查日期范围或先运行盘后管道")
-        if evidence is not None:
-            evidence.record_frame("minute_daily_features", panel)
-
-        replayer = MinuteSignalReplayer(self.engine, self.strategy_engine)
-        try:
-            replay = replayer.replay(
-                s,
-                panel=panel,
-                start=config.start,
-                end=config.end,
-                params=params,
-                overrides=overrides,
-                symbols=config.symbols,
-                progress_cb=progress_cb,
-                cancel_event=cancel_event,
-                price_basis=config.price_basis,
-                **({"evidence": evidence} if evidence is not None else {}),
-            )
-        except (ValueError, OSError, pl.exceptions.PolarsError) as e:
-            return _err(f"分钟行情准备失败: {e}")
-        timing_ms["minute_replay"] = replay.elapsed_ms
-        if cancel_event is not None and cancel_event.is_set():
-            return StrategyBacktestResult(
-                run_id=run_id,
-                config=self._config_to_dict(config),
-                error="cancelled",
-                elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
-            )
-        if not replay.hits:
-            skipped_hint = (
-                f" (区间内 {len(replay.skipped_days)} 个交易日缺分钟K分区被跳过)"
-                if replay.skipped_days else ""
-            )
-            return _err("在指定区间内未产生买入信号" + skipped_hint)
-
-        # 日频信号网格: 正式区间面板 → time x asset 矩阵, 命中格写入入场价覆盖。
-        sim_panel = panel.filter(
-            (pl.col("date") >= config.start) & (pl.col("date") <= sim_end)
-        )
-        if sim_panel.is_empty():
-            return _err("正式回测区间内无数据")
-        axis_dates = sim_panel.get_column("date").unique().sort().to_list()
-        # 轴顺序必须与 build_market_data_matrix 的 _encode_axes 一致 (unique().sort()),
-        # 否则 (time, asset) 下标指向错误的标的。
-        axis_symbols = sim_panel.get_column("symbol").cast(pl.Utf8).unique().sort().to_list()
-        time_index = {day: i for i, day in enumerate(axis_dates)}
-        asset_index = {sym: i for i, sym in enumerate(axis_symbols)}
-        shape = (len(axis_dates), len(axis_symbols))
-
-        entry = np.zeros(shape, dtype=np.uint8)
-        score = np.zeros(shape, dtype=np.float32)
-        entry_price_override = np.full(shape, np.nan, dtype=np.float32)
-        trigger_times: dict[tuple[str, date], str] = {}
-        dropped_axis_hits = 0
-        for hit in replay.hits:
-            time_id = time_index.get(hit.trade_date)
-            asset_id = asset_index.get(hit.symbol)
-            if time_id is None or asset_id is None:
-                dropped_axis_hits += 1
-                continue
-            entry[time_id, asset_id] = 1
-            score[time_id, asset_id] = hit.score
-            entry_price_override[time_id, asset_id] = hit.entry_price
-            trigger_times[(hit.symbol, hit.trade_date)] = hit.trigger_time
-        raw_candidates = int(entry.sum())
-        entry.setflags(write=False)
-        score.setflags(write=False)
-        entry_price_override.setflags(write=False)
-        exit_mask = np.zeros(shape, dtype=np.uint8)
-        exit_mask.setflags(write=False)
-        codes = np.zeros(shape, dtype=np.int16)
-        codes.setflags(write=False)
-        signals = SignalMatrix(
-            entry=entry,
-            exit=exit_mask,
-            score=score,
-            entry_signal_code=codes,
-            exit_signal_code=codes,
-            entry_signal_ids=(),
-            exit_signal_ids=(),
-        )
-
         position_policy_compute, position_policy_params = _resolve_position_policy(config)
         matcher_config = MatcherConfig(
             matching=config.matching,
@@ -2507,63 +2518,50 @@ class StrategyBacktestService:
             position_sizing=config.position_sizing,
             position_policy_compute=position_policy_compute,
             position_policy_params=position_policy_params,
-            # 分钟策略的成交价由 entry_price_override 提供 (触发分钟收盘),
+            # 分钟策略的成交价由 entry_price_override 提供 (触发分钟收盘价),
             # 不再叠加日线口径的分钟成交细化。
             minute_fill=False,
+            hold_limit_up=hold_limit_up,
+            take_profit_mode=take_profit_mode,
         )
 
-        t_matrix = time.perf_counter()
-        market_data = build_market_data_matrix(
-            sim_panel, field_columns={LEGACY_PRICE_SCALE} & set(sim_panel.columns),
-        )
-        market_matrix = build_market_matrix_from_signals(
-            market_data,
-            signals,
-            # 入场即信号日盘中 (分钟价覆盖), 离场沿用日K口径。
-            entry_delay_bars=0,
-            exit_delay_bars=1 if matcher_config.exit_fill == "open_t+1" else 0,
-            entry_price_override=entry_price_override,
-        )
-        timing_ms["matrix_build"] = round((time.perf_counter() - t_matrix) * 1000, 1)
-        del sim_panel, market_data
-
-        t_sim = time.perf_counter()
-        if config.mode == "full":
-            result = self.engine.simulate_independent_market_matrix(
-                market_matrix,
-                raw_candidates,
-                matcher_config,
-                progress_cb,
-                cancel_event,
-                result_policy.simulation_options(),
+        adapter = MinuteSignalReplayer(self.engine, self.strategy_engine)
+        try:
+            run = minute_strategy.run_minute_backtest(
+                panel, matcher_config,
+                start=config.start, end=config.end, simulation_end=sim_end, mode=config.mode,
+                progress_cb=progress_cb, cancel_event=cancel_event, options=result_policy.simulation_options(),
+                observe_panel=(
+                    (lambda frame: evidence.record_frame("minute_daily_features", frame))
+                    if evidence is not None else None
+                ),
+                **adapter.inputs(
+                    s, panel=panel, minute_days=minute_days, params=params, overrides=overrides,
+                    symbols=config.symbols, evidence=evidence, price_basis=config.price_basis,
+                ),
             )
-        else:
-            result = self.engine.simulate_market_matrix(
-                market_matrix,
-                matcher_config,
-                progress_cb,
-                cancel_event,
-                result_policy.simulation_options(),
+        except TiveloError as exc:
+            return _err("cancelled" if exc.code == ErrorCode.CANCELLED else str(exc))
+        except (ValueError, OSError, pl.exceptions.PolarsError) as exc:
+            return _err(f"分钟回放失败: {exc}")
+        replay, result = run.replay, run.simulation
+        if not replay.hits:
+            skipped_hint = (
+                f" (区间内 {len(replay.skipped_days)} 个交易日缺分钟K分区被跳过)"
+                if replay.skipped_days else ""
             )
-        timing_ms["simulate"] = round((time.perf_counter() - t_sim) * 1000, 1)
-        timing_ms["statistics"] = float(result.stats.pop("statistics_ms", 0.0))
-
-        if cancel_event is not None and cancel_event.is_set():
-            return StrategyBacktestResult(
-                run_id=run_id,
-                config=self._config_to_dict(config),
-                error="cancelled",
-                elapsed_ms=round((time.perf_counter() - t0) * 1000, 1),
-            )
+            return _err("在指定区间内未产生买入信号" + skipped_hint)
         if result.stats.get("error"):
             return _err(result.stats["error"])
-
-        execution = result.stats.get("execution") or {}
-        execution["buy_limit_up"] = int(execution.get("buy_limit_up", 0)) + replay.buy_limit_up
-        result.stats["execution"] = execution
+        raw_candidates = run.candidate_count
+        trigger_times = run.trigger_times
+        timing_ms["minute_replay"] = replay.elapsed_ms
+        timing_ms["matrix_build"] = round(run.matrix_build_ms, 1)
+        timing_ms["simulate"] = round(run.simulate_ms, 1)
+        timing_ms["statistics"] = float(result.stats.pop("statistics_ms", 0.0))
         timing_ms["total"] = round((time.perf_counter() - t0) * 1000, 1)
         result.stats["timing_ms"] = timing_ms
-        result.stats["panel_rows"] = int(len(axis_dates) * len(axis_symbols))
+        result.stats["panel_rows"] = run.panel_rows
         result.stats["panel_columns"] = 0
         result.stats["feature_columns"] = 0
         result.stats["execution_backend"] = s.execution_backend
@@ -2577,7 +2575,7 @@ class StrategyBacktestService:
             "replayed_days": replay.replayed_days,
             "skipped_days": [str(day) for day in replay.skipped_days[:50]],
             "skipped_day_count": len(replay.skipped_days),
-            "dropped_axis_hits": dropped_axis_hits,
+            "dropped_axis_hits": run.dropped_axis_hits,
         }
 
         benchmark_curve = (
@@ -2593,6 +2591,8 @@ class StrategyBacktestService:
             "exit_signals": [],
             "stop_loss": stop_loss,
             "take_profit": take_profit,
+            "hold_limit_up": hold_limit_up,
+            "take_profit_mode": take_profit_mode,
             "trailing_stop": trailing_stop,
             "trailing_take_profit_activate": trailing_take_profit_activate,
             "trailing_take_profit_drawdown": trailing_take_profit_drawdown,
@@ -2672,21 +2672,40 @@ class StrategyBacktestService:
         avg_win = float(wins.mean()) if wins.size else 0.0
         avg_loss = abs(float(losses.mean())) if losses.size else 0.0
 
-        # 按日聚合: 当日候选的平均前瞻收益
+        # 按持有期每日真实涨跌幅展开到日均活跃组合 (避免把 N 天前瞻收益按天重复复利)
+        ret_frame = panel.with_columns([
+            entry_mask.cast(pl.Boolean).alias("_is_candidate"),
+            (pl.col("close") / pl.col("close").shift(1).over("symbol") - 1).alias("_daily_ret"),
+        ])
+        valid_entries = df.select(["symbol", "date"]).with_row_index("_cid")
+        # 每日每只标的的活跃持有数 (信号后第 1..n 交易日处于持仓中)
+        panel_indexed = (
+            ret_frame.join(valid_entries, on=["symbol", "date"], how="left")
+            .with_columns(pl.col("_cid").is_not_null().cast(pl.Int32).alias("_is_entry"))
+            .with_columns(
+                (
+                    pl.col("_is_entry").shift(1).fill_null(0).rolling_sum(n, min_samples=1).over("symbol")
+                ).alias("_active_slots")
+            )
+            .filter(
+                (pl.col("_active_slots") > 0)
+                & pl.col("_daily_ret").is_not_null()
+                & pl.col("_daily_ret").is_not_nan()
+            )
+        )
         daily = (
-            df.group_by("date").agg(
-                pl.col("_fwd_return").mean().alias("avg_ret"),
-                pl.col("_fwd_return").count().alias("n_cand"),
+            panel_indexed.group_by("date").agg(
+                ((pl.col("_daily_ret") * pl.col("_active_slots")).sum() / pl.col("_active_slots").sum()).alias("avg_ret"),
+                pl.col("_active_slots").sum().alias("n_cand"),
             ).sort("date")
         )
 
-        # 累计超额曲线: 每日复利平均收益 (基准归零, 故 equity 即累计策略收益)
         equity_curve: list[dict] = []
         equity = 1.0
         peak = 1.0
         drawdown_curve: list[dict] = []
         for row in daily.iter_rows(named=True):
-            ret = float(row["avg_ret"] or 0.0)
+            ret = max(float(row["avg_ret"] or 0.0), -0.9999)
             equity *= (1 + ret)
             peak = max(peak, equity)
             dd = (equity - peak) / peak if peak > 0 else 0.0
@@ -2699,8 +2718,10 @@ class StrategyBacktestService:
             drawdown_curve.append({"date": d_str, "value": round(dd, 4)})
 
         # 同期上证收益 (用 benchmark close 算)
-        benchmark_curve = self._build_benchmark_curve(
-            daily["date"].min(), daily["date"].max()
+        benchmark_curve = (
+            self._build_benchmark_curve(daily["date"].min(), daily["date"].max())
+            if daily.height > 0
+            else []
         )
         benchmark_return = 0.0
         if benchmark_curve:
@@ -2903,14 +2924,16 @@ class StrategyBacktestService:
                 else:
                     eligible = panel.select(keys).filter(basic_mask)
                     candidates = candidates.join(eligible, on=keys, how="semi", maintain_order="left")
-            if s.filter_fn and not candidates.is_empty():
-                # Plugins may read the supplied DataFrame eagerly while building
-                # their expression. Give each call the same daily snapshot as scan.
-                daily_keys = [
-                    day.filter(s.filter_fn(day, params)).select(keys)
-                    for _, day in candidates.group_by("date", maintain_order=True)
-                ]
-                candidates = pl.concat(daily_keys)
+            if not candidates.is_empty():
+                if s.filter_backtest_fn is not None:
+                    candidates = s.filter_backtest_fn(candidates, params)
+                elif s.filter_fn:
+                    # Plugins may read the DataFrame eagerly. Pass the same daily snapshot as scan.
+                    daily_keys = [
+                        day.filter(s.filter_fn(day, params)).select(keys)
+                        for _, day in candidates.group_by("date", maintain_order=True)
+                    ]
+                    candidates = pl.concat(daily_keys)
             matched = candidates.select(keys).unique().with_columns(pl.lit(True).alias("_hit"))
             marked = panel.select(keys).join(matched, on=keys, how="left", maintain_order="left")
             return marked["_hit"].fill_null(False)
@@ -2928,6 +2951,9 @@ class StrategyBacktestService:
         """
         from app.strategy import custom_signals
 
+        if HAS_SHARED_RESEARCH:
+            from tivelo_backtest.research.overlays import overlay_panel_mask
+            return overlay_panel_mask(panel,conditions,custom_signals=custom_signals)
         try:
             expr = custom_signals.build_overlay_expr(conditions)
         except ValueError as e:
@@ -2942,24 +2968,28 @@ class StrategyBacktestService:
                 "__overlay__"
             ]
             return mask.cast(pl.Boolean), None
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 — 记录可选分析或用户表达式失败
             missing = custom_signals.overlay_missing_columns(conditions, panel.columns)
             detail = f"，缺失列: {', '.join(missing)}" if missing else f": {e}"
             return None, f"叠加条件评估失败{detail}"
 
-    @staticmethod
-    def _shift_time(arr: np.ndarray, days: int) -> np.ndarray:
-        """沿时间轴取 N 个交易日前的值 (前 days 行置 NaN, 与 polars shift 同语义)。
+    if HAS_SHARED_RESEARCH:
+        from tivelo_backtest.research.overlays import shift_time as _shift_time
+        _shift_time = staticmethod(_shift_time)
+    else:
+        @staticmethod
+        def _shift_time(arr: np.ndarray, days: int) -> np.ndarray:
+            """沿时间轴取 N 个交易日前的值 (前 days 行置 NaN, 与 polars shift 同语义)。
 
-        NaN 在比较结果里一律不命中 (调用方统一 AND ~isnan), 即越界/缺数据
-        fail-closed, 与 polars 路径 fill_null(False) 对齐。
-        """
-        if days <= 0:
-            return arr
-        out = np.full(arr.shape, np.nan, dtype=float)
-        if days < arr.shape[0]:
-            out[days:] = arr[:-days]
-        return out
+            NaN 在比较结果里一律不命中 (调用方统一 AND ~isnan), 即越界/缺数据
+            fail-closed, 与 polars 路径 fill_null(False) 对齐。
+            """
+            if days <= 0:
+                return arr
+            out = np.full(arr.shape, np.nan, dtype=float)
+            if days < arr.shape[0]:
+                out[days:] = arr[:-days]
+            return out
 
     @classmethod
     def _overlay_matrix_mask(
@@ -2974,6 +3004,9 @@ class StrategyBacktestService:
         """
         if REPLAY_SCALE in market_data.fields:
             return current_replay().overlay_matrix_mask(market_data, conditions, cls._overlay_matrix_mask)
+        if HAS_SHARED_RESEARCH:
+            from tivelo_backtest.research.overlays import overlay_matrix_mask
+            return overlay_matrix_mask(market_data, conditions)
         n_times = len(market_data.timestamp_labels)
         n_assets = len(market_data.symbols)
         mask = np.ones((n_times, n_assets), dtype=bool)
@@ -3019,6 +3052,10 @@ class StrategyBacktestService:
         entry_signals: list[str],
     ) -> pl.Series:
         """向量化生成买入掩码：候选层 AND 买点层；无买点时只用策略候选层。"""
+        if HAS_SHARED_RESEARCH:
+            from tivelo_backtest.research.overlays import entry_mask
+            return entry_mask(panel,candidate_mask,entry_signals,
+                has_filter=bool(s.filter_history_fn or s.filter_fn),signal_mask=self._build_signal_mask)
         signal_mask = self._build_signal_mask(panel, entry_signals, "_entry_signal")
         if entry_signals:
             return candidate_mask & signal_mask
@@ -3037,28 +3074,14 @@ class StrategyBacktestService:
         candidate_mask = self._build_candidate_filter_mask(panel, s, params)
         return self._build_entry_mask_from_candidate(panel, candidate_mask, s, entry_signals)
 
-    @staticmethod
-    def _build_signal_mask(panel: pl.DataFrame, signals: list[str], name: str) -> pl.Series:
-        """向量化合并信号列，多个信号 OR。支持内置 signal_ 与自定义 csg_ 前缀。"""
-        masks: list[pl.Series] = []
-        for sig in signals:
-            # csg_ (自定义信号) 直接用；否则按 signal_ 解析
-            col = sig if (sig.startswith("signal_") or sig.startswith("csg_")) else f"signal_{sig}"
-            if col in panel.columns:
-                masks.append(panel[col].fill_null(False).cast(pl.Boolean))
-
-        if not masks:
-            return pl.Series(name, [False] * len(panel), dtype=pl.Boolean)
-
-        combined = masks[0]
-        for m in masks[1:]:
-            combined = combined | m
-        return combined
+    _build_signal_mask = staticmethod(panel_signal_mask)
 
     def _build_benchmark_curve(self, start: date, end: date) -> list[dict]:
         try:
-            df = self.engine.repo.get_index_daily(BENCHMARK_SYMBOL, start, end, columns=["date", "close"])
-        except Exception as e:
+            df = self.engine.repo.get_index_daily(
+                BENCHMARK_SYMBOL, start, end, columns=["date", "close"], include_live=False,
+            )
+        except Exception as e:  # noqa: BLE001 — 记录可选分析或用户表达式失败
             logger.warning("load benchmark %s failed: %s", BENCHMARK_SYMBOL, e)
             return []
 
@@ -3253,6 +3276,7 @@ class StrategyBacktestService:
             "regime_filter": c.regime_filter,
             **({"entry_filters": c.entry_filters.model_dump()} if c.entry_filters and c.entry_filters.enabled else {}),
             **({"filter_data_version": c.filter_data_version} if c.filter_data_version else {}),
+            **({"audit_future_leak": False} if not c.audit_future_leak else {}),
         }
 
     @staticmethod
@@ -3264,73 +3288,9 @@ class StrategyBacktestService:
         factor_snapshot: dict | None = None,
     ) -> pl.DataFrame:
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
-        directions = effective_scoring_directions(overrides)
-
-        work = materialize_scoring_columns(panel, scoring.keys())
-        temporary_scoring_columns = [name for name in scoring if name not in panel.columns and name in work.columns]
-        has_universe = universe_mask is not None and len(universe_mask) == len(panel)
-        if has_universe:
-            work = work.with_columns(universe_mask.rename("_score_universe"))
-
-        # 因子归因快照: 在临时因子列被 _finish 丢弃前, 截取候选行的
-        # (symbol, date, 因子值)。与评分共用同一份物化结果, 无第二次计算。
-        if factor_snapshot is not None:
-            snapshot_cols = ["symbol", "date"] + [
-                name for name in scoring if name in work.columns
-            ]
-            if len(snapshot_cols) > 2:
-                frame = work
-                if has_universe:
-                    frame = frame.filter(pl.col("_score_universe"))
-                factor_snapshot["frame"] = frame.select(snapshot_cols)
-
-        def _value_in_universe(value: pl.Expr) -> pl.Expr:
-            if has_universe:
-                return pl.when(pl.col("_score_universe")).then(value).otherwise(None)
-            return value
-
-        def _finish(df: pl.DataFrame) -> pl.DataFrame:
-            temporary = [
-                name
-                for name in ["_score_universe", *temporary_scoring_columns]
-                if name in df.columns
-            ]
-            return df.drop(temporary) if temporary else df
-
-        if scoring:
-            executable = [
-                (str(col), value, weight)
-                for col, weight in scoring.items()
-                if weight and (value := scoring_value_expr(work.columns, str(col))) is not None
-            ]
-            total_weight = sum(weight for _, _, weight in executable)
-            if total_weight > 0:
-                score_parts: list[pl.Expr] = []
-                for name, score_value, weight in executable:
-                    w = weight / total_weight
-                    value = _value_in_universe(score_value)
-                    col_min = value.min().over("date")
-                    col_max = value.max().over("date")
-                    col_range = col_max - col_min
-                    normalized = pl.when(col_range > 0).then(
-                        (score_value - col_min) / col_range
-                    ).otherwise(pl.lit(0.5))
-                    if directions.get(name) == SCORING_DIRECTION_LOW:
-                        normalized = 1.0 - normalized
-                    if has_universe:
-                        normalized = pl.when(pl.col("_score_universe")).then(normalized).otherwise(0.0)
-                    score_parts.append(normalized * w)
-                if score_parts:
-                    score_expr = score_parts[0]
-                    for part in score_parts[1:]:
-                        score_expr = score_expr + part
-                    return _finish(work.with_columns((score_expr * 100).fill_null(0).alias("score")))
-
-        order_by = s.meta.get("order_by")
-        if order_by and order_by != "score" and order_by in work.columns:
-            direction = 1 if scoring or s.meta.get("descending", True) else -1
-            score_expr = pl.col(order_by).fill_null(0) * direction
-            if has_universe:
-                score_expr = pl.when(pl.col("_score_universe")).then(score_expr).otherwise(0.0)
-            return _finish(work.with_columns(score_expr.alias("score")))
-        return _finish(work.with_columns(pl.lit(0.0).alias("score")))
+        return apply_panel_score(
+            panel, scoring, effective_scoring_directions(overrides),
+            order_by=s.meta.get("order_by"), descending=bool(scoring or s.meta.get("descending", True)),
+            universe_mask=universe_mask, factor_snapshot=factor_snapshot,
+            materialize=materialize_scoring_columns, value_expr=scoring_value_expr,
+        )

@@ -17,6 +17,8 @@ export type TradeNavSource = 'daily' | 'trades'
 
 interface Props {
   trade: StrategyBacktestTrade | null
+  config?: { matching?: string; entry_fill?: string; exit_fill?: string; minute_fill?: boolean }
+  minuteStrategy?: boolean
   assetType?: 'stock' | 'etf'
   priceBasis?: BacktestPriceBasis
   isSnapshotRun?: boolean
@@ -50,13 +52,33 @@ function fmtSignedMoney(v: number | null | undefined): string {
   return `${prefix}${fmtMoney(v)}`
 }
 
-export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, navItems, currentKey, onNavigate, onClose }: Props) {
+// 成交时间优先。只在撮合口径能确定时补开收盘，不用信号时刻或首次穿价代替成交时刻。
+function fillMinute(recorded: string | undefined, mode: string | undefined, refined: boolean) {
+  const minute = recorded?.slice(0, 5)
+  if (minute && minute !== '00:00') return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(minute) ? minute : undefined
+  if (mode === 'close_t') return '15:00'
+  if (mode === 'open_t' || (mode === 'open_t+1' && !refined)) return '09:30'
+}
+
+function fillCaption(day: string, minute: string | undefined, side: string) {
+  if (!minute) return `${day} ${side} · 时间未记录`
+  const session = minute === '09:25' ? '竞价' : minute === '09:30' ? '开盘' : minute === '15:00' ? '收盘' : ''
+  return `${day} ${minute} ${session}${side}`
+}
+
+export function TradeKlineModal({ trade, config, minuteStrategy, assetType, priceBasis, isSnapshotRun, navItems, currentKey, onNavigate, onClose }: Props) {
   const [showIntraday, setShowIntraday] = useState(false)
   const [selection, setSelection] = useState<{ key: string; date: string } | null>(null)
   const [resolvedAsset, setResolvedAsset] = useState<{ symbol: string; type: string } | null>(null)
   const backdrop = useDialogBackdrop(onClose)
   const entryDay = String(trade?.entry_date ?? '').slice(0, 10)
   const exitDay = String(trade?.exit_date ?? '').slice(0, 10)
+  const refined = !!config?.minute_fill && !minuteStrategy
+  const entryMinute = fillMinute(trade?.entry_fill_time ?? trade?.entry_date.slice(11),
+    minuteStrategy ? undefined : config?.entry_fill ?? config?.matching, refined)
+  const scheduledExit = !trade?.blocked_exit_days && (trade?.exit_reason === 'signal' || trade?.exit_reason === 'max_hold')
+  const exitMinute = fillMinute(trade?.exit_fill_time ?? trade?.exit_date.slice(11),
+    scheduledExit ? config?.exit_fill ?? config?.matching : undefined, refined)
   const replayKey = JSON.stringify([currentKey, trade?.symbol, trade?.entry_date, trade?.exit_date])
   const selectedDate = selection?.key === replayKey ? selection.date : entryDay
   const precision = pricePrecision(assetType ?? (resolvedAsset?.symbol === trade?.symbol ? resolvedAsset?.type : undefined))
@@ -64,6 +86,7 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
     setSelection({ key: replayKey, date })
     setShowIntraday(true)
   }, [replayKey])
+  const toggleIntraday = () => setShowIntraday(value => !value)
   const tradeSymbol = trade?.symbol
   const handleAssetType = useCallback((type: 'stock' | 'etf' | 'index') => {
     if (tradeSymbol) setResolvedAsset(previous => previous?.symbol === tradeSymbol && previous.type === type
@@ -110,7 +133,7 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
     }
   }, [trade])
 
-  const hasRawFills = priceBasis === 'hfq' || priceBasis === 'dynamic'
+  const hasRawFills = priceBasis === 'hfq' || priceBasis === 'dynamic' || !!trade?.exit_fills?.length
   const replayBars = useQuery({
     ...klineDailyQueryOptions(tradeSymbol ?? '', dateRange ?? { start: '', end: '' }),
     enabled: hasRawFills && !!tradeSymbol && !!dateRange,
@@ -126,13 +149,10 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
     }]
   }, [trade])
 
-  const markers = useMemo<ChartMarker[]>(() => trade ? [
-    { date: entryDay, kind: 'buy', label: `买 ${fmtPrice(trade.entry_price, precision)}` },
-    { date: exitDay, kind: 'sell', label: `卖 ${fmtPrice(trade.exit_price, precision)}` },
-  ] : [], [trade, entryDay, exitDay, precision])
-
-  const priceLines = useMemo<ChartPriceLine[]>(() => {
-    if (!trade) return []
+  const { markers, priceLines } = useMemo(() => {
+    const markers: ChartMarker[] = []
+    const priceLines: ChartPriceLine[] = []
+    if (!trade) return { markers, priceLines }
     const chartPrice = (day: string, fill: number) => {
       if (!hasRawFills) return Number(fill)
       // 原始成交价投影到回放图的前复权坐标。
@@ -141,19 +161,47 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
     }
     const entry = chartPrice(entryDay, trade.entry_price)
     const exit = chartPrice(exitDay, trade.exit_price)
+    const annotate = (kind: 'buy' | 'sell', date: string, minute: string | undefined, price: number, value: number | undefined) => {
+      const side = kind === 'buy' ? '买' : '卖'
+      const priceText = fmtPrice(price, precision)
+      const projected = value != null && fmtPrice(value, precision) !== priceText
+      const caption = projected ? `${fmtPrice(value, precision)} · 原价 ${priceText}` : priceText
+      markers.push({ date, kind, label: `${side} ${caption}`, trade: { chartPrice: value } })
+      if (!minute || value == null) return []
+      // 分时图将 09:25 的正式竞价画在 09:30 开盘点，文字保留实际撮合时间。
+      return [{ date, minute: minute === '09:25' ? '09:30' : minute, kind, text: `${side} ${minute} ${caption}` }]
+    }
+    const buys = annotate('buy', entryDay, entryMinute, trade.entry_price, entry)
+    const sells = annotate('sell', exitDay, exitMinute, trade.exit_price, exit)
+    if (trade.exit_fills && trade.exit_fills.length > 1) {
+      sells.length = 0
+      for (const fill of trade.exit_fills) {
+        const value = chartPrice(fill.date, fill.price)
+        if (value == null) continue
+        const point = { date: fill.date, minute: fill.time === '09:25' ? '09:30' : fill.time, kind: 'sell' as const,
+          text: `卖 ${fill.time} ${fmtPrice(fill.price, precision)} × ${fill.shares}` }
+        if (value === exit) {
+          sells.push(point)
+        } else {
+          const line = priceLines.find(line => line.start === fill.date && line.value === value)
+          if (line) line.fills?.push(point)
+          else priceLines.push({ value, label: '分笔卖出', color: '#2D9B65', start: fill.date, end: fill.date, fills: [point] })
+        }
+      }
+    }
     const bounds = { start: entryDay, end: exitDay }
     if (entry !== undefined && entry === exit) {
-      return [{ value: entry, label: `买卖价 ${fmtPrice(entry, precision)}`, color: '#3B82F6', ...bounds }]
+      priceLines.push({ value: entry, label: `买卖价 ${fmtPrice(entry, precision)}`, color: '#3B82F6', ...bounds, fills: [...buys, ...sells] })
+      return { markers, priceLines }
     }
-    const lines: ChartPriceLine[] = []
-    if (entry !== undefined) lines.push({
-      value: entry, label: `买入价 ${fmtPrice(entry, precision)}`, color: '#C74040', ...bounds,
+    if (entry !== undefined) priceLines.push({
+      value: entry, label: `买入价 ${fmtPrice(entry, precision)}`, color: '#C74040', ...bounds, fills: buys,
     })
-    if (exit !== undefined) lines.push({
-      value: exit, label: `卖出价 ${fmtPrice(exit, precision)}`, color: '#2D9B65', ...bounds,
+    if (exit !== undefined) priceLines.push({
+      value: exit, label: `卖出价 ${fmtPrice(exit, precision)}`, color: '#2D9B65', ...bounds, fills: sells,
     })
-    return lines
-  }, [trade, hasRawFills, entryDay, exitDay, precision, replayBars])
+    return { markers, priceLines }
+  }, [trade, hasRawFills, entryDay, exitDay, entryMinute, exitMinute, precision, replayBars])
 
   return (
     <AnimatePresence>
@@ -191,15 +239,17 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
                 </div>
                 <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted">
                   <button type="button" aria-label="查看买入日" title="查看买入日分时"
+                    aria-pressed={showIntraday && selectedDate === entryDay}
                     onClick={() => selectDate(entryDay)}
-                    className="rounded px-1 py-0.5 text-bull transition-colors hover:bg-bull/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-                    {String(trade.entry_date).replace('T', ' ').slice(0, 16)} 买入
+                    className="rounded px-1 py-0.5 text-bull transition-colors hover:bg-bull/10 aria-pressed:bg-bull/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+                    {fillCaption(entryDay, entryMinute, '买入')}
                   </button>
                   <span aria-hidden="true">→</span>
                   <button type="button" aria-label="查看卖出日" title="查看卖出日分时"
+                    aria-pressed={showIntraday && selectedDate === exitDay}
                     onClick={() => selectDate(exitDay)}
-                    className="rounded px-1 py-0.5 text-bear transition-colors hover:bg-bear/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
-                    {String(trade.exit_date).replace('T', ' ').slice(0, 16)} 卖出
+                    className="rounded px-1 py-0.5 text-bear transition-colors hover:bg-bear/10 aria-pressed:bg-bear/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+                    {fillCaption(exitDay, exitMinute, (trade.exit_fills?.length ?? 0) > 1 ? '全部卖完' : '卖出')}
                   </button>
                   <span>· 持仓 {trade.duration ?? '—'} 天</span>
                 </div>
@@ -218,7 +268,7 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
                 <button
                   type="button"
                   aria-pressed={showIntraday}
-                  onClick={() => setShowIntraday((v) => !v)}
+                  onClick={toggleIntraday}
                   className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                     showIntraday
                       ? 'border border-accent/30 bg-accent/15 text-accent'
@@ -239,6 +289,21 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
               </div>
             </div>
 
+            {trade.exit_fills && trade.exit_fills.length > 1 && (
+              <div role="group" aria-label="分笔卖出" className="flex shrink-0 items-center gap-2 overflow-x-auto whitespace-nowrap border-b border-border px-4 py-2 text-xs sm:px-5">
+                <span className="text-secondary">分 {trade.exit_fills.length} 笔卖出</span>
+                {trade.exit_fills.map((fill, index) => (
+                  <button type="button" key={`${fill.date}-${fill.time}-${index}`}
+                    title={`查看 ${fill.date} 分时`}
+                    onClick={() => selectDate(fill.date)}
+                    className="num inline-flex items-center gap-2 rounded px-2 py-1 text-secondary hover:bg-elevated focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60">
+                    <span>{fill.date !== exitDay && `${fill.date.slice(5)} `}{fill.time}</span>
+                    <span className="text-bear">{fmtPrice(fill.price, precision)} × {fill.shares} 股</span>
+                  </button>
+                ))}
+              </div>
+            )}
+
             <div className="min-h-0 flex-1 overflow-auto p-3 sm:p-4">
               <StockPanel
                 symbol={trade.symbol}
@@ -249,11 +314,11 @@ export function TradeKlineModal({ trade, assetType, priceBasis, isSnapshotRun, n
                 markers={markers}
                 ranges={ranges}
                 priceLines={priceLines}
-                showLimitMarkers={false}
-                showMarkerToggle={false}
+                defaultMarkerStyle="candle"
                 showIntraday={showIntraday}
                 selectedDate={selectedDate}
                 onSelectDate={selectDate}
+                onToggleSideIntraday={toggleIntraday}
                 onIntradayClose={() => setShowIntraday(false)}
                 onAssetType={assetType ? undefined : handleAssetType}
               />

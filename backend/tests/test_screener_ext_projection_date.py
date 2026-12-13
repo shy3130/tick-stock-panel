@@ -128,3 +128,29 @@ def test_cached_payload_projection_matches_each_result_date(data_dir):
 def test_ext_maps_for_dates_skips_projection_without_columns(data_dir):
     """未请求 ext 列时返回空字典 (调用方保持原 payload)。"""
     assert screener._ext_maps_for_dates(_repo(data_dir), None, {str(D1)}) == {}
+
+
+def test_today_missing_timeseries_partition_falls_back_until_pulled(data_dir, monkeypatch):
+    """当日定时拉取未落盘时回退最近历史分区；落盘后自动切换为当日值；未来分区不回退。"""
+    from datetime import timedelta
+
+    today = date(2026, 12, 8)
+    yesterday = today - timedelta(days=1)
+    tomorrow = today + timedelta(days=1)
+    monkeypatch.setattr(screener, "cn_today", lambda: today)
+
+    _write(data_dir, yesterday, {"A.SZ": 10})
+    repo = _repo(data_dir)
+
+    # 当日分区尚未拉取 → 回退昨天分区, 避免盘中概念/行业等展示列空白
+    assert screener._load_ext_value_maps(repo, "heat.rank", str(today))["heat__rank"] == {"A.SZ": 10}
+
+    # 当日分区写入后, 文件签名变化自动切换到当日值
+    _write(data_dir, today, {"A.SZ": 25})
+    assert screener._load_ext_value_maps(repo, "heat.rank", str(today))["heat__rank"] == {"A.SZ": 25}
+
+    # 若仅存在未来分区 (latest > want_date), 不回退未来数据
+    _write(data_dir, tomorrow, {"A.SZ": 99})
+    day_without_self = today - timedelta(days=2)
+    monkeypatch.setattr(screener, "cn_today", lambda: day_without_self)
+    assert screener._load_ext_value_maps(repo, "heat.rank", str(day_without_self))["heat__rank"] == {}

@@ -1,11 +1,11 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
-import type { ChartRenderer } from '@/lib/chart-types'
+import type { ChartPriceLine, ChartRenderer } from '@/lib/chart-types'
 
 const EChartsIntraday = lazy(() => import('./EChartsIntraday').then(m => ({ default: m.EChartsIntraday })))
 const LightweightIntraday = lazy(() => import('./charts/LightweightIntraday').then(m => ({ default: m.LightweightIntraday })))
@@ -22,10 +22,12 @@ interface Props {
   prevClose?: number
   dailySummary?: DailySummary
   className?: string
+  toolbarStart?: ReactNode
+  linkedPrice?: number | null
   onPriceHover?: (price: number | null) => void
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
   currentPrice?: number
-  priceLines?: { value: number; label?: string; color?: string }[]
+  priceLines?: ChartPriceLine[]
   /** 自动刷新间隔(ms)。undefined/0 = 不轮询(默认)。个股对话框盘中实时刷新时传入。 */
   refetchIntervalMs?: number
 }
@@ -41,6 +43,8 @@ export function StockIntradayChart({
   prevClose,
   dailySummary,
   className,
+  toolbarStart,
+  linkedPrice,
   onPriceHover,
   onPriceDoubleClick,
   currentPrice,
@@ -101,7 +105,10 @@ export function StockIntradayChart({
 
   return (
     <div className={`${className ?? ''} ${alignedLayout ? 'stock-chart-stack' : ''}`} style={{ height: renderer === 'lightweight' && minuteRows.length > 0 ? undefined : height, minHeight: height, flexShrink: 0 }}>
-      {minuteRows.length === 0 && <div className={alignedLayout ? 'stock-chart-full-state h-full' : 'h-full'}>
+      {minuteRows.length === 0 && toolbarStart && (
+        <div className="flex min-h-10 items-center border-b border-border/50 bg-elevated/20 px-3 py-1.5">{toolbarStart}</div>
+      )}
+      {minuteRows.length === 0 && <div className={alignedLayout ? `${toolbarStart ? 'stock-chart-body' : 'stock-chart-full-state'} h-full` : 'h-full'}>
       {minute.isLoading && <div className="text-xs text-muted py-2">分时加载中…</div>}
       {!minute.isLoading && minuteRows.length === 0 && (
         <>
@@ -165,7 +172,10 @@ export function StockIntradayChart({
       {minuteRows.length > 0 && (
         <div className={alignedLayout ? 'stock-chart-stack' : undefined}>
           {!customChart && partialNotice}
-          <Suspense fallback={<div className="stock-chart-full-state text-xs text-muted py-4">正在加载图表…</div>}>
+          <Suspense fallback={<>
+            {toolbarStart && <div className="flex min-h-10 items-center border-b border-border/50 bg-elevated/20 px-3 py-1.5">{toolbarStart}</div>}
+            <div className="px-3 py-4 text-xs text-muted">正在加载图表…</div>
+          </>}>
           <Chart
             alignedLayout={alignedLayout}
             {...(customChart ? { chartNotice: partialNotice } : {})}
@@ -179,6 +189,8 @@ export function StockIntradayChart({
             date={date}
             priceLimit={minute.data?.price_limit ?? undefined}
             onPriceHover={onPriceHover}
+            linkedPrice={linkedPrice}
+            toolbarStart={toolbarStart}
             onPriceDoubleClick={onPriceDoubleClick}
             currentPrice={currentPrice}
             priceLines={priceLines}

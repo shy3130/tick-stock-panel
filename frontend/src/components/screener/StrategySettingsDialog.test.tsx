@@ -234,9 +234,40 @@ it('trading page exposes full risk fields and save carries them', async () => {
   expect(payload).toMatchObject({
     stop_loss: -0.08,
     take_profit: 0.15,
+    hold_limit_up: false,
+    take_profit_mode: 'intraday',
     trailing_take_profit_activate: 0.2,
     trailing_take_profit_drawdown: 0.05,
     max_hold_days: 25,
+  })
+})
+
+it('trading page persists hold_limit_up and take_profit_mode toggles', async () => {
+  await render()
+  act(() => { findButton('风控触发').click() })
+
+  const lockCheckbox = [...container.querySelectorAll('label')]
+    .find(l => l.textContent?.includes('涨停锁仓'))!
+    .querySelector('input[type="checkbox"]') as HTMLInputElement
+  const tpSelect = [...container.querySelectorAll('label')]
+    .find(l => l.textContent?.includes('止盈时机'))!
+    .querySelector('select') as HTMLSelectElement
+
+  expect(lockCheckbox.checked).toBe(false)
+  expect(tpSelect.value).toBe('intraday')
+
+  act(() => { lockCheckbox.click() })
+  act(() => {
+    tpSelect.value = 'close'
+    tpSelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(container.textContent).toContain('有未保存的改动')
+
+  await act(async () => { findButton('保存设置').click() })
+  const [, payload] = mocks.saveConfig.mock.calls[0]
+  expect(payload).toMatchObject({
+    hold_limit_up: true,
+    take_profit_mode: 'close',
   })
 })
 

@@ -1,6 +1,6 @@
-"""策略可访问的指数/ETF 日K读取模块 — 白名单放行的只读数据入口。
+"""策略可访问的行情和扩展表 — 白名单放行的只读数据入口。
 
-供 Custom/AI 策略在 filter_history 内读取任意指数(及 ETF)的完整日K。
+供 Custom/AI 策略在 filter_history 内读取日K、竞价和其他扩展数据。
 策略通过白名单 import 本模块, 调用纯读函数; 禁止写操作或任意文件访问。
 
 设计要点:
@@ -13,7 +13,10 @@ from __future__ import annotations
 import logging
 import re
 import threading
-from datetime import date
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,20 @@ _FULL_START = date(1990, 1, 1)
 # ── repo 懒加载(线程安全) ─────────────────────────────
 _repo = None
 _lock = threading.Lock()
+
+_historical_inputs: ContextVar[dict[tuple[Path, date, str], pl.DataFrame] | None] = ContextVar(
+    "historical_strategy_inputs", default=None,
+)
+
+
+@contextmanager
+def _reuse_historical_strategy_inputs() -> Iterator[None]:
+    """动态复权和时间切片检查会多次检查同一天的外部候选。"""
+    token = _historical_inputs.set({})
+    try:
+        yield
+    finally:
+        _historical_inputs.reset(token)
 
 
 def _get_repo():
@@ -120,6 +137,33 @@ def get_daily(symbol, start=None, end=None, columns=None):
         return pl.DataFrame()
 
 
+def get_stock_daily_closes(start: date | str, end: date | str) -> pl.DataFrame:
+    """读取指定区间已落盘的全市场股票前复权日收盘价。"""
+    from tivelo_contracts.errors import TiveloError
+    from tivelo_data.legacy.repository_files import date_partition_files
+
+    from app.parquet import scan_enriched_parquet
+    from app.polars_guard import guarded_collect
+    from app.services.daily_health import assert_usable
+
+    root = _get_repo().store.data_dir
+    table = root / "kline_daily_enriched"
+    try:
+        first, last = _norm_date(start, _FULL_START), _norm_date(end, cn_today())
+        assert_usable(root, "stock", end=last, enriched_only=True)
+        files = date_partition_files(table, first, last)
+        if not files:
+            return pl.DataFrame()
+        query = scan_enriched_parquet(sorted(files), glob=False, hive_partitioning=True)
+        prices = guarded_collect(query.filter(pl.col("date").is_between(first, last)).select("symbol", "date", "close"))
+        if files == date_partition_files(table, first, last):
+            return prices
+        logger.warning("market_data: 读取期间前复权股票日K已更新")
+    except (TiveloError, OSError, ValueError, pl.exceptions.PolarsError) as exc:
+        logger.warning("market_data get_stock_daily_closes failed: %s", exc)
+    return pl.DataFrame()
+
+
 def list_index_symbols() -> list[dict]:
     """列出已收录的指数符号(含名称)。无数据返回空列表。"""
     try:
@@ -135,6 +179,47 @@ def list_index_symbols() -> list[dict]:
         {"symbol": row["symbol"], "name": row.get("name")}
         for row in df.select(cols).iter_rows(named=True)
     ]
+
+
+def __getattr__(name: str):
+    """Only registered read-only functions are visible to sandboxed strategy imports."""
+    if name.startswith("get_"):
+        from app.strategy_library import provider
+
+        api = provider()
+        if api and name in api.READERS:
+            return api.READERS[name]
+    raise AttributeError(name)
+
+
+def get_tickflow_opening_volume(symbols, day):
+    """Read the single-price 09:30 opening bar volume in lots from local stock minutes."""
+    from app.services import preferences
+
+    empty = pl.DataFrame(schema={"symbol": pl.String, "volume": pl.Float64})
+    prefs = preferences.load()
+    if not symbols or any(
+        prefs.get(key, "tickflow") != "tickflow"
+        for key in ("minute_data_provider", "full_minute_data_provider")
+    ):
+        return empty
+    day = _norm_date(day, cn_today())
+    frame = _get_repo().get_minute_by_dates(symbols, [day])
+    if frame.is_empty():
+        return empty
+    price = pl.col("open")
+    volume = pl.col("volume").cast(pl.Float64)
+    return (
+        frame.filter(
+            (pl.col("datetime") == datetime.combine(day, time(9, 30)))
+            & price.is_finite() & (price > 0)
+            & (price == pl.col("high")) & (price == pl.col("low")) & (price == pl.col("close"))
+            & volume.is_finite() & (volume > 0)
+        )
+        .select("symbol", volume)
+        .unique()
+        .filter(pl.len().over("symbol") == 1)
+    )
 
 
 # ── 扩展时序表原始行 (日内多盘不收敛) ──────────────────

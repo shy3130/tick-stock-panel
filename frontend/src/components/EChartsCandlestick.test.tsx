@@ -124,3 +124,41 @@ it('切股后鼠标未离开图表, 竖虚线重新命中即恢复「至今/周�
   await act(async () => { surface.dispatchEvent(new MouseEvent('mouseleave')) })
   expect(host.textContent).not.toContain('至今')
 })
+
+it('一字跌停画绿K线与绿量柱，一字涨停保持红色', async () => {
+  const flatData: OHLC[] = [
+    { date: '2026-12-07', open: 5.4, high: 5.55, low: 5.35, close: 5.5, volume: 1000 },
+    { date: '2026-12-08', open: 4.95, high: 4.95, low: 4.95, close: 4.95, volume: 300 },
+    { date: '2026-12-09', open: 5.45, high: 5.45, low: 5.45, close: 5.45, volume: 800 },
+  ]
+  await act(async () => root.render(
+    <EChartsCandlestick data={flatData} height={420} activeIndicators={['vol']} visibleBars="all" />,
+  ))
+  const option = chart.setOption.mock.calls.at(-1)?.[0] as any
+  const kSeries = option.series.find((s: any) => s.name === 'K')
+  const volSeries = option.series.find((s: any) => s.name === '成交量')
+
+  expect(kSeries.data[0]).toEqual([5.4, 5.5, 5.35, 5.55])
+  expect(kSeries.data[1]).toEqual({
+    value: [4.95, 4.95, 4.95, 4.95],
+    itemStyle: {
+      color: '#2D9B65',
+      color0: '#2D9B65',
+      borderColor: '#2D9B65',
+      borderColor0: '#2D9B65',
+      borderColorDoji: '#2D9B65',
+    },
+  })
+  expect(kSeries.data[2]).toEqual([5.45, 5.45, 5.45, 5.45])
+  expect(volSeries.data.map((bar: any) => bar.itemStyle.color)).toEqual([
+    'rgba(240,68,56,0.6)',
+    'rgba(18,183,106,0.6)',
+    'rgba(240,68,56,0.6)',
+  ])
+
+  await hoverCandle(1)
+  const hoverOption = chart.setOption.mock.calls.at(-1)?.[0] as any
+  const volInfoGraphic = hoverOption.graphic?.find((item: any) => item.id === 'sub-val-vol')
+  expect(volInfoGraphic?.style?.text).toContain('量:')
+  expect(volInfoGraphic?.style?.rich?.s0?.fill).toBe('#2D9B65')
+})

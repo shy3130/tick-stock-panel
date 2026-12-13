@@ -30,6 +30,13 @@ from app.strategy.monitor_rules import date_rule_in_window
 
 logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class _StrategyBatch:
+    message: str
+    members: list[dict[str, str]]
+
+
 # 字段中文名映射 — 与前端 lib/signals.ts 对齐, 用于告警 message / 推送文案。
 # 信号布尔列 (csg_/csgi_/迁移的 signal_*) 的中文名由 _signal_label 查用户定义,
 # 此处只保留技术指标/行情字段与盘中信号。
@@ -561,6 +568,8 @@ class MonitorRuleEngine:
         self._active_matrix_snapshots.pop(asset_type, None)
         if asset_type == "stock":
             self._latest_strategy_results = {}
+            self._building_strategy_results = {}
+            self._latest_strategy_result_ids.clear()
 
     def consume_strategy_result_updates(self) -> bool:
         """返回并清除本轮成功写入的股票策略实时结果标记。"""
@@ -631,6 +640,14 @@ class MonitorRuleEngine:
 
         now = time.time()
         events: list[dict] = []
+        # 每轮行情都用同一份规则快照准备矩阵并评估，避免期间增删规则导致结果不一致。
+        rules = {
+            rule_id: rule for rule_id, rule in list(self._rules.items())
+            if rule.get("enabled", True)
+            and rule.get("asset_type", "stock") == asset_type
+            and (rule_types is None or rule.get("type", "signal") in rule_types)
+            and rule.get("type") not in {"sector", "abnormal", "date"}
+        }
         # 原子化: reset 轮 (股票轮) 时先把本轮结果写到临时容器, 算完后一次性替换
         # _latest_strategy_results。这样 /cached 并发读取永远拿到完整结果,
         # 不会在「清空 → 逐个回填」窗口里读到空中间态 (曾导致策略页闪烁)。
@@ -643,12 +660,8 @@ class MonitorRuleEngine:
         params_map: dict[str, dict] = {}
         overrides_map: dict[str, dict] = {}
         if self._strategy_engine is not None:
-            for rule in list(self._rules.values()):
-                if (
-                    not rule.get("enabled", True)
-                    or rule.get("type") != "strategy"
-                    or rule.get("asset_type", "stock") != asset_type
-                ):
+            for rule in rules.values():
+                if rule.get("type") != "strategy":
                     continue
                 sid = rule.get("strategy_id")
                 if not sid:
@@ -717,17 +730,7 @@ class MonitorRuleEngine:
                 self._active_matrix_snapshots.pop(asset_type, None)
                 logger.warning("%s 矩阵策略实时缓存准备失败: %s", asset_type, e)
 
-        # list() 快照: 本方法跑在行情轮询线程, API 线程同时 add/remove 规则
-        # 会触发 "dictionary changed size during iteration", 整轮告警丢失
-        for rule_id, rule in list(self._rules.items()):
-            if rule.get("asset_type", "stock") != asset_type:
-                continue
-            if rule_types is not None and rule.get("type", "signal") not in rule_types:
-                continue
-            if rule.get("type") in ("sector", "abnormal", "date"):
-                # 三者不走行情 DataFrame 评估, 各走 evaluate_sectors / evaluate_abnormal /
-                # evaluate_date_rules 专用路径
-                continue
+        for rule_id, rule in rules.items():
             try:
                 events.extend(self._evaluate_rule(df, rule, now))
             except Exception as e:
@@ -1142,10 +1145,9 @@ class MonitorRuleEngine:
                 continue  # 冷却期内, 跳过
             self._last_fire[key] = now
 
-            # 批量事件: name 存放预构建的消息文本
             if is_batch:
                 resolved_name = ""
-                message = name  # name 字段即批量消息
+                message = name.message if isinstance(name, _StrategyBatch) else name
             else:
                 resolved_name = name if name else self._name_map.get(sym)
                 message = rule.get("message", "") or self._default_message(
@@ -1174,6 +1176,8 @@ class MonitorRuleEngine:
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if isinstance(name, _StrategyBatch):
+                ev["strategy_members"] = name.members
             events.append(ev)
             if self._alert_handler:
                 try:
@@ -1315,7 +1319,9 @@ class MonitorRuleEngine:
                 # 今日行情始终以实时 df 为准 (盘中逐轮更新, 最接近收盘真相)。
                 # 否则 today 行重复会污染 filter_history 的 .over("symbol") 窗口判定。
                 if "date" in hist_df.columns:
-                    hist_df = hist_df.filter(pl.col("date") != today)
+                    dates = hist_df["date"]
+                    if dates.null_count() or today in dates:
+                        hist_df = hist_df.filter(pl.col("date") != today)
                 # 拼接历史窗口 + 今日实时行情 (filter_history / overlay 偏移都用
                 # .over("symbol") 窗口, 多日天然可用)
                 current_context = StrategyDataContext(
@@ -1450,7 +1456,8 @@ class MonitorRuleEngine:
                     for symbol in symbol_list
                     for signal in signal_map.get(event_type, {}).get(symbol, [])
                 })
-                results.append((event_type, "_batch", message, None, None, hit_signals))
+                members = [{"symbol": symbol, "name": name} for symbol, name in zip(symbol_list, names, strict=True)]
+                results.append((event_type, "_batch", _StrategyBatch(message, members), None, None, hit_signals))
                 continue
             for symbol in symbol_list:
                 row = row_map.get(symbol, {})

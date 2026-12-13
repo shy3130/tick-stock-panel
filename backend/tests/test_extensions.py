@@ -8,11 +8,14 @@ from fastapi.testclient import TestClient
 
 from app.extensions.contracts import (
     BACKEND_EXTENSION_API_VERSION,
+    FeishuCardContext,
+    FeishuCardFormatter,
     NotificationFormatContext,
     NotificationFormatter,
 )
 from app.extensions.loader import configure_backend_extensions
 from app.extensions.registry import BackendExtensionRegistrar, BackendExtensionRegistry
+from app.services import quote_service, webhook_adapter
 from app.services.quote_service import QuoteService
 
 
@@ -84,6 +87,84 @@ def test_broken_formatter_keeps_previous_message_and_later_formatters_run() -> N
     result = service._format_extension_notifications([{"message": "原始消息"}])
 
     assert result[0]["message"] == "BA原始消息"
+
+
+def test_feishu_cards_follow_rule_channels_and_preserve_other_webhooks(tmp_path, monkeypatch) -> None:
+    from app.services import preferences
+
+    class FirstFormatter(FeishuCardFormatter):
+        def format_card(self, event, context):
+            event["strategy_members"].clear()
+            return None
+
+    class BatchFormatter(FeishuCardFormatter):
+        def format_card(self, event, context):
+            seen.append((event["rule_id"], context.data_dir))
+            if event["rule_id"] == "card":
+                symbol = event["strategy_members"][0]["symbol"]
+                return {"elements": [{"tag": "markdown", "content": symbol}]}
+            return None
+
+    registrar = _registrar()
+    registrar.register_feishu_card_formatter("company.batch", BatchFormatter())
+    registrar.register_feishu_card_formatter("company.first", FirstFormatter(), order=10)
+    registry = BackendExtensionRegistry()
+    registry.register(registrar)
+    registry.freeze()
+    service = object.__new__(QuoteService)
+    service._app_state = types.SimpleNamespace(extension_registry=registry)
+    service._repo = types.SimpleNamespace(store=types.SimpleNamespace(data_dir=tmp_path))
+    seen, cards, texts, custom = [], [], [], []
+    url = "https://example.test/bot"
+    monkeypatch.setattr(preferences, "load", lambda: {"feishu_webhook_url": url, "custom_webhook_url": url})
+    monkeypatch.setattr("app.secrets_store.get_custom_webhook_secret", lambda: "")
+    monkeypatch.setattr("app.secrets_store.get_email_smtp_password", lambda: "")
+    monkeypatch.setattr(quote_service._WEBHOOK_EXECUTOR, "submit", lambda fn, *args: fn(*args))
+    monkeypatch.setattr(webhook_adapter, "send_feishu_interactive", lambda *args: cards.append(args))
+    monkeypatch.setattr(webhook_adapter, "send_feishu", lambda *args: texts.append(args))
+    monkeypatch.setattr(webhook_adapter, "send_custom", lambda *args: custom.append(args))
+    engine = types.SimpleNamespace(rules={
+        "card": {"webhook_channels": ["feishu", "custom"]},
+        "text": {"webhook_channels": ["feishu"]},
+        "other": {"webhook_channels": ["custom"]},
+    })
+    events = [
+        {"rule_id": key, "source": "strategy", "message": "名单变动", "strategy_members": [{"symbol": "A"}]}
+        for key in engine.rules
+    ]
+    service._maybe_send_webhook(events, engine)
+    assert seen == [("card", tmp_path), ("text", tmp_path)]
+    assert cards == [(url, {"elements": [{"tag": "markdown", "content": "A"}]}, "")]
+    assert texts == [(url, "策略", "名单变动", "")]
+    assert [call[4]["rule_id"] for call in custom] == ["card", "other"]
+    assert all("strategy_members" not in call[4] for call in custom)
+    assert all(event["strategy_members"] == [{"symbol": "A"}] for event in events)
+
+
+def test_broken_feishu_card_formatter_keeps_default_delivery(tmp_path, monkeypatch) -> None:
+    class BrokenCardFormatter(FeishuCardFormatter):
+        def format_card(self, event, context):
+            assert context.data_dir == tmp_path
+            raise RuntimeError("broken card")
+
+    registrar = _registrar()
+    registrar.register_feishu_card_formatter("company.card", BrokenCardFormatter())
+    registry = BackendExtensionRegistry()
+    registry.register(registrar)
+    registry.freeze()
+    reloaded = registry.mutable_copy()
+    reloaded.freeze()
+    sent = []
+    monkeypatch.setattr(webhook_adapter, "send_feishu", lambda *args: sent.append(args))
+    monkeypatch.setattr(webhook_adapter, "send_feishu_interactive", lambda *_: pytest.fail("card renderer failed"))
+
+    quote_service._deliver_feishu_alert(
+        "https://example.test/bot", "策略", "默认内容", "", {"source": "strategy"},
+        FeishuCardContext(BACKEND_EXTENSION_API_VERSION, tmp_path), reloaded.feishu_card_formatters(),
+    )
+
+    assert not registry.has_notification_formatters
+    assert sent == [("https://example.test/bot", "策略", "默认内容", "")]
 
 
 def test_registry_rejects_version_mismatch_without_partial_registration() -> None:

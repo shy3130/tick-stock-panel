@@ -13,6 +13,7 @@
   pyinstaller packaging/tsp.spec                # 产物在 dist/TSP/
 """
 import json
+import os
 import subprocess
 import sys
 from importlib.util import find_spec
@@ -33,6 +34,11 @@ block_cipher = None
 # ── 资源路径基准: 项目根 (spec 文件在 packaging/ 下) ──────────────────
 ROOT = Path(SPECPATH).parent
 FRONTEND_DIST = str(ROOT / "frontend" / "dist")
+# Disable local discovery in PyInstaller's isolated hook subprocesses too.
+os.environ["TSP_STRATEGY_LIBRARY"] = ""
+subprocess.run([
+    sys.executable, str(ROOT / "scripts/check_distribution.py"), "--sources", FRONTEND_DIST,
+], check=True)
 TIERS_YAML = str(ROOT / "tiers.yaml")
 RESEARCH_TEMPLATE = str(ROOT / "backend" / "app" / "strategy" / "research")
 # 内置策略种子目录 (strategy_seeds 按路径读文本, frozen 下需落盘, 同 research)
@@ -240,9 +246,23 @@ a = Analysis(
 
 # Installer bookkeeping can contain absolute paths to the release machine.
 a.datas = [entry for entry in a.datas if not (
-    ".dist-info/" in entry[0].replace("\\", "/") and
-    Path(entry[0]).name in {"direct_url.json", "uv_build.json", "uv_cache.json"}
+    "__pycache__" in Path(entry[0]).parts
+    or Path(entry[0]).suffix in {".pyc", ".pyo"}
+    or (
+        ".dist-info/" in entry[0].replace("\\", "/")
+        and Path(entry[0]).name in {"direct_url.json", "uv_build.json", "uv_cache.json"}
+    )
 )]
+
+# Check actual resolved inputs, including implicit imports. An external module
+# must never enter the frozen archive, even from a cached Analysis.
+_app_root = (ROOT / "backend/app").resolve()
+for _target, _source, _type in [*a.pure, *a.datas, *a.scripts, *a.binaries]:
+    _key = _target.replace("\\", "/").replace(".", "/")
+    if not _key.startswith(("app/custom/", "app/strategy/", "app/backtest/")):
+        continue
+    if _type == "SYMLINK" or not Path(_source).resolve().is_relative_to(_app_root):
+        raise SystemExit("外部模块进入打包清单，已停止构建")
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 

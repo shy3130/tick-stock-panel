@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -45,11 +47,49 @@ def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | Non
 
 
 # ── 进程级历史数据缓存 (避免 run_all 每次重新扫描 parquet + 计算指标) ──
-_history_cache: dict[tuple[str, date, int], tuple[float, pl.DataFrame]] = {}
+_history_cache: dict[tuple[str, date, int, bool], tuple[float, pl.DataFrame]] = {}
 _HISTORY_CACHE_TTL = 120.0  # 秒
 
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
 _PRIOR_PARTITION_SCAN = 10
+
+# 历史窗口 + instruments 的列附加结果复用: 盘中每轮监控都对同一份不变的几十万行窗口重做一次 join。
+# 键用对象身份, 并同时持有两个输入的强引用保证 id 不被复用; 条数极小。
+# 结果用 hstack 附加新列 (原列零拷贝), 额外内存只有几列的量。
+_HISTORY_JOIN_CACHE_MAX = 4
+_history_join_cache: OrderedDict[tuple[int, int], tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]] = OrderedDict()
+_history_join_lock = threading.Lock()
+
+
+def _attach_history_instruments(history: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
+    """给历史窗口补 name/total_shares/float_shares; 结果与原 left join 等价。"""
+    key = (id(history), id(instruments))
+    with _history_join_lock:
+        hit = _history_join_cache.get(key)
+        if hit is not None and hit[0] is history and hit[1] is instruments:
+            _history_join_cache.move_to_end(key)
+            return hit[2]
+    columns = [c for c in ["symbol", "name", "total_shares", "float_shares"] if c in instruments.columns]
+    extra = [c for c in columns if c != "symbol"]
+    if (
+        not extra
+        or "symbol" not in columns
+        or any(name in history.columns for name in extra)
+        or instruments["symbol"].n_unique() != instruments.height
+    ):
+        # 维表缺列 / 历史表已含同名列 (原 join 会加 _right 后缀) / symbol 不唯一 (原 join 会扩行):
+        # 保持原语义, 不走复用路径。
+        return history.join(instruments.select(columns), on="symbol", how="left")
+    side = history.select("symbol").join(
+        instruments.select(columns), on="symbol", how="left", maintain_order="left",
+    ).select(extra)
+    joined = history.hstack(side)
+    with _history_join_lock:
+        _history_join_cache[key] = (history, instruments, joined)
+        _history_join_cache.move_to_end(key)
+        while len(_history_join_cache) > _HISTORY_JOIN_CACHE_MAX:
+            _history_join_cache.popitem(last=False)
+    return joined
 
 
 def _join_instruments(df: pl.DataFrame, instruments: pl.DataFrame) -> pl.DataFrame:
@@ -106,6 +146,9 @@ class ScreenerService:
             for key in list(_history_cache):
                 if key[0] == asset_type:
                     _history_cache.pop(key, None)
+        if asset_type is None or asset_type == "stock":
+            with _history_join_lock:
+                _history_join_cache.clear()
 
     def _assert_integrity(self, end: date, *, enriched_only=False) -> None:
         from app.services.daily_health import assert_usable
@@ -275,7 +318,7 @@ class ScreenerService:
 
         return _join_instruments(df_result, instruments)
 
-    def _load_enriched_history(self, target_date: date, lookback_days: int) -> pl.DataFrame:
+    def _load_enriched_history(self, target_date: date, lookback_days: int, *, include_target: bool = True) -> pl.DataFrame:
         """读取目标日期之前的基础行情数据, 供历史窗口策略使用。
 
         优先从 repo 内存缓存获取 (启动时已预计算), 命中时 0ms。
@@ -285,21 +328,22 @@ class ScreenerService:
         # 优先级 1: repo 级预计算缓存 (启动时 _refresh_enriched 已计算完整历史; 仅 stock)
         t0 = time.perf_counter()
         if self.asset_type == "stock":
-            cached = self.repo.get_enriched_history(target_date, lookback_days)
+            cached = (
+                self.repo.get_enriched_history(target_date, lookback_days) if include_target
+                else self.repo.get_enriched_history(target_date, lookback_days, include_target=False)
+            )
             if cached is not None and not cached.is_empty():
                 # JOIN instruments (repo 缓存不含 name 等列)
                 instruments = self.repo.get_instruments_asset(self.asset_type)
                 if instruments is not None and not instruments.is_empty() and "name" not in cached.columns:
-                    inst_cols = [c for c in ["symbol", "name", "total_shares", "float_shares"]
-                                 if c in instruments.columns]
-                    cached = cached.join(instruments.select(inst_cols), on="symbol", how="left")
+                    cached = _attach_history_instruments(cached, instruments)
                 elapsed = (time.perf_counter() - t0) * 1000
                 logger.info("_load_enriched_history(%s, %d): repo cache hit, %.1fms, %d rows",
                             target_date, lookback_days, elapsed, len(cached))
                 return cached
 
         # 优先级 2: 进程级 history_cache (之前的 TTL 缓存)
-        cache_key = (self.asset_type, target_date, lookback_days)
+        cache_key = (self.asset_type, target_date, lookback_days, include_target)
         now = time.monotonic()
         ttl_cached = _history_cache.get(cache_key)
         if ttl_cached is not None:
@@ -367,7 +411,10 @@ class ScreenerService:
                 lookback_start = trading_dates[-(lookback_days + 1)]
             else:
                 lookback_start = trading_dates[0]
-            df_full = df_full.filter(pl.col("date") >= lookback_start)
+            in_window = pl.col("date") >= lookback_start
+            if not include_target:
+                in_window &= pl.col("date") < target_date
+            df_full = df_full.filter(in_window)
 
         df_full = df_full.sort(["symbol", "date"])
 

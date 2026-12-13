@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react'
 import type { StrategyDetail, StrategyParamDef } from '@/lib/api'
 import { paramDisplayLabel, visibleParams } from '@/lib/strategyParams'
-import { StrategyOptions } from '@/components/StrategyOptions'
+import { StrategyPicker } from '@/components/StrategyPicker'
 
 /** 参数扫描配置的共享逻辑与 UI — 优化器与 walk-forward 复用。 */
 
@@ -134,17 +134,21 @@ export function useParamSweep(strategies: StrategyDetail[], onStrategyChange?: (
   return { strategyId, selected, selectStrategy, params, sweeps, updateSweep, combos, gridError, buildGrid, hiddenParamLabels }
 }
 
-/** 策略选择器。 */
+/** 策略选择器（搜索 + 分组弹窗）。 */
 export function StrategySelect({ strategies, value, onChange }: {
   strategies: StrategyDetail[]
   value: string
   onChange: (id: string) => void
 }) {
   return (
-    <select aria-label="选择策略" value={value} onChange={e => onChange(e.target.value)} className={INPUT_CLS}>
-      <option value="">选择策略…</option>
-      <StrategyOptions strategies={strategies} selected={[value]} />
-    </select>
+    <StrategyPicker
+      strategies={strategies}
+      value={value}
+      onChange={onChange}
+      variant="input"
+      placeholder="选择策略…"
+      ariaLabel="选择策略"
+    />
   )
 }
 

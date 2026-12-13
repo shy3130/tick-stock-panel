@@ -2,28 +2,163 @@ import { expect, it, vi } from 'vitest'
 import { ChartAnnotations, type AnnotationData } from './ChartAnnotations'
 
 const dates = ['2026-11-03', '2026-11-04', '2026-11-05']
-function setup(data: AnnotationData) {
+function setup(data: AnnotationData, timeToCoordinate = (time: string) => dates.indexOf(time) * 20) {
   const painted: { text: string; x: number; y: number; color: string }[] = []
   const strokeWidths: number[] = []
   const ctx = { fillStyle: '', lineWidth: 1, save: vi.fn(), beginPath: vi.fn(), rect: vi.fn(), clip: vi.fn(), restore: vi.fn(),
     fillRect: vi.fn(), fillText: vi.fn(), setLineDash: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(),
+    arc: vi.fn(), roundRect: vi.fn(), fill: vi.fn(), closePath: vi.fn(),
     stroke: vi.fn(() => { strokeWidths.push(ctx.lineWidth) }),
     measureText: (text: string) => ({ width: text.length * 5 }),
   }
   ctx.fillText.mockImplementation((text: string, x: number, y: number) => { painted.push({ text, x, y, color: ctx.fillStyle }) })
   const requestUpdate = vi.fn()
   const priceToCoordinate = vi.fn((price: number) => 200 - price * 10)
+  const dataByIndex = vi.fn()
+  const curves = [{ priceToCoordinate, dataByIndex, options: () => ({ visible: true, lineVisible: true, priceScaleId: 'right' }) }]
   const annotation = new ChartAnnotations()
   annotation.attached({ requestUpdate, chart: { timeScale: () => ({
     // Lightweight Charts returns 0 for fractional logical indices.
     logicalToCoordinate: (i: number) => Number.isInteger(i) ? i * 20 : 0,
+    coordinateToLogical: (x: number) => Math.round(x / 20),
     options: () => ({ barSpacing: 20 }),
-    timeToCoordinate: (time: string) => dates.indexOf(time) * 20,
-  }) }, series: { priceToCoordinate, getPane: () => ({ getHeight: () => 200 }) } } as never)
+    timeToCoordinate,
+  }) }, series: { priceToCoordinate, dataByIndex, getPane: () => ({ getHeight: () => 200, getSeries: () => curves }) } } as never)
   annotation.update(data)
   const draw = (width = 300) => annotation.paneViews()[0].renderer()!.draw({ useMediaCoordinateSpace: (cb: any) => cb({ context: ctx, mediaSize: { width, height: 200 } }) } as never)
-  return { annotation, ctx, draw, painted, strokeWidths, requestUpdate, priceToCoordinate }
+  return { annotation, ctx, draw, painted, strokeWidths, requestUpdate, priceToCoordinate, dataByIndex, curves }
 }
+
+const buy = { time: dates[1], kind: 'buy' as const, text: '买 10.20', wick: 9, price: 10.2, color: '#FF8085', background: '#32191F' }
+const sell = { time: dates[2], kind: 'sell' as const, text: '卖 11.00', wick: 12, price: 11, color: '#4BDEAB', background: '#0D2C25' }
+
+it('anchors trade dots to their prices and moves the labels beyond nearby wicks, including in compact mode', () => {
+  const { annotation, ctx, draw, painted, dataByIndex } = setup({ dates, tradeMarkers: [buy, sell], priceLines: [
+    { value: 10.2, label: '买入价 10.20', fills: [] }, { value: 11, label: '卖出价 11.00', fills: [] },
+  ] })
+  dataByIndex.mockImplementation(i => i === 1 ? { low: 6, high: 15 } : null)
+  annotation.setCompact(true)
+  draw(62)
+  expect(ctx.arc.mock.calls.map(call => call.slice(0, 2))).toEqual([[20, 98], [40, 90]])
+  expect(ctx.setLineDash.mock.calls.filter(([dash]) => dash.length)).toHaveLength(2)
+  expect(painted.map(p => p.text)).toEqual(['买 10.20', '卖 11.00'])
+  expect(painted[0].y - 10).toBeGreaterThan(140)
+  expect(painted[1].y + 10).toBeLessThan(50)
+  for (const [x, y, w, h] of ctx.roundRect.mock.calls) {
+    expect(x).toBeGreaterThanOrEqual(0)
+    expect(x + w).toBeLessThanOrEqual(62)
+    expect(y).toBeGreaterThanOrEqual(0)
+    expect(y + h).toBeLessThanOrEqual(200)
+  }
+})
+
+it('keeps the opposite fill line clear when the exit is below the entry', () => {
+  const { draw, painted } = setup({ dates, tradeMarkers: [
+    { ...buy, wick: 10, price: 13, text: '买 13.00' }, { ...sell, wick: 10, price: 7, text: '卖 7.00' },
+  ] })
+  draw()
+  expect(painted[0].y - 10).toBeGreaterThan(130)
+  expect(painted[1].y + 10).toBeLessThan(70)
+})
+
+it('preserves both same-day directions, restores offscreen line labels and never invents a missing fill price', () => {
+  let x = 60
+  const { annotation, ctx, draw, painted } = setup({ dates, tradeMarkers: [buy, { ...sell, time: buy.time, price: buy.price, text: '卖 10.20' }],
+    priceLines: [{ value: buy.price, label: '买卖价 10.20', fills: [] }, { value: buy.price, label: '提醒' }],
+  }, () => x)
+  draw()
+  expect(painted.map(p => p.text)).toEqual(['提醒', buy.text, '卖 10.20'])
+  expect(ctx.arc).toHaveBeenCalledOnce()
+  expect(annotation.autoscaleInfo()?.margins.above).toBeGreaterThan(0)
+  x = -30
+  painted.length = 0
+  draw()
+  expect(painted.map(p => p.text)).toEqual(['买卖价 10.20'])
+  x = 100
+  ctx.arc.mockClear()
+  annotation.update({ dates, tradeMarkers: [{ ...buy, price: undefined }] })
+  draw()
+  expect(ctx.arc).not.toHaveBeenCalled()
+  expect(painted.at(-1)?.text).toBe(buy.text)
+  annotation.update({ dates })
+  expect(annotation.autoscaleInfo()).toBeNull()
+})
+
+it('keeps fill anchors at their exact coordinates and labels inside the pane at both edges', () => {
+  const { ctx, draw, painted, annotation } = setup({ dates, fillPoints: [
+    { time: dates[0], value: 20, kind: 'buy', text: '买 09:30 20.00' },
+    { time: dates[2], value: 0.1, kind: 'sell', text: '卖 15:00 0.10' },
+  ] }, time => time === dates[0] ? -0.6 : 40)
+  annotation.setCompact(true)
+  draw(40)
+  expect(ctx.moveTo).toHaveBeenCalledWith(0, 0)
+  expect(ctx.moveTo).toHaveBeenCalledWith(40, 199)
+  expect(ctx.closePath).toHaveBeenCalledTimes(2)
+  expect(painted.map(p => p.text)).toEqual(['买 09:30 20.00', '卖 15:00 0.10'])
+  for (const [x, y, w, h] of ctx.roundRect.mock.calls) {
+    expect(x).toBeGreaterThanOrEqual(0)
+    expect(x + w).toBeLessThanOrEqual(40)
+    expect(y).toBeGreaterThanOrEqual(0)
+    expect(y + h).toBeLessThanOrEqual(200)
+  }
+})
+
+it('draws an interior dot at the fill price, independently of the minute close', () => {
+  const { draw, ctx } = setup({ dates, fillPoints: [
+    { time: dates[1], value: 10.2, kind: 'buy', text: '买 09:35 10.20' },
+  ] })
+  draw()
+  expect(ctx.arc.mock.calls[0].slice(0, 2)).toEqual([20, 98])
+})
+
+it('shares the daily tag palette and avoids both intraday curves without moving the fill dot', () => {
+  const { draw, painted, ctx, curves } = setup({ dates, fillPoints: [
+    { time: buy.time, kind: buy.kind, value: buy.price, text: '买 09:35 10.20' },
+  ] })
+  curves[0].dataByIndex.mockReturnValue({ value: 8 })
+  curves.push({ ...curves[0], dataByIndex: vi.fn().mockReturnValue({ value: 6 }) })
+  draw()
+  expect(painted[0]).toMatchObject({ color: buy.color, text: '买 09:35 10.20' })
+  expect(painted[0].y - 10).toBeGreaterThan(140)
+  expect(ctx.arc.mock.calls[0].slice(0, 3)).toEqual([20, 98, 3.2])
+  expect(ctx.roundRect.mock.calls[0].slice(-2)).toEqual([19, 5])
+})
+
+it('hides only the labeled intraday fill line text and restores it when the fill scrolls away', () => {
+  let x = 150
+  const { draw, ctx, painted } = setup({ dates, fillTheme: 'light', priceLines: [
+    { value: 9.2, label: '买入价 9.20', fills: [] }, { value: 11, label: '卖出价 11.00', fills: [] },
+  ], fillPoints: [{ time: sell.time, kind: sell.kind, value: sell.price, text: '卖 15:00 11.00' }] }, () => x)
+  draw()
+  expect(painted.map(p => p.text)).toEqual(['买入价 9.20', '卖 15:00 11.00'])
+  expect(painted[1].color).toBe('#08764E')
+  expect(ctx.setLineDash.mock.calls.filter(([dash]) => dash.length)).toHaveLength(2)
+  x = 320
+  painted.length = 0
+  draw()
+  expect(painted.map(p => p.text)).toEqual(['卖出价 11.00', '买入价 9.20'])
+})
+
+it('keeps separate time labels and a single dot for fills at the same minute and price', () => {
+  const { draw, ctx, painted } = setup({ dates, fillPoints: [
+    { time: buy.time, value: 10, kind: 'buy', text: '买 11:30 10.00' },
+    { time: buy.time, value: 10, kind: 'sell', text: '卖 13:00 10.00' },
+  ] })
+  draw()
+  expect(ctx.arc).toHaveBeenCalledOnce()
+  expect(painted[0].y).toBeGreaterThan(100)
+  expect(painted[1].y).toBeLessThan(100)
+})
+
+it('separates nearby buy and sell labels even when both fills are at the upper limit', () => {
+  const { draw, painted } = setup({ dates, fillPoints: [
+    { time: dates[0], value: 20, kind: 'buy', text: '买 09:30 20.00' },
+    { time: dates[1], value: 20, kind: 'sell', text: '卖 09:31 20.00' },
+  ] })
+  draw(160)
+  expect(painted).toHaveLength(2)
+  expect(Math.abs(painted[1].y - painted[0].y)).toBeGreaterThanOrEqual(24)
+})
 
 it('bounds price lines and range backgrounds by trading dates, ignoring expired and invalid annotations', () => {
   const { ctx, draw } = setup({ dates, ranges: [
@@ -196,4 +331,46 @@ it('keeps level labels that are far enough apart', () => {
   ] })
   draw()
   expect(painted.map(item => item.text).sort()).toEqual(['A', 'B'])
+})
+
+it('draws unfilled priceZones behind candles without dashed borders and hides labels when compact', () => {
+  const { annotation, ctx, painted, draw } = setup({
+    dates,
+    priceZones: [
+      {
+        startDate: dates[1],
+        low: 10,
+        high: 12,
+        fillColor: 'rgba(239, 68, 68, 0.10)',
+        label: '10.00-12.00',
+        labelColor: 'rgba(252, 165, 165, 0.78)',
+      },
+      {
+        startDate: '2026-12-01',
+        low: 15,
+        high: 16,
+        fillColor: 'rgba(239, 68, 68, 0.10)',
+        label: '超出区间',
+      },
+    ],
+  })
+  const views = annotation.paneViews()
+  expect(views.map(v => v.zOrder?.())).toEqual(['top', 'bottom'])
+
+  // 底层绘制：仅绘制纯色柔和色带填充，不画左锚条与虚线边框
+  views[1].renderer()!.draw({ useMediaCoordinateSpace: (cb: any) => cb({ context: ctx, mediaSize: { width: 300, height: 200 } }) } as never)
+  expect(ctx.fillRect).toHaveBeenCalledExactlyOnceWith(10, 80, 290, 20)
+  expect(ctx.setLineDash).not.toHaveBeenCalled()
+  expect(ctx.stroke).not.toHaveBeenCalled()
+
+  // 顶层绘制：仅在右侧显示紧凑价签，compact 模式自动隐藏
+  draw(300)
+  expect(painted).toEqual([
+    expect.objectContaining({ text: '10.00-12.00', color: 'rgba(252, 165, 165, 0.78)' }),
+  ])
+
+  painted.length = 0
+  annotation.setCompact(true)
+  draw(300)
+  expect(painted).toEqual([])
 })

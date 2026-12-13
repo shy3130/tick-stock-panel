@@ -25,3 +25,21 @@ it('omits labels for missing data, zero denominators and invalid output anchors 
   expect(volumeRatioLabels(rows, rows.map(row => row.date), volume, { ...settings, show_labels: false })).toEqual([])
   expect(volumeRatioReadout(rows, 3, { ...settings, show_readout: false })).toEqual([])
 })
+
+it('emits UTCTimestamp numbers for volumeRatioLabels in minute timeMode', () => {
+  const settings = { days: 1, show_labels: true, show_readout: true }
+  const minuteRows = [
+    { date: '2026-11-03 09:35:00', open: 10, high: 11, low: 9.9, close: 10.5, volume: 100 },
+    { date: '2026-11-03 09:40:00', open: 10.5, high: 11.2, low: 10.4, close: 11.0, volume: 250 },
+  ]
+  const minuteVolume: IndicatorResult = {
+    ...newChartIndicator('blank'),
+    id: 'volume',
+    format: 'volume',
+    outputs: [{ key: 'BARS', label: '量', style: 'volume', color: '#C74040', values: [100, 250] }],
+  }
+  const labels = volumeRatioLabels(minuteRows, minuteRows.map(r => r.date), minuteVolume, settings, 'minute')
+  expect(labels).toHaveLength(1)
+  expect(typeof labels[0].time).toBe('number')
+  expect(labels[0].text).toBe('2.5x')
+})

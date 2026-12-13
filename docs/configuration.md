@@ -35,7 +35,7 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 ### 全量分钟 (full_minute)
 
-「全量分钟」是一项**独立能力**(能力键 `full_minute`,探测名 `intraday.universe`),与其他能力同样**可路由**:盘中把全市场当日 1 分钟 K 持续增量落盘到本地 `data/kline_minute/` 当日分区,分钟策略(`minute_filter`)与分时视图即可读到新鲜数据。接入方式二选一:
+「全量分钟」是一项可路由的独立能力，能力键为 `full_minute`，探测名为 `intraday.universe`。分钟策略（`minute_filter`）和分时视图会读取当日最新的分钟 K，包括尚未落盘的增量。接入方式有两种。
 
 - **TickFlow Expert**:配置 Expert 档 Key,零配置即用(修复轮 `intraday.batch` + 稳态 `intraday.universe` 单请求增量)
 - **插件/自定义源**:声明 `full_minute` 数据集并在 **设置 → 数据源 → 全量分钟** 路由到该源 — Python 插件实现 `get_intraday_batch`(必需)/`get_intraday_latest`(可选,未实现自动降级仅修复轮、节奏下限 60s);YAML 声明式源数据集配置与 `minute` 同形(仅修复轮语义)。契约细节见 [plugin-development.md](./plugin-development.md) 与 [custom-data-source.md](./custom-data-source.md)
@@ -46,6 +46,10 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 2. **开启实时行情**后落盘服务自动启动;仅连续竞价时段(9:30–11:30 / 13:00–15:00)运行,午休/收盘自动暂停与恢复
 3. 冷启动(如 10 点才开服务)自动触发**全天修复轮**,一次批量补齐 9:30 起的全部缺口;稳态走**增量轮**(默认 6 秒一轮,可配 3–120 秒),幂等合并滚出全天
 4. 与盘后分钟同步写同一分区(`unique(symbol, datetime)` 幂等合并),互不冲突
+
+盘中日 K、指标和全量分钟先更新内存，每 60 秒写盘一次。午休、收盘、手动刷新和正常退出时会主动落盘。精确回测读取已落盘的分区。
+
+连续竞价期间，每轮有效行情都会评估全市场策略、限定标的策略和价格告警。集合竞价监控窗口内只评估策略规则。策略评估随行情更新，独立于写盘周期。重复通知仍按各条规则的冷却时间去重。
 
 说明:标的池为 A 股股票(CN_Equity_A),ETF 不在内(分时走批量补拉路径);覆盖滞后超阈值或连续空轮会自动再跑修复轮自愈。
 
@@ -157,6 +161,12 @@ BACKEND_EXTRAS=             # 留空默认;legacy-cpu 兼容老 CPU
 ```
 
 老 CPU 缺少 AVX2/FMA 时设为 `legacy-cpu`，Polars 使用 `rtcompat` 运行时。Tivelo 回测引擎已经是默认依赖，旧脚本里的 `backtest` extra 仍可读取。Docker 构建和 `./dev.sh` / `.\dev.ps1` 都会读取此值并同步依赖。详见 [deployment.md → 老 CPU 兼容](./deployment.md#老-cpu-兼容avx2fma-缺失)。
+
+---
+
+## 动态复权回测线程数
+
+`BACKTEST_DYNAMIC_POLARS_THREADS` 可设置普通动态复权回测独立工作进程的 Polars 线程数。默认 `0`，沿用 Polars 的线程设置。
 
 ---
 

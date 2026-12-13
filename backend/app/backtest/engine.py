@@ -763,11 +763,8 @@ class BacktestEngine:
 
         # 仅在矩阵携带 price_scale (hfq/dynamic) 时读取原始成交价分钟K;
         # 默认前复权 (price_scale is None) 必须读前复权分钟K, 保持与日线 OHLC / reference_price 同基准。
-        reader = (
-            getattr(repo, "get_minute_for_backtest", None) or repo.get_minute_by_dates
-            if raw_prices
-            else repo.get_minute_by_dates
-        )
+        adjusted_reader = getattr(repo, "get_persisted_minute_by_dates", None) or repo.get_minute_by_dates
+        reader = (getattr(repo, "get_minute_for_backtest", None) or adjusted_reader) if raw_prices else adjusted_reader
         for i in range(0, len(date_objs), BATCH):
             batch = date_objs[i:i + BATCH]
             try:

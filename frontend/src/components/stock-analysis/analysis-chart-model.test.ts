@@ -143,6 +143,30 @@ describe('buildAnalysisChartModel', () => {
     ])
     expect(rows[0].date).toBe('2026-10-29')
   })
+
+  it('colors one-price limit-down green and one-price limit-up red in price and volume series', () => {
+    const flatRows = [
+      { date: '2026-12-07', open: 5.4, high: 5.55, low: 5.35, close: 5.5, volume: 1000 },
+      { date: '2026-12-08', open: 4.95, high: 4.95, low: 4.95, close: 4.95, volume: 300 },
+      { date: '2026-12-09', open: 5.45, high: 5.45, low: 5.45, close: 5.45, volume: 800 },
+    ]
+    const model = buildAnalysisChartModel({
+      rows: flatRows,
+      levels: levels(),
+      series,
+      seriesDates: flatRows.map(r => r.date),
+      activeTypes: [],
+    })
+    const price = model.series.find(item => item.id === 'price')!
+    const volume = model.series.find(item => item.id === 'volume')!
+    expect((price.data as any[]).map(bar => bar.color)).toEqual([undefined, '#2D9B65', undefined])
+    expect((price.data as any[]).map(bar => bar.wickColor)).toEqual([undefined, '#2D9B65', undefined])
+    expect((volume.data as any[]).map(bar => bar.color)).toEqual([
+      'rgba(199,64,64,0.55)',
+      'rgba(45,155,101,0.55)',
+      'rgba(199,64,64,0.55)',
+    ])
+  })
 })
 
 describe('hitTestAnalysis', () => {

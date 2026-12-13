@@ -84,7 +84,7 @@ class _DetailRepo:
                 "ma20": [10.0] * 30,
             }
         )
-        return frame.select(columns) if columns else frame
+        return frame.select([c for c in columns if c in frame.columns]) if columns else frame
 
     def get_minute(self, symbol, trade_date, asset_type="stock") -> pl.DataFrame:
         return self.minute
@@ -357,3 +357,22 @@ def test_gzip_payload_tiny_nonfinite_returns_sanitized_dict() -> None:
     assert isinstance(result, dict)
     json.dumps(result, allow_nan=False)
     assert result["rows"][0]["close"] is None
+
+
+def test_daily_compact_omits_precomputed_indicators(monkeypatch):
+    monkeypatch.setattr("app.services.preferences.get_daily_batch_compress", lambda: False)
+    client = _client(_DetailRepo())
+
+    full = client.get(f"/api/kline/daily?symbol={_SYMBOL}&days=30")
+    assert full.status_code == 200
+    full_row = full.json()["rows"][0]
+    assert "ma5" in full_row
+    assert "ma20" in full_row
+
+    compact = client.get(f"/api/kline/daily?symbol={_SYMBOL}&days=30&compact=true")
+    assert compact.status_code == 200
+    compact_row = compact.json()["rows"][0]
+    assert compact_row["close"] == full_row["close"]
+    assert compact_row["volume"] == full_row["volume"]
+    assert "ma5" not in compact_row
+    assert "ma20" not in compact_row

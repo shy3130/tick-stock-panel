@@ -151,7 +151,9 @@ def _load_ext_value_maps(
 
     as_of 给定时, timeseries 扩展表按该日期的分区取值 —— 与策略结果同日,
     保证「结果里展示的扩展值(如人气)」与「策略过滤时实际使用的值」同一口径;
-    该日期无分区时返回空值。单快照表只能还原保存快照当天的值。
+    历史日期 (as_of < 今天) 若无同日分区则留空, 避免拿后续分区污染历史。
+    当日 (as_of >= 今天) 若定时拉取尚未落盘, 回退到不晚于当日的最新分区,
+    避免按日更新的概念/行业等扩展列在盘中整列空白。单快照表历史日仅匹配保存当日。
     as_of=None 维持"当前值"语义 (自选/个股详情/告警等实时场景), 取最新分区。
 
     基于 config 的路径按 parquet 文件 mtime 签名 memoize, 文件未变时跳过磁盘重读。
@@ -190,6 +192,11 @@ def _load_ext_value_maps(
                 if want_date and cfg.mode == "timeseries":
                     # 与结果同日的历史分区: 展示口径 == 过滤口径
                     ext_df, _ = _read_ext_dataframe(cfg, data_dir, snapshot_date=want_date)
+                    if ext_df.is_empty() and not historical:
+                        # 当日尚未完成定时拉取时, 展示列回退到不晚于当日的最新分区 (盘中概念/行业等)
+                        fallback_df, fallback_date = _read_ext_dataframe(cfg, data_dir)
+                        if fallback_date and fallback_date <= want_date:
+                            ext_df = fallback_df
                 else:
                     ext_df, snapshot_time = _read_ext_dataframe(cfg, data_dir)
                     if historical and cfg.mode == "snapshot" and (snapshot_time or "")[:10] != want_date:

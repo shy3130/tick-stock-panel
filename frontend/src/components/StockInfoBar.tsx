@@ -208,14 +208,14 @@ export function StockInfoBar({
       case 'debt_ratio':  return financialMetrics?.debt_to_asset_ratio != null ? `${financialMetrics.debt_to_asset_ratio.toFixed(2)}%` : null
       case 'revenue_yoy': return financialMetrics?.revenue_yoy != null ? `${financialMetrics.revenue_yoy.toFixed(2)}%` : null
       case 'net_income_yoy': return financialMetrics?.net_income_yoy != null ? `${financialMetrics.net_income_yoy.toFixed(2)}%` : null
-      // PE/PB 后端无此字段，用现价现算（PE 基于最新一期 EPS，非严格 TTM）
+      // PE/PB 后端无此字段，用现价现算（历史回看使用原始价 marketPrice 对齐未复权财务数据）
       case 'pe_ttm': {
         const eps = financialMetrics?.eps_basic
-        return eps && eps !== 0 ? fmtPrice(close / eps) : null
+        return eps && eps !== 0 ? fmtPrice(marketPrice / eps) : null
       }
       case 'pb': {
         const bps = financialMetrics?.bps
-        return bps && bps !== 0 ? fmtPrice(close / bps) : null
+        return bps && bps !== 0 ? fmtPrice(marketPrice / bps) : null
       }
       default: return null
     }
@@ -239,10 +239,12 @@ export function StockInfoBar({
       )
     }
     // builtin
-    const value = computeBuiltinValue(f.source.type === 'builtin' ? f.source.key : '')
+    const key = f.source.type === 'builtin' ? f.source.key : ''
+    const value = computeBuiltinValue(key)
     if (value == null) return null
+    const title = key === 'pe_ttm' ? '按最新单期 EPS 估算（现价 / 最新报告期基本每股收益），非严格 TTM' : undefined
     return (
-      <span key={f.id}>
+      <span key={f.id} title={title}>
         {f.label} <span className="text-secondary">{value}</span>
       </span>
     )

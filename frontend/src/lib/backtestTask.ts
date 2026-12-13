@@ -222,6 +222,7 @@ export function startBacktest(params: {
   regime_filter?: { states?: string[]; min_score?: number } | null
   entry_filters?: EntryFilters
   filter_data_version?: string
+  audit_future_leak?: boolean
   /** 重跑标记。每次主动提交生成请求编号，预检、重连和取消共用同一编号。 */
   force?: boolean
 }): void {
@@ -264,6 +265,7 @@ export function startBacktest(params: {
     regime_filter: params.regime_filter ? JSON.stringify(params.regime_filter) : undefined,
     entry_filters: params.entry_filters ? JSON.stringify(params.entry_filters) : undefined,
     filter_data_version: params.filter_data_version,
+    audit_future_leak: params.audit_future_leak === false ? false : undefined,
     request_id: globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${id}-${Math.random().toString(36).slice(2)}`,
     force: params.force ? 1 : undefined,
   })

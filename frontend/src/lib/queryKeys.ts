@@ -105,6 +105,7 @@ export const QK = {
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
   extSeriesAll:        ['ext-series'] as const,
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
+  stockAuctionBindings: ['stock-auction-bindings'] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
 
@@ -153,10 +154,14 @@ export const QK = {
 
   // Kline
   chartIndicatorLibrary: ['chart-indicators'] as const,
-  chartIndicatorValues: (symbol: string, timeframe: string, program: string, source: string) =>
-    ['chart-indicator-values', symbol, timeframe, program, source] as const,
-  kline:                (symbol: string, start: string, end: string, extColumns?: string) =>
-                           ['kline', symbol, start, end, extColumns ?? ''] as const,
+  chartIndicatorValues: (symbol: string, timeframe: string, program: string, source: string, periodCode?: number) =>
+    periodCode == null
+      ? ['chart-indicator-values', symbol, timeframe, program, source] as const
+      : ['chart-indicator-values', symbol, timeframe, program, source, periodCode] as const,
+  kline:                (symbol: string, start: string, end: string, extColumns?: string, compact?: boolean) =>
+                           compact
+                             ? ['kline', symbol, start, end, extColumns ?? '', 'compact'] as const
+                             : ['kline', symbol, start, end, extColumns ?? ''] as const,
   // 批量标的名称查询键: 排序后 join — 同一集合不同来源顺序 (draft/分组成员/
   // 持仓+订单合并) 得到同一键, 复用缓存而不是各拼各的重复请求。
   instrumentNames:      (symbols: readonly string[]) =>
@@ -165,12 +170,16 @@ export const QK = {
   stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 120] as const,
   klineMinute:          (symbol: string, date: string) =>
                              ['kline-minute', symbol, date] as const,
-  klineMinuteRange:     (symbol: string, days: number) =>
-                             ['kline-minute-range', symbol, days] as const,
+  klineMinuteRange:     (symbol: string, days: number, asOf?: string) => asOf
+                             ? ['kline-minute-range', symbol, days, asOf] as const
+                             : ['kline-minute-range', symbol, days] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
-  indexMinute:          (symbol: string, date: string) =>
-                             ['index-minute', symbol, date] as const,
+  indexMinutes:         ['index-minute'] as const,
+  indexMinute:          (symbol: string, date: string, equalWeight = false) =>
+                             equalWeight
+                               ? ['index-minute', symbol, date, 'equal-weight'] as const
+                               : ['index-minute', symbol, date] as const,
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,

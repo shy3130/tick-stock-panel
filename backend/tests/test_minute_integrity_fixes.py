@@ -11,14 +11,14 @@ import json
 import threading
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import polars as pl
 import pytest
 from fastapi import HTTPException
 
-from app.services import kline_sync
+from app.repository import DataStore, KlineRepository
+from app.services import kline_sync, minute_refresh
 from app.services.minute_refresh import MinuteRefreshService
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 
@@ -59,8 +59,10 @@ def _round_df() -> pl.DataFrame:
 def test_service_write_holds_repo_write_lock(tmp_path, monkeypatch):
     """服务增量轮落盘必须持 repo._write_lock (与端点补拉/盘后同步同一纪律)。"""
     lock = _RecordingLock()
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=lock)
+    repo = KlineRepository(DataStore(tmp_path))
+    repo._write_lock = lock
     svc = MinuteRefreshService(repo)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: _BJ)
     monkeypatch.setattr(svc, "_resolve_custom", lambda: (None, "tickflow"))
     monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
 
@@ -84,9 +86,9 @@ def test_service_write_holds_repo_write_lock(tmp_path, monkeypatch):
 
 def test_service_records_minute_basis_state(tmp_path, monkeypatch):
     """② 每轮记录本地库 raw 基准状态; 未迁移 (无 .raw_basis) 时只警告一次。"""
-    lock = _RecordingLock()
-    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), _write_lock=lock)
+    repo = KlineRepository(DataStore(tmp_path))
     svc = MinuteRefreshService(repo)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: _BJ)
     monkeypatch.setattr(svc, "_resolve_custom", lambda: (None, "tickflow"))
     monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
     monkeypatch.setattr(
@@ -95,8 +97,7 @@ def test_service_records_minute_basis_state(tmp_path, monkeypatch):
     monkeypatch.setattr(kline_sync, "_write_minute_partition", lambda f, d: f.height)
 
     warnings: list[str] = []
-    from app.services import minute_refresh as mr
-    monkeypatch.setattr(mr.logger, "warning", lambda msg, *a: warnings.append(msg))
+    monkeypatch.setattr(minute_refresh.logger, "warning", lambda msg, *a: warnings.append(msg))
 
     svc._run_round()
     svc._run_round()

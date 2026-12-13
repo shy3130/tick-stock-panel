@@ -65,6 +65,8 @@ interface SnapshotInput {
   sl: number | null
   mh: number | null
   tp: number | null
+  hl: boolean
+  tm: 'intraday' | 'close'
   ts: number | null
   ta: number | null
   td: number | null
@@ -86,7 +88,7 @@ function buildSnapshot(v: SnapshotInput) {
       overlay: v.overlay.map(c => ({ left: c.left, op: c.op, right: c.right, leftDays: c.leftDays ?? 0, rightDays: c.rightDays ?? 0 })),
     }),
     scoring: JSON.stringify({ s: v.scoring, d: v.dirs }),
-    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex }),
+    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), hl: v.hl, tm: v.tm, ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex }),
     children: JSON.stringify(v.children),
   }
 }
@@ -330,6 +332,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
   const [maxHoldDays, setMaxHoldDays] = useState<number | null>(null)
   // 风控字段 (止盈/移动止损/回撤止盈): 与回测抽屉同口径, 输入百分比、存储小数
   const [takeProfit, setTakeProfit] = useState<number | null>(null)
+  const [holdLimitUp, setHoldLimitUp] = useState(false)
+  const [takeProfitMode, setTakeProfitMode] = useState<'intraday' | 'close'>('intraday')
   const [trailingStop, setTrailingStop] = useState<number | null>(null)
   const [ttpActivate, setTtpActivate] = useState<number | null>(null)
   const [ttpDrawdown, setTtpDrawdown] = useState<number | null>(null)
@@ -398,6 +402,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
     setStopLoss(d.stop_loss)
     setMaxHoldDays(d.max_hold_days)
     setTakeProfit(d.take_profit)
+    setHoldLimitUp(Boolean(d.hold_limit_up))
+    setTakeProfitMode(d.take_profit_mode === 'close' ? 'close' : 'intraday')
     setTrailingStop(d.trailing_stop)
     setTtpActivate(d.trailing_take_profit_activate)
     setTtpDrawdown(d.trailing_take_profit_drawdown)
@@ -419,7 +425,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
       bf, enabled, params: d.params_defaults, overlay,
       scoring: d.scoring, dirs: d.scoring_directions ?? {},
       sl: d.stop_loss, mh: d.max_hold_days,
-      tp: d.take_profit, ts: d.trailing_stop,
+      tp: d.take_profit, hl: Boolean(d.hold_limit_up), tm: d.take_profit_mode === 'close' ? 'close' : 'intraday',
+      ts: d.trailing_stop,
       ta: d.trailing_take_profit_activate, td: d.trailing_take_profit_drawdown,
       en: d.entry_signals ?? [], ex: d.exit_signals ?? [],
       children: children.map(c => ({ id: c.id, w: Math.round(c.weight) })),
@@ -445,10 +452,10 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
     bf: basicFilter, enabled: basicFilterEnabled, params,
     overlay: overlayFilter, scoring, dirs: scoringDirections,
     sl: stopLoss, mh: maxHoldDays,
-    tp: takeProfit, ts: trailingStop, ta: ttpActivate, td: ttpDrawdown,
+    tp: takeProfit, hl: holdLimitUp, tm: takeProfitMode, ts: trailingStop, ta: ttpActivate, td: ttpDrawdown,
     en: entrySignals, ex: exitSignals,
     children: compositeChildren.map(c => ({ id: c.id, w: Math.round(c.weight) })),
-  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, compositeChildren])
+  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, holdLimitUp, takeProfitMode, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, compositeChildren])
 
   const dirty = useMemo(() => {
     if (!baseline) return { info: false, screen: false, scoring: false, trading: false, children: false }
@@ -490,6 +497,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
         } : {}),
         stop_loss: stopLoss,
         take_profit: takeProfit,
+        hold_limit_up: holdLimitUp,
+        take_profit_mode: takeProfitMode,
         trailing_stop: trailingStop,
         trailing_take_profit_activate: ttpActivate,
         trailing_take_profit_drawdown: ttpDrawdown,
@@ -844,8 +853,29 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
                                 className={`${FIELD_INPUT_CLS} w-[76px] px-2 text-center`} />
                               <span className="text-[10px] text-muted">天{maxHoldDays == null && '（不限）'}</span>
                             </div>
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <span className={FIELD_LABEL_CLS}>涨停锁仓</span>
+                              <input
+                                type="checkbox"
+                                checked={holdLimitUp}
+                                onChange={e => setHoldLimitUp(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-border accent-accent cursor-pointer"
+                              />
+                              <span className="text-[10px] text-muted">封板不卖止盈/到期</span>
+                            </label>
+                            <label className="flex items-center gap-2">
+                              <span className={FIELD_LABEL_CLS}>止盈时机</span>
+                              <select
+                                value={takeProfitMode}
+                                onChange={e => setTakeProfitMode(e.target.value === 'close' ? 'close' : 'intraday')}
+                                className={`${FIELD_INPUT_CLS} w-[132px] px-1.5`}
+                              >
+                                <option value="intraday">盘中触及即卖</option>
+                                <option value="close">15:00 收盘确认</option>
+                              </select>
+                            </label>
                           </div>
-                          <div className="text-[10px] leading-4 text-muted/70">回撤止盈：涨幅达到「启动」后启用，从高点回撤「回撤」个百分点即卖出；留空 = 不启用对应纪律。</div>
+                          <div className="text-[10px] leading-4 text-muted/70">回撤止盈：涨幅达到「启动」后启用，从高点回撤「回撤」个百分点即卖出；开启「涨停锁仓」后封死涨停当日跳过固定止盈与收盘到期平仓。</div>
                         </div>
                       </Card>
 

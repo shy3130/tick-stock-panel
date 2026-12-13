@@ -379,6 +379,7 @@ class StrategyBacktestRequest(BaseModel):
     snapshot: DailySnapshotRef | None = None
     entry_filters: EntryFilters | None = None
     filter_data_version: Digest | None = None
+    audit_future_leak: bool = True
 
 
 def _guard_minute_strategy_backtest(
@@ -469,6 +470,7 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
         snapshot=req.snapshot,
         entry_filters=req.entry_filters,
         filter_data_version=req.filter_data_version,
+        audit_future_leak=req.audit_future_leak,
     )
     task = make_worker_task("backtest", settings.data_dir, cfg)
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
@@ -669,10 +671,13 @@ def _make_job_key(
     entry_filters: str | None = None,
     filter_data_version: str | None = None,
     request_id: str | None = None,
+    audit_future_leak: bool = True,
 ) -> str:
     raw = f"{strategy_id}|{symbols}|{start}|{end}|{matching}|{entry_fill}|{exit_fill}|{fees_pct}|{slippage_bps}|{max_positions}|{max_exposure_pct}|{initial_capital}|{position_sizing}|{params}|{overrides}|{mode}|{holding_days}|{commission_pct}|{stamp_tax_pct}|{asset_type}|{minute_fill}|{regime_filter}|{position_policy}|{position_policy_params}|force={force}"
     if price_basis != "qfq":
         raw += f"|price_basis={price_basis}"
+    if not audit_future_leak:
+        raw += "|audit_future_leak=0"
     if snapshot:
         raw += f"|snapshot={snapshot}"
     if entry_filters or filter_data_version or request_id:
@@ -713,6 +718,7 @@ async def strategy_stream(
     entry_filters: str | None = None,
     filter_data_version: Digest | None = None,
     request_id: Annotated[str | None, Query(pattern=r"^[a-zA-Z0-9_-]{1,80}$")] = None,
+    audit_future_leak: bool = True,
 ):
     """SSE 流式策略回测: 实时推送进度, 完成后推送结果, 支持重连 (刷新/切页后恢复)。
 
@@ -777,6 +783,7 @@ async def strategy_stream(
         entry_filters=entry_filters,
         filter_data_version=filter_data_version,
         request_id=request_id,
+        audit_future_leak=audit_future_leak,
     )
 
     _cleanup_stale_jobs()
@@ -849,6 +856,7 @@ async def strategy_stream(
                 snapshot=snapshot_ref,
                 entry_filters=extension_filters,
                 filter_data_version=filter_data_version,
+                audit_future_leak=audit_future_leak,
             )
 
             def _run_backtest():

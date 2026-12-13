@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import itertools
 import logging
 import threading
 import time
@@ -16,150 +15,21 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date
 from typing import Protocol
 
+from tivelo_backtest.legacy.optimizer import (  # noqa: F401
+    _MINIMIZE_OBJECTIVES,
+    GRID_MAX_COMBINATIONS,
+    _candidates_for,
+    _grid_candidates,
+    count_combinations,
+    default_direction,
+    expand_param_grid,
+    objective_value,
+)
+from tivelo_backtest.legacy.optimizer import PRIMARY_OBJECTIVES as VALID_OBJECTIVES
+
 logger = logging.getLogger(__name__)
 
-# 组合数硬上限 — 防止参数网格爆炸 (每组一次回测, 过大直接拒绝)。
-GRID_MAX_COMBINATIONS = 2000
 
-# 需最小化的目标 (值越小越好); 其余默认最大化。
-# 注意: max_drawdown / mc_maxdd_* 为负值, 最大化其带符号值 = 回撤越小越好, 故仍归为 max。
-_MINIMIZE_OBJECTIVES = {"avg_holding_days"}
-
-# 可选优化目标 (须为 stats 中存在且数值可比的字段)。
-# 主目标白名单 (P4 收敛): 与 guards.PRIMARY_OBJECTIVES 同源。退化目标 (胜率/
-# 持仓天数/交易数) 交易少时可被运气推到极端, 不得作排名主目标 —— 见 docs/robust-optimizer-plan.md。
-from app.backtest.guards import PRIMARY_OBJECTIVES as VALID_OBJECTIVES  # noqa: F401
-
-
-def _candidates_for(param_id: str, spec, pmeta: dict) -> list:
-    """从 grid spec 解析某参数的候选值列表并逐个校验。
-
-    spec 支持三种写法:
-      - list: 显式候选值 [v1, v2, ...]
-      - {"values": [...]}: 显式候选值
-      - {"min", "max", "step"}: 数值型按步长展开 (含端点)
-    """
-    p_type = pmeta["type"]
-
-    # 解析原始候选值
-    if isinstance(spec, list):
-        raw = spec
-    elif isinstance(spec, dict) and "values" in spec:
-        raw = spec["values"]
-    elif isinstance(spec, dict):
-        if p_type not in ("float", "int"):
-            raise ValueError(f"参数 '{param_id}' 为 {p_type} 型, 不支持 min/max/step 展开, 请给候选值列表")
-        step = spec.get("step") or pmeta.get("step")
-        if step is None or float(step) <= 0:
-            raise ValueError(f"参数 '{param_id}' 的 step 必须为正数")
-        lo = float(spec.get("min", pmeta.get("min", 0)))
-        hi = float(spec.get("max", pmeta.get("max", 0)))
-        if hi < lo:
-            raise ValueError(f"参数 '{param_id}' 的 max < min")
-        step = float(step)
-        # 整数计数生成候选, 避免浮点累加误差丢端点 (如 0.1/0.1 步长)。
-        # 步数向下取整: (hi-lo) 不是 step 整数倍时, 四舍五入会多造一个越过 hi 的候选
-        # (1~20 步长 7 → 22), 用户填的上限反而被越界校验拒绝。1e-9 容差保住整除端点。
-        n_steps = int((hi - lo) / step + 1e-9)
-        raw = [round(lo + i * step, 10) for i in range(n_steps + 1)]
-    else:
-        raise ValueError(f"参数 '{param_id}' 的网格 spec 必须是列表或 {{min,max,step}} 字典")
-
-    if not raw:
-        raise ValueError(f"参数 '{param_id}' 的候选值为空")
-
-    # 逐值校验 + 归一化类型
-    out = []
-    for val in raw:
-        if p_type in ("float", "int"):
-            try:
-                num = float(val)
-            except (TypeError, ValueError):
-                raise ValueError(f"参数 '{param_id}' 的候选值 {val!r} 不是数字") from None
-            if pmeta.get("min") is not None and num < float(pmeta["min"]) - 1e-9:
-                raise ValueError(f"参数 '{param_id}' 的候选值 {val} 超出范围 (< min {pmeta['min']})")
-            if pmeta.get("max") is not None and num > float(pmeta["max"]) + 1e-9:
-                raise ValueError(f"参数 '{param_id}' 的候选值 {val} 超出范围 (> max {pmeta['max']})")
-            out.append(round(num) if p_type == "int" else num)
-        elif p_type == "bool":
-            out.append(bool(val))
-        elif p_type == "select":
-            if val not in pmeta.get("options", []):
-                raise ValueError(f"参数 '{param_id}' 的候选值 {val!r} 不在 options {pmeta.get('options')} 中")
-            out.append(val)
-        else:
-            out.append(val)
-    # 去重保序
-    seen = set()
-    uniq = []
-    for v in out:
-        k = (type(v).__name__, v)
-        if k not in seen:
-            seen.add(k)
-            uniq.append(v)
-    return uniq
-
-
-def _grid_candidates(params_meta: list[dict], param_grid: dict) -> dict[str, list]:
-    """校验整个 param_grid, 返回 {param_id: [候选值...]}。"""
-    if not param_grid:
-        raise ValueError("参数网格为空, 至少需要一个可扫参数")
-    by_id = {p["id"]: p for p in params_meta}
-    result: dict[str, list] = {}
-    for pid, spec in param_grid.items():
-        if pid not in by_id:
-            raise ValueError(f"参数 '{pid}' 在该策略中不存在")
-        result[pid] = _candidates_for(pid, spec, by_id[pid])
-    return result
-
-
-def count_combinations(params_meta: list[dict], param_grid: dict) -> int:
-    """组合总数 (笛卡尔积), 用于爆炸预判。"""
-    cands = _grid_candidates(params_meta, param_grid)
-    total = 1
-    for vals in cands.values():
-        total *= len(vals)
-    return total
-
-
-def expand_param_grid(params_meta: list[dict], param_grid: dict) -> list[dict]:
-    """校验并展开为参数组合列表, 每个组合是 {param_id: value} (仅含被扫参数)。
-
-    超过 GRID_MAX_COMBINATIONS 直接拒绝。
-    """
-    cands = _grid_candidates(params_meta, param_grid)
-    total = 1
-    for vals in cands.values():
-        total *= len(vals)
-    if total > GRID_MAX_COMBINATIONS:
-        raise ValueError(f"参数组合数 {total} 超过上限 {GRID_MAX_COMBINATIONS}, 请增大 step 或缩小范围")
-
-    keys = list(cands.keys())
-    combos = []
-    for values in itertools.product(*(cands[k] for k in keys)):
-        combos.append(dict(zip(keys, values, strict=True)))
-    return combos
-
-
-def objective_value(stats: dict, objective: str, direction: str) -> float:
-    """从 stats 提取目标值并转为"越大越好"的可比分数 (None/缺失 -> 最差)。"""
-    raw = stats.get(objective)
-    if raw is None:
-        return float("-inf")
-    try:
-        v = float(raw)
-    except (TypeError, ValueError):
-        return float("-inf")
-    if v != v or v in (float("inf"), float("-inf")):  # nan/inf
-        return float("-inf")
-    return -v if direction == "min" else v
-
-
-def default_direction(objective: str) -> str:
-    return "min" if objective in _MINIMIZE_OBJECTIVES else "max"
-
-
-# optimize 显式传入的 StrategyBacktestConfig 参数, backtest_kwargs 不得重复覆盖。
 _RESERVED_BT_KEYS = {"strategy_id", "symbols", "start", "end", "params", "overrides"}
 
 

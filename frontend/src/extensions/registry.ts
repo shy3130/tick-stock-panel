@@ -66,8 +66,9 @@ function registerExtension(extension: FrontendExtension) {
   const localSlotIds = new Set<string>()
   for (const slot of extension.slots ?? []) {
     assertId(slot.id, '插槽实现 ID')
-    if (slot.name === 'stock-preview.tabs' && (typeof slot.label !== 'string' || !slot.label.trim())) {
-      throw new Error(`个股详情标签 ${slot.id} 缺少标题 label`)
+    if ((slot.name === 'stock-preview.tabs' || slot.name === 'stock-preview.side-panels')
+      && (typeof slot.label !== 'string' || !slot.label.trim())) {
+      throw new Error(`个股详情插槽 ${slot.id} 缺少标题 label`)
     }
     const key = `${slot.name}:${slot.id}`
     if (localSlotIds.has(key)) throw new Error(`扩展内插槽实现重复: ${key}`)

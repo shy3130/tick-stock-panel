@@ -7,6 +7,10 @@ export interface OHLC {
   low: number
   close: number
   volume?: number
+  barStartDate?: string
+  barEndDate?: string
+  barCount?: number
+  turnover_rate?: number | null
   ma5?: number | null
   ma10?: number | null
   ma20?: number | null
@@ -32,6 +36,8 @@ export interface ChartMarker {
   above?: boolean
   /** 自定义标签颜色，覆盖默认的 kind 对应色。 */
   color?: string
+  /** 回测成交标签。只有明确的图上价格才能画成交点，聚合交易只标日期。 */
+  trade?: { chartPrice?: number }
   /** 明确的异动来源，避免把策略买卖点按颜色猜成涨停或炸板。 */
   event?: 'limit_up' | 'broken_limit_up' | 'limit_down' | 'limit_down_recovery'
 }
@@ -51,6 +57,8 @@ export interface ChartPriceLine {
   color?: string
   start?: string
   end?: string
+  /** 回放成交点共用价格线的复权坐标。同价买卖合并为一条线时仍保留两个点。 */
+  fills?: { date: string; minute: string; kind: 'buy' | 'sell'; text: string }[]
 }
 
 export interface StockInfo {
@@ -74,6 +82,9 @@ export interface DailyChartProps {
   indicatorRevision?: string | number
   customIndicatorValues?: IndicatorEvaluation
   customVolumeCompare?: Record<string, VolumeCompareSettings>
+  periodCode?: number
+  timeMode?: 'daily' | 'minute'
+  periodLabel?: string
   data: OHLC[]
   assetType?: 'stock' | 'etf' | 'index'
   markers?: ChartMarker[]
@@ -91,6 +102,9 @@ export interface DailyChartProps {
   stockInfo?: StockInfo
   symbol?: string
   linkedPrice?: number | null
+  onPriceHover?: (price: number | null) => void
+  focusDate?: string | null
+  deriveMovingAverages?: boolean
   onDateClick?: (date: string) => void
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
   /** 初始可见根数；'all' 适配已加载的完整日期区间。 */
@@ -99,8 +113,22 @@ export interface DailyChartProps {
   activeIndicators?: string[]
   /** 成交量柱相对前 N 个交易日均量的显示设置 */
   volumeCompare?: VolumeCompareConfig
+  /** 是否在主图叠加未回补跳空缺口色带 */
+  showGaps?: boolean
   /** 加入自选日 (北京时间 YYYY-MM-DD); 有值且落在当前区间内时, 主图画一条「自选」竖虚线 */
   addedDate?: string | null
 }
 
-export type ChartRenderer = 'echarts' | 'lightweight'
+export type ChartRenderer = 'echarts' | 'lightweight' | 'lightweight'
+
+/** Flat candle (open === close) that closed strictly below previous close (e.g. 一字跌停). */
+export function isFlatBearishCandle(bar: Pick<OHLC, 'open' | 'close'>, prevClose?: number | null): boolean {
+  return bar.close === bar.open && prevClose != null && Number.isFinite(prevClose) && prevClose > 0 && bar.close < prevClose
+}
+
+/** A-share candle direction: close > open bull, close < open bear, flat falls back to prevClose. */
+export function isCandleBullish(bar: Pick<OHLC, 'open' | 'close'>, prevClose?: number | null): boolean {
+  if (bar.close > bar.open) return true
+  if (bar.close < bar.open) return false
+  return !isFlatBearishCandle(bar, prevClose)
+}

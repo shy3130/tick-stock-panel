@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Optional
 
 import polars as pl
@@ -13,7 +15,13 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
 from app.market_time import cn_today
-from app.services import index_sync, kline_sync, preferences, trading_day  # noqa: F401
+from app.services import (
+    index_equal_weight,
+    index_sync,
+    kline_sync,
+    preferences,
+    trading_day,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,11 +83,28 @@ def get_index_daily(
     return {"symbol": symbol, "name": info.get("name"), "index_info": info, "rows": rows, "source": "live"}
 
 
+def _index_prev_close(repo, symbol: str, day: date) -> float | None:
+    """读取指数目标交易日前最近一根日K收盘价，缺失或异常时返回 None。"""
+    try:
+        daily = repo.get_index_daily(symbol, day - timedelta(days=30), day, columns=["date", "close"])
+        if daily.is_empty() or "date" not in daily.columns or "close" not in daily.columns:
+            return None
+        prev_df = daily.filter(pl.col("date") < day).sort("date")
+        if prev_df.is_empty():
+            return None
+        val = float(prev_df["close"][-1])
+        return val if math.isfinite(val) and val > 0 else None
+    except Exception:  # noqa: BLE001 — 昨收缺失时继续返回分时
+        logger.debug("指数昨收不可用 %s %s", symbol, day, exc_info=True)
+        return None
+
+
 @router.get("/minute")
 def get_index_minute(
     request: Request,
     symbol: str = Query(..., description="指数代码, 如 000001.SH"),
     trade_date: date | None = Query(None, alias="date", description="交易日期, 休市时默认最近本地指数交易日"),
+    equal_weight: bool = False,
 ):
     """实时读取指数分钟 K。不写入股票分钟 parquet。
 
@@ -96,8 +121,9 @@ def get_index_minute(
         daily = repo.get_index_daily(symbol, today - timedelta(days=366), today, columns=["date"])
         if not daily.is_empty():
             day = daily["date"].max() or today
+    include_equal_weight = equal_weight is True
     if day > today:
-        return {
+        payload = {
             "symbol": symbol,
             "name": info.get("name"),
             "index_info": info,
@@ -105,6 +131,11 @@ def get_index_minute(
             "rows": [],
             "source": "future",
         }
+        if include_equal_weight:
+            payload["equal_weight_enabled"] = preferences.get_index_intraday_equal_weight_enabled()
+            payload["equal_weight_rows"] = []
+            payload["prev_close"] = None
+        return payload
     cache_key = (symbol, day.isoformat(), kline_sync._selected_minute_provider_name())
     now = time.monotonic()
     with _index_minute_cache_lock:
@@ -118,7 +149,7 @@ def get_index_minute(
             while len(_index_minute_cache) > _INDEX_MINUTE_CACHE_MAX:
                 oldest = min(_index_minute_cache, key=lambda k: _index_minute_cache[k][0])
                 del _index_minute_cache[oldest]
-    return {
+    payload = {
         "symbol": symbol,
         "name": info.get("name"),
         "index_info": info,
@@ -126,6 +157,23 @@ def get_index_minute(
         "rows": df.to_dicts(),
         "source": "live" if not df.is_empty() else "none",
     }
+    if include_equal_weight:
+        ew_enabled = preferences.get_index_intraday_equal_weight_enabled()
+        ew_rows: list[dict] = []
+        if ew_enabled and not df.is_empty():
+            data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
+            if data_dir is not None:
+                try:
+                    pending = repo.get_pending_stock_minutes(day)
+                    ew_rows = index_equal_weight.get_index_equal_weight_intraday(
+                        Path(data_dir), symbol, day.isoformat(), pending=pending,
+                    )
+                except Exception:  # noqa: BLE001 — 个股数据异常不阻断指数行情
+                    logger.warning("等权分时不可用，保留指数分时 %s %s", symbol, day, exc_info=True)
+        payload["equal_weight_enabled"] = ew_enabled
+        payload["equal_weight_rows"] = ew_rows
+        payload["prev_close"] = _index_prev_close(repo, symbol, day)
+    return payload
 
 
 @router.post("/sync_instruments")

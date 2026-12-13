@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Screener } from './Screener'
 import { api, type KlineRow } from '@/lib/api'
+import { toast } from '@/components/Toast'
 import { useQuoteStream } from '@/lib/useQuoteStream'
 import { QK } from '@/lib/queryKeys'
 
@@ -477,6 +478,49 @@ it('keeps the selected historical date when an earlier batch run returns late', 
   await tick()
   expect(host.textContent).toContain('2026-11-04')
   expect(api.screenerRunAll).toHaveBeenLastCalledWith('2026-11-04', ['daily'], 'stock', '1d', true)
+})
+
+it.each([false, true])('reports a batch failure once as progress changes (initial failure: %s)', async (earlyFailure) => {
+  state.pool = ['daily', 'slow', 'slower']
+  state.prefs.screener_auto_run = true
+  const library = await api.screenerStrategies()
+  const [, daily] = library.presets
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ ...library, presets: [
+    daily, { ...daily, id: 'slow', name: '慢策略' }, { ...daily, id: 'slower', name: '较慢策略' },
+  ] })
+  const taskId = 'batch-task'
+  const errors = { daily: '成交量字段类型不一致' }
+  const initialTask = {
+    id: taskId, pending: earlyFailure ? ['slow', 'slower'] : state.pool,
+    errors: earlyFailure ? errors : {}, error: null, complete: false,
+  }
+  const summary = { as_of: day, results: {}, today_ever_counts: {}, updated_at: null }
+  vi.mocked(api.screenerCachedSummary).mockImplementation(async (id, date) => ({
+    ...summary, as_of: date ?? day, task: id === taskId ? initialTask : undefined,
+  }))
+  vi.mocked(api.screenerRunAll).mockImplementation(async date => date === day
+    ? { as_of: day, results: {}, task_id: taskId, pending: initialTask.pending, errors: initialTask.errors }
+    : { as_of: date ?? null, results: {}, task_id: 'new-task', errors, complete: true })
+
+  await render()
+  await tick()
+  expect(api.screenerCachedSummary).toHaveBeenCalledWith(taskId, day)
+  expect(toast).toHaveBeenCalledTimes(earlyFailure ? 1 : 0)
+
+  for (const pending of [['slower'], []]) {
+    await act(async () => {
+      client.setQueryData(QK.screenerSummaryForDate(day, taskId), {
+        ...summary, task: { ...initialTask, pending, errors, complete: pending.length === 0 },
+      })
+    })
+    await tick()
+    expect(toast).toHaveBeenCalledTimes(1)
+    expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('部分策略计算失败'), 'error')
+  }
+
+  await selectHistoricalDay()
+  await tick()
+  expect(toast).toHaveBeenCalledTimes(2)
 })
 
 it('keeps a picked date across data updates and recalculates a daily detail evicted after its summary was read', async () => {

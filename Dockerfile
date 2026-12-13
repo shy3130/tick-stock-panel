@@ -9,7 +9,8 @@ ARG BACKEND_EXTRAS=
 ARG CODEX_CLI_VERSION=0.144.3
 
 # === Stage 1: 前端构建 ===
-FROM node:20-alpine AS frontend-builder
+# 只向运行镜像复制静态 dist，在构建机上编译一次，避免用 QEMU 运行 pnpm。
+FROM --platform=$BUILDPLATFORM node:20-alpine AS frontend-builder
 ARG USE_CN_MIRROR=1
 ARG NPM_REGISTRY=https://registry.npmmirror.com
 WORKDIR /build
@@ -81,7 +82,6 @@ COPY packages/tivelo-contracts /packages/tivelo-contracts
 COPY packages/tivelo-extensions /packages/tivelo-extensions
 COPY packages/tivelo-data /packages/tivelo-data
 COPY packages/tivelo-market-cn /packages/tivelo-market-cn
-COPY packages/tivelo-backtest /packages/tivelo-backtest
 # uv 原生支持同时挂多个 index(主源 + 备用源),会自动在两源中查找,
 # 比逐个重试更稳健 —— 任一源缺包时另一源补位。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
@@ -110,6 +110,9 @@ ENV STATIC_DIR=/app/static \
 
 # Frontend 静态产物
 COPY --from=frontend-builder /build/dist ./static
+# Check the actual image inputs without copying local fingerprints into any layer.
+RUN --mount=type=bind,source=scripts/check_distribution.py,target=/tmp/check_distribution.py \
+    python3 -B /tmp/check_distribution.py ./app ./static /packages
 
 # 升级保护清单: 全量程序文件 sha256 基线 (二次开发升级对比用)。
 # 必须在 app/ 与 static/ 都落位之后生成; .venv/data 等由脚本排除规则剔除。

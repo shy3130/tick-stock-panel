@@ -4,6 +4,7 @@ import type { BacktestEvidence } from '@/lib/api'
 const STATUS_LABELS: Record<BacktestEvidence['lookahead']['status'], string> = {
   passed: '抽样未发现差异', failed: '检测到历史输出变化', partial: '部分检查未完成',
   error: '检查未完成', insufficient: '数据不足以检查', cancelled: '检查已取消',
+  skipped: '已跳过（快速模式）',
 }
 const DATA_LABELS: Record<string, string> = {
   daily_base: '日线基础数据', daily_matrix: '日线行情与输入字段',
@@ -35,8 +36,9 @@ export function BacktestEvidencePanel({ evidence }: { evidence?: BacktestEvidenc
   const completed = lookahead.checks.filter(check => check.status === 'completed').length
   const examples = lookahead.checks.flatMap(check => check.examples.map(example => ({ ...example, kind: check.kind }))).slice(0, 15)
   const failed = lookahead.status === 'failed'
+  const skipped = lookahead.status === 'skipped'
   const datasets = Object.entries(evidence.data.datasets)
-  const color = failed ? 'text-danger' : lookahead.status === 'passed' ? 'text-foreground' : 'text-warning'
+  const color = failed ? 'text-danger' : lookahead.status === 'passed' ? 'text-foreground' : skipped ? 'text-secondary' : 'text-warning'
 
   return (
     <section aria-label="回测检查与版本记录" className="min-w-0 rounded-card border border-border bg-surface px-4 py-3">
@@ -57,9 +59,15 @@ export function BacktestEvidencePanel({ evidence }: { evidence?: BacktestEvidenc
       {evidence.persistence.status === 'error' && <p role="status" className="mt-2 text-xs text-warning">版本记录未能保存，请导出本次报告。</p>}
       {evidence.strategy.changed_during_run && <p role="status" className="mt-2 text-xs text-warning">定义在回测期间发生变化，请重新回测确认。</p>}
       <details className="mt-2 text-xs text-secondary" open={failed || undefined}>
-        <summary className="cursor-pointer py-1">检查与版本详情 · 完成 {completed}/{lookahead.checks.length} 项</summary>
+        <summary className="cursor-pointer py-1">
+          {skipped ? '检查与版本详情 · 已跳过未来数据重算' : `检查与版本详情 · 完成 ${completed}/${lookahead.checks.length} 项`}
+        </summary>
         <div className="mt-3 space-y-3">
-          <p className="leading-5">固定参数与预热起点，抽样截断、扰动未来数据并重算历史输出。检查结果仅覆盖本次样本和已加载的数据。</p>
+          <p className="leading-5">
+            {skipped
+              ? '本次已关闭未来数据抽样检查（以降低内存占用并缩短耗时）；仍保留参数版本、数据范围与成交时序核对。'
+              : '固定参数与预热起点，抽样截断、扰动未来数据并重算历史输出。检查结果仅覆盖本次样本和已加载的数据。'}
+          </p>
           <dl className="grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2">
             {[
               ['数据版本', evidence.data.sha256], ['策略版本', evidence.strategy.sha256],

@@ -598,6 +598,13 @@ def _validate_preferences(payload: bytes) -> dict:
 
         if not valid_stock_preview_daily_bars(document["stock_preview_daily_bars"]):
             raise ConfigBackupError("日 K 默认显示根数必须为有效的正整数")
+    if "stock_preview_periods" in document:
+        from app.services.preferences import validate_stock_preview_periods
+
+        try:
+            validate_stock_preview_periods(document["stock_preview_periods"])
+        except ValueError as exc:
+            raise ConfigBackupError(f"个股详情周期配置无效：{exc}") from exc
     if "stock_info_bar_layout" in document:
         from app.services.stock_info_bar import StockInfoBarLayout
 

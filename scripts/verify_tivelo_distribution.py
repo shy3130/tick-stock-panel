@@ -13,28 +13,45 @@ import tomllib
 import zipfile
 from pathlib import Path, PurePosixPath
 
-
 PRIVATE_KEY_HEADER = re.compile(rb"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 
 
 def audit_public_contents(package, wheel_path, sdist_path):
-    """Check the actual archives, their public source bytes and the pure wheel inventory."""
+    """Check the actual archives, their public source bytes and the wheel inventory."""
     metadata = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf-8"))
+    project_name = metadata["project"]["name"]
+    project_version = metadata["project"]["version"]
+    tool = metadata.get("tool", {})
+    hatch_wheel = tool.get("hatch", {}).get("build", {}).get("targets", {}).get("wheel")
+    maturin = tool.get("maturin")
+    if hatch_wheel is None and maturin is None:
+        raise ValueError(f"Unsupported build backend configuration in {package / 'pyproject.toml'}")
+
+    is_native = maturin is not None
+    native_module = maturin.get("module-name") if is_native else None
+    native_prefix = native_module.replace(".", "/") + "." if native_module else None
     src = package / "src"
     expected = {
         file.relative_to(src).as_posix(): file
         for file in src.rglob("*")
         if file.is_file()
         and "__pycache__" not in file.parts
-        and file.suffix != ".pyc"
+        and file.suffix not in {".pyc", ".so", ".pyd", ".dll", ".dylib"}
         and not file.name.startswith(".")
     }
-    wheel_config = metadata["tool"]["hatch"]["build"]["targets"]["wheel"]
-    for source, destination in wheel_config.get("force-include", {}).items():
-        expected[destination] = package / source
+    if hatch_wheel is not None:
+        for source, destination in hatch_wheel.get("force-include", {}).items():
+            expected[destination] = package / source
 
-    def public_member(name, content):
+    def public_member(name, content, *, in_wheel=False):
         path = PurePosixPath(name)
+        allowed_native = (
+            in_wheel
+            and is_native
+            and native_prefix is not None
+            and name.startswith(native_prefix)
+            and path.suffix.lower() in {".so", ".pyd"}
+        )
         if (
             path.is_absolute()
             or ".." in path.parts
@@ -45,7 +62,10 @@ def audit_public_contents(package, wheel_path, sdist_path):
                 for part in path.parts
             )
             or path.name.lower() == "tivelo_issuers.h"
-            or path.suffix.lower() in {".pyx", ".pxi", ".so", ".pyd", ".dll", ".dylib"}
+            or (
+                path.suffix.lower() in {".pyx", ".pxi", ".so", ".pyd", ".dll", ".dylib"}
+                and not allowed_native
+            )
             or PRIVATE_KEY_HEADER.search(content)
         ):
             raise ValueError(f"Invalid public release member: {name}")
@@ -59,34 +79,49 @@ def audit_public_contents(package, wheel_path, sdist_path):
         ):
             raise ValueError(f"Release file differs from the public project: {name}")
 
-    metadata_root = wheel_path.name.split("-py", 1)[0] + ".dist-info"
+    metadata_root = f"{project_name.replace('-', '_')}-{project_version}.dist-info"
     seen = set()
     generated_metadata = {}
+    native_binaries = set()
     with zipfile.ZipFile(wheel_path) as wheel:
         for item in wheel.infolist():
             if item.is_dir():
                 continue
             name = item.filename
             content = wheel.read(item)
-            public_member(name, content)
+            public_member(name, content, in_wheel=True)
             if name in seen:
                 raise ValueError(f"Duplicate wheel file: {name}")
             seen.add(name)
             if not name.startswith(metadata_root + "/"):
-                compare(expected.get(name), content, name)
+                if (
+                    is_native
+                    and native_prefix is not None
+                    and name.startswith(native_prefix)
+                    and PurePosixPath(name).suffix.lower() in {".so", ".pyd"}
+                ):
+                    native_binaries.add(name)
+                else:
+                    compare(expected.get(name), content, name)
                 continue
             metadata_name = name[len(metadata_root) + 1 :]
             if metadata_name.startswith("licenses/"):
                 compare(
                     package / metadata_name.removeprefix("licenses/"), content, name
                 )
-            elif metadata_name in {"METADATA", "WHEEL", "RECORD", "entry_points.txt"}:
+            elif (
+                is_native
+                and metadata_name.startswith("sboms/")
+                and metadata_name.endswith(".json")
+            ) or metadata_name in {"METADATA", "WHEEL", "RECORD", "entry_points.txt"}:
                 generated_metadata[metadata_name] = content
             else:
                 raise ValueError(f"Unexpected public wheel metadata: {name}")
-        if expected.keys() != {
-            name for name in seen if not name.startswith(metadata_root + "/")
-        }:
+        if is_native and not native_binaries:
+            raise ValueError(f"Compiled wheel missing extension module {native_module}")
+        if expected.keys() != (
+            {name for name in seen if not name.startswith(metadata_root + "/")} - native_binaries
+        ):
             raise ValueError(
                 "Public wheel files differ from the declared source inventory"
             )

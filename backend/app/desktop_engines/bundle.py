@@ -17,6 +17,7 @@ from email.parser import BytesParser
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from packaging.tags import sys_tags
 from packaging.utils import parse_wheel_filename
 from packaging.version import Version
 from pydantic import Field, model_validator
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 ENGINES = ("tivelo-data", "tivelo-backtest")
 DISTRIBUTIONS = (*ENGINES, "tivelo-contracts", "tivelo-market-cn", "tivelo-extensions")
+_NATIVE_DISTRIBUTIONS = frozenset({"tivelo-backtest"})
+_PURE_WHEEL_SUFFIXES = {"", ".py", ".pyi", ".typed", ".txt", ".json", ".md"}
+_NATIVE_WHEEL_SUFFIXES = _PURE_WHEEL_SUFFIXES | {".so", ".pyd", ".dll", ".dylib"}
 REQUIREMENTS = (
     "tivelo-data[cn-http,cn-fuyao,cn-tdxquant,cn-tickflow,extensions]",
     "tivelo-backtest[extensions]",
@@ -77,9 +81,17 @@ class Wheel(Contract):
 
     @model_validator(mode="after")
     def pure_wheel(self):
-        expected = f"{self.name.replace('-', '_')}-{self.version}-py3-none-any.whl"
-        name, version, _, _ = parse_wheel_filename(self.filename)
-        if self.filename != expected or name != self.name or str(version) != self.version:
+        if "/" in self.filename or "\\" in self.filename:
+            raise ValueError("发行文件名、版本或平台标签不匹配")
+        prefix = f"{self.name.replace('-', '_')}-{self.version}-"
+        name, version, build, wheel_tags = parse_wheel_filename(self.filename)
+        if name != self.name or str(version) != self.version or not self.filename.startswith(prefix):
+            raise ValueError("发行文件名、版本或平台标签不匹配")
+        if self.name not in _NATIVE_DISTRIBUTIONS:
+            expected = f"{prefix}py3-none-any.whl"
+            if self.filename != expected or build:
+                raise ValueError("发行文件名、版本或平台标签不匹配")
+        elif wheel_tags.isdisjoint(sys_tags()):
             raise ValueError("发行文件名、版本或平台标签不匹配")
         return self
 
@@ -119,8 +131,11 @@ def load_bundle(folder):
 def wheel_files(wheel: Wheel, data: bytes):
     if digest(data) != wheel.sha256:
         raise ValueError("引擎 wheel 摘要不匹配")
+    native = wheel.name in _NATIVE_DISTRIBUTIONS
     files = read_archive(
-        data, {"", ".py", ".pyi", ".typed", ".txt", ".json", ".md"}, "引擎 wheel 文件类型不受支持"
+        data,
+        _NATIVE_WHEEL_SUFFIXES if native else _PURE_WHEEL_SUFFIXES,
+        "引擎 wheel 文件类型不受支持",
     )
     namespace = wheel.name.replace("-", "_")
     dist_info = f"{namespace}-{wheel.version}.dist-info"
@@ -136,11 +151,19 @@ def wheel_files(wheel: Wheel, data: bytes):
     try:
         meta = BytesParser().parsebytes(files[f"{dist_info}/METADATA"])
         tags = BytesParser().parsebytes(files[f"{dist_info}/WHEEL"])
+        _, _, _, filename_tags = parse_wheel_filename(wheel.filename)
+        declared_tags = tags.get_all("Tag") or []
+        valid_tags = (
+            tags["Root-Is-Purelib"] in ("true", "false")
+            and set(declared_tags) == {str(tag) for tag in filename_tags}
+            and not filename_tags.isdisjoint(sys_tags())
+            if native
+            else tags["Root-Is-Purelib"] == "true" and declared_tags == ["py3-none-any"]
+        )
         if (
             meta["Name"] != wheel.name
             or Version(meta["Version"]) != Version(wheel.version)
-            or tags["Root-Is-Purelib"] != "true"
-            or tags.get_all("Tag") != ["py3-none-any"]
+            or not valid_tags
             or f"{dist_info}/RECORD" not in files
             or f"{namespace}/__init__.py" not in files
         ):

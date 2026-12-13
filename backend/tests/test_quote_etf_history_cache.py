@@ -120,3 +120,63 @@ def test_oversized_history_is_not_retained_and_repo_change_clears_cache(sample, 
     service._flush_live_enriched(today, asset_type="etf")
     assert service._etf_history_cache is None
     assert_frame_equal(output[-2], output[-1], check_exact=True)
+
+
+@pytest.fixture
+def index_sample(tmp_path, monkeypatch):
+    monkeypatch.setattr(quote_service, "cn_today", lambda: TODAY)
+    days = sorted(d for d in (TODAY - timedelta(days=i) for i in range(1, 145)) if d.weekday() < 5)
+    for i, day in enumerate(days):
+        frame = pl.DataFrame({
+            "symbol": ["000001.SH", "399006.SZ"], "date": [day] * 2,
+            "open": [3000.0, 2000.0], "high": [3010.0 + i, 2010.0 + i],
+            "low": [2990.0, 1990.0], "close": [3000.0 + i, 2000.0 + i],
+            "volume": [1e9, 5e8], "amount": [1e11, 6e10],
+        })
+        path = tmp_path / "kline_index_daily" / f"date={day}" / "part.parquet"
+        path.parent.mkdir(parents=True)
+        frame.write_parquet(path)
+    today = frame.with_columns(pl.lit(TODAY).alias("date"))
+    output = []
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        get_enriched_latest_asset=lambda _: (today, TODAY),
+        flush_live_enriched_asset=lambda asset, df: output.append(df),
+        merge_live_enriched_asset=lambda asset, df: output.append(df),
+    )
+    service = quote_service.QuoteService()
+    service.set_repo(repo)
+    return service, repo, today, output
+
+
+def test_warm_index_updates_do_not_rescan_history(index_sample, monkeypatch):
+    service, _repo, today, output = index_sample
+    original = quote_service.guarded_collect
+    scans = []
+
+    def collect(*args, **kwargs):
+        scans.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(quote_service, "guarded_collect", collect)
+    service._flush_live_enriched(today, asset_type="index", merge=True)
+    service._flush_live_enriched(today.with_columns((pl.col("close") + 1).alias("close")),
+                                 asset_type="index", merge=True)
+    assert len(output) == 2
+    assert len(scans) == 1
+    assert service._index_history_cache is not None
+
+
+def test_warm_index_output_matches_cold_recompute(index_sample, monkeypatch):
+    service, repo, today, output = index_sample
+    service._flush_live_enriched(today, asset_type="index", merge=True)
+    today2 = today.with_columns((pl.col("close") + 0.25).alias("close"))
+    service._flush_live_enriched(today2, asset_type="index", merge=True)
+    cold = quote_service.QuoteService()
+    cold.set_repo(repo)
+    monkeypatch.setattr(cold, "_index_live_history", lambda *args: None, raising=False)
+    cold._flush_live_enriched(today2, asset_type="index", merge=True)
+    assert len(output) == 3
+    assert_frame_equal(output[-2], output[-1], check_exact=True)
+    service.set_repo(repo)
+    assert service._index_history_cache is None

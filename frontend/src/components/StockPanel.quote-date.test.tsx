@@ -5,9 +5,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StockPanel } from './StockPanel'
 
 const data = vi.hoisted(() => ({ rows: [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }], isLoading: false, isSuccess: true }))
-vi.mock('@tanstack/react-query', () => ({ useQuery: () => ({ data: data.rows.length ? data : undefined, isLoading: data.isLoading, isPending: data.isLoading, isSuccess: data.isSuccess }), useQueryClient: () => ({}) }))
+vi.mock('@tanstack/react-query', () => ({
+  useQuery: () => ({ data: data.rows.length ? data : undefined, isLoading: data.isLoading, isPending: data.isLoading, isSuccess: data.isSuccess }),
+  useMutation: () => ({ mutate: vi.fn(), isPending: false }),
+  useQueryClient: () => ({}),
+}))
 vi.mock('@/lib/useQuoteSubscription', () => ({ useQuoteSubscription: () => {} }))
-vi.mock('@/lib/useSharedQueries', () => ({ useCapabilities: () => ({ data: { capabilities: { financial: {} } } }), usePreferences: () => ({}) }))
+vi.mock('@/lib/useSharedQueries', () => ({
+  useCapabilities: () => ({ data: { capabilities: { financial: {} } } }),
+  useCapabilityMatrix: () => ({ data: { capabilities: [{ id: 'minute', usable: true }] } }),
+  usePreferences: () => ({}),
+}))
 vi.mock('@/lib/useFinancials', () => ({
   useFinancialMetrics: () => ({}), financialMetricsQueryOptions: () => ({}),
   useFinancialShares: () => ({ data: { data: [
@@ -20,9 +28,15 @@ vi.mock('./StockInfoBar', () => ({ StockInfoBar: ({ stockInfo }: { stockInfo?: {
 vi.mock('./StockDailyKChart', () => ({
   getDefaultRange: () => ({ start: '2026-05-06', end: '2026-11-06' }),
   toOHLC: (rows: unknown) => rows,
-  StockDailyKChart: ({ onDateClick, height, alignedLayout }: any) => <button data-history data-height={height} data-aligned={alignedLayout} onClick={() => onDateClick('2026-11-05')}>查看历史</button>,
+  StockDailyKChart: ({ onDateClick, onPriceHover, linkedPrice, height, alignedLayout }: any) => <>
+    <button data-history data-height={height} data-aligned={alignedLayout} data-linked-price={linkedPrice}
+      onClick={() => onDateClick('2026-11-05')}>查看历史</button>
+    <button data-primary-hover onClick={() => onPriceHover?.(11)}>悬停主图</button>
+  </>,
 }))
-vi.mock('./StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose, height, alignedLayout }: { date: string; prevClose?: number; height?: number; alignedLayout?: boolean }) => <output data-prev-close={prevClose} data-height={height} data-aligned={alignedLayout}>{date}</output> }))
+vi.mock('./StockIntradayChart', () => ({ StockIntradayChart: ({ date, prevClose, height, alignedLayout, strategyReview }: {
+  date: string; prevClose?: number; height?: number; alignedLayout?: boolean; strategyReview?: boolean
+}) => <output data-prev-close={prevClose} data-height={height} data-aligned={alignedLayout} data-review={strategyReview}>{date}</output> }))
 let root: Root
 let host: HTMLDivElement
 beforeEach(() => {
@@ -38,6 +52,7 @@ const render = (symbol = '000985.SH', props: Partial<ComponentProps<typeof Stock
 it('an automatically selected yesterday follows the newly published today', async () => {
   await render()
   expect(host.querySelector('output')?.textContent).toBe('2026-11-05')
+  expect(host.querySelector('output')?.dataset.review).toBe('false')
   data.rows = [...data.rows, { ...data.rows[0], date: '2026-11-06' }]
   await render()
   expect(host.querySelector('output')?.textContent).toBe('2026-11-06')
@@ -81,6 +96,7 @@ it('explicit history selection survives a live update, then resets on symbol cha
 it('keeps a replay-selected date on live updates and never uses a later close as its previous close', async () => {
   data.rows = [...data.rows, { ...data.rows[0], date: '2026-11-06', close: 12 }]
   await render('600000.SH', { selectedDate: '2026-11-05' })
+  expect(host.querySelector('output')?.dataset.review).toBe('true')
   expect(host.querySelector('output')?.textContent).toBe('2026-11-05')
   expect(host.querySelector('output')?.getAttribute('data-prev-close')).toBeNull()
   await render('600000.SH', { selectedDate: '2026-11-06' })
@@ -117,4 +133,32 @@ it('keeps paired chart alignment reserved while daily data is loading for a swit
   await render('600519.SH', { renderer: 'lightweight', customIndicators: true, height: 420 })
   expect(host.querySelector('[data-history]')?.getAttribute('data-aligned')).toBe('true')
   expect(host.textContent).toContain('分时加载中…')
+})
+
+it('links the selected trading day and hover price in both directions without carrying either to another symbol', async () => {
+  data.rows = [...data.rows, { ...data.rows[0], date: '2026-11-06', close: 12 }]
+  const props: Partial<ComponentProps<typeof StockPanel>> = {
+    renderer: 'lightweight',
+    customIndicators: true,
+    sidePanel: {
+      id: 'research',
+      visible: true,
+      intraday: false,
+      render: context => <button data-comparison data-date={context.selectedDate} data-linked-price={context.linkedPrice}
+        onClick={() => context.onPriceHover(15)}>悬停副图</button>,
+    },
+  }
+  await render('600000.SH', props)
+  const side = () => host.querySelector<HTMLButtonElement>('[data-comparison]')!
+  const main = () => host.querySelector<HTMLButtonElement>('[data-history]')!
+  expect(side().dataset.date).toBe('2026-11-06')
+  act(() => main().click())
+  expect(side().dataset.date).toBe('2026-11-05')
+  act(() => host.querySelector<HTMLButtonElement>('[data-primary-hover]')!.click())
+  expect(side().dataset.linkedPrice).toBe('11')
+  act(() => side().click())
+  expect(main().dataset.linkedPrice).toBe('15')
+  await render('000001.SZ', props)
+  expect(side().dataset.date).toBe('2026-11-06')
+  expect(main().dataset.linkedPrice).toBeUndefined()
 })

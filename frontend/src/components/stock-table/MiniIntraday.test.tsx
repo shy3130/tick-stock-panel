@@ -64,3 +64,74 @@ it('数据不足两根时渲染占位空 SVG', () => {
   expect(host.querySelectorAll('polyline')).toHaveLength(0)
   expect(host.querySelector('svg')).not.toBeNull()
 })
+
+it('timeline=full_day 时按全天 240 分钟实际位置留白，且量柱同比例对齐', () => {
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  const morningRows: MinuteKlineRow[] = [
+    { datetime: '2026-12-08 09:30:00', open: 10, high: 10, low: 10, close: 10.0, volume: 100, amount: 1000 },
+    { datetime: '2026-12-08 10:30:00', open: 10.2, high: 10.2, low: 10.2, close: 10.2, volume: 200, amount: 2000 },
+  ]
+  act(() => {
+    root.render(<MiniIntraday rows={morningRows} prevClose={10} width={240} height={80} volume timeline="full_day" />)
+  })
+  const lines = Array.from(host.querySelectorAll('polyline'))
+  const xs = (lines[lines.length - 1].getAttribute('points') ?? '')
+    .trim().split(/\s+/).map(p => Number(p.split(',')[0]))
+  // 09:30 -> x=0; 10:30 (开盘后60分钟/240分钟 = 25%) -> x=60 (不到右端 240)
+  expect(xs[0]).toBe(0)
+  expect(xs[1]).toBe(60)
+  const bars = Array.from(host.querySelectorAll('rect')).filter(r => r.getAttribute('opacity') === '0.4')
+  expect(bars.length).toBeGreaterThanOrEqual(1)
+  for (const bar of bars) {
+    expect(Number(bar.getAttribute('x'))).toBeLessThan(70)
+  }
+})
+
+it('传 comparisonRows 时渲染白线主折线与等权黄线；showAvgLine=false 时隐藏内部均线', () => {
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  const rows: MinuteKlineRow[] = [
+    { datetime: '2026-12-08 09:30:00', open: 10, high: 10, low: 10, close: 10.1, volume: 100, amount: 1000 },
+    { datetime: '2026-12-08 10:30:00', open: 10.2, high: 10.2, low: 10.2, close: 10.2, volume: 200, amount: 2000 },
+  ]
+
+  act(() => {
+    root.render(
+      <MiniIntraday
+        rows={rows}
+        prevClose={10}
+        width={240}
+        height={80}
+        timeline="full_day"
+        comparisonRows={[
+          { datetime: '2026-12-08 09:30:00', pct: 0.015 },
+          { datetime: '2026-12-08 10:30:00', pct: 0.03 },
+        ]}
+      />,
+    )
+  })
+  const dualLines = Array.from(host.querySelectorAll('polyline'))
+  expect(dualLines).toHaveLength(2)
+  expect(dualLines[0].getAttribute('stroke')).toBe('#E0B84A')
+  expect(dualLines[1].getAttribute('stroke')).toBe('hsl(var(--fg-primary))')
+
+  // 无对比线且 showAvgLine=false 时仅保留 1 条主线
+  act(() => {
+    root.render(
+      <MiniIntraday
+        rows={rows}
+        prevClose={10}
+        width={240}
+        height={80}
+        timeline="full_day"
+        showAvgLine={false}
+      />,
+    )
+  })
+  const singleLines = Array.from(host.querySelectorAll('polyline'))
+  expect(singleLines).toHaveLength(1)
+  expect(singleLines[0].getAttribute('stroke')).toBe(BULL)
+})

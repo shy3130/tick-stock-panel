@@ -10,7 +10,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from app.desktop_engines.bundle import Wheel, digest, version_tree
+from app.desktop_engines.bundle import Wheel, digest, version_tree, wheel_files
 
 
 @pytest.fixture
@@ -169,3 +169,95 @@ def test_directory_that_cannot_be_listed_can_be_rebuilt(tmp_path, wheel, monkeyp
         assert [entry.name for entry in entries] == ["read.py"]
     (saved,) = tree.parent.glob(".unpack-*/previous/tivelo_data/io")
     assert os.path.samestat(original, saved.stat())
+
+
+def test_native_tivelo_backtest_wheel_verified_while_pure_packages_stay_strict(tmp_path):
+    from packaging.tags import sys_tags
+
+    native_tag = next(
+        str(tag)
+        for tag in sys_tags()
+        if tag.interpreter.startswith("cp") and tag.platform != "any"
+    )
+    suffix = ".pyd" if os.name == "nt" else ".so"
+    archive = BytesIO()
+    metadata = "tivelo_backtest-0.1.0a3.dist-info"
+    with ZipFile(archive, "w") as package:
+        package.writestr("tivelo_backtest/__init__.py", b"__version__ = '0.1.0a3'\n")
+        package.writestr(f"tivelo_backtest/_rust_match{suffix}", b"\x7fELF-fake-ext")
+        package.writestr(f"{metadata}/METADATA", b"Name: tivelo-backtest\nVersion: 0.1.0a3\n")
+        package.writestr(
+            f"{metadata}/WHEEL",
+            f"Root-Is-Purelib: false\nTag: {native_tag}\n".encode(),
+        )
+        package.writestr(f"{metadata}/RECORD", b"")
+    payload = archive.getvalue()
+    spec = Wheel(
+        name="tivelo-backtest",
+        version="0.1.0a3",
+        filename=f"tivelo_backtest-0.1.0a3-{native_tag}.whl",
+        sha256=digest(payload),
+    )
+    tree = version_tree(tmp_path, spec, payload)
+    assert (tree / f"tivelo_backtest/_rust_match{suffix}").read_bytes() == b"\x7fELF-fake-ext"
+
+    with pytest.raises(ValueError, match="平台标签"):
+        Wheel(
+            name="tivelo-data",
+            version="0.1.0a1",
+            filename=f"tivelo_data-0.1.0a1-{native_tag}.whl",
+            sha256=digest(payload),
+        )
+
+    other_platform = "cp312-cp312-win_amd64" if os.name != "nt" else "cp312-cp312-macosx_11_0_arm64"
+    with pytest.raises(ValueError, match="平台标签"):
+        Wheel(
+            name="tivelo-backtest",
+            version="0.1.0a3",
+            filename=f"tivelo_backtest-0.1.0a3-{other_platform}.whl",
+            sha256=digest(payload),
+        )
+
+    pure_bad = BytesIO()
+    pure_meta = "tivelo_data-0.1.0a1.dist-info"
+    with ZipFile(pure_bad, "w") as package:
+        package.writestr("tivelo_data/__init__.py", b"")
+        package.writestr("tivelo_data/ext.so", b"native")
+        package.writestr(f"{pure_meta}/METADATA", b"Name: tivelo-data\nVersion: 0.1.0a1\n")
+        package.writestr(f"{pure_meta}/WHEEL", b"Root-Is-Purelib: true\nTag: py3-none-any\n")
+        package.writestr(f"{pure_meta}/RECORD", b"")
+    bad_payload = pure_bad.getvalue()
+    with pytest.raises(ValueError, match="文件类型"):
+        wheel_files(
+            Wheel(
+                name="tivelo-data",
+                version="0.1.0a1",
+                filename="tivelo_data-0.1.0a1-py3-none-any.whl",
+                sha256=digest(bad_payload),
+            ),
+            bad_payload,
+        )
+
+
+def test_desktop_backtest_wheel_must_match_backend_lock(monkeypatch):
+    import runpy
+    import sys
+    import tomllib
+    from types import SimpleNamespace
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    verify = runpy.run_path(str(root / "packaging/build_tivelo_bundle.py"))["verify_locked_backtest"]
+    lock = tomllib.loads((root / "backend/uv.lock").read_text())
+    package, = (item for item in lock["package"] if item["name"] == "tivelo-backtest")
+    assert package["source"] == {"registry": "https://pypi.org/simple"}
+    for artifact in package["wheels"]:
+        wheel = SimpleNamespace(
+            version=package["version"],
+            filename=artifact["url"].rsplit("/", 1)[-1],
+            sha256=artifact["hash"].removeprefix("sha256:"),
+        )
+        verify(wheel, lock)
+        wheel.sha256 = "0" * 64
+        with pytest.raises(ValueError, match=r"uv\.lock"):
+            verify(wheel, lock)

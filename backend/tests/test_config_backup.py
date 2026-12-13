@@ -961,3 +961,76 @@ def test_restore_updates_warm_signal_and_monitor_caches(tmp_path, monkeypatch):
         assert monitor._group_members_or_none(rule) == {"600001.SH"}
     finally:
         pipeline.invalidate_custom_signals()
+
+
+def test_stock_preview_periods_persist_validate_and_roundtrip(src_env, tmp_path, monkeypatch):
+    from app.api import settings as settings_api
+    from app.config import settings
+    from app.services import preferences
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setattr(settings_api, "_realtime_allowed", lambda: False)
+    monkeypatch.setattr(settings_api, "_minute_history_days", lambda: None)
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    path = "/api/settings/preferences"
+    source_stamp = preferences.data_source_stamp()
+    valid_periods = {
+        "default_period": "weekly",
+        "pinned": ["daily", "weekly", "intraday"],
+        "menu": ["monthly", "m1", "custom:3d", "custom:120m"],
+        "custom": [
+            {"id": "custom:3d", "unit": "day", "multiplier": 3, "label": "3日"},
+            {"id": "custom:120m", "unit": "minute", "multiplier": 120, "label": "2小时"},
+        ],
+        "side_intraday": "always",
+        "side_panel": "extension:market.auction",
+        "side_indicator_mode": "custom",
+        "side_auto_pairs": {"monthly": "custom:3d"},
+    }
+    with TestClient(app) as client:
+        default_cfg = client.get(path).json()["stock_preview_periods"]
+        assert default_cfg["pinned"] == ["daily", "intraday"]
+        assert default_cfg["side_intraday"] == "daily_only"
+        assert default_cfg["side_panel"] == "intraday"
+        assert default_cfg["side_indicator_mode"] == "compact"
+        assert default_cfg["side_auto_pairs"] == {}
+
+        resp = client.put(f"{path}/stock-preview", json={"stock_preview_periods": valid_periods})
+        assert resp.status_code == 200
+        assert resp.json()["stock_preview_periods"] == valid_periods
+        assert preferences.data_source_stamp() == source_stamp
+        resp = client.put(f"{path}/stock-preview", json={"stock_preview_periods": {"side_panel": "custom:3d"}})
+        assert resp.json()["stock_preview_periods"] == {**valid_periods, "side_panel": "custom:3d"}
+        resp = client.put(f"{path}/stock-preview", json={"stock_preview_periods": {"side_panel": valid_periods["side_panel"]}})
+        assert resp.json()["stock_preview_periods"] == valid_periods
+
+        for bad in (
+            {"pinned": []},
+            {"pinned": ["daily"], "custom": [{"unit": "day", "multiplier": 1}]},
+            {"pinned": ["daily"], "custom": [{"unit": "minute", "multiplier": 15}]},
+            {"pinned": ["daily"], "custom": [{"unit": "minute", "multiplier": 1}]},
+            {"pinned": ["unknown_period"]},
+            {"pinned": ["daily"], "side_intraday": "bad"},
+            {"side_panel": "extension:../invalid"},
+            {"side_panel": "custom:99d"},
+            {"side_indicator_mode": "unknown"},
+            {"side_auto_pairs": {"weekly": "weekly"}},
+            {"side_auto_pairs": {"daily": ["intraday"]}},
+            {"side_auto_pairs": {"weekly": "extension:demo"}},
+        ):
+            assert client.put(f"{path}/stock-preview", json={"stock_preview_periods": bad}).status_code == 422
+
+        archive, _ = config_backup.build_backup(categories=["preferences"])
+        preferences.save({"stock_preview_periods": {"pinned": ["invalid"]}})
+        corrupted, _ = config_backup.build_backup(categories=["preferences"])
+        preferences.save({"stock_preview_periods": valid_periods})
+        with pytest.raises(config_backup.ConfigBackupError, match="个股详情周期配置无效"):
+            config_backup.apply_archive(corrupted)
+
+        monkeypatch.setattr(settings, "data_dir", tmp_path / "restore_periods")
+        preferences._invalidate_cache()
+        assert preferences.get_stock_preview_periods()["pinned"] == ["daily", "intraday"]
+        config_backup.apply_archive(archive)
+        assert preferences.get_stock_preview_periods() == valid_periods

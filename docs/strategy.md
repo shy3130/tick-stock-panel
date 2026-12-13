@@ -101,12 +101,15 @@ AI 策略 `.py` 未声明发布状态时默认导入为草稿；资源包中明�
 | 部分 | 作用 |
 | :--- | :--- |
 | `META` | 策略元信息(名称、参数、方向等),用户可在 UI 调整阈值 |
-| `basic_filter(df, params)` | 模式 A:单日过滤,返回 `pl.Expr` |
+| `filter(df, params)` | 单日过滤，返回 `pl.Expr` |
 | `filter_history(df, params)` | 模式 B:历史窗口过滤,返回 `pl.DataFrame`(配 `LOOKBACK_DAYS`) |
+| `filter_backtest(df, params)` | `polars_expr` 策略可选的回测批量过滤，返回命中的原始行 |
 | `scoring` | 策略权重,总和 = 1.0 |
 | `ENTRY_SIGNALS` / `EXIT_SIGNALS` | 进出场信号列(回测用) |
 
 完整字段说明与示例见 [`strategy-guide.md`](../backend/app/strategy/prompts/strategy-guide.md)。
+
+`filter_backtest` 接收已应用基础筛选的多日日线。逐日命中的 `(symbol, date)` 必须与 `filter` 一致，每日判断只能使用该交易时点已经可用的信息。需要的行情列可通过 `REQUIRED_FEATURES` 声明。
 
 ---
 

@@ -1,6 +1,6 @@
 [project]
 name = "tickflow-stock-panel-backend"
-version = "0.4.4"
+version = "0.5.1"
 description = "A 股策略 + 监控 + 回测面板 — TickFlow 适配"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -9,7 +9,7 @@ dependencies = [
     "tivelo-contracts[signatures]>=0.1.0a1,<0.2",
     "tivelo-data[cn-fuyao,cn-tdxquant,cn-tickflow]>=0.1.0a1,<0.2",
     "tivelo-market-cn>=0.1.0a1,<0.2",
-    "tivelo-backtest>=0.1.0a1,<0.2",
+    "tivelo-backtest>=0.1.0a7,<0.2",
     "keyring>=25,<27; sys_platform == 'darwin' or sys_platform == 'win32'",
     # Web
     "fastapi>=0.115",
@@ -84,7 +84,6 @@ tivelo-extensions = { path = "../packages/tivelo-extensions", editable = true }
 tivelo-contracts = { path = "../packages/tivelo-contracts", editable = true }
 tivelo-data = { path = "../packages/tivelo-data", editable = true }
 tivelo-market-cn = { path = "../packages/tivelo-market-cn", editable = true }
-tivelo-backtest = { path = "../packages/tivelo-backtest", editable = true }
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

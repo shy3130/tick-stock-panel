@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.market_time import CN_TZ, cn_today
 from app.parquet import parquet_glob
+from app.repository.minute_mixin import read_minute_partition
 from app.services import ext_config_transfer
 from app.services.ext_data import (
     ExtConfig,
@@ -907,6 +908,8 @@ def _dimension_intraday_compute(
     field: str,
     value: str,
     snapshot_date: str | None,
+    *,
+    pending: pl.DataFrame | None = None,
 ) -> dict:
     """板块等权分时: 成分股当日分钟K逐分钟平均涨跌幅 + 全市场对照线。
 
@@ -923,6 +926,10 @@ def _dimension_intraday_compute(
             for d in minute_dir.iterdir()
             if d.is_dir() and d.name.startswith("date=") and (d / "part.parquet").exists()
         )
+    pending_day = None
+    if pending is not None and not pending.is_empty():
+        pending_day = pending["datetime"][0].date().isoformat()
+        partitions = sorted({*partitions, pending_day})
     if snapshot_date:
         target = snapshot_date if snapshot_date in partitions else None
     else:
@@ -938,9 +945,9 @@ def _dimension_intraday_compute(
         return {"status": "empty", "reason": "no_members", "date": target, "points": []}
 
     try:
-        bars = pl.read_parquet(
-            minute_dir / f"date={target}" / "part.parquet", glob=False,
-            columns=["symbol", "datetime", "close"],
+        bars = read_minute_partition(
+            minute_dir / f"date={target}" / "part.parquet", ["symbol", "datetime", "close"],
+            pending if target == pending_day else None,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("dimension-intraday read minute partition failed: %s", exc)
@@ -1034,7 +1041,10 @@ def dimension_intraday(
     if hit is not None and now - hit[0] < _DIMENSION_INTRADAY_CACHE_TTL_S:
         return hit[1]
 
-    payload = _dimension_intraday_compute(config, _data_dir(request), field, value, snapshot_date)
+    repo = getattr(request.app.state, "repo", None)
+    pending_minutes = getattr(repo, "get_pending_stock_minutes", None)
+    pending = pending_minutes(cn_today()) if pending_minutes is not None else None
+    payload = _dimension_intraday_compute(config, _data_dir(request), field, value, snapshot_date, pending=pending)
     _DIMENSION_INTRADAY_CACHE[cache_key] = (now, payload)
     return payload
 
@@ -1047,6 +1057,60 @@ def dimension_intraday(
 # 通过分块写入临时文件, 超限即拒绝, 避免 `await file.read()` 把整个文件读入内存。
 _MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 _UPLOAD_CHUNK_BYTES = 1024 * 1024
+_SUPPORTED_UPLOAD_SUFFIXES = (".csv", ".xlsx", ".xls", ".parquet")
+
+
+def _read_uploaded_df(tmp_path: Path, suffix: str) -> pl.DataFrame:
+    """按文件后缀读取上传的 CSV / Excel / Parquet 文件。"""
+    if suffix == ".csv":
+        return pl.read_csv(ensure_utf8_csv(tmp_path), infer_schema_length=10000)
+    if suffix in (".xlsx", ".xls"):
+        return pl.read_excel(tmp_path)
+    if suffix == ".parquet":
+        return pl.read_parquet(tmp_path, glob=False)
+    raise HTTPException(400, "仅支持 CSV / Excel / Parquet 文件")
+
+
+def _parse_partition_date_value(raw, row_idx: int) -> date:
+    """解析多日上传文件日期列中的单个值，非法或空值直接拒绝。"""
+    if raw is None:
+        raise HTTPException(400, f"日期列存在空值（第 {row_idx} 行）")
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    text = str(raw).strip()
+    if not text:
+        raise HTTPException(400, f"日期列存在空值（第 {row_idx} 行）")
+    try:
+        if len(text) == 8 and text.isdigit():
+            return date.fromisoformat(f"{text[:4]}-{text[4:6]}-{text[6:8]}")
+        if len(text) == 10:
+            return date.fromisoformat(text.replace("/", "-"))
+        if len(text) > 10 and text[10] in (" ", "T"):
+            normalized = text[:10].replace("/", "-") + text[10:]
+            if normalized.endswith("Z"):
+                normalized = normalized[:-1] + "+00:00"
+            return datetime.fromisoformat(normalized).date()
+        return date.fromisoformat(text.replace("/", "-"))
+    except ValueError as e:
+        raise HTTPException(400, f"日期列第 {row_idx} 行格式错误: {raw}") from e
+
+
+def _extract_partition_dates(series: pl.Series) -> list[date]:
+    """校验并提取整列分区日期（fail-closed：写盘前全部检验）。"""
+    if series.dtype == pl.Date:
+        if series.null_count():
+            idx = next(i for i, v in enumerate(series.to_list(), start=1) if v is None)
+            raise HTTPException(400, f"日期列存在空值（第 {idx} 行）")
+        return series.to_list()
+    if isinstance(series.dtype, pl.Datetime):
+        dates = series.dt.date()
+        if dates.null_count():
+            idx = next(i for i, v in enumerate(dates.to_list(), start=1) if v is None)
+            raise HTTPException(400, f"日期列存在空值（第 {idx} 行）")
+        return dates.to_list()
+    return [_parse_partition_date_value(v, idx) for idx, v in enumerate(series.to_list(), start=1)]
 
 
 async def _write_upload_capped(file: UploadFile, dest: Path, max_bytes: int) -> None:
@@ -1077,68 +1141,117 @@ async def upload_data(
     config_id: str,
     file: UploadFile = File(...),
     snapshot_date: str | None = None,
+    date_col: str | None = None,
 ):
-    """上传 CSV/Excel 文件写入扩展数据。"""
-    return await run_ext_data_io(_upload_data, request, config_id, file, snapshot_date)
+    """上传 CSV/Excel/Parquet 文件写入扩展数据；时序表支持 date_col 按日期拆分区。"""
+    return await run_ext_data_io(_upload_data, request, config_id, file, snapshot_date, date_col)
 
 
-def _upload_data(request: Request, config_id: str, file: UploadFile, snapshot_date: str | None):
+def _upload_data(
+    request: Request,
+    config_id: str,
+    file: UploadFile,
+    snapshot_date: str | None,
+    date_col: str | None = None,
+):
     store = _store(request)
     config = store.get(config_id)
     if not config:
         raise HTTPException(404, f"配置 '{config_id}' 不存在")
 
+    normalized_date_col = date_col.strip() if date_col else None
+    if normalized_date_col:
+        if config.mode != "timeseries":
+            raise HTTPException(400, "快照模式不支持按日期列拆分区，请不传 date_col 或改用时序表")
+        if snapshot_date:
+            raise HTTPException(400, "snapshot_date 与 date_col 不能同时指定")
+
     # 校验文件后缀
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".csv", ".xlsx", ".xls"):
-        raise HTTPException(400, "仅支持 CSV / Excel 文件")
+    if suffix not in _SUPPORTED_UPLOAD_SUFFIXES:
+        raise HTTPException(400, "仅支持 CSV / Excel / Parquet 文件")
 
     # 写到临时文件再解析
     tmp_dir = Path(tempfile.mkdtemp())
     tmp_path = tmp_dir / f"upload{suffix}"
     try:
         _copy_upload_capped(file, tmp_path, _MAX_UPLOAD_BYTES)
-
-        # 直接读取文件，不做列重命名
-        if suffix == ".csv":
-            df = pl.read_csv(ensure_utf8_csv(tmp_path), infer_schema_length=10000)
-        elif suffix in (".xlsx", ".xls"):
-            df = pl.read_excel(tmp_path)
-        else:
-            raise HTTPException(400, f"不支持的文件格式: {suffix}")
+        df = _read_uploaded_df(tmp_path, suffix)
 
         # 清洗列名：去掉括号内的时间戳等信息
         df = _clean_col_names(df)
 
         # 按映射关系自动生成 symbol 和 code 列
         df = _apply_mapping(df, config, _data_dir(request))
-    except ValueError as e:
+    except HTTPException:
+        raise
+    except Exception as e:
         raise HTTPException(400, str(e)) from e
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
-    # 确保配置的字段列存在于上传数据中（symbol/code 由映射自动生成，不校验）
+    partition_dates: list[date] | None = None
+    if normalized_date_col:
+        if df.is_empty():
+            raise HTTPException(400, "上传数据为空")
+        if normalized_date_col not in df.columns:
+            raise HTTPException(400, f"上传数据缺少日期列: {normalized_date_col}")
+        partition_dates = _extract_partition_dates(df[normalized_date_col])
+
+    # 统一 symbol 校验：标的表必须具备 symbol 列（直接提供或经映射生成）
     auto_fields = {"symbol", "code"}
+    if not config.market_level and "symbol" not in df.columns:
+        raise HTTPException(400, "上传数据缺少 symbol 字段，请配置字段映射或标的映射")
+
+    # 确保配置的字段列存在于上传数据中（symbol/code 由映射自动生成，不校验）
     config_cols = {f.name for f in config.fields} - auto_fields
     missing = config_cols - set(df.columns)
     if missing:
         raise HTTPException(400, f"上传数据缺少字段: {', '.join(sorted(missing))}")
 
-    # 只保留配置中定义的列（包括自动生成的 symbol/code），忽略文件中多余的字段
+    # 只保留配置中定义的列（标的表显式保留自动生成的 symbol），忽略文件中多余的字段
     all_config_cols = {f.name for f in config.fields}
+    if not config.market_level:
+        all_config_cols.add("symbol")
     keep = [c for c in df.columns if c in all_config_cols]
+    if not keep:
+        raise HTTPException(400, "上传数据没有可写入的配置字段")
     df = df.select(keep)
 
-    # 解析快照日期: 非法值 400 (与 /rows 同一校验); 缺省按北京日期落盘,
-    # 服务器时区不能决定分区归属 (UTC 容器北京 08:00 前会写进前一天)
-    snap = date.fromisoformat(_partition_date(snapshot_date)) if snapshot_date else cn_today()
+    if partition_dates is None:
+        # 解析快照日期: 非法值 400 (与 /rows 同一校验); 缺省按北京日期落盘,
+        # 服务器时区不能决定分区归属 (UTC 容器北京 08:00 前会写进前一天)
+        snap = date.fromisoformat(_partition_date(snapshot_date)) if snapshot_date else cn_today()
 
-    rows = write_ext_parquet(df, config, _data_dir(request), snapshot_date=snap)
+        rows = write_ext_parquet(df, config, _data_dir(request), snapshot_date=snap)
 
-    # 刷新 DuckDB 视图
+        # 刷新 DuckDB 视图
+        _refresh_views(request)
+
+        return {"status": "ok", "rows": rows, "date": snap.isoformat()}
+
+    df_with_day = df.with_columns(pl.Series("_partition_day", partition_dates, dtype=pl.Date))
+    sorted_days = sorted(set(partition_dates))
+    total_rows = 0
+    data_dir = _data_dir(request)
+    for idx, day_val in enumerate(sorted_days):
+        part_df = df_with_day.filter(pl.col("_partition_day") == day_val).drop("_partition_day")
+        total_rows += write_ext_parquet(
+            part_df,
+            config,
+            data_dir,
+            snapshot_date=day_val,
+            keep_strategy_cache=(idx < len(sorted_days) - 1),
+        )
+
     _refresh_views(request)
-
-    return {"status": "ok", "rows": rows, "date": snap.isoformat()}
+    return {
+        "status": "ok",
+        "rows": total_rows,
+        "date": sorted_days[-1].isoformat(),
+        "dates": [d.isoformat() for d in sorted_days],
+        "partitions": len(sorted_days),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1578,7 +1691,7 @@ async def detect_fields(
     request: Request,
     file: UploadFile = File(...),
 ):
-    """上传 CSV/Excel 文件，自动检测列名和类型。
+    """上传 CSV/Excel/Parquet 文件，自动检测列名和类型。
 
     返回 symbol_candidates（数据匹配 000001.SZ 格式的列）和
     code_candidates（数据匹配 6位纯数字的列）。
@@ -1588,21 +1701,14 @@ async def detect_fields(
 
 def _detect_fields(file: UploadFile):
     suffix = Path(file.filename or "").suffix.lower()
-    if suffix not in (".csv", ".xlsx", ".xls"):
-        raise HTTPException(400, "仅支持 CSV / Excel 文件")
+    if suffix not in _SUPPORTED_UPLOAD_SUFFIXES:
+        raise HTTPException(400, "仅支持 CSV / Excel / Parquet 文件")
 
     tmp_dir = Path(tempfile.mkdtemp())
     tmp_path = tmp_dir / f"upload{suffix}"
     try:
         _copy_upload_capped(file, tmp_path, _MAX_UPLOAD_BYTES)
-
-        # 直接读取，不要求 symbol 列
-        if suffix == ".csv":
-            df = pl.read_csv(ensure_utf8_csv(tmp_path), infer_schema_length=10000)
-        elif suffix in (".xlsx", ".xls"):
-            df = pl.read_excel(tmp_path)
-        else:
-            raise HTTPException(400, f"不支持的文件格式: {suffix}")
+        df = _read_uploaded_df(tmp_path, suffix)
     except HTTPException:
         raise
     except Exception as e:

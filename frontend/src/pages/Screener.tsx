@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal, ChevronLeft, ChevronRight, ChevronLast } from 'lucide-react'
-import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
+import { api, genRuleId, type ScreenerStrategy, type ScreenerResult, type ScreenerRunAllSummary } from '@/lib/api'
 import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
 import { cnToday } from '@/lib/kline'
@@ -462,6 +462,19 @@ export function Screener() {
     )
   }, [loadErrors])
 
+  // 首次响应和后续轮询都可能携带同一任务累积的错误。
+  const reportedBatchErrors = useRef(new Set<string>())
+  const notifyBatchFailure = useCallback((taskId: string | undefined, { error, errors }: Pick<ScreenerRunAllSummary, 'error' | 'errors'>) => {
+    if (!error && !Object.keys(errors ?? {}).length) return
+    const message = error ? `策略计算失败：${error}` : '部分策略计算失败，请检查策略后重新运行'
+    if (taskId) {
+      const key = `${taskId}:${message}`
+      if (reportedBatchErrors.current.has(key)) return
+      reportedBatchErrors.current.add(key)
+    }
+    toast(message, 'error')
+  }, [])
+
   // 进入页面自动跑策略池中的策略，获取命中数 (日线走盘后缓存/渐进式 runAll;
   // 分钟策略结果不落缓存, 由 runAllMinute 异步批量计算后合入 hitCounts)
   const runAll = useMutation({
@@ -488,8 +501,7 @@ export function Screener() {
           ? { ids: [...data.pending], startedAt: data.started_at ?? 0, taskId: data.task_id }
           : null,
       )
-      if (data.error) toast(`策略计算失败：${data.error}`, 'error')
-      if (Object.keys(data.errors ?? {}).length) toast('部分策略计算失败，请检查后重新运行', 'error')
+      notifyBatchFailure(data.task_id, data)
       // 策略池残留的失效 ID (如内置策略移除后的旧数据目录): 后端已跳过,
       // 这里从池中清掉并提示一次, 空库场景 prune(按有效列表) 清不掉的兜底。
       if (data.skipped_unknown?.length) {
@@ -513,7 +525,7 @@ export function Screener() {
         counts[id] = item.total
       }
       if (Object.keys(counts).length) setHitCounts(prev => ({ ...prev, ...counts }))
-      if (data.error || Object.keys(data.errors ?? {}).length) toast('部分策略计算失败，请检查后重新运行', 'error')
+      notifyBatchFailure(data.task_id, data)
       setPendingRun(
         data.pending?.length
           ? { ids: [...data.pending], startedAt: data.started_at ?? 0, taskId: data.task_id }
@@ -587,8 +599,7 @@ export function Screener() {
       const task = summaryQuery.data.task
       if (task && task.id === pendingRun.taskId) {
         if (task.complete || task.pending.length < pendingRun.ids.length) {
-          if (task.error) toast(`策略计算失败：${task.error}`, 'error')
-          if (Object.keys(task.errors).length) toast('部分策略计算失败，请检查策略后重新运行', 'error')
+          notifyBatchFailure(task.id, task)
           setPendingRun(task.complete || !task.pending.length ? null : { ...pendingRun, ids: task.pending })
         }
         return
@@ -597,7 +608,7 @@ export function Screener() {
         setPendingRun(rest.length ? { ...pendingRun, ids: rest } : null)
       }
     }
-  }, [summaryQuery.data, asOf, assetType, pendingRun, strategyMap])
+  }, [summaryQuery.data, asOf, assetType, pendingRun, strategyMap, notifyBatchFailure])
 
   // 渐进式兜底: 后台计算最长等 8 分钟, 防止异常时无限轮询
   useEffect(() => {

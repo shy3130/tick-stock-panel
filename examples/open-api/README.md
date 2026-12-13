@@ -32,7 +32,7 @@
 
 脚本 01 使用本地行情。脚本 02 需要事先配置的扩展表，运行前核对表和必填字段。脚本 03 需要本机至少有一个有效策略及对应行情。旧信号组合对应 `POST /api/backtest/run`。
 
-普通策略回测默认 `qfq`，可在请求体中传 `"price_basis": "hfq"` 或 `"price_basis": "dynamic"`。动态复权要求服务端安装并授权兼容的 Tivelo Pro，同时使用 A 股日线策略和日线成交方式。[动态复权条件](../../docs/engine-platform/workbench-research-jobs.md#动态复权扩展)
+普通策略回测默认 `qfq`，可在请求体中传 `"price_basis": "hfq"` 或 `"price_basis": "dynamic"`。动态复权要求服务端安装并授权兼容的 Tivelo Pro。选择 A 股日线策略或支持历史回放的分钟策略，保持 `"minute_fill": false`，使用日线清仓方式。分钟策略按自身规则在盘中买入。[动态复权条件](../../docs/engine-platform/workbench-research-jobs.md#动态复权扩展)
 
 ## 通用约定
 

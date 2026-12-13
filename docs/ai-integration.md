@@ -1,6 +1,6 @@
 # AI 接入与二次开发
 
-本指南对应 `v0.4.4`。AI 可以使用工作台、调用已有接口，也可以帮你开发可导入的扩展。先根据任务选入口，再按部署实际提供的契约执行。
+本指南对应 `v0.5.1`。AI 可以使用工作台、调用已有接口，也可以帮你开发可导入的扩展。先根据任务选入口，再按部署实际提供的契约执行。
 
 | 任务 | 入口 | 验证结果 |
 | :--- | :--- | :--- |
@@ -29,7 +29,7 @@ curl -fsS -H "Authorization: Bearer ${TSP_TOKEN}" \
 ```
 
 - 把 `tsp-openapi.json` 交给 AI 作为路径和参数依据。仅使用目标部署实际公开的路径和 scope。
-- 回测前读策略清单，确认股票池、区间和本地行情覆盖。普通策略回测 `POST /api/backtest/strategy/run` 需要 `run:backtest`。请求体的 `price_basis` 支持 `qfq`（默认）、`hfq` 和 `dynamic`。动态复权要求目标工作台已启用并授权 Tivelo Pro 0.1.0a2 或更高版本，并使用 A 股日线策略和日线成交方式。[回测示例](../examples/open-api/README.md)
+- 回测前读策略清单，确认股票池、区间和本地行情覆盖。普通策略回测 `POST /api/backtest/strategy/run` 需要 `run:backtest`。请求体的 `price_basis` 支持 `qfq`（默认）、`hfq` 和 `dynamic`。动态复权要求目标工作台已启用并授权 Tivelo Pro 0.1.0a2 或更高版本。支持 A 股日线策略和可回放的分钟策略，使用 `minute_fill=false` 和日线清仓方式。分钟策略仍按自身规则在盘中买入。[回测示例](../examples/open-api/README.md)
 - 写入扩展表前，先用 `read:ext` 读取已建表的字段定义。写入使用 `write:ext` 调用 `POST /api/ext-data/{id}/ingest`，先写入少量符合定义的真实样本，再读回核对。
 - 401 通常是 Token 无效或已吊销。403 应核对 scope、路径和本机/内网门禁。429 按响应的 `Retry-After` 等待。远程访问可复用部署指南中的 SSH 隧道。[开放接口网络门禁](./configuration.md#开放接口网络门禁默认仅本机内网)
 
@@ -49,7 +49,7 @@ curl -fsS -H "Authorization: Bearer ${TSP_TOKEN}" \
 
 | 你想增加 | 给 AI 的依据 | 交付物和验收 |
 | :--- | :--- | :--- |
-| 一个只用于显示或研究的外部字段 | [扩展表配置](./extension-packages.md#单个扩展数据配置分享)与脱敏接口样本 | 创建扩展表或导入单表 ZIP。填本机凭据、试拉并核对时间列、标的代码和单位 |
+| 一个只用于显示或研究的外部字段 | [扩展表配置](./extension-packages.md#单个扩展数据配置分享)与脱敏接口样本 | 创建扩展表或导入单表 ZIP。支持上传 CSV / Excel / Parquet（时序表支持 `date_col` 按日期拆分区），或填本机凭据试拉并核对时间列、标的代码和单位 |
 | 一个可接管日 K、复权、实时等能力的供应商 | [YAML 方案](./custom-data-source.md)、[Provider 契约](./plugin-development.md)与能力清单 | YAML 配置，或根目录带 `plugin.yaml` 的 ZIP。验证后只选择拟切换的能力 |
 | 策略、信号和因子 | [策略指南](./strategy.md)与[实际数据契约](../CONTRIBUTING.md#3-不可混用的数据契约) | 原文件或依赖齐全的资源 ZIP。预览冲突，导入后运行一次扫描或小范围回测 |
 | 个股图表公式 | [公式和指标导入指南](./custom-chart-indicators.md)及参考样值 | 明文公式或 `tick-chart-indicators` v1 JSON。先解析预览，再按日 K 或分时保存方案 |
@@ -69,5 +69,7 @@ curl -fsS -H "Authorization: Bearer ${TSP_TOKEN}" \
 - 页面开发记录包标识、`apiVersion`、实际路由和刷新后的表现。
 - 回测记录策略版本、标的、区间、价格口径、交易成本和输出文件。需要历史可知时间或数据快照时使用对应研究契约。
 - 上报问题时提供 TSP 部署方式、组件版本、预检和失败步骤，以及脱敏日志。区分已验证的结果和仍待试装的第三方包。
+- 离线研究优先直接复用工作台本地 `data/` 已有行情与扩展库，产完 `.md` 结论后清理衍生 `.parquet` / `.ipc` 大宽表缓存。
+- 经验证长期有效的外部原始数据源，按数据类型转正为数据源插件（`plugin.yaml` / YAML）或 `ext_data` 扩展表（支持 CSV / Excel / Parquet 及 `date_col` 多日拆分区导入）。
 
 [文档导航](./README.md) · [策略迭代](./strategy-iteration.md) · [回测证据](./backtest-evidence.md)

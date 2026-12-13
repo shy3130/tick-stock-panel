@@ -92,3 +92,14 @@ it('keeps NODRAW readouts, plots drawing extents on the native scale and never t
   expect(indicatorReadouts(result)[0][0].text).toBe('读数 11.00')
   expect(indicatorPaneDrawings(result, 'daily', 2)[2][0].points[0]).toMatchObject({ value: 15, end_value: 5 })
 })
+
+it('extracts minute bars from resampled rows whose timestamp field is date rather than datetime', () => {
+  const resampledRows = [
+    { date: '2026-12-09 09:35:00', open: 10.0, high: 10.3, low: 9.95, close: 10.2, volume: 1200, amount: 12240 },
+    { date: '2026-12-09 13:05:00', open: 10.2, high: 10.5, low: 10.1, close: 10.4, volume: 800, amount: 8320 },
+  ]
+  const bars = indicatorBars(resampledRows, 'minute')
+  expect(bars).toHaveLength(2)
+  expect(bars.map(b => b.time)).toEqual(['2026-12-09 09:35:00', '2026-12-09 13:05:00'])
+  expect(bars.map(b => b.close)).toEqual([10.2, 10.4])
+})

@@ -74,6 +74,7 @@ class ChartBar(ChartModel):
 class EvaluateRequest(ChartModel):
     symbol: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9._-]+$")
     timeframe: str = Field(pattern=r"^(daily|minute)$")
+    period_code: int | None = Field(default=None, ge=0, le=11)
     rows: list[ChartBar] = Field(max_length=12000)
     definitions: list[ChartIndicator] = Field(max_length=MAX_ACTIVE)
 
@@ -222,6 +223,10 @@ def _warmup(
 ) -> list[dict]:
     if repo is None or not count:
         return []
+    # Resampled higher/multi-bar periods already carry their own warmup bars from the caller;
+    # prepending raw daily/1m bars from repo would mix bar granularities.
+    if request.period_code not in (None, 0, 5):
+        return []
     first_day = date.fromisoformat(first[:10])
     asset = repo.resolve_asset_type(request.symbol)
     if request.timeframe == "minute" and asset == "index":
@@ -348,6 +353,7 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
         (
             request.symbol
             + request.timeframe
+            + f":{request.period_code}"
             + str(len(history))
             + source[0]["time"]
             + json.dumps([d.model_dump() for d in valid], sort_keys=True)
@@ -369,7 +375,11 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
     runtime_errors = []
     for definition in valid:
         try:
-            result = evaluate_frame(definition, frame, request.timeframe)
+            result = (
+                evaluate_frame(definition, frame, request.timeframe)
+                if request.period_code is None
+                else evaluate_frame(definition, frame, request.timeframe, request.period_code)
+            )
             for output in result["outputs"]:
                 output["values"] = output["values"][len(history) :]
                 if "colors" in output:
@@ -385,9 +395,11 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
             runtime_errors.append(
                 {"id": definition.id, "name": definition.name, "message": str(exc)}
             )
+    resampled = request.period_code not in (None, 0, 5)
+    warmup_insufficient = (len(source) < count) if resampled else (len(history) < count)
     warnings = (
         ["历史预热数据不足，较长周期的前段可能为空；递推指标从首个有效值初始化"]
-        if len(history) < count
+        if warmup_insufficient
         else []
     )
     response = {

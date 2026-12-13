@@ -1841,7 +1841,7 @@ all = [
 
 [[package]]
 name = "tickflow-stock-panel-backend"
-version = "0.4.4"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },
@@ -1926,7 +1926,7 @@ requires-dist = [
     { name = "sse-starlette", specifier = ">=2.0" },
     { name = "tdxaidata", specifier = ">=1.2.2" },
     { name = "tickflow", extras = ["all"], specifier = ">=0.1.23" },
-    { name = "tivelo-backtest", editable = "../packages/tivelo-backtest" },
+    { name = "tivelo-backtest", specifier = ">=0.1.0a7,<0.2" },
     { name = "tivelo-contracts", extras = ["signatures"], editable = "../packages/tivelo-contracts" },
     { name = "tivelo-data", extras = ["cn-fuyao", "cn-tdxquant", "cn-tickflow"], editable = "../packages/tivelo-data" },
     { name = "tivelo-extensions", editable = "../packages/tivelo-extensions" },
@@ -1939,25 +1939,28 @@ provides-extras = ["legacy-cpu", "backtest", "desktop", "dev"]
 
 [[package]]
 name = "tivelo-backtest"
-version = "0.1.0a1"
-source = { editable = "../packages/tivelo-backtest" }
+version = "0.1.0a7"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
     { name = "packaging" },
     { name = "polars" },
     { name = "tivelo-contracts" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "numpy", specifier = ">=1.24,<3" },
-    { name = "packaging", specifier = ">=24,<27" },
-    { name = "polars", specifier = ">=1.44,<1.45" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<10" },
-    { name = "tivelo-contracts", editable = "../packages/tivelo-contracts" },
-    { name = "tivelo-extensions", marker = "extra == 'extensions'", editable = "../packages/tivelo-extensions" },
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e7/df/2b21fee3b29885a4f2c94d5dc54b1226ce939033e3d5ce000fa88289e558/tivelo_backtest-0.1.0a7-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:347f5865e351a3d050aeec70cba51c2e400ec20a0b6c74d57501d4b8e9ab754b", size = 3371469, upload-time = "2026-12-13T06:40:16.659Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/5b/712709308cc24f59855124b1cfa6db9d4e8d5081ea542e9bcce96e51bf28/tivelo_backtest-0.1.0a7-cp311-cp311-manylinux_2_28_aarch64.whl", hash = "sha256:5ccbacb66cffcc8af1492c4332d8c46fe855b1bdc3d3f7ea0745399d7aae42e5", size = 3664791, upload-time = "2026-12-13T06:40:18.689Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/14/e11484c2a790ed4987ed9cd0854b24389aa4511ee33155a0e609d0032625/tivelo_backtest-0.1.0a7-cp311-cp311-manylinux_2_28_x86_64.whl", hash = "sha256:fb0aaf4045803fc194af273d67a3ccb8e30b8e4156f42147a7149425fa96c61c", size = 3838002, upload-time = "2026-12-13T06:40:20.413Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/90/7fdbfa706bf5206f998c8b17663285058d53834dc490c2b0c6eed2977381/tivelo_backtest-0.1.0a7-cp311-cp311-win_amd64.whl", hash = "sha256:f288c96997c28f8dc9319d0816bc186144fd83910fcd89d1f5818ce73e68b21d", size = 3667997, upload-time = "2026-12-13T06:40:22.492Z" },
+    { url = "https://files.pythonhosted.org/packages/df/24/6a6b964242775b5dd70d90c51a90cdc79ed66299554093810c852f2db072/tivelo_backtest-0.1.0a7-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:a5292fb99203e84e5c4368155b68f2d4225af2ec25eda24a2b340a9e269354f2", size = 3369182, upload-time = "2026-12-13T06:40:24.431Z" },
+    { url = "https://files.pythonhosted.org/packages/e8/d5/1d915119028bd3e2e3eed01f38f606ed93f96b9c07c9174a730f1a2a8038/tivelo_backtest-0.1.0a7-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:e743209eddaddd3a3a82ab73ebabae6a49bc30867decf1c24f3e7ff84cfebbbd", size = 3661947, upload-time = "2026-12-13T06:40:26.307Z" },
+    { url = "https://files.pythonhosted.org/packages/44/41/c9ae64e67249a94f82bbd317ddd53978d89bd5157178b0a18acb7297c40b/tivelo_backtest-0.1.0a7-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:e4d1c4876c5c1a7abd5345811b8ef77561340f87aba662ac90682eebc46abe1e", size = 3837802, upload-time = "2026-12-13T06:40:28.238Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/6f/1f88e90af144279a82271917366112b58912a3923c2b4f4670c655d8d535/tivelo_backtest-0.1.0a7-cp312-cp312-win_amd64.whl", hash = "sha256:f3c1285f156a8a66232d39a46eb06ebff46bca2b64fefbed1635516b0706699a", size = 3665110, upload-time = "2026-12-13T06:40:30.151Z" },
+    { url = "https://files.pythonhosted.org/packages/93/ea/4eeea0085525dbeb7059217569c9b52be42868c648ffdb90d9376ad5f87c/tivelo_backtest-0.1.0a7-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:a600d911c4254eed5f9d845ed1991d6d2cde7f0598990cafa71b8d45fd74e3d5", size = 3369116, upload-time = "2026-12-13T06:40:32.35Z" },
+    { url = "https://files.pythonhosted.org/packages/95/a8/f44255ecd8dc19eba0b80f76926fdc085e24e008f20fb17c9894b71bea98/tivelo_backtest-0.1.0a7-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:f401e1af715a3ed6cce3f6365e1793c8511d0c81f8af467d915eeb06b2b01968", size = 3661990, upload-time = "2026-12-13T06:40:34.005Z" },
+    { url = "https://files.pythonhosted.org/packages/75/c3/3c6bdad4d4cd61038e83e765bf215a3d42546ba65ab1da2ebb8512e71106/tivelo_backtest-0.1.0a7-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:b113fa91dac0db8b4b23d4a0664a013230bdf032f4a7e75b1f3a9842a82c1b50", size = 3837044, upload-time = "2026-12-13T06:40:36.044Z" },
+    { url = "https://files.pythonhosted.org/packages/06/67/f6ef948c6b891e8f4ffa3e89809fd27b6adca9fa343792b382921da48b13/tivelo_backtest-0.1.0a7-cp313-cp313-win_amd64.whl", hash = "sha256:a33d91f4453e8855a1a734e2fa7703a86bafc9c07189495d8b92240f8a29be22", size = 3664545, upload-time = "2026-12-13T06:40:37.758Z" },
 ]
-provides-extras = ["extensions", "test"]
 
 [[package]]
 name = "tivelo-contracts"

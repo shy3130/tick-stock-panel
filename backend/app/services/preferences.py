@@ -49,7 +49,9 @@ def data_source_stamp() -> tuple:
     data.pop("last_fetch_ms", None)
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("index_intraday_equal_weight_enabled", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -113,6 +115,11 @@ def save(updates: dict) -> dict:
 
 def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
+
+
+def get_index_intraday_equal_weight_enabled() -> bool:
+    """是否开启侧栏指数分时等权黄线计算 (默认 True)。"""
+    return bool(load().get("index_intraday_equal_weight_enabled", True))
 
 
 # ── 集合竞价策略评估窗口 ──────────────────────────────
@@ -204,6 +211,136 @@ def valid_stock_preview_daily_bars(value: object) -> bool:
 def get_stock_preview_daily_bars() -> int:
     value = load().get("stock_preview_daily_bars")
     return value if valid_stock_preview_daily_bars(value) else 60
+
+
+BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(
+    {"daily", "intraday", "weekly", "monthly", "quarterly", "yearly", "m1", "m5", "m15", "m30", "m60"}
+)
+_BUILTIN_MINUTE_MULTIPLIERS = frozenset({1, 5, 15, 30, 60})
+STOCK_PREVIEW_SIDE_INTRADAY_MODES = frozenset({"daily_only", "always", "off"})
+STOCK_PREVIEW_SIDE_PANEL_FIELDS = frozenset({"side_panel", "side_indicator_mode", "side_auto_pairs"})
+_SIDE_PANEL_EXTENSION = re.compile(r"extension:[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+DEFAULT_STOCK_PREVIEW_PERIODS: dict = {
+    "default_period": "daily",
+    "pinned": ["daily", "intraday"],
+    "menu": ["weekly", "monthly", "m15", "m60"],
+    "custom": [],
+    "side_intraday": "daily_only",
+    "side_panel": "intraday",
+    "side_indicator_mode": "compact",
+    "side_auto_pairs": {},
+}
+
+
+def validate_stock_preview_periods(raw: object) -> dict:
+    """校验并规范化个股详情周期配置；非法时抛 ValueError。"""
+    if not isinstance(raw, dict):
+        raise ValueError("个股详情周期配置必须为对象")
+
+    allowed_keys = {"default_period", "pinned", "menu", "custom", "side_intraday"} | STOCK_PREVIEW_SIDE_PANEL_FIELDS
+    unknown = set(raw.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"包含未知配置项: {', '.join(sorted(unknown))}")
+
+    raw_custom = raw.get("custom", [])
+    if not isinstance(raw_custom, list) or len(raw_custom) > 12:
+        raise ValueError("自定义周期列表无效或超过上限(12)")
+    custom: list[dict] = []
+    custom_ids: set[str] = set()
+    for item in raw_custom:
+        if not isinstance(item, dict):
+            raise ValueError("自定义周期项必须为对象")
+        unit = item.get("unit")
+        mult = item.get("multiplier")
+        if unit not in ("day", "minute") or type(mult) is not int:
+            raise ValueError("自定义周期单位仅支持 day/minute，倍数必须为整数")
+        if unit == "day" and not (2 <= mult <= 120):
+            raise ValueError("自定义日周期必须在 2~120 交易日之间")
+        if unit == "minute" and (not (2 <= mult <= 240) or mult in _BUILTIN_MINUTE_MULTIPLIERS):
+            raise ValueError("自定义分钟周期必须在 2~240 分钟之间且不能与内置周期重复")
+        expected_id = f"custom:{mult}{'d' if unit == 'day' else 'm'}"
+        item_id = item.get("id", expected_id)
+        if item_id != expected_id:
+            raise ValueError(f"自定义周期 ID 与规则不匹配: {item_id}")
+        if expected_id in custom_ids:
+            raise ValueError(f"自定义周期重复: {expected_id}")
+        raw_label = item.get("label")
+        default_label = f"{mult}日" if unit == "day" else f"{mult}分"
+        label = (raw_label.strip() if isinstance(raw_label, str) else "") or default_label
+        if len(label) > 16:
+            raise ValueError("自定义周期名称不能超过 16 个字符")
+        custom_ids.add(expected_id)
+        custom.append({"id": expected_id, "unit": unit, "multiplier": mult, "label": label})
+
+    valid_ids = BUILTIN_STOCK_PREVIEW_PERIOD_IDS | custom_ids
+
+    def _clean_list(name: str, default: list[str], *, allow_empty: bool, max_len: int) -> list[str]:
+        val = raw.get(name, default)
+        if not isinstance(val, list):
+            raise ValueError(f"{name} 必须为列表")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in val:
+            if not isinstance(entry, str) or entry not in valid_ids:
+                raise ValueError(f"{name} 包含无效周期: {entry}")
+            if entry not in seen:
+                seen.add(entry)
+                cleaned.append(entry)
+        if not allow_empty and not cleaned:
+            raise ValueError(f"{name} 至少保留一个周期")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{name} 超过上限({max_len})")
+        return cleaned
+
+    pinned = _clean_list("pinned", list(DEFAULT_STOCK_PREVIEW_PERIODS["pinned"]), allow_empty=False, max_len=12)
+    pinned_set = set(pinned)
+    menu_raw = _clean_list("menu", list(DEFAULT_STOCK_PREVIEW_PERIODS["menu"]), allow_empty=True, max_len=24)
+    menu = [pid for pid in menu_raw if pid not in pinned_set]
+
+    default_period = raw.get("default_period", DEFAULT_STOCK_PREVIEW_PERIODS["default_period"])
+    if not isinstance(default_period, str) or default_period not in valid_ids:
+        raise ValueError(f"默认周期无效: {default_period}")
+
+    side_intraday = raw.get("side_intraday", DEFAULT_STOCK_PREVIEW_PERIODS["side_intraday"])
+    if not isinstance(side_intraday, str) or side_intraday not in STOCK_PREVIEW_SIDE_INTRADAY_MODES:
+        raise ValueError(f"副面板展开模式无效: {side_intraday}")
+
+    side_panel = raw.get("side_panel", DEFAULT_STOCK_PREVIEW_PERIODS["side_panel"])
+    if not isinstance(side_panel, str) or (
+        side_panel != "auto" and side_panel not in valid_ids and not _SIDE_PANEL_EXTENSION.fullmatch(side_panel)
+    ):
+        raise ValueError(f"副面板类型无效: {side_panel}")
+    side_indicator_mode = raw.get("side_indicator_mode", DEFAULT_STOCK_PREVIEW_PERIODS["side_indicator_mode"])
+    if side_indicator_mode not in ("compact", "custom"):
+        raise ValueError("副面板指标模式仅支持 compact/custom")
+    side_auto_pairs = raw.get("side_auto_pairs", {})
+    if not isinstance(side_auto_pairs, dict):
+        raise ValueError("副面板自动配对必须为对象")
+    for source, target in side_auto_pairs.items():
+        if source == "intraday" or source not in valid_ids or not isinstance(target, str) or (
+            target not in valid_ids or target == source
+        ):
+            raise ValueError(f"副面板自动配对周期无效: {source}")
+
+    return {
+        "default_period": default_period,
+        "pinned": pinned,
+        "menu": menu,
+        "custom": custom,
+        "side_intraday": side_intraday,
+        "side_panel": side_panel,
+        "side_indicator_mode": side_indicator_mode,
+        "side_auto_pairs": dict(side_auto_pairs),
+    }
+
+
+def get_stock_preview_periods() -> dict:
+    raw = load().get("stock_preview_periods")
+    try:
+        return validate_stock_preview_periods({} if raw is None else raw)
+    except ValueError:
+        return validate_stock_preview_periods({})
 
 
 def get_minute_intraday_refresh() -> bool:

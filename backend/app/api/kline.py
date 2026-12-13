@@ -8,7 +8,7 @@ import math
 from collections.abc import Callable
 from datetime import date, timedelta
 from functools import lru_cache, partial
-from typing import Optional
+from typing import Annotated, Optional
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -477,6 +477,27 @@ def _get_previous_closes(
     return result
 
 
+_COMPACT_DAILY_COLUMNS = list(
+    dict.fromkeys(
+        [
+            "symbol",
+            "date",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "amount",
+            "turnover_rate",
+            "raw_close",
+            "raw_high",
+            "raw_low",
+            *DAILY_CANDLE_EVENT_COLUMNS,
+        ]
+    )
+)
+
+
 @router.get("/daily")
 def get_daily(
     request: Request,
@@ -485,6 +506,7 @@ def get_daily(
     start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
     end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    compact: Annotated[bool, Query(description="仅返回画图与重采样所需的基础列，省略预计算技术指标列")] = False,
 ):
     """读取本地 enriched 表中某只股票的日 K。
 
@@ -509,7 +531,10 @@ def get_daily(
     stock_name = stock_info.get("name")
 
     # 从 enriched 表读取 (已含前复权 OHLCV + 技术指标 + 信号); ETF/指数走独立存储
-    df = repo.get_daily_asset(asset_type, symbol, start, end)
+    if compact:
+        df = repo.get_daily_asset(asset_type, symbol, start, end, columns=_COMPACT_DAILY_COLUMNS)
+    else:
+        df = repo.get_daily_asset(asset_type, symbol, start, end)
 
     if df.is_empty():
         from app.data_providers.capability_set import CapabilitySet
@@ -536,9 +561,12 @@ def get_daily(
                  "quote_freshness": _daily_freshness(request, [], end)},
                 pref_key="daily_batch_compress",
             )
-        rows = enriched.filter(
+        selected = enriched.filter(
             (pl.col("symbol") == symbol) & pl.col("date").is_between(start, end),
-        ).sort("date").to_dicts()
+        ).sort("date")
+        if compact:
+            selected = selected.select(c for c in _COMPACT_DAILY_COLUMNS if c in selected.columns)
+        rows = selected.to_dicts()
         # 即使 live 模式也尝试追加实时蜡烛
         if end >= cn_today():
             rows = _maybe_inject_live_candle(request, symbol, rows, asset_type)
@@ -1112,8 +1140,9 @@ def get_minute_range(
     request: Request,
     symbol: str = Query(..., description="标的代码"),
     days: int = Query(10, ge=1, le=20, description="最近交易日数量"),
+    as_of: date | None = None,
 ):
-    """读取单只标的最近 N 个已落库交易日的分钟 K。"""
+    """读取截至所选日期（默认今日）最近 N 个交易日的分钟 K。"""
     import polars as pl
 
     repo = request.app.state.repo
@@ -1138,7 +1167,8 @@ def get_minute_range(
             pref_key="minute_batch_compress",
         )
 
-    end = cn_today()
+    today = cn_today()
+    end = min(as_of, today) if as_of else today
     start = end - timedelta(days=days * 3 + 20)
     minute = repo.get_minute_range([symbol], start, end, asset_type=asset_type)
     if minute.is_empty() or "datetime" not in minute.columns:
@@ -1165,7 +1195,7 @@ def get_minute_range(
     for trade_date in trade_dates:
         day = minute.filter(pl.col("_trade_date") == trade_date).sort("datetime")
         partial = False
-        if trade_date < end:
+        if trade_date < today:
             bad, _ = minute_gaps.incomplete_minute_groups(day, daily_dir, trade_date.isoformat(), minute_gaps.FULL_DAY_BARS)
             partial = not bad.is_empty()
         sessions.append({
@@ -1797,15 +1827,22 @@ async def minute_migrate(request: Request):
     返回 { partitions, converted_symbols, skipped_no_daily, failed, marked }。
     """
     import asyncio
+    from contextlib import nullcontext
 
     repo = request.app.state.repo
+    qs = getattr(request.app.state, "quote_service", None)
+    mrs = getattr(request.app.state, "minute_refresh", None)
+
+    def migrate():
+        with qs.paused() if qs else nullcontext(), mrs.paused() if mrs else nullcontext():
+            stats = minute_adjust.migrate_minute_to_raw(repo.store.data_dir, write_lock=repo._write_lock)
+            if stats.get("marked"):
+                with repo._write_lock:
+                    repo.invalidate_live_minute_cache()
+            return stats
+
     loop = asyncio.get_event_loop()
-    stats = await loop.run_in_executor(
-        _long_task_executor,
-        lambda: minute_adjust.migrate_minute_to_raw(
-            repo.store.data_dir, write_lock=repo._write_lock,
-        ),
-    )
+    stats = await loop.run_in_executor(_long_task_executor, migrate)
     if stats.get("marked"):
         from app.jobs.daily_pipeline import _refresh_single_view
         _refresh_single_view(repo, "kline_minute")
@@ -1839,15 +1876,21 @@ async def clear_minute(request: Request):
             removed = result[0] if result else 0
         except Exception:
             pass
-        # 仅删 kline_minute 目录, 绝不触碰其他目录
+    # 清空内存与磁盘的同一批分钟，普通增量请求拿到旧版本后不能补写回来。
+    with repo._write_lock:
         shutil.rmtree(minute_dir, ignore_errors=True)
+        repo.invalidate_live_minute_cache()
 
     # 刷新视图 (重建空视图)
     from app.jobs.daily_pipeline import _refresh_single_view
     _refresh_single_view(repo, "kline_minute")
 
     from app.api.data import invalidate_storage_cache
+    from app.services import index_equal_weight, sector_rotation
+
     invalidate_storage_cache()
+    sector_rotation.invalidate_cache()
+    index_equal_weight.clear_cache()
 
     logger.info("minute K cleared: %d rows removed", removed)
     return {"status": "ok", "removed": removed}

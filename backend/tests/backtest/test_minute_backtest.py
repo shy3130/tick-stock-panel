@@ -15,12 +15,15 @@ StrategyBacktestService.run() 的 minute_filter 分支:
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
 
+from app.backtest import dynamic_daily
 from app.backtest.engine import BacktestEngine
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.strategy.engine import StrategyEngine
@@ -57,8 +60,7 @@ def filter_minute_history(df, params, *, daily=None):
     )
     joined = df.join(prev, on="symbol", how="inner")
     hits = joined.filter(pl.col("close") > pl.col("prev_close") * 1.05)
-    if hits.is_empty():
-        return pl.DataFrame()
+    # 截断到触发分钟前时，空结果也要保留 symbol 等列供基础行情联表。
     return (
         hits.sort("datetime").group_by("symbol").first()
         .select(
@@ -321,6 +323,12 @@ def test_exit_reuses_daily_next_open(scenario):
     assert trade["exit_price"] == pytest.approx(next_open, abs=1e-6)
 
 
+def test_full_minute_holding_window_overflow_is_reported(scenario):
+    service, _, days, _ = scenario
+    result = service.run(_config(days["t1"], days["t3"], mode="full", overrides={"max_hold_days": 10**9}))
+    assert "超出可回测的日期范围" in (result.error or "")
+
+
 def test_guards(scenario, tmp_path):
     service, panel, days, _ = scenario
     # 信号触发卖出离场口径不支持 (通用校验或分钟分支守卫, 任一拒绝即可)
@@ -330,6 +338,199 @@ def test_guards(scenario, tmp_path):
     empty_service = _make_service(tmp_path, panel, {})
     result = empty_service.run(_config(days["t1"], days["t3"]))
     assert "分钟K" in (result.error or "")
+
+
+def test_dynamic_minute_replay_requires_the_ordinary_worker_and_keeps_fill_guards(scenario, tmp_path):
+    service, _, days, _ = scenario
+    service.engine.repo.store = SimpleNamespace(data_dir=tmp_path)
+    cfg = _config(days["t1"], days["t3"], price_basis="dynamic")
+    assert "独立回测工作进程" in service.run(cfg).error
+    cfg.minute_fill = True
+    assert "关闭「分钟 K 成交」" in service.run(cfg).error
+    cfg.minute_fill = False
+    cfg.exit_fill = "signal_next_minute"
+    assert "日线成交口径" in service.run(cfg).error
+
+
+@pytest.fixture()
+def dynamic_minute(tmp_path, monkeypatch):
+    """两次除权分别落在入场和出场日。前复权输入故意与当日交易价格不同。"""
+    days = _trading_days(12)
+    entry, exit_day = days[-3:-1]
+    symbol = "000001.SZ"
+    factor = (pl.when(pl.col("date") >= exit_day).then(4.0)
+              .when(pl.col("date") >= entry).then(2.0).otherwise(1.0))
+    price = (pl.when(pl.col("date") >= exit_day).then(5.4)
+             .when(pl.col("date") >= entry).then(10.6).otherwise(20.0))
+    panel = _daily_panel(days, [symbol]).with_columns(
+        *[(price * factor / 8).alias(name) for name in dynamic_daily.OHLC],
+        price.alias("raw_close"), price.alias("raw_high"), price.alias("raw_low"),
+        pl.lit(0.01).alias("turnover_rate"), pl.lit(False).alias("signal_broken_limit_up"),
+    )
+    quotes = panel.select("symbol", "date", *[price.alias(c) for c in dynamic_daily.PRICE_COLUMNS])
+    frames = {entry: _minute_frame(entry, [(symbol, "09:35", 10.60)])}
+    service = _make_service(tmp_path, panel, frames)
+    engine = service.engine
+    repo = engine.repo
+    repo.store = SimpleNamespace(data_dir=tmp_path)
+    repo.get_backtest_raw_daily = lambda *_: quotes
+    repo.get_instruments_asset = lambda *_: pl.DataFrame()
+    repo.get_minute_for_backtest = repo.get_minute_by_dates
+    repo.get_minute_by_dates = lambda *_: pytest.fail("动态复权不能读图表前复权分钟")
+    # 走实际的原始日 K 关联与特征计算，只替换磁盘读取和签名扩展。
+    del engine.load_panel_for_backtest
+    engine.load_panel = lambda *_, **kw: panel
+    engine.data_generation = lambda *_: "stable"
+
+    class Replay:
+        extension_reference = SimpleNamespace(model_dump=lambda **_: {"version": "0.1.0a2"})
+
+        def check(self):
+            pass
+
+        def continuous_panel(self, frame, *_):
+            return frame.with_columns(
+                factor.alias(dynamic_daily.REPLAY_SCALE),
+                *[(pl.col(f"raw_{c}") * factor).alias(c) for c in dynamic_daily.OHLC],
+            )
+
+        def execution_panel(self, frame, scale_col):
+            return frame.with_columns(pl.col(dynamic_daily.REPLAY_SCALE).alias(scale_col))
+
+    @contextmanager
+    def open_replay(_):
+        replay = Replay()
+        token = dynamic_daily._REPLAY.set(replay)
+        try:
+            yield replay
+        finally:
+            dynamic_daily._REPLAY.reset(token)
+
+    monkeypatch.setattr(dynamic_daily, "open_dynamic_replay", open_replay)
+    return service, _config(entry, days[-1], price_basis="dynamic", commission_pct=0,
+                            stamp_tax_pct=0, slippage_bps=0, fees_pct=0), frames
+
+
+@pytest.mark.parametrize("mode", ["position", "full"])
+def test_dynamic_minute_uses_today_factor_for_history_and_raw_prices_for_fills(dynamic_minute, mode):
+    service, cfg, _ = dynamic_minute
+    cfg.mode = mode
+    result = service.run(cfg)
+    assert not result.error, result.error
+    trade, = result.trades
+    assert trade["entry_date"] == f"{cfg.start} 09:35"
+    assert trade["exit_date"] == str(cfg.start + timedelta(days=1))
+    assert trade["entry_price"] == pytest.approx(10.60)
+    assert trade["exit_price"] == pytest.approx(5.40)
+    assert trade["pnl_pct"] == pytest.approx(5.40 * 2 / 10.60 - 1, abs=1e-5)
+    assert result.stats["execution_price_basis"] == "raw_minute_entry_daily_exit"
+    assert result.config["price_basis"] == "dynamic"
+
+
+def test_dynamic_minute_rejects_limit_up_on_the_effective_day(dynamic_minute):
+    service, cfg, frames = dynamic_minute
+    frames[cfg.start] = _minute_frame(cfg.start, [("000001.SZ", "09:35", 11.00)])
+    assert "未产生买入信号" in service.run(cfg).error
+
+
+def test_dynamic_minute_delegates_execution_to_installed_engine(dynamic_minute, monkeypatch):
+    from tivelo_backtest import __version__ as engine_version
+    from tivelo_backtest.legacy import minute_strategy
+
+    service, cfg, _ = dynamic_minute
+    calls = []
+    execute = minute_strategy.run_minute_backtest
+
+    def observe(panel, matcher, **options):
+        assert options["price_view"] is dynamic_daily.current_replay()
+        assert options["minute_prices_are_raw"]
+        assert not matcher.minute_fill
+        run = execute(panel, matcher, **options)
+        calls.append(run)
+        return run
+
+    monkeypatch.setattr(minute_strategy, "run_minute_backtest", observe)
+    result = service.run_with_evidence(cfg)
+    assert not result.error, result.error
+    run, = calls
+    assert result.trades[0]["entry_price"] == run.simulation.trades[0].entry_price
+    assert result.trades[0]["pnl_pct"] == run.simulation.trades[0].pnl_pct
+    assert result.evidence["runtime"]["tivelo_backtest"] == engine_version
+
+
+def test_dynamic_minute_keeps_exchange_price_precision_at_lot_boundary(dynamic_minute):
+    service, cfg, _ = dynamic_minute
+    cfg.initial_capital = 106_000
+    cfg.max_positions = 1
+    result = service.run(cfg)
+    assert not result.error, result.error
+    trade, = result.trades
+    assert trade["shares"] == 10_000
+    assert trade["entry_value"] == 106_000
+
+
+def test_dynamic_minute_charges_fees_and_slippage_once_across_split(dynamic_minute):
+    service, cfg, _ = dynamic_minute
+    cfg.initial_capital = 110_000
+    cfg.max_positions = 1
+    cfg.commission_pct, cfg.stamp_tax_pct, cfg.slippage_bps = 0.0002, 0.001, 5
+    result = service.run(cfg)
+    assert not result.error, result.error
+    trade, = result.trades
+    buy = 10_300 * 10.60 * (1 + 0.0002 + 0.0005)
+    sell = 20_600 * 5.40 * (1 - 0.0002 - 0.001 - 0.0005)
+    assert trade["entry_value"] == round(buy, 2)
+    assert trade["exit_value"] == round(sell, 2)
+    assert trade["pnl_pct"] == pytest.approx(sell / buy - 1, abs=1e-6)
+
+
+def test_dynamic_minute_audits_a_signal_day_even_when_calendar_samples_miss_it(dynamic_minute, monkeypatch):
+    from app.backtest.evidence import EvidenceRecorder
+
+    service, cfg, frames = dynamic_minute
+    frames[cfg.start] = _minute_frame(cfg.start, [
+        ("000001.SZ", "09:34", 10.10), ("000001.SZ", "09:35", 10.60), ("000001.SZ", "09:36", 10.65),
+    ])
+    monkeypatch.setattr(EvidenceRecorder, "minute_sample_days", staticmethod(lambda days: set()))
+    result = service.run_with_evidence(cfg)
+    assert not result.error, result.error
+    assert result.evidence["data"]["daily_price_basis"] == "dynamic"
+    assert "raw_execution_quotes" in result.evidence["data"]["datasets"]
+    assert result.evidence["lookahead"]["status"] == "passed"
+    assert any(check["compared_values"] > 0 for check in result.evidence["lookahead"]["checks"])
+
+
+def test_dynamic_minute_rejects_missing_raw_daily_bar(dynamic_minute):
+    service, cfg, _ = dynamic_minute
+    repo = service.engine.repo
+    quotes = repo.get_backtest_raw_daily().filter(pl.col("date") != cfg.start)
+    repo.get_backtest_raw_daily = lambda *_: quotes
+    assert "原始日 K" in service.run(cfg).error
+
+
+def test_dynamic_minute_reloads_both_price_inputs_after_generation_change(dynamic_minute, monkeypatch):
+    from app.enriched_generation import EnrichedGenerationUnavailableError
+
+    service, cfg, _ = dynamic_minute
+    engine = service.engine
+    quotes = engine.repo.get_backtest_raw_daily()
+    checks = []
+
+    def verify_generation(asset_type, generation):
+        checks.append((asset_type, generation))
+        if len(checks) == 1:
+            # 第一批原价有偏差，重试后必须丢弃。
+            raise EnrichedGenerationUnavailableError("publishing")
+
+    def read_quotes(*_):
+        return quotes if checks else quotes.with_columns(pl.lit(8.0).alias("raw_open"))
+
+    monkeypatch.setattr(engine, "assert_data_generation", verify_generation)
+    monkeypatch.setattr(engine.repo, "get_backtest_raw_daily", read_quotes)
+    result = service.run(cfg)
+    assert not result.error, result.error
+    assert len(checks) == 2
+    assert result.trades[0]["exit_price"] == 5.40
 
 
 def test_adjusted_panel_entry_price_not_double_discounted(tmp_path):

@@ -17,8 +17,11 @@ interface Props {
   symbol: string
   renderer?: ChartRenderer
   days: number
+  asOf?: string
   height?: number
   refetchIntervalMs?: number
+  linkedPrice?: number | null
+  onPriceHover?: (price: number | null) => void
   onPriceDoubleClick?: (price: number, currentPrice: number) => void
   priceLines?: { value: number; label?: string; color?: string }[]
 }
@@ -32,30 +35,35 @@ export function StockMultiDayIntradayChart({
   renderer = 'echarts',
   customIndicators = false,
   days,
+  asOf,
   height = 420,
   refetchIntervalMs,
+  linkedPrice,
+  onPriceHover,
   onPriceDoubleClick,
   priceLines,
 }: Props) {
   const queryClient = useQueryClient()
   const history = useQuery({
-    ...klineMinuteRangeQueryOptions(symbol, days),
+    ...klineMinuteRangeQueryOptions(symbol, days, asOf),
     enabled: !!symbol,
   })
   const latest = useQuery({
-    // live: 当日盘中直接实时拉取, 不被分钟增量落盘的本地分区(≥60s一轮)拖慢
-    ...klineMinuteQueryOptions(symbol, undefined, true),
+    // 实时模式补今天的动态分钟线，回看模式只补所选交易日。
+    ...klineMinuteQueryOptions(symbol, asOf, !asOf),
     enabled: !!symbol,
-    refetchInterval: minuteRefetchInterval(refetchIntervalMs),
+    refetchInterval: minuteRefetchInterval(asOf ? undefined : refetchIntervalMs),
   })
 
   const sessions = useMemo(() => {
     const byDate = new Map<string, MinuteKlineSession>()
-    for (const session of history.data?.sessions ?? []) byDate.set(session.date, session)
+    for (const session of history.data?.sessions ?? []) {
+      if (!asOf || session.date <= asOf) byDate.set(session.date, session)
+    }
 
     const latestDate = latest.data?.date
     const latestRows = latest.data?.rows ?? []
-    if (latestDate && latestRows.length > 0) {
+    if (latestDate && (!asOf || latestDate === asOf) && latestRows.length > 0) {
       const existing = byDate.get(latestDate)
       // 补齐落盘后，短缓存/延迟响应中的实时序列可能比本地历史尾部更旧。
       const existingTail = existing?.rows.at(-1)?.datetime
@@ -71,7 +79,7 @@ export function StockMultiDayIntradayChart({
     return Array.from(byDate.values())
       .sort((left, right) => left.date.localeCompare(right.date))
       .slice(-days)
-  }, [days, history.data?.sessions, latest.data])
+  }, [days, asOf, history.data?.sessions, latest.data])
 
   const syncMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol, days),
@@ -98,11 +106,14 @@ export function StockMultiDayIntradayChart({
   const loading = sessions.length === 0 && (history.isLoading || latest.isLoading)
   const queryError = sessions.length === 0 ? history.error ?? latest.error : null
   const isIndex = history.data?.asset_type === 'index' || latest.data?.asset_type === 'index'
+  const canSync = !asOf && !isIndex
+  const syncing = canSync && syncMinute.isPending
+  const hasLocalHistory = history.isSuccess && !history.isPlaceholderData
   // 缺口只按本地落库的历史 session 数计算: 当日实时 (latest, 盘中不落盘) 只合并进
   // sessions 供绘图, 若参与计数会把缺口撑成 0, 提示条与自动补齐将永不触发 (issue #305)
   const localSessionCount = history.data?.sessions?.length ?? 0
-  const missingDays = Math.max(0, days - localSessionCount)
-  const showCoverage = !history.isPlaceholderData && sessions.length > 0 && missingDays > 0 && !isIndex
+  const missingDays = Math.max(0, days - (asOf ? sessions.length : localSessionCount))
+  const showCoverage = hasLocalHistory && sessions.length > 0 && missingDays > 0 && !isIndex
 
   const partialDates = history.isPlaceholderData ? [] : (history.data?.sessions ?? [])
     .filter(session => session.partial && sessions.some(s => s.date === session.date))
@@ -113,9 +124,9 @@ export function StockMultiDayIntradayChart({
   const autoSyncRef = useRef<string | null>(null)
   const autoSyncFailsRef = useRef<Map<string, number>>(new Map())
   useEffect(() => {
-    if (!symbol) return
-    // 后端没运行时 history 会 error, 此时 missingDays 计算无意义, 跳过
-    if (history.error || history.isPlaceholderData || loading || isIndex || localSessionCount >= days) return
+    if (!symbol || !canSync) return
+    // 先等本地查询完成，单日实时线提前返回时还不知道有没有缺口。
+    if (!hasLocalHistory || loading || localSessionCount >= days) return
     if (syncMinute.isPending) return
 
     const key = `${symbol}:${days}`
@@ -123,9 +134,9 @@ export function StockMultiDayIntradayChart({
     if ((autoSyncFailsRef.current.get(key) ?? 0) >= 2) return  // 连续失败达上限, 停止自动重试(提示条保留手动重试)
     autoSyncRef.current = key
     syncMinute.mutate()
-  }, [symbol, days, localSessionCount, loading, isIndex, history.error, history.isPlaceholderData, syncMinute.isPending])
+  }, [symbol, days, localSessionCount, loading, canSync, hasLocalHistory, syncMinute.isPending])
 
-  const chartHeight = Math.max(260, height - (showCoverage || syncMinute.isPending ? 32 : 0) - (partialDates.length ? 32 : 0))
+  const chartHeight = Math.max(260, height - (showCoverage || syncing ? 32 : 0) - (partialDates.length ? 32 : 0))
   const customChart = renderer === 'lightweight' && customIndicators
   const Chart = customChart ? CustomIntraday : renderer === 'lightweight' ? LightweightIntraday : EChartsMultiDayIntraday
 
@@ -157,7 +168,7 @@ export function StockMultiDayIntradayChart({
   if (sessions.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center gap-3 text-xs" style={{ height }}>
-        {syncMinute.isPending ? (
+        {syncing ? (
           <>
             <Loader2 className="h-5 w-5 animate-spin text-accent" />
             <span className="text-secondary">正在获取近 {days} 日分钟 K…</span>
@@ -165,7 +176,7 @@ export function StockMultiDayIntradayChart({
         ) : (
           <>
             <span className="text-muted">{isIndex ? '指数暂无分钟数据' : '本地暂无可展示的分钟数据'}</span>
-            {!isIndex && (
+            {canSync && (
               <button
                 type="button"
                 onClick={() => syncMinute.mutate()}
@@ -177,26 +188,26 @@ export function StockMultiDayIntradayChart({
             )}
           </>
         )}
-        {syncMinute.isError && <span className="max-w-md text-center text-danger">{errorMessage(syncMinute.error)}</span>}
+        {canSync && syncMinute.isError && <span className="max-w-md text-center text-danger">{errorMessage(syncMinute.error)}</span>}
       </div>
     )
   }
 
   return (
     <div className={renderer === 'lightweight' ? 'min-w-0 overflow-hidden rounded-lg border border-border/70 bg-base/20' : undefined} style={{ height: renderer === 'lightweight' ? undefined : height, minHeight: height }}>
-      {(showCoverage || (syncMinute.isPending && !isIndex)) && (
+      {(showCoverage || syncing) && (
         <div className="flex h-8 items-center justify-between gap-3 border-b border-border/60 bg-elevated/40 px-3 text-[11px]">
-          {syncMinute.isPending ? (
+          {syncing ? (
             <span className="truncate text-accent flex items-center gap-1.5">
               <Loader2 className="h-3 w-3 animate-spin" />
               正在补齐最近 {days} 日分时数据…
             </span>
-          ) : syncMinute.isError ? (
+          ) : canSync && syncMinute.isError ? (
             <span className="truncate text-muted">当前 {sessions.length} 日，目标 {days} 日 — 补齐失败</span>
           ) : (
             <span className="truncate text-muted">当前 {sessions.length} 个交易日数据，目标 {days} 日</span>
           )}
-          {!syncMinute.isPending && (
+          {canSync && !syncMinute.isPending && (
             <button
               type="button"
               onClick={() => {
@@ -228,10 +239,12 @@ export function StockMultiDayIntradayChart({
         sessions={sessions}
         height={chartHeight}
         onPriceDoubleClick={onPriceDoubleClick}
+        linkedPrice={linkedPrice}
+        onPriceHover={onPriceHover}
         priceLines={priceLines}
       />
       </Suspense>
-      {syncMinute.isError && (
+      {canSync && syncMinute.isError && (
         <div className="px-3 pt-1 text-center text-[11px] text-danger">{errorMessage(syncMinute.error)}</div>
       )}
     </div>

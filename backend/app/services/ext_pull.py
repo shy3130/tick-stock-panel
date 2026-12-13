@@ -69,7 +69,7 @@ def outbound_headers(user_headers: dict[str, str] | None = None) -> dict[str, st
     }
 
 
-def _in_time_window(start: str | None, end: str | None) -> bool:
+def _in_time_window(start: str | None, end: str | None, now: datetime | None = None) -> bool:
     """检查当前北京时间是否在每日时间窗口内。
 
     start/end 为 "HH:MM" 格式。两者都为 None 时不限制(返回 True)。
@@ -82,11 +82,11 @@ def _in_time_window(start: str | None, end: str | None) -> bool:
     """
     if not start or not end:
         return True
-    now = cn_now().strftime("%H:%M")
+    clock = (now or cn_now()).strftime("%H:%M")
     if start <= end:
-        return start <= now < end
+        return start <= clock < end
     # 跨午夜: 如 22:00-02:00
-    return now >= start or now < end
+    return clock >= start or clock < end
 
 
 def _schedule_signature(pull) -> tuple:
@@ -103,19 +103,15 @@ def _schedule_signature(pull) -> tuple:
         pull.schedule_trading_only,
         pull.time_window_start,
         pull.time_window_end,
+        pull.full_pull_after,
     )
 
 
-def _full_pull_due(pull) -> bool:
-    """收盘后全量兜底是否待执行 (true 时允许在时间窗口外再拉一次)。
-
-    条件: 配了 since_param + full_pull_after; 当前已过兜底时刻; 且今日还没在
-    兜底时刻之后成功拉过 (按 last_run 判断)。拉成功后 last_run 更新, 本函数
-    当天就返回 False, 不会每个 interval 重复全量。
-    """
+def _full_pull_due(pull: PullConfig, now: datetime | None = None) -> bool:
+    """已到全量兜底时刻且今天尚未尝试时，允许在窗口外补采一次。"""
     if not getattr(pull, "since_param", None) or not getattr(pull, "full_pull_after", None):
         return False
-    now = cn_now()
+    now = now or cn_now()
     if now.strftime("%H:%M") < pull.full_pull_after:
         return False
     last_run = getattr(pull, "last_run", None)
@@ -843,6 +839,33 @@ def _today_target(now: datetime, hhmm: str) -> datetime:
     return now.replace(hour=int(hhmm[:2]), minute=int(hhmm[3:5]), second=0, microsecond=0)
 
 
+def _next_interval_window(now: datetime, pull: PullConfig) -> datetime | None:
+    """窗口外优先等到最近的采集窗口或全量兜底时刻。"""
+    start, end = pull.time_window_start, pull.time_window_end
+    clocks = []
+    if (start and end and start != end and SCHEDULE_TIME_RE.fullmatch(start)
+            and SCHEDULE_TIME_RE.fullmatch(end)):
+        clocks.append(start)
+    if pull.full_pull_after:
+        clocks.append(pull.full_pull_after)
+
+    targets = []
+    for hhmm in clocks:
+        target = _today_target(now, hhmm)
+        if target <= now:
+            target += timedelta(days=1)
+        while pull.schedule_trading_only and target.weekday() >= 5:
+            target += timedelta(days=1)
+        targets.append(target)
+    return min(targets, default=None)
+
+
+def _can_run_interval_pull(now: datetime, pull: PullConfig) -> bool:
+    if _in_time_window(pull.time_window_start, pull.time_window_end, now):
+        return True
+    return (not pull.schedule_trading_only or now.weekday() < 5) and _full_pull_due(pull, now)
+
+
 def _ran_at_or_after(pull: PullConfig, target: datetime) -> bool:
     """上次执行 (last_run, UTC ISO) 是否已不早于 target — 重启后不重复拉当天。
 
@@ -1140,9 +1163,20 @@ class PullScheduler:
                     await self._run_daily_at(config.id, store, pull.schedule_time)
                     continue
 
+                now = cn_now()
+                if not _can_run_interval_pull(now, pull):
+                    target = _next_interval_window(now, pull)
+                    next_run = target.astimezone(UTC).isoformat() if target is not None else None
+                    if pull.next_run != next_run:
+                        pull.next_run = next_run
+                        await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
+                    wait = (target - cn_now()).total_seconds() if target is not None else _DAILY_POLL_SECONDS
+                    await asyncio.sleep(min(_DAILY_POLL_SECONDS, max(wait, 0)))
+                    continue
+
                 # 仅交易日检查 (间隔制同样生效，便于 09:15-09:25 高频多盘采集跳过休市日)
                 if pull.schedule_trading_only:
-                    is_td = await asyncio.to_thread(_is_trading_day, cn_now())
+                    is_td = await asyncio.to_thread(_is_trading_day, now)
                     if is_td is False:
                         if (
                             fresh.pull.last_status != "skipped"
@@ -1156,38 +1190,25 @@ class PullScheduler:
                         interval = _interval_seconds(pull)
                         await self._sleep_interval_reloading(config.id, store, interval)
                         continue
-
-                # 时间窗口检查: 不在窗口内则跳过本次拉取。
-                # 例外: 配置了 full_pull_after 时, 过了兜底时刻仍允许执行一次,
-                # 让收盘后的整日全量兜底真正跑起来 (否则窗口外永远 skip)。
-                if not _in_time_window(pull.time_window_start, pull.time_window_end) \
-                        and not _full_pull_due(pull):
-                    fresh.pull.last_run = datetime.now(UTC).isoformat()
-                    fresh.pull.last_status = "skipped"
-                    fresh.pull.last_message = "不在拉取时间窗口内"
-                    await run_ext_data_io(store.upsert, fresh, keep_strategy_cache=True)
-                    logger.info("PullScheduler: %s skipped (outside time window)", config.id)
-                    interval = _interval_seconds(pull)
-                    await self._sleep_interval_reloading(config.id, store, interval)
-                    continue
+                    checked_at = cn_now()
+                    if checked_at.date() != now.date() or not _can_run_interval_pull(checked_at, pull):
+                        continue
 
                 # 先执行一次 (启用即拉取, 让用户立刻看到生效)
                 await self._execute_pull(fresh, store)
 
-                # 间隔取自最新配置 (每次重新读取, 修复改间隔不生效)
-                interval = _interval_seconds(pull)
-                # 预告下次运行时间, 供前端展示
-                next_dt = datetime.now(UTC).timestamp() + interval
                 latest = await run_ext_data_io(store.get, config.id)
-                if latest and latest.pull:
-                    latest.pull.next_run = datetime.fromtimestamp(
-                        next_dt, tz=UTC
-                    ).isoformat()
-                    await run_ext_data_io(store.upsert, latest, keep_strategy_cache=True)
+                if not latest or not latest.pull or not latest.pull.enabled:
+                    break
+                now = cn_now()
+                pull = latest.pull
+                if pull.schedule_time or not _can_run_interval_pull(now, pull):
+                    continue
+                interval = _interval_seconds(pull)
+                pull.next_run = (now + timedelta(seconds=interval)).astimezone(UTC).isoformat()
+                await run_ext_data_io(store.upsert, latest, keep_strategy_cache=True)
 
                 await self._sleep_interval_reloading(config.id, store, interval)
-                if not self._running:
-                    break
         except asyncio.CancelledError:
             pass
 

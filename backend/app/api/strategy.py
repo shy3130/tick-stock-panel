@@ -196,7 +196,10 @@ def _strategy_detail(
     name = overrides.get("name", s.meta.get("name", "")) if overrides else s.meta.get("name", "")
     description = overrides.get("description", s.meta.get("description", "")) if overrides else s.meta.get("description", "")
 
+    from app.strategy_library import display_options
+
     return {
+        **display_options(s),
         "id": s.meta["id"],
         "name": name or s.meta.get("name", ""),
         "description": description or s.meta.get("description", ""),
@@ -225,6 +228,8 @@ def _strategy_detail(
         # 风控字段与 stop_loss 同口径: 用户保存的 override 优先, 否则回退策略定义值。
         # 否则策略设置里保存的止盈/移动止损不会回显, 回测页也无法继承。
         "take_profit": overrides.get("take_profit", getattr(s, "take_profit", None)) if overrides else getattr(s, "take_profit", None),
+        "hold_limit_up": bool(overrides.get("hold_limit_up", getattr(s, "hold_limit_up", False))) if overrides else bool(getattr(s, "hold_limit_up", False)),
+        "take_profit_mode": (overrides.get("take_profit_mode", getattr(s, "take_profit_mode", "intraday")) if overrides else getattr(s, "take_profit_mode", "intraday")) or "intraday",
         "trailing_stop": overrides.get("trailing_stop", getattr(s, "trailing_stop", None)) if overrides else getattr(s, "trailing_stop", None),
         "trailing_take_profit_activate": overrides.get("trailing_take_profit_activate", getattr(s, "trailing_take_profit_activate", None)) if overrides else getattr(s, "trailing_take_profit_activate", None),
         "trailing_take_profit_drawdown": overrides.get("trailing_take_profit_drawdown", getattr(s, "trailing_take_profit_drawdown", None)) if overrides else getattr(s, "trailing_take_profit_drawdown", None),
@@ -571,6 +576,11 @@ def _validate_scoring_config(overrides: dict) -> None:
             raise HTTPException(status_code=400, detail=f"评分因子 {invalid[0]} 的方向无效")
     if "scoring_replace" in overrides and not isinstance(overrides["scoring_replace"], bool):
         raise HTTPException(status_code=400, detail="scoring_replace 必须是布尔值")
+    if overrides.get("hold_limit_up") is not None and not isinstance(overrides["hold_limit_up"], bool):
+        raise HTTPException(status_code=400, detail="hold_limit_up 必须是布尔值")
+    tp_mode = overrides.get("take_profit_mode")
+    if tp_mode is not None and tp_mode not in ("intraday", "close"):
+        raise HTTPException(status_code=400, detail="take_profit_mode 仅支持 intraday / close")
 
 
 def _strip_defaults(strategy_id: str, overrides: dict, engine) -> dict:
@@ -863,6 +873,10 @@ def save_strategy_code_core(
     except ValueError:
         existing = None
 
+    from app.strategy_library import is_local
+
+    if existing is not None and is_local(existing.file_path):
+        raise ValueError("本机策略由外部目录维护，不能在这里修改源码")
     if not legacy_ai_path and req.mode == "create":
         if req.target_source == "ai" and not sid.startswith("ai_"):
             raise ValueError("AI 策略 ID 必须以 ai_ 开头")
@@ -968,7 +982,11 @@ def get_strategy_source(strategy_id: str, request: Request):
     engine = _get_engine(request)
     s = _get_public_strategy(engine, strategy_id)
 
+    from app.strategy_library import is_local
+
     path = s.file_path
+    if is_local(path):
+        raise HTTPException(status_code=403, detail="本机策略由外部目录维护，不提供源码下载")
     if not path or not path.exists():
         raise HTTPException(status_code=404, detail="策略源文件不存在")
 

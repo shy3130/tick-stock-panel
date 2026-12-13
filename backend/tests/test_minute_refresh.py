@@ -14,10 +14,13 @@ monkeypatch 替换; 自定义源侧用内存 fake provider 走真实边界包装
 """
 from __future__ import annotations
 
-from datetime import datetime
+import threading
+from datetime import date, datetime, timedelta
 
 import polars as pl
+import pytest
 
+from app.repository import DataStore, KlineRepository
 from app.services import minute_refresh, preferences
 from app.services.minute_refresh import MinuteRefreshService, _in_continuous_session
 
@@ -45,14 +48,10 @@ class _FakeAppState:
         self.capabilities = _FakeCapSet(has_intraday_batch)
 
 
-class _FakeRepo:
-    def __init__(self, symbols: list[str]):
-        import threading
-        from pathlib import Path
+class _FakeRepo(KlineRepository):
+    def __init__(self, data_dir, symbols: list[str]):
+        super().__init__(DataStore(data_dir))
         self._inst = pl.DataFrame({"symbol": symbols})
-        self.store = type("S", (), {"data_dir": Path(".")})()
-        # 与真实仓库同契约: 分区读-改-写必须持仓库写锁
-        self._write_lock = threading.Lock()
 
     def get_instruments(self) -> pl.DataFrame:
         return self._inst
@@ -89,7 +88,7 @@ def _svc(tmp_path, monkeypatch, *, enabled=True, capability=True, in_hours=True,
             "app.services.kline_sync._resolve_full_minute_provider",
             lambda name: (custom, False, None),
         )
-    svc = MinuteRefreshService(_FakeRepo(["600000.SH"]))
+    svc = MinuteRefreshService(_FakeRepo(tmp_path, ["600000.SH"]))
     svc.set_app_state(_FakeAppState(capability))
     monkeypatch.setattr(minute_refresh, "_in_continuous_session", lambda now=None: in_hours)
     # 交易日探针默认未知 (None → 放行): 隔离真实网络探测, holiday 分支在
@@ -483,3 +482,148 @@ def test_status_endpoint_without_service():
     resp = client.get("/api/settings/minute-refresh/status")
     assert resp.status_code == 200
     assert resp.json() == {"available": False}
+
+
+def test_increment_round_skips_sealed_history_and_unchanged_today(tmp_path, monkeypatch):
+    """回归: 停牌股带回的已落盘往日分钟K在增量轮直接过滤；连续未变负载跳过重写当日大分区。"""
+    from app.services import kline_sync
+
+    svc = _svc(tmp_path, monkeypatch)
+    svc._repo.store.data_dir = tmp_path
+    today_day = date(2026, 8, 25)
+    old_day = today_day - timedelta(days=4)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: today_day)
+    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+
+    minute_dir = tmp_path / "kline_minute"
+    old_part = minute_dir / f"date={old_day.isoformat()}" / "part.parquet"
+    old_part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "datetime": [datetime(old_day.year, old_day.month, old_day.day, 15, 0)],
+        "open": [10.0], "high": [10.0], "low": [10.0], "close": [10.0],
+        "volume": [100.0], "amount": [1000.0],
+    }).write_parquet(old_part)
+
+    payload = pl.DataFrame({
+        "symbol": ["000001.SZ", "600000.SH"],
+        "datetime": [
+            datetime(old_day.year, old_day.month, old_day.day, 15, 0),
+            datetime(today_day.year, today_day.month, today_day.day, 10, 0),
+        ],
+        "open": [10.0, 20.0], "high": [10.0, 20.5], "low": [10.0, 19.9],
+        "close": [10.0, 20.2], "volume": [100.0, 500.0], "amount": [1000.0, 10100.0],
+    })
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", lambda: (payload, 1))
+
+    writes: list[list[str]] = []
+    real_write = kline_sync._write_minute_partition
+
+    def spy_write(df, out_dir):
+        writes.append(sorted(df["symbol"].to_list()))
+        return real_write(df, out_dir)
+
+    monkeypatch.setattr(kline_sync, "_write_minute_partition", spy_write)
+
+    svc._run_round()
+    assert writes == [["600000.SH"]]
+    assert svc.status()["last_rows"] == 1
+
+    # 同内容再跑一轮：直接跳过写盘，不再触发 _write_minute_partition
+    svc._run_round()
+    assert writes == [["600000.SH"]]
+    assert svc.status()["last_rows"] == 0
+
+
+@pytest.mark.parametrize("flush_by", ["interval", "session_end", "stop", "manual"])
+def test_pending_minutes_are_visible_before_atomic_flush(tmp_path, monkeypatch, flush_by):
+    from app.services import kline_sync, minute_adjust
+
+    svc = _svc(tmp_path, monkeypatch)
+    repo = svc._repo
+    day = date(2026, 8, 25)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: day)
+    monkeypatch.setattr(minute_refresh, "cn_now", lambda: datetime(2026, 8, 25, 10, 5))
+    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    frame = _inc_df().head(1)
+    part = tmp_path / "kline_minute" / f"date={day}" / "part.parquet"
+    sym = frame["symbol"][0]
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", lambda: (frame, 1))
+    svc._run_round()
+    first_version = repo.chart_history_version("minute", "stock", sym, day, day)
+    first_fp = part.stat().st_mtime_ns
+    frame = frame.with_columns(pl.lit(11.0).alias("close"), pl.lit(datetime(2026, 8, 25, 10, 5)).alias("datetime"))
+    svc._run_round()
+    assert part.stat().st_mtime_ns == first_fp
+    assert repo.chart_history_version("minute", "stock", sym, day, day) != first_version
+    assert repo.get_minute(sym, day)["close"].to_list() == [10.2, 11.0]
+    assert repo.get_minute_batch([sym], day)["close"].to_list() == [10.2, 11.0]
+    assert repo.get_minute_range([sym], day, day)["close"].to_list() == [10.2, 11.0]
+    assert repo.get_minute_by_dates([sym], [day])["close"].to_list() == [10.2, 11.0]
+    assert repo.get_persisted_minute_by_dates([sym], [day])["close"].to_list() == [10.2]
+    assert repo.get_minute_for_backtest([sym], [day])["close"].to_list() == [10.2]
+    assert svc._today_coverage_lag_minutes() == 0
+
+    if flush_by == "interval":
+        svc._last_disk_flush_at -= 61
+        svc._flush_pending()
+    elif flush_by == "session_end":
+        stop = threading.Event()
+        gates = iter([None, "outside_trading_hours", "outside_trading_hours"])
+        monkeypatch.setattr(svc, "_gate_reason", lambda: next(gates))
+        monkeypatch.setattr(stop, "wait", lambda _: stop.set())
+        svc._loop(stop)
+    elif flush_by == "stop":
+        svc.stop()
+    else:
+        svc._run_round(force_flush=True)
+
+    assert repo.get_pending_stock_minutes(day).is_empty()
+    assert pl.read_parquet(part)["close"].to_list() == [10.2, 11.0]
+
+
+def test_market_minute_reset_rejects_results_already_fetching(tmp_path, monkeypatch):
+    from app.services import kline_sync
+
+    svc = _svc(tmp_path, monkeypatch)
+    repo = svc._repo
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: date(2026, 8, 25))
+    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+
+    def fetch_after_clear():
+        with repo._write_lock:
+            repo.invalidate_live_minute_cache()
+        return _inc_df(), 1
+
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", fetch_after_clear)
+    svc._run_round()
+    assert repo._pending_stock_minutes is None
+    assert not list((tmp_path / "kline_minute").rglob("*.parquet"))
+
+
+def test_top_minute_on_disk_is_read_again_only_when_partition_changes(tmp_path, monkeypatch):
+    svc = _svc(tmp_path, monkeypatch)
+    day = date(2026, 8, 25)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: day)
+    monkeypatch.setattr(minute_refresh, "cn_now", lambda: datetime(2026, 8, 25, 10, 5))
+    part = tmp_path / "kline_minute" / f"date={day}" / "part.parquet"
+    part.parent.mkdir(parents=True)
+    _inc_df().write_parquet(part)
+    old_read = pl.read_parquet
+    reads = []
+
+    def track_read(path, *args, **kwargs):
+        reads.append(path)
+        return old_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(pl, "read_parquet", track_read)
+    assert svc._today_coverage_lag_minutes() == 5
+    assert svc._today_coverage_lag_minutes() == 5
+    assert reads == [part]
+
+    replacement = part.with_suffix(".tmp")
+    _inc_df().with_columns(pl.lit(datetime(2026, 8, 25, 10, 3)).alias("datetime")).write_parquet(replacement)
+    replacement.replace(part)
+    assert svc._today_coverage_lag_minutes() == 2
+    assert reads == [part, part]

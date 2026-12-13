@@ -226,6 +226,9 @@ def test_schedule_signature_tracks_timing_fields():
                    time_window_start="09:15", time_window_end="09:40")
     assert ext_pull._schedule_signature(a) != ext_pull._schedule_signature(d), "窗口变化要重建"
 
+    full = PullConfig.from_dict({**a.to_dict(), "time_field": "ts", "since_param": "since", "full_pull_after": "09:41"})
+    assert ext_pull._schedule_signature(a) != ext_pull._schedule_signature(full), "兜底时刻变化要重建"
+
 
 def test_refresh_reschedules_existing_task_on_interval_change(monkeypatch):
     """已有任务在旧节奏里长睡时, refresh 发现调度签名变化应重建任务。

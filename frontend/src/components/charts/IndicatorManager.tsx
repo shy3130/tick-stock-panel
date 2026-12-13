@@ -17,7 +17,8 @@ import {
   type ChartIndicatorDefinition, type ChartIndicatorLibrary, type IndicatorBar, type IndicatorEvaluation,
   type IndicatorLibraryResponse, type IndicatorOutput, type IndicatorParameter, type IndicatorView, type VolumeCompareSettings,
 } from '@/lib/custom-chart-indicators'
-import type { PlotSeries } from '@/lib/lightweight-model'
+import { isFlatBearishCandle } from '@/lib/chart-types'
+import { CHART_COLORS, chartBarTime, type PlotSeries } from '@/lib/lightweight-model'
 import { Modal } from '@/components/Modal'
 import { FinancialPlot } from './FinancialPlot'
 
@@ -32,6 +33,7 @@ DRAWICON(CROSS(短均线,长均线),LOW,1);`
 const clone = <T,>(value: T): T => JSON.parse(JSON.stringify(value))
 interface Props {
   initial: IndicatorLibraryResponse; initialId?: string; symbol: string; view: IndicatorView
+  evalTimeframe?: IndicatorView; periodCode?: number
   sourceRows: readonly object[]; onClose: () => void
 }
 interface Preview { scope: string; evaluation: IndicatorEvaluation; bars: IndicatorBar[]; sequence: number }
@@ -92,32 +94,46 @@ function IndicatorRow({ definition, index, count, label, selected, busy, onSelec
   </li>
 }
 
-function PreviewChart({ preview, view, volumeCompare }: { preview: Preview; view: IndicatorView; volumeCompare?: VolumeCompareSettings }) {
+function PreviewChart({ preview, view, evalTimeframe, volumeCompare }: { preview: Preview; view: IndicatorView; evalTimeframe: IndicatorView; volumeCompare?: VolumeCompareSettings }) {
+  const preserveLunch = evalTimeframe === 'minute' && view === 'daily'
   const series = useMemo<PlotSeries[]>(() => {
-    const result = indicatorPlotSeries(preview.evaluation, view, 0).map(s => ({ ...s, pane: 0 }))
+    const result = indicatorPlotSeries(preview.evaluation, evalTimeframe, 0, preserveLunch).map(s => ({ ...s, pane: 0 }))
     if (preview.evaluation.results[0]?.pane === 'main') {
       if (view === 'daily') result.unshift({ id: 'preview-price', type: 'Candlestick', pane: 0,
-        data: preview.bars.map(r => ({ time: r.time, open: r.open!, high: r.high!, low: r.low!, close: r.close })) })
+        data: preview.bars.map((r, idx) => {
+          const open = r.open ?? r.close
+          return {
+            time: chartBarTime(r.time, evalTimeframe),
+            open,
+            high: r.high ?? r.close,
+            low: r.low ?? r.close,
+            close: r.close,
+            ...(isFlatBearishCandle({ open, close: r.close }, preview.bars[idx - 1]?.close)
+              ? { color: CHART_COLORS.down, wickColor: CHART_COLORS.down }
+              : {}),
+          }
+        }) })
       else result.unshift(...indicatorPlotSeries({ ...preview.evaluation, results: [{
         id: 'preview-price', name: '价格', pane: 'main', format: 'price', precision: 2, reset_daily: false,
         outputs: [{ key: 'PRICE', label: '价格', style: 'line', color: '#9ca3af', values: preview.bars.map(r => r.close) }],
-      }] }, view, 0))
+      }] }, evalTimeframe, 0, preserveLunch))
     }
     return result
-  }, [preview, view])
+  }, [preview, view, evalTimeframe, preserveLunch])
   const annotations = useMemo(() => {
     const indicator = preview.evaluation.results[0]
-    const base = { dates: preview.evaluation.times, drawings: indicatorPaneDrawings(preview.evaluation, view, 0)[0] ?? [] }
+    const base = { dates: preview.evaluation.times, drawings: indicatorPaneDrawings(preview.evaluation, evalTimeframe, 0, preserveLunch)[0] ?? [] }
     if (view !== 'daily' || !volumeCompare || !indicator || !hasVolumeOutput(indicator)) return base
-    const rows = preview.bars.map(row => ({ date: row.time, open: row.open!, high: row.high!, low: row.low!, close: row.close, volume: row.volume ?? undefined }))
-    return { ...base, labels: volumeRatioLabels(rows, preview.evaluation.times, indicator, volumeCompare),
+    const rows = preview.bars.map(row => ({ date: row.time, open: row.open ?? row.close, high: row.high ?? row.close, low: row.low ?? row.close, close: row.close, volume: row.volume ?? undefined }))
+    return { ...base, labels: volumeRatioLabels(rows, preview.evaluation.times, indicator, volumeCompare, evalTimeframe),
       readouts: volumeRatioReadout(rows, rows.length - 1, volumeCompare) }
-  }, [preview, view, volumeCompare])
+  }, [preview, view, evalTimeframe, preserveLunch, volumeCompare])
   return <FinancialPlot scope={`indicator-preview:${preview.sequence}`} series={series} height={220} paneHeights={[1]}
     annotations={annotations} visibleBars="all" intraday={view === 'minute'} />
 }
 
-export function IndicatorManager({ initial, initialId, symbol, view, sourceRows, onClose }: Props) {
+export function IndicatorManager({ initial, initialId, symbol, view, evalTimeframe, periodCode, sourceRows, onClose }: Props) {
+  const activeTimeframe = evalTimeframe ?? view
   const queryClient = useQueryClient()
   const wide = useMediaQuery('(min-width: 1024px)')
   const sidebar = useMediaQuery('(min-width: 640px)')
@@ -158,7 +174,7 @@ export function IndicatorManager({ initial, initialId, symbol, view, sourceRows,
   const volumeCompare = view === 'daily' && definition && hasVolumeOutput(definition)
     ? selection?.volume_compare ?? legacyVolumeCompareSettings() : undefined
   const resolved = useMemo(() => definition ? { ...definition, parameters: definition.parameters.map(p => ({ ...p, value: selection?.parameters[p.name] ?? p.value })) } : undefined, [definition, selection])
-  const previewScope = `${symbol}:${view}:${JSON.stringify(resolved)}`
+  const previewScope = `${symbol}:${view}:${activeTimeframe}:${periodCode ?? ''}:${JSON.stringify(resolved)}`
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved.library)
   const label = view === 'daily' ? '日K' : '分时'
   const showLibrary = sidebar || libraryOpen
@@ -284,7 +300,7 @@ export function IndicatorManager({ initial, initialId, symbol, view, sourceRows,
   }
   const runPreview = async () => {
     if (!resolved || saving || exporting || previewPending) return
-    const bars = indicatorBars(sourceRows, view)
+    const bars = indicatorBars(sourceRows, activeTimeframe)
     previewController.current?.abort()
     const controller = new AbortController()
     previewController.current = controller
@@ -294,7 +310,13 @@ export function IndicatorManager({ initial, initialId, symbol, view, sourceRows,
       if (controller.signal.aborted) return
       if (!bars.length) { setParsedScope(previewScope); setHelpOpen(false); setMobilePreview(true); return }
       setParsedScope('')
-      const evaluation = await api.evaluateChartIndicators({ symbol, timeframe: view, definitions: [resolved], rows: bars }, controller.signal)
+      const evaluation = await api.evaluateChartIndicators({
+        symbol,
+        timeframe: activeTimeframe,
+        ...(periodCode != null ? { period_code: periodCode } : {}),
+        definitions: [resolved],
+        rows: bars,
+      }, controller.signal)
       if (controller.signal.aborted) return
       if (evaluation.errors.length) { setError(evaluation.errors.map(e => e.message).join('；')); return }
       setPreview({ scope: previewScope, bars, evaluation, sequence: ++previewSequence.current })
@@ -562,7 +584,7 @@ export function IndicatorManager({ initial, initialId, symbol, view, sourceRows,
                   </section> : <section aria-label="指标预览" className="space-y-4">
                     <div><h3 className="text-xs font-medium text-foreground">{definition.name || '当前指标'}</h3><p className="mt-1 text-xs text-secondary">{symbol} · {label} · 当前行情快照</p></div>
                     {shownPreview ? <>
-                      <div className="overflow-hidden rounded-card border border-border bg-base"><PreviewChart preview={shownPreview} view={view} volumeCompare={volumeCompare} /></div>
+                      <div className="overflow-hidden rounded-card border border-border bg-base"><PreviewChart preview={shownPreview} view={view} evalTimeframe={activeTimeframe} volumeCompare={volumeCompare} /></div>
                       <div className="flex flex-wrap gap-x-4 gap-y-2 border-y border-border/60 py-2">{shownPreview.evaluation.results[0]?.outputs.filter(output => !output.hidden).map(output => <div key={output.key} className="inline-flex min-w-0 items-baseline gap-2"><span className="truncate text-[11px] text-secondary">{output.label}</span><span className="font-mono text-xs" style={{ color: output.color }}>{output.values.at(-1)?.toFixed(definition.precision) ?? '—'}</span></div>)}</div>
                       {shownPreview.evaluation.warnings.map(message => <p key={message} className="text-xs leading-6 text-secondary">{message}</p>)}
                       <p className="text-[11px] leading-6 text-secondary">预览使用当前草稿，不会自动保存修改。</p>

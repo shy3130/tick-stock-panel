@@ -2,12 +2,18 @@
 .stock-chart-pair-container { container: stock-chart-pair / inline-size; }
 .stock-chart-pair { display: grid; grid-template-columns: minmax(0, 1fr); }
 .stock-chart-column--minute { border-top-width: 1px; }
+.stock-chart-indicator-spacer { display: none; }
+
+@media (max-width: 1279px) {
+  .stock-chart-pair-container--preview { container-name: none; }
+}
 
 @container stock-chart-pair (min-width: 64rem) {
   .stock-chart-pair {
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, var(--stock-primary-width, 1.3fr)) minmax(0, 1fr);
     grid-template-rows: auto auto auto auto;
   }
+  .stock-chart-pair--equal { --stock-primary-width: 1fr; }
   .stock-chart-pair .stock-chart-column,
   .stock-chart-pair .stock-chart-stack {
     display: grid;
@@ -24,6 +30,8 @@
     min-width: 0;
   }
   .stock-chart-pair .stock-chart-contents { display: contents; }
+  .stock-chart-pair .stock-preview-side-content { display: block; }
+  .stock-chart-pair .stock-chart-indicator-spacer { display: block; }
   .stock-chart-pair .stock-chart-full-state { grid-row: 1 / -1; }
   .stock-chart-pair [data-chart-engine] { align-self: start; }
 }

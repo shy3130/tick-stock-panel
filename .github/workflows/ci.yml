@@ -37,20 +37,14 @@ jobs:
           enable-cache: true
       - name: Install managed Python
         run: uv python install ${{ matrix.python }}
-      - name: Build contract and engines
+      - name: Build contract and data engine
         run: |
           uv build packages/tivelo-contracts --out-dir dist/tivelo-contracts
           uv build packages/tivelo-data --out-dir dist/tivelo-data
-          uv build packages/tivelo-backtest --out-dir dist/tivelo-backtest
       - name: Verify data engine independently
         run: >-
           uv run --no-project --python ${{ matrix.python }} python scripts/verify_tivelo_distribution.py
           --package packages/tivelo-data --dist dist/tivelo-data
-          --with-wheel dist/tivelo-contracts --python ${{ matrix.python }}
-      - name: Verify backtest engine independently
-        run: >-
-          uv run --no-project --python ${{ matrix.python }} python scripts/verify_tivelo_distribution.py
-          --package packages/tivelo-backtest --dist dist/tivelo-backtest
           --with-wheel dist/tivelo-contracts --python ${{ matrix.python }}
 
   backend:
@@ -70,10 +64,10 @@ jobs:
         run: uv python install 3.12
 
       - name: 安装依赖 (含 dev 测试链)
-        run: uv sync --extra dev --frozen
+        run: uv sync --extra dev --frozen --python 3.12
 
       - name: 后端全量测试
-        run: uv run pytest tests -q
+        run: uv run --no-sync pytest tests -q
 
   frontend:
     runs-on: ubuntu-latest
@@ -121,13 +115,27 @@ jobs:
       - name: 设置 Python
         run: uv python install 3.12
       - name: 安装依赖
-        run: uv sync --extra dev --frozen
+        run: uv sync --extra dev --frozen --python 3.12
       - name: 原生 Windows 锁、进程、接管和桌面启动回归
         run: >-
-          uv run pytest tests/test_mining_process_lock.py
+          uv run --no-sync pytest tests/test_mining_process_lock.py
           tests/test_mining_lock_admin.py tests/test_mining_lock_http.py
           tests/test_main_mining_lifespan.py
           tests/test_desktop_startup.py tests/test_desktop_engine_bundle.py tests/test_spa_static_routes.py
           tests/test_data_dir_upgrade.py tests/test_macos_data_dir.py
           tests/test_windows_installer_contract.py tests/test_docker_data_dir.py
           tests/test_enriched_generation.py -q
+      - name: 桌面版 Polars 兼容内核分钟回测回归
+        env:
+          POLARS_FORCE_PKG: compat
+        run: >-
+          uv run --frozen --python 3.12 --extra dev --extra legacy-cpu pytest -q
+          tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py
+          tests/backtest/test_evidence.py::test_minute_replay_checks_intraday_future_and_tracks_minute_inputs
+      - name: 验证 Windows CPython 3.13 锁定依赖和原生回测
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-313
+        run: >-
+          uv run --frozen --python 3.13 --extra dev pytest -q
+          tests/test_tivelo_backtest_bridge.py tests/backtest/test_engine_portfolio.py
+          tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py

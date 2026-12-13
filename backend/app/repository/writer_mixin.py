@@ -1,0 +1,351 @@
+"""Parquet 日分区写入、乐观锁 upsert 与实时行情落盘。"""
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import polars as pl
+
+from app.enriched_generation import EnrichedPublication
+from app.repository.storage import enriched_dirname, replace_with_retry
+
+logger = logging.getLogger(__name__)
+
+
+class WriterMixin:
+    def append_daily(self, df: pl.DataFrame) -> None:
+        """按日分区写入日K数据 (merge-upsert)。"""
+        if df.is_empty():
+            return
+        self._write_daily_partition(df, "kline_daily")
+
+    def append_enriched(self, df: pl.DataFrame) -> None:
+        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
+        if df.is_empty():
+            return
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
+        df_storage = df.select(storage_cols)
+        self._write_daily_partition(df_storage, "kline_daily_enriched")
+
+    def append_index_daily(self, df: pl.DataFrame) -> None:
+        """按日分区写入指数日K数据 (merge-upsert)。"""
+        if df.is_empty():
+            return
+        self._write_daily_partition(df, "kline_index_daily")
+
+    def append_index_enriched(self, df: pl.DataFrame) -> None:
+        """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
+        if df.is_empty():
+            return
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
+        df_storage = df.select(storage_cols)
+        self._write_daily_partition(df_storage, "kline_index_enriched")
+
+    def append_etf_daily(self, df: pl.DataFrame) -> None:
+        """按日分区写入 ETF 日K数据 (merge-upsert)。"""
+        if df.is_empty():
+            return
+        self._write_daily_partition(df, "kline_etf_daily")
+
+    def append_etf_enriched(self, df: pl.DataFrame) -> None:
+        """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
+        if df.is_empty():
+            return
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
+        df_storage = df.select(storage_cols)
+        self._write_daily_partition(df_storage, "kline_etf_enriched")
+
+    def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """按资产类型写入日K；stock/index 保持旧目录兼容。"""
+        if asset_type == "stock":
+            self.append_daily(df)
+        elif asset_type == "index":
+            self.append_index_daily(df)
+        elif asset_type == "etf":
+            self.append_etf_daily(df)
+
+    def append_enriched_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """按资产类型写入 enriched；stock/index 保持旧目录兼容。"""
+        if asset_type == "stock":
+            self.append_enriched(df)
+        elif asset_type == "index":
+            self.append_index_enriched(df)
+        elif asset_type == "etf":
+            self.append_etf_enriched(df)
+
+    def save_index_instruments(self, df: pl.DataFrame) -> None:
+        """保存指数标的维表。"""
+        if df.is_empty() or "symbol" not in df.columns:
+            return
+        out = self.store.data_dir / "instruments_index" / "instruments_index.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self._atomic_write_parquet(df.unique(subset=["symbol"], keep="last").sort("symbol"), out)
+        self._index_instruments_cache = None
+        self._etf_instruments_cache = None
+        self._name_map_cache = None
+        self._refresh_index_instruments()
+
+    def save_etf_instruments(self, df: pl.DataFrame) -> None:
+        """保存 ETF 标的维表到独立目录。"""
+        if df.is_empty() or "symbol" not in df.columns:
+            return
+        if "asset_type" not in df.columns:
+            df = df.with_columns(pl.lit("etf").alias("asset_type"))
+        out = self.store.data_dir / "instruments_etf" / "instruments_etf.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self._atomic_write_parquet(df.unique(subset=["symbol"], keep="last").sort("symbol"), out)
+        self._etf_instruments_cache = None
+        self._name_map_cache = None
+        self._refresh_etf_instruments()
+
+    @staticmethod
+    def _atomic_write_parquet(df: pl.DataFrame, out: Path) -> None:
+        """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
+
+        直接 write_parquet(out) 在进程被 kill (dev.sh 清端口用 kill -9)
+        或断电时会留下半截文件, 之后 scan_parquet glob 整条链路报错。
+        临时文件后缀 .tmp 不匹配 *.parquet glob, 不会被扫描误读。
+        Windows 下目标正被并发读取时由 replace_with_retry 短退避穿过。
+        """
+        tmp = out.with_name(out.name + ".tmp")
+        df.write_parquet(tmp)
+        replace_with_retry(tmp, out)
+
+    def _write_daily_partition(self, df: pl.DataFrame, table: str) -> None:
+        """按 date 分区写入 parquet，每个日期一个文件，支持 merge-upsert。"""
+        base = self.store.data_dir / table
+        generation_asset = {
+            "kline_daily_enriched": "stock",
+            "kline_etf_enriched": "etf",
+        }.get(table)
+        # recover=True: 外部进程残留的僵死 publishing 标记不应阻塞实时/管道
+        # enriched 落盘, 首次写入即接管自愈; 活进程的发布仍会抛错保护竞态。
+        publication = (
+            EnrichedPublication(self.store.data_dir, generation_asset, recover=True)
+            if generation_asset is not None
+            else None
+        )
+        for date_df in df.partition_by("date"):
+            dt = date_df["date"][0]
+            ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+            out = base / f"date={ds}" / "part.parquet"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            self._optimistic_upsert_partition(out, date_df, publication)
+
+    @staticmethod
+    def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
+        """分区文件的修改指纹 (mtime_ns, size); 不存在返回 None。"""
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _optimistic_upsert_partition(
+        self,
+        out: Path,
+        incoming: pl.DataFrame,
+        publication: EnrichedPublication | None,
+        *,
+        retries: int = 3,
+    ) -> None:
+        """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
+        指纹校验 + 原子替换 + commit。
+
+        背景: polars 并发执行存在死锁风险 (见 app.polars_guard), 重活若在
+        _write_lock 内悬死, 全局写锁被永久持有, 所有写路径排队冻结。乐观模式
+        把读/算移出锁外; 锁内用指纹确认基底未被其他写入者改动, 失配则重试,
+        重试耗尽退回锁内直读直写 (正确性优先, 牺牲隔离性)。
+        """
+        def _merge(existing: pl.DataFrame) -> pl.DataFrame:
+            if existing.is_empty():
+                return incoming.sort(["symbol", "date"])
+            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+                subset=["symbol", "date"], keep="last"
+            ).sort(["symbol", "date"])
+
+        for _ in range(retries):
+            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+            base_fp = self._partition_fingerprint(out)
+            merged = _merge(existing)
+            with self._write_lock:
+                if self._partition_fingerprint(out) != base_fp:
+                    continue  # 基底被并发写入者改过, 出锁重读重算
+                self._write_partition_locked(out, merged, existing, publication)
+            return
+        # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
+        with self._write_lock:
+            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+            self._write_partition_locked(out, _merge(existing), existing, publication)
+
+    def _write_partition_locked(
+        self,
+        out: Path,
+        merged: pl.DataFrame,
+        existing: pl.DataFrame,
+        publication: EnrichedPublication | None,
+    ) -> None:
+        """锁内的纯文件阶段: 无变化跳过; 否则原子替换 + 提交 generation。"""
+        if not existing.is_empty() and existing.equals(merged):
+            if publication is not None:
+                publication.commit()  # 未写入时为无害空提交
+            return
+        if publication is None:
+            self._atomic_write_parquet(merged, out)
+        else:
+            # 写/提交失败必须结束发布会话, 否则一次瞬时失败会把 publishing
+            # 标记挂到心跳超时, 期间所有读写都报"正在发布"。abandon 按是否
+            # 已有分区落盘决定: 未写入 → 恢复 ready; 已写入 → 保持 fail-closed
+            # (磁盘可能已换新内容, 不能沿用旧 generation 放行缓存)。
+            try:
+                publication.write_parquet(merged, out)
+                publication.commit()
+            except BaseException:
+                publication.abandon()
+                raise
+
+    def merge_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """按 symbol 合并当天指定资产日K分区。用于少量自选实时，不覆盖全市场。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        table = {
+            "stock": "kline_daily",
+            "index": "kline_index_daily",
+            "etf": "kline_etf_daily",
+        }.get(asset_type)
+        if not table:
+            return
+        base = self.store.data_dir / table
+        dt = df["date"][0]
+        ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+        out = base / f"date={ds}" / "part.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self._optimistic_upsert_partition(out, df, None)
+
+    def _with_instrument_metadata(self, asset_type: str, df: pl.DataFrame) -> pl.DataFrame:
+        """补齐实时内存缓存所需的维表字段；这些字段不会写入 enriched 分区。"""
+        if asset_type not in {"stock", "etf"} or df.is_empty():
+            return df
+        instruments = self.get_instruments_asset(asset_type)
+        if instruments.is_empty() or "symbol" not in instruments.columns:
+            return df
+        metadata_cols = [
+            c for c in ("name", "total_shares", "float_shares")
+            if c in instruments.columns and c not in df.columns
+        ]
+        if not metadata_cols:
+            return df
+        metadata = instruments.select(["symbol", *metadata_cols]).unique(
+            subset=["symbol"], keep="last",
+        )
+        return df.join(metadata, on="symbol", how="left")
+
+    def merge_live_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, persist: bool = True) -> None:
+        """按 symbol 合并当天 enriched 分区和内存缓存。用于少量自选实时。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        dt = df["date"][0]
+        if asset_type == "stock":
+            existing_cache = self._enriched_cache if self._enriched_cache_date == dt else pl.DataFrame()
+        elif asset_type == "etf":
+            existing_cache = self._etf_enriched_cache if self._etf_enriched_cache_date == dt else pl.DataFrame()
+        elif asset_type == "index":
+            existing_cache = self._index_enriched_cache if self._index_enriched_cache_date == dt else pl.DataFrame()
+        else:
+            return
+
+        cache_df = self._with_instrument_metadata(asset_type, df)
+        merged_cache = cache_df
+        if existing_cache is not None and not existing_cache.is_empty():
+            merged_cache = pl.concat([existing_cache, cache_df], how="diagonal_relaxed").unique(
+                subset=["symbol", "date"], keep="last"
+            )
+        merged_cache = merged_cache.sort(["symbol"])
+
+        if persist:
+            self.persist_live_enriched_asset(asset_type, df, merge=True)
+        self._set_live_enriched_cache(asset_type, dt, merged_cache)
+
+    def flush_live_daily(self, df: pl.DataFrame) -> None:
+        """覆写当天 kline_daily 分区 (实时行情落盘, 非merge)。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        self.flush_live_daily_asset("stock", df)
+
+    def flush_live_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
+        """覆写当天指定资产日K分区 (实时行情落盘, 非merge)。"""
+        if df.is_empty() or "date" not in df.columns:
+            return
+        table = {
+            "stock": "kline_daily",
+            "index": "kline_index_daily",
+            "etf": "kline_etf_daily",
+        }.get(asset_type)
+        if not table:
+            return
+        base = self.store.data_dir / table
+        dt = df["date"][0]
+        ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+        out = base / f"date={ds}" / "part.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        # 覆写语义: 排序在锁外, 锁内只做原子替换。
+        df_sorted = df.sort(["symbol", "date"])
+        with self._write_lock:
+            self._atomic_write_parquet(df_sorted, out)
+
+    def flush_live_enriched(self, df: pl.DataFrame) -> None:
+        """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。
+
+        内存缓存保留完整指标列供各服务使用，磁盘仅写入 14 列存储列。
+        """
+        self.flush_live_enriched_asset("stock", df)
+
+    def flush_live_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, persist: bool = True) -> None:
+        """覆写当天指定资产 enriched 分区 (实时 enriched 落盘, 非merge)。"""
+        if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
+            return
+        cache_df = self._with_instrument_metadata(asset_type, df).sort(["symbol"])
+        if persist:
+            self.persist_live_enriched_asset(asset_type, df, merge=False)
+        self._set_live_enriched_cache(asset_type, df["date"][0], cache_df)
+
+    def _set_live_enriched_cache(self, asset_type: str, dt, df: pl.DataFrame) -> None:
+        if asset_type == "stock":
+            self._enriched_cache = df
+            self._enriched_cache_date = dt
+        elif asset_type == "etf":
+            self._etf_enriched_cache = df
+            self._etf_enriched_cache_date = dt
+        elif asset_type == "index":
+            self._index_enriched_cache = df
+            self._index_enriched_cache_date = dt
+
+    def persist_live_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, merge: bool) -> None:
+        """发布盘中快照到磁盘，内存可能已有更新的行情，不能回写缓存。"""
+        if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
+            return
+
+        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
+        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
+        df_storage = df.select(storage_cols).sort(["symbol"])
+        base = self.store.data_dir / enriched_dirname(asset_type)
+        dt = df["date"][0]
+        ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
+        out = base / f"date={ds}" / "part.parquet"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        publication = (
+            EnrichedPublication(self.store.data_dir, asset_type, recover=True)
+            if asset_type in {"stock", "etf"}
+            else None
+        )
+        if merge:
+            self._optimistic_upsert_partition(out, df_storage, publication)
+            return
+        # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
+        # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
+        existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+        with self._write_lock:
+            self._write_partition_locked(out, df_storage, existing, publication)

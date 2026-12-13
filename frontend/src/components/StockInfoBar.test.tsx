@@ -23,3 +23,27 @@ it('详情报价及开高低按资产精度显示, 涨跌幅仍为两位', async
   expect(host.textContent).toContain('0.83')
   expect(host.textContent).not.toContain('0.827')
 })
+
+it('历史回看时 PE/PB 按不复权原始价计算且 PE 提示非严格 TTM 口径', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  const host = document.createElement('div')
+  const root = createRoot(host)
+  cleanup = async () => { await act(async () => root.unmount()) }
+  await act(async () => root.render(
+    <StockInfoBar
+      symbol="600000.SH"
+      freshness={{ state: 'historical', as_of: '2025-05-06' } as any}
+      rows={[{ date: '2025-05-06', open: 5, high: 5, low: 5, close: 5, raw_close: 10 }]}
+      financialMetrics={{ symbol: '600000.SH', period_end: '2025-03-31', eps_basic: 0.5, bps: 2.5 } as any}
+      fields={[
+        { id: 'builtin:pe_ttm', source: { type: 'builtin', key: 'pe_ttm' }, label: 'PE', visible: true },
+        { id: 'builtin:pb', source: { type: 'builtin', key: 'pb' }, label: 'PB', visible: true },
+      ]}
+    />,
+  ))
+  // 10 / 0.5 = 20.00, 10 / 2.5 = 4.00 (而非前复权 close=5 算出的 10.00 / 2.00)
+  expect(host.textContent).toContain('PE 20.00')
+  expect(host.textContent).toContain('PB 4.00')
+  const peSpan = [...host.querySelectorAll('span')].find(el => el.textContent?.includes('PE 20.00'))
+  expect(peSpan?.getAttribute('title')).toContain('非严格 TTM')
+})
