@@ -22,7 +22,7 @@ import numpy as np
 import polars as pl
 
 from app.backtest.matrix import MarketDataMatrix, SignalMatrix, slice_market_data_matrix
-from app.backtest.native_minute import minute_engine
+from app.backtest.native_minute import partition_engine
 from app.backtest.shared_research import HAS_SHARED_RESEARCH
 
 _SAMPLES = 3
@@ -98,10 +98,10 @@ def fingerprint_frame(frame: pl.DataFrame) -> dict:
     # A unique (symbol, datetime) key already determines the complete sort.
     # Canonicalize the UTF-8 buffers before slicing, as the old sort did.
     if (
-        keys == ["symbol", "datetime"] and minute_engine is not None
+        keys == ["symbol", "datetime"] and partition_engine is not None
         and set(frame.columns) == {"symbol", "datetime", "open", "high", "low", "close", "volume", "amount"}
         and not any(frame.null_count().row(0))
-        and (symbol_count := minute_engine.ordered_symbol_count(frame)) is not None
+        and (symbol_count := partition_engine.ordered_symbol_count(frame)) is not None
     ):
         frame = frame.with_columns(frame["symbol"].rechunk())
     else:

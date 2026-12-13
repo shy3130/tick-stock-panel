@@ -37,7 +37,7 @@ from tivelo_data.legacy.minute_prices import (
     minute_dir as minute_dir,
 )
 
-from app.backtest.native_minute import minute_engine
+from app.backtest.native_minute import partition_engine
 
 logger = logging.getLogger(__name__)
 
@@ -312,12 +312,12 @@ def legacy_minutes_at_trade_price(df: pl.DataFrame, data_dir: Path, asset_type: 
     daily = data_dir / ("kline_etf_daily" if asset_type == "etf" else "kline_daily")
     # The engine verifies the complete session and the per-symbol timestamp order.
     # Invalid anchors must still reach the existing diagnostics below.
-    if minute_engine is not None and df.schema.get("datetime") == pl.Datetime("us"):
+    if partition_engine is not None and df.schema.get("datetime") == pl.Datetime("us"):
         first = df["datetime"][0]
         if first is not None:
             closes = _daily_close_lookup(daily, first.date())
             if closes:
-                restored = minute_engine.restore_prices(
+                restored = partition_engine.restore_prices(
                     df, closes, (MIN_ANCHOR_RATIO, MAX_ANCHOR_RATIO)
                 )
                 if restored is not None:

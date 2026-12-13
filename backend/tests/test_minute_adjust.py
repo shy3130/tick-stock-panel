@@ -256,6 +256,29 @@ def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
     assert abs(stored["close"][0] - 10.0) < 1e-12
 
 
+def test_ordered_minute_partition_preserves_evidence_and_exchange_prices(tmp_path):
+    """桌面兼容内核使用 64 位分段长度，单日读取、指纹和旧价还原都要可用。"""
+    from app.backtest.evidence import fingerprint_frame
+
+    day = date(2026, 6, 30)
+    bars = pl.concat([_completed_minutes(AA, day, 5.0), _completed_minutes(BB, day, 20.0)])
+    _write_minute_partition(tmp_path, day, bars)
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 20.0})
+    repo = KlineRepository(DataStore(tmp_path))
+
+    saved = repo.get_persisted_minute_by_dates([BB, AA], [day])
+    assert saved.equals(bars)
+    evidence = fingerprint_frame(saved)
+    assert (evidence["symbols"], evidence["rows"]) == (2, 6)
+    assert fingerprint_frame(bars) == fingerprint_frame(bars.reverse())
+
+    decoded = repo.get_minute_for_backtest([BB, AA], [day])
+    multiplier = pl.when(pl.col("symbol") == AA).then(2.0).otherwise(1.0)
+    expected = bars.with_columns(pl.col("open", "high", "low", "close") * multiplier)
+    assert decoded.equals(expected)
+    assert fingerprint_frame(decoded)["fields"]["close"] != evidence["fields"]["close"]
+
+
 def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path):
     day = date(2026, 6, 30)
     minute = _completed_minutes(AA, day, 8.)

@@ -9,7 +9,7 @@ from typing import NamedTuple
 
 import polars as pl
 
-from app.backtest.native_minute import minute_engine
+from app.backtest.native_minute import partition_engine
 from app.parquet import parquet_glob
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
@@ -284,11 +284,11 @@ class MinuteQueryMixin:
     def _read_backtest_minute_dates(self, symbols, dates, asset_type) -> pl.DataFrame:
         """Exclude confirmed pre-listing stock placeholders before adjustment or replay."""
         bars = None
-        if minute_engine is not None and symbols and len(dates) == 1:
+        if partition_engine is not None and symbols and len(dates) == 1:
             path = self._minute_dir_for(asset_type) / f"date={dates[0].isoformat()}" / "part.parquet"
             if path.is_file():
                 try:
-                    bars = minute_engine.read_partition(path, symbols, collect=guarded_collect)
+                    bars = partition_engine.read_partition(path, symbols, collect=guarded_collect)
                 except (OSError, pl.exceptions.PolarsError):
                     # The regular reader handles alternate codecs and reports corrupt files.
                     logger.debug("分钟分区转交标准读取器 %s", path, exc_info=True)

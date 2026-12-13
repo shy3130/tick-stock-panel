@@ -125,3 +125,10 @@ jobs:
           tests/test_data_dir_upgrade.py tests/test_macos_data_dir.py
           tests/test_windows_installer_contract.py tests/test_docker_data_dir.py
           tests/test_enriched_generation.py -q
+      - name: 桌面版 Polars 兼容内核分钟回测回归
+        env:
+          POLARS_FORCE_PKG: compat
+        run: >-
+          uv run --frozen --python 3.12 --extra dev --extra legacy-cpu pytest -q
+          tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py
+          tests/backtest/test_evidence.py::test_minute_replay_checks_intraday_future_and_tracks_minute_inputs
