@@ -132,3 +132,10 @@ jobs:
           uv run --frozen --python 3.12 --extra dev --extra legacy-cpu pytest -q
           tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py
           tests/backtest/test_evidence.py::test_minute_replay_checks_intraday_future_and_tracks_minute_inputs
+      - name: 验证 Windows CPython 3.13 锁定依赖和原生回测
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv-313
+        run: >-
+          uv run --frozen --python 3.13 --extra dev pytest -q
+          tests/test_tivelo_backtest_bridge.py tests/backtest/test_engine_portfolio.py
+          tests/test_minute_adjust.py tests/backtest/test_minute_backtest.py

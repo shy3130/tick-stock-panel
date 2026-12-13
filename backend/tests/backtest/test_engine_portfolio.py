@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 import polars as pl
+import pytest
 
 from app.backtest.engine import BacktestEngine, MatcherConfig
 
@@ -350,11 +351,15 @@ def test_signal_exit_takes_priority_over_max_hold():
     assert trade.exit_price == 12.0  # 卖点用 day3 开盘 (exit_fill 跟随 matching=open_t+1)
 
 
-def test_stop_loss_triggers_even_when_expired_in_open_mode():
-    """open_t+1 模式下仓位到期且当日破止损 → 应按 stop_loss 平仓 (风控优先于 max_hold)。"""
+@pytest.mark.parametrize(
+    ("max_hold_days", "expected_reason"),
+    [(2, "max_hold"), (3, "stop_loss")],
+)
+def test_scheduled_open_exit_precedes_gap_stop_loss(max_hold_days, expected_reason):
+    """开盘先执行到期卖单，剩余持仓才检查跳空止损。"""
     panel = _panel(
         ["A"],
-        days=4,
+        days=5,  # 跳空日后留一个交易日，避免期末清仓干扰退出原因。
         overrides={
             ("A", 1): {"open": 10, "high": 10, "low": 10, "close": 10},
             # day3 开盘跳空跌破止损 (-10%): open=8.9 < 9.0 止损线, low=8.5
@@ -373,7 +378,7 @@ def test_stop_loss_triggers_even_when_expired_in_open_mode():
             fees_pct=0,
             slippage_bps=0,
             max_positions=1,
-            max_hold_days=2,
+            max_hold_days=max_hold_days,
             stop_loss_pct=0.1,
             initial_capital=100_000,
         ),
@@ -381,8 +386,8 @@ def test_stop_loss_triggers_even_when_expired_in_open_mode():
 
     assert len(result.trades) == 1
     trade = result.trades[0]
-    assert trade.exit_reason == "stop_loss"
-    # 风控盘中触发: 开盘价 8.9 <= 止损线 9.0 → 按开盘价 8.9 成交
+    assert trade.exit_reason == expected_reason
+    assert trade.exit_date == "2024-01-04"
     assert trade.exit_price == 8.9
 
 
