@@ -5,7 +5,7 @@
 - 价格折线：过昨收基准线红、不到绿、正好压线灰 — 与个股对话框 EChartsIntraday
   同一逻辑 (最后一根实时分钟 close vs 图中灰线基准), 颜色永远与线的位置一致
 - 昨收基准线：浅灰实线（从开到右），比虚线更明显
-- 分时均线：黄色细线（成交均价，这里用 close 的累计均值近似）
+- 分时均线：黄色细线（与个股详情共用日内累计成交均价）
 - 价格线下方渐变填充: 顶部半透明实色 → 底部全透明(与个股对话框 EChartsIntraday 一致)
 空数据返回等尺寸占位 SVG，保证加载前后尺寸一致（同 MiniCandlestick 模式）。
 
@@ -36,7 +36,7 @@ React.memo: rows 引用由上游收敛 (Watchlist 的 minuteData 出口 reuseUnc
 */
 import { memo, useId } from 'react'
 import type { MinuteKlineRow } from '@/lib/api'
-import { FULL_DAY_TIMES, formatMinuteTime } from '@/lib/intraday-chart'
+import { computeIntradayAverage, FULL_DAY_TIMES, formatMinuteTime } from '@/lib/intraday-chart'
 import { AUCTION_WIDTH_RATIOS, type AuctionBarWidth } from '@/lib/list-columns'
 
 export type MiniIntradayYMode = 'adaptive' | 'limit'
@@ -332,21 +332,16 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
 
   const compPointsRaw = (comparisonRows ?? []).filter(p => Number.isFinite(p.pct))
   const compActive = compPointsRaw.length >= 2
-  const renderSelfAvg = showAvgLine && !compActive
+  const avgLine = showAvgLine && !compActive ? computeIntradayAverage(rows) : []
 
   // 价格区间: close + 昨收 + (均线或等权黄线) 全部纳入, 确保都在可视范围
   let hi = -Infinity, lo = Infinity
-  // 累计均价 (分时均线的近似: close 的累计平均)
-  const avgLine: number[] = []
-  let cumSum = 0
   for (let i = 0; i < n; i++) {
     const c = rows[i].close
-    cumSum += c
-    const avg = cumSum / (i + 1)
-    if (renderSelfAvg) avgLine.push(avg)
+    const avg = avgLine[i]
     if (c > hi) hi = c
     if (c < lo) lo = c
-    if (renderSelfAvg) {
+    if (avg != null) {
       if (avg > hi) hi = avg
       if (avg < lo) lo = avg
     }
@@ -438,10 +433,11 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
 
   // 价格折线 points
   const pricePoints = rows.map((r, i) => `${xAtRow(i).toFixed(1)},${yScale(r.close).toFixed(1)}`).join(' ')
-  // 均线 points 或等权对比线 points
-  const avgPoints = renderSelfAvg
-    ? avgLine.map((v, i) => `${xAtRow(i).toFixed(1)},${yScale(v).toFixed(1)}`).join(' ')
-    : ''
+  // 首笔成交前或累计成交额缺失时没有均价，保留有效点原来的分钟位置。
+  const avgPoints: string[] = []
+  avgLine.forEach((v, i) => {
+    if (v != null) avgPoints.push(`${xAtRow(i).toFixed(1)},${yScale(v).toFixed(1)}`)
+  })
   const comparisonPoints = compActive
     ? compValues.map((v, i) => `${compXAt(i).toFixed(1)},${yScale(v).toFixed(1)}`).join(' ')
     : ''
@@ -585,9 +581,9 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
         </>
       )}
       {/* 分时均线 (暖黄细线) 或 等权黄线 */}
-      {(renderSelfAvg || compActive) && (
+      {(avgPoints.length >= 2 || compActive) && (
         <polyline
-          points={compActive ? comparisonPoints : avgPoints}
+          points={compActive ? comparisonPoints : avgPoints.join(' ')}
           fill="none"
           stroke={LINE_AVG}
           strokeWidth={compActive ? 0.95 : 0.8}

@@ -9,7 +9,7 @@ import type { MinuteKlineRow } from '@/lib/api'
 function mkRows(closes: number[]): MinuteKlineRow[] {
   return closes.map((c, i) => ({
     datetime: `2026-10-19 09:${String(30 + i).padStart(2, '0')}:00`,
-    open: c, high: c, low: c, close: c, volume: 100, amount: 1000,
+    open: c, high: c, low: c, close: c, volume: 100, amount: c * 10_000,
   }))
 }
 
