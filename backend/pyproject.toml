@@ -75,6 +75,17 @@ dev = [
     "mypy>=1.10",
 ]
 
+# Kronos 量价预测可选推理依赖: PyTorch/模型运行时体积大, 默认不装。
+# 启用: uv sync --extra kronos
+kronos = [
+    "torch>=2.2",
+    "einops>=0.8.1",
+    "huggingface_hub>=0.33,<1",
+    "safetensors>=0.4",
+    "pandas>=2.2",
+    "tqdm>=4.67",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

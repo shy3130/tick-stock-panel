@@ -1,13 +1,21 @@
 # Kronos 量价预测可选运行依赖
 #
-# 后端默认依赖不包含 PyTorch (体积大, 且 CPU/GPU 轮子不同)。首次使用
-# 「Kronos 预测」页前, 在 backend 目录执行:
+# 与 backend/pyproject.toml 的 [project.optional-dependencies].kronos 保持一致。
 #
-#   uv pip install -r requirements-kronos.txt
+# 正确安装方式 (在 backend 目录执行):
 #
-# 如需 GPU 加速, 先按 https://pytorch.org/get-started/locally/ 安装匹配
-# CUDA 的 torch, 再执行本文件。模型权重首次预测时自动下载到
-# data/kronos/hub (约 115MB), 之后离线可用。
+#   uv sync --extra kronos
+#   # 同时需要开发/测试依赖:
+#   uv sync --extra dev --extra kronos
+#
+# 不要用 `uv pip install -r requirements-kronos.txt` 单独安装: 这些包不在
+# uv.lock 的默认依赖中, 下一次 `uv sync` (包括 dev.sh 与 Docker 的 `uv run`)
+# 会把它们从环境里剪掉, 导致 /api/kronos/status 报依赖未安装、预测返回 503。
+# 本文件仅作为旧流程/非 uv 环境的依赖清单参考。
+#
+# 如需 GPU 加速, 请按 https://pytorch.org/get-started/locally/ 选择与当前
+# 环境匹配的 torch。模型权重首次预测时自动下载到 data/kronos/hub
+# (约 115MB), 之后离线可用。
 torch>=2.2
 einops>=0.8.1
 huggingface_hub>=0.33,<1

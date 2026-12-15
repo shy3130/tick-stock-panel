@@ -43,13 +43,23 @@ Kronos 的 `sample_count` 会在模型内部平均多条采样路径，结果只
 
 ## 安装与配置
 
-后端默认依赖不包含 PyTorch。启用前在 `backend` 目录执行：
+后端默认依赖不包含 PyTorch，Kronos 推理依赖位于 `backend/pyproject.toml` 的
+`kronos` 可选 extra。启用前在 `backend` 目录执行：
 
 ```bash
-uv pip install -r requirements-kronos.txt
+uv sync --extra kronos
+# 同时需要开发/测试依赖时
+uv sync --extra dev --extra kronos
 ```
 
-然后重启后端。国内网络可设置 `HF_ENDPOINT=https://hf-mirror.com`。
+不要用 `uv pip install -r requirements-kronos.txt` 单独安装：这些包不在锁文件的
+默认依赖中，下一次 `uv sync`（`dev.sh` 与 Docker 的 `uv run` 都会同步环境）会把它们
+从虚拟环境里剪掉，导致 `/api/kronos/status` 报依赖未安装、预测接口返回 503。
+`requirements-kronos.txt` 仅保留作旧流程参考，内容与 `kronos` extra 保持一致。
+
+然后重启后端。国内网络可设置 `HF_ENDPOINT=https://hf-mirror.com`；PyPI 镜像应只在
+安装期通过 `UV_DEFAULT_INDEX` / `UV_EXTRA_INDEX_URL` 或 uv 用户配置指定，不要改写
+`uv.lock` 中的下载源。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
