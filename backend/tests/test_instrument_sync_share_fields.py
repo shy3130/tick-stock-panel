@@ -195,6 +195,7 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
         exchanges=SimpleNamespace(get_instruments=get_instruments),
     ))
+    monkeypatch.setattr(isync.tf_client, "current_mode", lambda: "free")
 
     isync.sync_instruments(tmp_path)
 
@@ -203,4 +204,6 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     assert by_symbol["600000.SH"]["name"] == "浦发银行"
     assert by_symbol["000001.SZ"]["name"] == "平安银行"
     assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
+    assert by_symbol["000001.SZ"]["limit_up"] is None
+    assert by_symbol["000001.SZ"]["limit_down"] is None
     assert by_symbol["430047.BJ"]["name"] == "诺思兰德"

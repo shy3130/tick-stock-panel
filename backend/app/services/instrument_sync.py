@@ -203,6 +203,13 @@ def _preserve_failed_exchanges(
     )
     if preserve.is_empty():
         return df
+    # 旧行的涨跌停价是按上一交易日基准价算出的，随交易日失效；不能像名称/股本
+    # 那样继承。这里置空, 让下游按当日规则重算, 不为了重算去拉行情。
+    preserve = preserve.with_columns([
+        pl.lit(None).cast(preserve.schema[column]).alias(column)
+        for column in ("limit_up", "limit_down")
+        if column in preserve.columns
+    ])
     if "as_of" in df.columns and "as_of" not in preserve.columns:
         preserve = preserve.with_columns(pl.lit(cn_today()).alias("as_of"))
     common = [column for column in df.columns if column in preserve.columns]
