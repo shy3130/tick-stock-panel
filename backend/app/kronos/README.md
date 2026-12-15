@@ -10,8 +10,15 @@
 
 ## 运行依赖
 
-PyTorch 等依赖不进入后端默认依赖，而是放在 `backend/pyproject.toml` 的 `kronos`
-可选 extra 中，避免所有部署都被动下载数 GB 的运行时。
+Docker 镜像和桌面安装包已内置 Kronos 推理依赖（CPU 版 PyTorch），不需要在产物内
+另行安装；GPU 用户可在源码环境自行安装匹配 CUDA 的 PyTorch，打包产物默认使用
+CPU/MPS。**模型权重仍不在产物里**，首次预测会自动从 Hugging Face 下载
+`NeoQuasar/Kronos-small`（约 99MB）和 `NeoQuasar/Kronos-Tokenizer-base`（约 16MB），
+缓存到 `data/kronos/hub`；离线/内网用户请提前预热缓存目录，或设置
+`TSP_KRONOS_MODEL` / `TSP_KRONOS_TOKENIZER` 指向本地模型目录。
+
+源码运行的后端默认依赖仍不包含 PyTorch，`kronos` 位于 `backend/pyproject.toml` 的
+可选 extra 中（`torch` 已固定为 `download.pytorch.org/whl/cpu` 的 CPU 轮子）：
 
 ```bash
 cd backend
@@ -21,12 +28,10 @@ uv sync --extra dev --extra kronos
 ```
 
 不要用 `uv pip install -r requirements-kronos.txt` 单独安装：这些包不在锁文件的
-默认依赖中，下一次 `uv sync`（`dev.sh` 与 Docker 的 `uv run` 都会同步环境）会把它们
-从虚拟环境里剪掉，导致状态接口报依赖未安装、预测接口返回 503。
-`requirements-kronos.txt` 仅保留作旧流程参考，内容与 `kronos` extra 保持一致。
+默认依赖中，下一次 `uv sync` 会把它们从虚拟环境里剪掉，导致状态接口报依赖未安装、
+预测接口返回 503。`requirements-kronos.txt` 仅保留作旧流程参考，内容与 `kronos`
+extra 保持一致。
 
-首次预测会自动从 Hugging Face 下载 `NeoQuasar/Kronos-small`（约 99MB）和
-`NeoQuasar/Kronos-Tokenizer-base`（约 16MB），缓存到 `data/kronos/hub`。
 国内网络可使用 `HF_ENDPOINT=https://hf-mirror.com`；PyPI 镜像应只在安装期通过
 `UV_DEFAULT_INDEX` / `UV_EXTRA_INDEX_URL` 或 uv 用户配置指定，不要改写 `uv.lock`。
 默认自动选择 CUDA > MPS > CPU；可用 `TSP_KRONOS_DEVICE=cpu` 强制 CPU。

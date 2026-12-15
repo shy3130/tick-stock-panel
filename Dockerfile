@@ -91,12 +91,15 @@ COPY packages/tivelo-backtest /packages/tivelo-backtest
 # 耗时 573s、pydantic-core 783s 仍未完成), 构建看起来永久卡住。
 # 去掉 --frozen 后 uv 仍以锁文件已解析的版本为准(不会升级), 只把下载地址
 # 换成镜像源, 同一套依赖实测 35s 完成。
+# Kronos 推理依赖（CPU 版 PyTorch）默认内置；BACKEND_EXTRAS 可追加 legacy-cpu 等。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
       export UV_DEFAULT_INDEX="$PYPI_INDEX" UV_EXTRA_INDEX_URL="$PYPI_FALLBACK"; \
     fi; \
-    set -- --no-dev; \
+    set -- --no-dev --extra kronos; \
     for extra in $BACKEND_EXTRAS; do \
-      set -- "$@" --extra "$extra"; \
+      if [ "$extra" != "kronos" ]; then \
+        set -- "$@" --extra "$extra"; \
+      fi; \
     done; \
     if [ "$USE_CN_MIRROR" = "1" ]; then \
       uv sync "$@"; \

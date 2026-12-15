@@ -90,7 +90,15 @@ kronos = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[[tool.uv.index]]
+# 打包产物（Docker/桌面）内置 CPU 版 PyTorch：PyPI 默认的 Linux 轮子会带
+# CUDA runtime 与数 GB NVIDIA 依赖，GPU 用户仍可自行安装匹配 CUDA 的 torch。
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
+torch = { index = "pytorch-cpu" }
 tivelo-extensions = { path = "../packages/tivelo-extensions", editable = true }
 tivelo-contracts = { path = "../packages/tivelo-contracts", editable = true }
 tivelo-data = { path = "../packages/tivelo-data", editable = true }

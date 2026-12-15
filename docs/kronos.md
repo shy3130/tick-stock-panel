@@ -43,8 +43,21 @@ Kronos 的 `sample_count` 会在模型内部平均多条采样路径，结果只
 
 ## 安装与配置
 
-后端默认依赖不包含 PyTorch，Kronos 推理依赖位于 `backend/pyproject.toml` 的
-`kronos` 可选 extra。启用前在 `backend` 目录执行：
+### Docker 镜像与桌面安装包
+
+Docker 镜像和桌面安装包已内置 Kronos 推理依赖（**CPU 版 PyTorch**），无需再手动安装
+或执行 `uv sync --extra kronos`。镜像与安装包不内置 CUDA 运行时；需要 GPU 加速的用户
+请在源码环境自行安装匹配 CUDA 的 PyTorch，打包产物默认走 CPU/MPS。
+
+**模型权重不在镜像或安装包内**：首次预测会联网下载 `Kronos-small`（约 99MB）和
+`Kronos-Tokenizer-base`（约 16MB）到 `data/kronos/hub`。离线/内网部署请先预热该缓存
+目录（或通过 `TSP_KRONOS_MODEL` / `TSP_KRONOS_TOKENIZER` 指向本地模型目录），并把
+缓存目录挂载/备份到持久化数据目录。
+
+### 源码 / 开发模式
+
+源码运行时后端默认依赖仍不包含 PyTorch，`kronos` 推理依赖位于 `backend/pyproject.toml`
+的可选 extra；启用前在 `backend` 目录执行：
 
 ```bash
 uv sync --extra kronos
@@ -52,10 +65,11 @@ uv sync --extra kronos
 uv sync --extra dev --extra kronos
 ```
 
-不要用 `uv pip install -r requirements-kronos.txt` 单独安装：这些包不在锁文件的
-默认依赖中，下一次 `uv sync`（`dev.sh` 与 Docker 的 `uv run` 都会同步环境）会把它们
-从虚拟环境里剪掉，导致 `/api/kronos/status` 报依赖未安装、预测接口返回 503。
-`requirements-kronos.txt` 仅保留作旧流程参考，内容与 `kronos` extra 保持一致。
+锁文件中的 `torch` 已通过 `tool.uv.sources` 固定为 `https://download.pytorch.org/whl/cpu`
+的 CPU 轮子。不要用 `uv pip install -r requirements-kronos.txt` 单独安装：这些包不在
+锁文件的默认依赖中，下一次 `uv sync` 会把它们从虚拟环境里剪掉，导致
+`/api/kronos/status` 报依赖未安装、预测接口返回 503。`requirements-kronos.txt` 仅保留
+作旧流程参考，内容与 `kronos` extra 保持一致。
 
 然后重启后端。国内网络可设置 `HF_ENDPOINT=https://hf-mirror.com`；PyPI 镜像应只在
 安装期通过 `UV_DEFAULT_INDEX` / `UV_EXTRA_INDEX_URL` 或 uv 用户配置指定，不要改写

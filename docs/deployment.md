@@ -19,7 +19,7 @@ docker run -d --name tsp -p 127.0.0.1:3018:3018 --env-file .env -e DATA_DIR=/app
 - 首次启动可通过 `--env-file .env` 预置密码。保留 `-e DATA_DIR=/app/data` 与数据挂载,避免旧镜像把 `DATA_DIR=./data` 解析到未挂载的 `/data`。
 - 自定义绝对数据路径会原样保留,需要把宿主机目录挂载到相同目标。Compose 用户需要同时调整 `environment` 和 `volumes`,仅修改 `.env` 不会覆盖 Compose 中明确指定的路径。
 - 自定义数据源等服务跑在宿主机、容器内需通过 `host.docker.internal` 访问时,Linux 的 `docker run` 要在命令里加 `--add-host=host.docker.internal:host-gateway`(Docker Desktop 的 macOS/Windows 默认已可解析;方式 B 的 compose 已在 `extra_hosts` 配好),否则报 `Name or service not known`。
-- 镜像默认包含 Tivelo 回测引擎。老 CPU（无 AVX2）请用方式 B 通过 `BACKEND_EXTRAS=legacy-cpu` 自构建。
+- 镜像默认包含 Tivelo 回测引擎与 Kronos 预测所需的 CPU 版 PyTorch 推理依赖。模型权重不在镜像内：首次预测会联网下载约 115MB 到 `data/kronos/hub`，离线/内网部署请先预热并挂载该缓存目录。老 CPU（无 AVX2）请用方式 B 通过 `BACKEND_EXTRAS=legacy-cpu` 自构建。
 - 跑自己改过的代码:fork 后到仓库 Actions 页启用 workflow(fork 默认禁用),构建出的 `ghcr.io/<你的用户名>/tick-stock-panel` 用法相同。
 - 想要 compose 全套挂载(`.env` / `tiers.yaml` / 数据卷):参考根目录 `docker-compose.yml`,把 `build:` 段换成 `image: ghcr.io/shy3130/tick-stock-panel:latest`。
 
@@ -45,7 +45,7 @@ docker compose up --build
 # 打开 http://localhost:3018
 ```
 
-Docker 采用两阶段构建,前端 dist 拷进后端镜像,**单容器**运行,数据完全在自己手里。
+Docker 采用两阶段构建,前端 dist 拷进后端镜像,**单容器**运行,数据完全在自己手里。镜像内置 Kronos 所需的 CPU 版 PyTorch 推理依赖，但不包含模型权重；首次预测会下载权重到 `data/kronos/hub`，离线环境请提前把预热好的缓存目录挂载到 `data/kronos/hub`。
 
 更新到新版本:
 
@@ -84,9 +84,10 @@ cp .env.example .env       # 按需填 TICKFLOW_API_KEY(留空 = None 模式)
 ### 手动分别启动(不想用 dev.sh)
 
 ```bash
-# 后端
+# 后端（源码模式默认不含 Kronos 推理依赖；需要时加 --extra kronos）
 cd backend && uv sync --frozen
 # 老 CPU: uv sync --frozen --extra legacy-cpu
+# 使用 Kronos: uv sync --frozen --extra kronos
 uv run uvicorn app.main:app --reload --port 3018
 
 # 前端
@@ -166,7 +167,7 @@ docker cp tsp:/data ./tsp-data-backup
 
 ## 桌面版覆盖升级与旧配置恢复
 
-Windows 覆盖安装会沿用安装器登记的原安装位置；只有新装时才默认选择 `D:\TSP`，没有 D 盘则使用当前用户的应用目录。显式指定 `/DIR` 或在安装向导中另选位置仍然有效。安装包排除运行时 `data/`，不会用打包环境中的数据覆盖用户配置。
+Windows 覆盖安装会沿用安装器登记的原安装位置；只有新装时才默认选择 `D:\TSP`，没有 D 盘则使用当前用户的应用目录。显式指定 `/DIR` 或在安装向导中另选位置仍然有效。安装包排除运行时 `data/`，不会用打包环境中的数据覆盖用户配置。桌面安装包已内置 Kronos 所需的 CPU 版 PyTorch 推理依赖；模型权重不在安装包内，首次预测会联网下载约 115MB 到用户数据的 `data/kronos/hub`，离线/内网环境请提前预热该缓存目录。
 
 桌面版在启动后端前检查旧目录，包括 Windows 历史的安装目录兄弟 `TickFlowStockPanel_Data`、旧兼容位置，以及 macOS 旧 `.app` 包内的 `data`。当前 `data/user_data/user_data` 中被旧版多套了一层或多层的配置也会恢复到正确位置。
 
