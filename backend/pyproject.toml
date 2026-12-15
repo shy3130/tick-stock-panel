@@ -148,3 +148,6 @@ ignore = [
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "integration: 需要真实 Kronos 模型与权重下载的集成冒烟测试（默认跳过，设 TSP_RUN_KRONOS_INTEGRATION=1 运行）",
+]
