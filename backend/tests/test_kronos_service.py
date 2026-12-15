@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 import types
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import polars as pl
 import pytest
@@ -13,6 +14,13 @@ from fastapi.testclient import TestClient
 
 from app.api import kronos as kronos_api
 from app.kronos import service
+
+
+@pytest.fixture(autouse=True)
+def _reset_kronos_engine_state():
+    service.reset_engine()
+    yield
+    service.reset_engine()
 
 
 def _minute_frame(start: datetime, count: int, base: float = 10.0) -> pl.DataFrame:
@@ -1242,3 +1250,85 @@ def test_get_engine_puts_tokenizer_and_model_in_eval_mode(tmp_path, monkeypatch)
     assert calls[1][2] == "model-rev"
     assert calls[0][3] == "tokenizer"
     assert calls[1][3] == "model"
+
+
+def _fake_kronos_model_module():
+    fake_module = types.ModuleType("app.kronos.model")
+    fake_module.Kronos = object
+    fake_module.KronosTokenizer = object
+    fake_module.KronosPredictor = object
+    return fake_module
+
+
+def test_get_engine_caches_failure_during_cooldown_and_status_reports_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "_requirements", lambda: (True, []))
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "app.kronos.model", _fake_kronos_model_module())
+    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    calls = []
+
+    def failing_load(*args, **kwargs):
+        calls.append(1)
+        raise service.KronosUnavailableError("模拟权重下载失败")
+
+    monkeypatch.setattr(service, "_load_pretrained_tracked", failing_load)
+    with pytest.raises(service.KronosUnavailableError, match="模拟权重下载失败"):
+        service._get_engine()
+    assert len(calls) == 1
+
+    with pytest.raises(
+        service.KronosUnavailableError, match=r"冷却中.*模拟权重下载失败",
+    ):
+        service._get_engine()
+    assert len(calls) == 1
+
+    status = service.engine_status()
+    assert status["available"] is False
+    assert status["load_error"] == "模拟权重下载失败"
+    assert status["last_load_attempt"] is not None
+    assert "最近加载失败" in status["reason"]
+
+    monkeypatch.setattr(
+        service, "_ENGINE_LAST_FAILURE_AT",
+        time.monotonic() - service.ENGINE_LOAD_FAILURE_COOLDOWN_SECONDS - 1,
+    )
+    with pytest.raises(service.KronosUnavailableError, match="模拟权重下载失败"):
+        service._get_engine()
+    assert len(calls) == 2
+
+
+def test_engine_status_available_false_when_dependencies_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "_requirements", lambda: (False, ["torch"]))
+    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    status = service.engine_status()
+    assert status["available"] is False
+    assert "未安装" in status["reason"]
+    assert status["load_error"] is None
+    assert status["last_load_attempt"] is None
+
+
+def test_api_status_exposes_load_error_and_last_attempt(tmp_path, monkeypatch):
+    monkeypatch.setattr(service, "_requirements", lambda: (True, []))
+    monkeypatch.setitem(
+        sys.modules, "torch",
+        types.SimpleNamespace(
+            __version__="2.15.0",
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+        ),
+    )
+    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(service, "_ENGINE_LOAD_ERROR", "权重键不匹配")
+    monkeypatch.setattr(
+        service, "_ENGINE_LAST_LOAD_ATTEMPT",
+        datetime(2026, 12, 15, 1, 2, 3, tzinfo=UTC),
+    )
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    client = TestClient(app)
+    response = client.get("/api/kronos/status")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["available"] is False
+    assert payload["load_error"] == "权重键不匹配"
+    assert payload["last_load_attempt"] == "2026-12-15T01:02:03+00:00"
+    assert "最近加载失败" in payload["reason"]

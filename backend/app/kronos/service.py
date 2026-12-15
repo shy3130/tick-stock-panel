@@ -19,8 +19,9 @@ import math
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
@@ -515,6 +516,10 @@ class _Engine:
 _ENGINE_LOCK = threading.Lock()
 _INFER_LOCK = threading.Lock()
 _ENGINE: _Engine | None = None
+ENGINE_LOAD_FAILURE_COOLDOWN_SECONDS = 300
+_ENGINE_LOAD_ERROR: str | None = None
+_ENGINE_LAST_LOAD_ATTEMPT: datetime | None = None
+_ENGINE_LAST_FAILURE_AT: float | None = None
 
 
 def _requirements() -> tuple[bool, list[str]]:
@@ -849,25 +854,51 @@ def _load_pretrained(
     return model
 
 
+def reset_engine() -> None:
+    """测试钩子: 清空进程级模型单例与加载失败冷却状态。"""
+    global _ENGINE, _ENGINE_LOAD_ERROR, _ENGINE_LAST_LOAD_ATTEMPT, _ENGINE_LAST_FAILURE_AT
+    with _ENGINE_LOCK:
+        _ENGINE = None
+        _ENGINE_LOAD_ERROR = None
+        _ENGINE_LAST_LOAD_ATTEMPT = None
+        _ENGINE_LAST_FAILURE_AT = None
+
+
+def _record_engine_failure(reason: str) -> None:
+    global _ENGINE_LOAD_ERROR, _ENGINE_LAST_FAILURE_AT
+    _ENGINE_LOAD_ERROR = reason
+    _ENGINE_LAST_FAILURE_AT = time.monotonic()
+
+
 def _get_engine() -> _Engine:
-    global _ENGINE
+    global _ENGINE, _ENGINE_LOAD_ERROR, _ENGINE_LAST_LOAD_ATTEMPT, _ENGINE_LAST_FAILURE_AT
     if _ENGINE is not None:
         return _ENGINE
+    if _ENGINE_LOAD_ERROR is not None and _ENGINE_LAST_FAILURE_AT is not None:
+        elapsed = time.monotonic() - _ENGINE_LAST_FAILURE_AT
+        remaining = ENGINE_LOAD_FAILURE_COOLDOWN_SECONDS - elapsed
+        if remaining > 0:
+            wait_seconds = max(1, math.ceil(remaining))
+            raise KronosUnavailableError(
+                f"Kronos 模型加载失败（冷却中，{wait_seconds}s 后可重试）: "
+                f"{_ENGINE_LOAD_ERROR}"
+            )
     # 首次加载可能持续数十秒到数分钟; 不阻塞其他请求线程, 让后来者明确重试。
     if not _ENGINE_LOCK.acquire(blocking=False):
         raise KronosUnavailableError("Kronos 模型正在首次加载, 请稍后重试")
     try:
         if _ENGINE is not None:
             return _ENGINE
-        available, missing = _requirements()
-        if not available:
-            raise KronosUnavailableError(
-                "Kronos 运行依赖未安装: "
-                + ", ".join(missing)
-                + "; 在 backend 目录执行 `uv sync --extra kronos` 后重启进程"
-                "（模型为进程级单例，TSP_KRONOS_MODEL 等环境变量修改后也需重启生效）"
-            )
+        _ENGINE_LAST_LOAD_ATTEMPT = datetime.now(UTC)
         try:
+            available, missing = _requirements()
+            if not available:
+                raise KronosUnavailableError(
+                    "Kronos 运行依赖未安装: "
+                    + ", ".join(missing)
+                    + "; 在 backend 目录执行 `uv sync --extra kronos` 后重启进程"
+                    "（模型为进程级单例，TSP_KRONOS_MODEL 等环境变量修改后也需重启生效）"
+                )
             import torch  # noqa: F401 - 显式确认 torch 可导入
 
             from app.kronos.model import Kronos, KronosPredictor, KronosTokenizer
@@ -894,29 +925,43 @@ def _get_engine() -> _Engine:
                 model_revision=model_revision,
                 tokenizer_revision=tokenizer_revision,
             )
+            _ENGINE_LOAD_ERROR = None
+            _ENGINE_LAST_FAILURE_AT = None
             logger.info(
                 "Kronos 模型已加载: model=%s@%s tokenizer=%s@%s device=%s",
                 model_id, model_revision, tokenizer_id, tokenizer_revision, device,
             )
             return _ENGINE
-        except KronosUnavailableError:
+        except KronosUnavailableError as exc:
+            _record_engine_failure(str(exc))
             raise
         except Exception as exc:
             logger.exception("Kronos 模型加载失败")
-            raise KronosUnavailableError(f"Kronos 模型加载失败: {exc}") from exc
+            message = f"Kronos 模型加载失败: {exc}"
+            _record_engine_failure(message)
+            raise KronosUnavailableError(message) from exc
     finally:
         _ENGINE_LOCK.release()
 
 
 def engine_status() -> dict[str, Any]:
-    available, missing = _requirements()
+    deps_available, missing = _requirements()
     engine = _ENGINE
+    load_error = _ENGINE_LOAD_ERROR if engine is None else None
+    last_attempt = _ENGINE_LAST_LOAD_ATTEMPT
     model_id = _model_id()
     tokenizer_id = _tokenizer_id()
     cache_dir = model_cache_dir()
+    available = bool(deps_available and load_error is None)
+    if missing:
+        reason = "未安装: " + ", ".join(missing)
+    elif load_error is not None:
+        reason = f"最近加载失败: {load_error}"
+    else:
+        reason = None
     status: dict[str, Any] = {
         "available": available,
-        "reason": None if available else "未安装: " + ", ".join(missing),
+        "reason": reason,
         "model": model_id,
         "tokenizer": tokenizer_id,
         "model_revision": (
@@ -930,8 +975,12 @@ def engine_status() -> dict[str, Any]:
         "cache_dir": str(cache_dir),
         "loaded": engine is not None,
         "device": engine.device if engine else None,
+        "load_error": load_error,
+        "last_load_attempt": (
+            last_attempt.astimezone(UTC).isoformat() if last_attempt else None
+        ),
     }
-    if available:
+    if deps_available:
         try:
             import torch
 

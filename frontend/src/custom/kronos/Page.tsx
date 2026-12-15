@@ -88,7 +88,7 @@ export function KronosPage() {
   }
 
   const status = statusQ.data
-  const canRun = !!symbol && !loading && status?.available !== false
+  const canRun = !!symbol && !loading && status?.available !== false && !status?.load_error
 
   const run = async () => {
     if (!symbol || loading) return
@@ -303,17 +303,28 @@ export function KronosPage() {
             <span>上下文 {status?.min_context ?? LOOKBACK_MIN}-{status?.max_context ?? LOOKBACK_MAX} 根</span>
             <span>首次预测会下载约 115MB 权重并加载模型，可能需要 1-3 分钟</span>
             {status?.loaded && <span className="text-emerald-400">已加载 · {status.device}</span>}
+            {status?.load_error && !status.loaded && <span className="text-danger">加载失败</span>}
             {status?.available && !status.loaded && <span>未加载 · 首次调用时加载</span>}
           </div>
 
           {status?.available === false && (
             <div className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2.5 text-[11px] text-amber-200/90 leading-relaxed">
-              <div className="flex items-center gap-1.5 font-medium mb-1"><AlertTriangle className="h-3.5 w-3.5" />Kronos 运行依赖未安装</div>
-              <div className="text-amber-200/70">{status.reason}</div>
-              <code className="mt-1.5 inline-block rounded bg-black/25 px-2 py-1 font-mono text-[10px] text-amber-100">
-                cd backend &amp;&amp; uv pip install -r requirements-kronos.txt
-              </code>
-              <div className="mt-1 text-amber-200/60">安装后重启后端；国内网络可设置 HF_ENDPOINT=https://hf-mirror.com。</div>
+              <div className="flex items-center gap-1.5 font-medium mb-1">
+                <AlertTriangle className="h-3.5 w-3.5" />
+                {status.load_error ? 'Kronos 模型加载失败' : 'Kronos 运行依赖未安装'}
+              </div>
+              <div className="text-amber-200/70">{status.load_error ?? status.reason}</div>
+              {!status.load_error && (
+                <>
+                  <code className="mt-1.5 inline-block rounded bg-black/25 px-2 py-1 font-mono text-[10px] text-amber-100">
+                    cd backend &amp;&amp; uv sync --extra kronos
+                  </code>
+                  <div className="mt-1 text-amber-200/60">安装后重启后端；国内网络可设置 HF_ENDPOINT=https://hf-mirror.com。</div>
+                </>
+              )}
+              {status.last_load_attempt && (
+                <div className="mt-1 text-amber-200/50">最近加载尝试 {status.last_load_attempt}</div>
+              )}
             </div>
           )}
         </section>

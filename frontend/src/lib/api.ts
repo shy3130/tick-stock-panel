@@ -412,6 +412,8 @@ export interface KronosStatus {
   cache_dir: string
   loaded: boolean
   device: string | null
+  load_error: string | null
+  last_load_attempt: string | null
   torch?: string
   cuda?: boolean
   torch_error?: string
