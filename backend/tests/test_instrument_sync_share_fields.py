@@ -202,6 +202,8 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     isync.sync_instruments(tmp_path)
 
     df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
+    assert df.height == 3
+    assert df["symbol"].n_unique() == 3
     by_symbol = {row["symbol"]: row for row in df.to_dicts()}
     assert by_symbol["600000.SH"]["name"] == "浦发银行"
     assert by_symbol["000001.SZ"]["name"] == "平安银行"
@@ -211,6 +213,45 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     assert by_symbol["000001.SZ"]["as_of"] is None
     assert by_symbol["600000.SH"]["as_of"] == date(2026, 12, 15)
     assert by_symbol["430047.BJ"]["name"] == "诺思兰德"
+
+
+def test_failed_exchange_drops_delisted_symbols_from_healthy_exchanges(tmp_path, monkeypatch) -> None:
+    """成功交易所里新表已不存在的旧 symbol（退市）必须被丢弃。"""
+    from types import SimpleNamespace
+
+    _write_existing(tmp_path)
+    out = tmp_path / "instruments" / "instruments.parquet"
+    existing = pl.read_parquet(out)
+    delisted = existing.head(1).with_columns(
+        pl.lit("600001.SH").alias("symbol"),
+        pl.lit("已退市样本").alias("name"),
+        pl.lit("600001").alias("code"),
+    )
+    existing.vstack(delisted).write_parquet(out)
+    sh_item = {
+        "symbol": "600000.SH", "name": "浦发银行", "code": "600000",
+        "exchange": "SH", "region": "CN", "type": "stock",
+        "ext": {"listing_date": "1999-11-10", "float_shares": 2.9e10},
+    }
+
+    def get_instruments(exchange, instrument_type="stock"):
+        if exchange == "SZ":
+            raise RuntimeError("503 Service Unavailable")
+        return [sh_item] if exchange == "SH" else []
+
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)
+    monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
+        exchanges=SimpleNamespace(get_instruments=get_instruments),
+    ))
+    monkeypatch.setattr(isync.tf_client, "current_mode", lambda: "free")
+
+    isync.sync_instruments(tmp_path)
+
+    df = pl.read_parquet(out)
+    symbols = sorted(df["symbol"].to_list())
+    assert symbols == ["000001.SZ", "600000.SH"]
+    assert df.height == 2
+    assert df["symbol"].n_unique() == 2
 
 
 def test_failed_exchange_preserved_rows_keep_old_as_of(tmp_path, monkeypatch) -> None:
