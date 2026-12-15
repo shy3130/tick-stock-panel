@@ -367,7 +367,7 @@ APScheduler 默认 15:35 CST 自动:拉日 K → 重算 enriched 表 → 跑监�
 
 ### Token 管理
 
-**设置 → 开放接口**: 新建 Token(名称 + 权限勾选),明文 `tsp_` 前缀只显示一次;可随时吊销,吊销立即生效。服务端只存 SHA-256 哈希(`data/user_data/api_tokens.json`,权限 0600)。Token 通道默认**仅接受本机/内网调用**(公网 403,`API_TOKEN_LOCAL_ONLY=0` 显式放开,远程推荐 SSH 隧道)——开放接口面向本部署的二次开发与个人工具集成,不作为数据对外分发通道,详见 [configuration.md → 开放接口网络门禁](./configuration.md#开放接口网络门禁默认仅本机内网)。
+在「设置 → 开放接口」新建 Token，填写名称并选择权限。明文只显示一次，可随时吊销，吊销立即生效。服务端只存 SHA-256 哈希（`data/user_data/api_tokens.json`，权限 0600）。普通令牌（`tsp_`）默认允许本机和内网调用。MCP 专用令牌（`tspmcp_`）仅允许本机直连。开放接口供个人工具集成和二次开发使用，请勿对外分发行情。详见 [开放接口网络门禁](./configuration.md#开放接口网络门禁默认仅本机内网)。
 
 ### 六个权限(scope)
 
@@ -427,7 +427,7 @@ curl "http://127.0.0.1:3018/api/openapi.json?tier=a"
 AI 客户端 ⇄ MCP stdio (薄桥) ⇄ HTTP + Bearer Token ⇄ 开放网关
 ```
 
-- 工具按 Token 的 scope 暴露(12 个:搜索/日K/指数/总览/环境/策略/告警/扩展表读/写/回测),**权限裁决仍在网关** — 桥不持有业务逻辑,面板升级自动受益;
+- 新建令牌时勾选「用于本机 MCP」。专用令牌以 `tspmcp_` 开头，仅限本机直连后端。工具清单由 `TSP_SCOPES` 控制，实际权限由网关校验。
 - MCP 工具清单覆盖行情、研究、扩展表和回测。需要其他开放 API 能力时，核对本机契约和对应 scope。
 - 配置和冒烟验证见 [MCP 服务器](../mcp-server/README.md)。外部 AI 的任务模板和权限说明见 [AI 接入指南](./ai-integration.md)。
 

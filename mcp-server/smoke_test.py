@@ -1,6 +1,6 @@
 """MCP 服务器冒烟测试 — 子进程拉起, 走完整 JSON-RPC: 握手/工具清单/实际调用。
 
-用法: TSP_TOKEN=tsp_xxx [TSP_BASE=...] python smoke_test.py
+用法: TSP_TOKEN=tspmcp_xxx [TSP_BASE=...] python smoke_test.py
 """
 from __future__ import annotations
 

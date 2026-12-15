@@ -2468,6 +2468,7 @@ def update_market_recap_prompt(req: MarketRecapPromptIn) -> dict:
 class ApiTokenCreateIn(BaseModel):
     name: str
     scopes: list[str]
+    local_mcp: bool = False
 
 
 @router.get("/api-tokens", dependencies=_MANAGE)
@@ -2483,7 +2484,9 @@ def api_tokens_create(body: ApiTokenCreateIn, request: Request) -> dict:
     from app.services import api_tokens as svc
 
     try:
-        record, plaintext = svc.create_token(request.app.state.repo.store.data_dir, body.name, body.scopes)
+        record, plaintext = svc.create_token(
+            request.app.state.repo.store.data_dir, body.name, body.scopes, local_mcp=body.local_mcp,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return {"token": record, "plaintext": plaintext}

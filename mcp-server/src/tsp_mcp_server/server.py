@@ -11,12 +11,32 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-BASE = os.environ.get("TSP_BASE", "http://127.0.0.1:3018").rstrip("/")
+
+def _local_base(raw: str) -> str:
+    """只接受本机源地址。重新构造 URL，避免 DNS 或不同解析器改变目标。"""
+    match = re.fullmatch(
+        r"(https?)://(127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?",
+        raw, re.ASCII | re.IGNORECASE,
+    )
+    if not match or (match[3] and not 1 <= int(match[3]) <= 65535):
+        raise ValueError("TSP_BASE 仅支持本机后端地址，例如 http://127.0.0.1:3018")
+    scheme, host, port = match.groups()
+    host = "[::1]" if host == "[::1]" else "127.0.0.1"
+    return f"{scheme.lower()}://{host}" + (f":{int(port)}" if port else "")
+
+
+try:
+    BASE = _local_base(os.environ.get("TSP_BASE", "http://127.0.0.1:3018"))
+except ValueError as exc:
+    raise SystemExit(str(exc)) from None
 TOKEN = os.environ.get("TSP_TOKEN", "")
+if TOKEN and not TOKEN.startswith("tspmcp_"):
+    raise SystemExit("TSP_TOKEN 需要本机 MCP 专用令牌，请在设置 → 开放接口 → 新建 Token 勾选「用于本机 MCP」")
 SCOPES = {s.strip() for s in os.environ.get(
     "TSP_SCOPES", "read:market,read:ext,read:analysis",
 ).split(",") if s.strip()}
@@ -31,6 +51,8 @@ mcp = MCPServer(
 
 _client = httpx.Client(
     base_url=BASE,
+    trust_env=False,
+    follow_redirects=False,
     headers={"Authorization": f"Bearer {TOKEN}"},
     timeout=60.0,
 )
@@ -161,8 +183,8 @@ if _has("run:backtest"):
 
 def main() -> None:
     if not TOKEN:
-        raise SystemExit("未设置 TSP_TOKEN 环境变量 — 面板 → 设置 → 开放接口 → 新建 Token")
-    mcp.run()  # stdio 传输, 由 MCP 客户端拉起
+        raise SystemExit("未设置 TSP_TOKEN，请在设置 → 开放接口 → 新建 Token 勾选「用于本机 MCP」")
+    mcp.run(transport="stdio")
 
 
 if __name__ == "__main__":

@@ -35,6 +35,8 @@ curl -fsS -H "Authorization: Bearer ${TSP_TOKEN}" \
 
 ### 通过 MCP 使用工具
 
+在「设置 → 开放接口 → 新建 Token」勾选「用于本机 MCP」。将专用令牌填入 `TSP_TOKEN`，重启客户端。普通令牌不能启动项目自带的 MCP。请直连本机后端，开发前端、局域网和代理地址均不适用。
+
 让支持 stdio 的客户端按 [MCP 配置示例](../mcp-server/README.md#配置到-mcp-客户端)拉起 `tsp-mcp-server`。进程收到 `TSP_BASE`、`TSP_TOKEN` 和可选的 `TSP_SCOPES`。前两项指向要访问的工作台和对应的 Token，`TSP_SCOPES` 控制工具展示，实际权限由工作台网关裁决。
 
 用 `search_instrument` → `get_kline` 验证标的查询和日期。需要使用 `run_backtest` 时，先经 `list_strategies` 获取策略 ID，再用小范围行情验证。MCP 的回测工具使用普通回测默认价格口径。需要后复权或动态复权时，通过开放接口的 `price_basis` 指定，或在面板的「复权方式」选择。

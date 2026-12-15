@@ -2,7 +2,7 @@
 
 设计 (docs/open-platform-plan.md §4.1):
   - 存储: data/user_data/api_tokens.json (0600), 只存 SHA-256 哈希;
-    明文 Token (tsp_ + 32B hex) 仅在创建响应中出现一次。
+    明文 Token (tsp_ 或 tspmcp_ + 32B hex) 仅在创建响应中出现一次。
   - scope: 固定五档, 见 SCOPES; 管理接口无对应 scope, Token 永远进不去。
   - last_used_at 节流落盘 (≥60s 才写一次), 避免热路径每请求写文件。
 进程内写互斥沿用域模块惯例 (PAPER_LOCK 模式); 读取无锁 (json 小文件)。
@@ -35,6 +35,8 @@ SCOPES = (
 )
 
 TOKEN_PREFIX = "tsp_"
+# 与普通前缀不重叠，旧版网关不认识此令牌时会拒绝。前缀也参与哈希。
+MCP_TOKEN_PREFIX = "tspmcp_"
 
 _LOCK = threading.Lock()
 # last_used_at 落盘节流: (token_id, 上次落盘时间); 内存即可, 重启丢失无害
@@ -78,6 +80,7 @@ def list_tokens(data_dir: Path) -> list[dict]:
             "id": t["id"],
             "name": t["name"],
             "scopes": t["scopes"],
+            "local_mcp": t.get("local_mcp", False),
             "created_at": t["created_at"],
             "last_used_at": t.get("last_used_at"),
             "revoked": bool(t.get("revoked")),
@@ -85,17 +88,18 @@ def list_tokens(data_dir: Path) -> list[dict]:
     return out
 
 
-def create_token(data_dir: Path, name: str, scopes: list[str]) -> tuple[dict, str]:
+def create_token(data_dir: Path, name: str, scopes: list[str], *, local_mcp: bool = False) -> tuple[dict, str]:
     """创建 Token。返回 (记录视图, 明文) — 明文只此一次, 调用方负责展示。"""
     bad = [s for s in scopes if s not in SCOPES]
     if bad:
         raise ValueError(f"未知 scope: {bad} (可用: {list(SCOPES)})")
-    plaintext = TOKEN_PREFIX + secrets.token_hex(32)
+    plaintext = (MCP_TOKEN_PREFIX if local_mcp else TOKEN_PREFIX) + secrets.token_hex(32)
     record = {
         "id": f"tok_{secrets.token_hex(4)}",
         "name": name.strip() or "未命名",
         "token_hash": _hash(plaintext),
         "scopes": sorted(set(scopes)),
+        "local_mcp": local_mcp,
         "created_at": cn_now().isoformat(timespec="seconds"),
         "last_used_at": None,
         "revoked": False,
@@ -126,7 +130,7 @@ def verify_token(data_dir: Path, plaintext: str) -> dict | None:
 
     命中时节流更新 last_used_at (内存立即, 落盘 ≥60s 一次)。
     """
-    if not plaintext.startswith(TOKEN_PREFIX):
+    if not plaintext.startswith((TOKEN_PREFIX, MCP_TOKEN_PREFIX)):
         return None
     h = _hash(plaintext)
     for t in load_tokens(data_dir):

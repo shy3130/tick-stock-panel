@@ -2448,6 +2448,7 @@ export interface ApiTokenRecord {
   id: string
   name: string
   scopes: string[]
+  local_mcp?: boolean
   created_at: string
   last_used_at?: string | null
   revoked: boolean
@@ -3068,10 +3069,10 @@ export const api = {
     request<{ tokens: ApiTokenRecord[] }>('/api/settings/api-tokens'),
 
   /** 创建 Token — 明文只在本次响应出现一次 */
-  apiTokenCreate: (name: string, scopes: string[]) =>
+  apiTokenCreate: (name: string, scopes: string[], local_mcp = false) =>
     request<{ token: ApiTokenRecord; plaintext: string }>('/api/settings/api-tokens', {
       method: 'POST',
-      body: JSON.stringify({ name, scopes }),
+      body: JSON.stringify({ name, scopes, local_mcp }),
     }),
 
   apiTokenRevoke: (id: string) =>
