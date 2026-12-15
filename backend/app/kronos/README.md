@@ -10,9 +10,10 @@
 
 ## 运行依赖
 
-Docker 镜像和桌面安装包已内置 Kronos 推理依赖（CPU 版 PyTorch），不需要在产物内
-另行安装；GPU 用户可在源码环境自行安装匹配 CUDA 的 PyTorch，打包产物默认使用
-CPU/MPS。**模型权重仍不在产物里**，首次预测会自动从 Hugging Face 下载
+Docker 镜像已内置 Kronos 推理依赖（CPU 版 PyTorch），不需要在镜像内另行安装；
+GPU 用户可在源码环境自行安装匹配 CUDA 的 PyTorch，容器默认使用 CPU。**桌面安装包
+不含 Kronos 推理依赖**，桌面用户首次使用需自行在 `backend` 目录执行
+`uv sync --extra kronos` 后重启。**模型权重仍不在产物里**，首次预测会自动从 Hugging Face 下载
 `NeoQuasar/Kronos-small`（约 99MB）和 `NeoQuasar/Kronos-Tokenizer-base`（约 16MB），
 缓存到 `data/kronos/hub`；离线/内网用户请提前预热缓存目录，或设置
 `TSP_KRONOS_MODEL` / `TSP_KRONOS_TOKENIZER` 指向本地模型目录。

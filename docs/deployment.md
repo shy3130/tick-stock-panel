@@ -167,7 +167,7 @@ docker cp tsp:/data ./tsp-data-backup
 
 ## 桌面版覆盖升级与旧配置恢复
 
-Windows 覆盖安装会沿用安装器登记的原安装位置；只有新装时才默认选择 `D:\TSP`，没有 D 盘则使用当前用户的应用目录。显式指定 `/DIR` 或在安装向导中另选位置仍然有效。安装包排除运行时 `data/`，不会用打包环境中的数据覆盖用户配置。桌面安装包已内置 Kronos 所需的 CPU 版 PyTorch 推理依赖；模型权重不在安装包内，首次预测会联网下载约 115MB 到用户数据的 `data/kronos/hub`，离线/内网环境请提前预热该缓存目录。
+Windows 覆盖安装会沿用安装器登记的原安装位置；只有新装时才默认选择 `D:\TSP`，没有 D 盘则使用当前用户的应用目录。显式指定 `/DIR` 或在安装向导中另选位置仍然有效。安装包排除运行时 `data/`，不会用打包环境中的数据覆盖用户配置。桌面安装包不含 Kronos 所需的 CPU 版 PyTorch 推理依赖，桌面用户首次使用需自行在 `backend` 目录执行 `uv sync --extra kronos` 后重启；模型权重不在安装包内，首次预测会联网下载约 115MB 到用户数据的 `data/kronos/hub`，离线/内网环境请提前预热该缓存目录。
 
 桌面版在启动后端前检查旧目录，包括 Windows 历史的安装目录兄弟 `TickFlowStockPanel_Data`、旧兼容位置，以及 macOS 旧 `.app` 包内的 `data`。当前 `data/user_data/user_data` 中被旧版多套了一层或多层的配置也会恢复到正确位置。
 

@@ -45,9 +45,12 @@ Kronos 的 `sample_count` 会在模型内部平均多条采样路径，结果只
 
 ### Docker 镜像与桌面安装包
 
-Docker 镜像和桌面安装包已内置 Kronos 推理依赖（**CPU 版 PyTorch**），无需再手动安装
-或执行 `uv sync --extra kronos`。镜像与安装包不内置 CUDA 运行时；需要 GPU 加速的用户
-请在源码环境自行安装匹配 CUDA 的 PyTorch，打包产物默认走 CPU/MPS。
+Docker 镜像已内置 Kronos 推理依赖（**CPU 版 PyTorch**），无需再手动安装或执行
+`uv sync --extra kronos`。镜像不内置 CUDA 运行时；需要 GPU 加速的用户请在源码环境
+自行安装匹配 CUDA 的 PyTorch，容器默认走 CPU。
+
+**桌面安装包不含 Kronos 推理依赖**（不含 PyTorch）：桌面用户首次使用需自行在
+`backend` 目录执行 `uv sync --extra kronos` 后重启后端，页面会显示安装指引。
 
 **模型权重不在镜像或安装包内**：首次预测会联网下载 `Kronos-small`（约 99MB）和
 `Kronos-Tokenizer-base`（约 16MB）到 `data/kronos/hub`。离线/内网部署请先预热该缓存

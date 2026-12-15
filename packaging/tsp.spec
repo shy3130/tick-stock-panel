@@ -194,7 +194,9 @@ datas += collect_data_files("tzdata")
 # PyInstaller 的 hooks-contrib 提供 hook-torch，但冻结入口仍显式兜底收集
 # torch 子模块、数据目录与动态库（libtorch*.so/.dll/.dylib 等），以及 Kronos
 # 懒加载的 app.kronos.model / safetensors / huggingface_hub 子模块，避免
-# onedir 首次预测时才报缺 torch._C 或原生库。未安装 kronos extra 时跳过。
+# onedir 首次预测时才报缺 torch._C 或原生库。
+# 默认桌面构建不带 torch（release.yml 不安装 kronos extra），这段只对显式安装了
+# kronos extra 的环境生效；保留它以便需要打包带 Kronos 时仍可直接使用。
 if find_spec("torch") is not None:
     _torch_datas, _torch_binaries, _torch_hidden = collect_all(
         "torch",
