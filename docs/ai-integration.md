@@ -57,7 +57,7 @@ curl -fsS -H "Authorization: Bearer ${TSP_TOKEN}" \
 | 个股图表公式 | [公式和指标导入指南](./custom-chart-indicators.md)及参考样值 | 明文公式或 `tick-chart-indicators` v1 JSON。先解析预览，再按日 K 或分时保存方案 |
 | 数据分析页、自定义页面或导航 | [页面 SDK](./page-sdk.md)及[模板](../frontend/page-pack-template/README.md) | 声明式页面配置或 `extension.js`。导入后刷新，检查新页面、菜单和已有页面 |
 | 后端路由或通知文案 | [后端扩展规范](./secondary-development.md#4-后端扩展规范)和[扩展包契约](./extension-packages.md#后端--前后端完整包) | 根目录带 `extension.yaml` 的 ZIP。预检并重启后核对注册状态、响应和回退 |
-| 数据引擎的历史快照或商业价格视图 | [引擎研究](./engine-platform/workbench-research-jobs.md)和[发行契约](./engine-platform/extensions-and-releases.md) | 匹配的数据快照、研究计划，或签名引擎扩展。按本机发布信任、启用和授权状态预检 |
+| 数据引擎的历史快照或需授权的价格视图 | [引擎研究](./engine-platform/workbench-research-jobs.md)和[发行契约](./engine-platform/extensions-and-releases.md) | 匹配的数据快照、研究计划，或签名引擎扩展。按本机发布信任、启用和授权状态预检 |
 
 **给编码助手的任务模板**
 

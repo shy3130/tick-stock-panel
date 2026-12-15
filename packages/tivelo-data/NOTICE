@@ -1,9 +1,19 @@
 Licensing for tivelo-data
 
-The implementation that Tivelo is entitled to license is offered under
-the PolyForm Noncommercial License 1.0.0 (LICENSE). Commercial use outside
-the license's permissions requires separate written authorization from
-the relevant rights holder.
+The Tivelo implementation is licensed under the PolyForm Noncommercial
+License 1.0.0 (LICENSE) to the extent the licensor holds the relevant rights.
+Tivelo does not offer commercial licenses.
+
+Additional permission for personal use
+
+Under the other terms of LICENSE, an individual may also use this implementation
+free of charge for personal learning, research, backtesting and decisions about
+trades in their own account using only their own funds. Seeking or earning a
+return on those investments does not by itself make this use commercial.
+This additional permission does not cover use on behalf of others, management
+of other people's funds, or use in a business, paid product or service.
+It does not restrict any use already permitted by LICENSE or grant rights to
+third-party data.
 
 Previously granted MIT rights continue to apply. Material provided under
 MIT retains its original copyright and permission notices in LICENSE-MIT.

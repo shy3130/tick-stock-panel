@@ -4,7 +4,9 @@
 
 ## 许可
 
-**Tivelo 自有实现未经权利人单独书面授权不得商用。** 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，按许可条款允许的用途可免费使用。
+Tivelo 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，**不提供商业授权**。个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资以获利为目的或实际获利，不影响这项许可。
+
+个人自用许可不涵盖代客理财、企业经营或对外收费服务。许可原文已允许的其他用途不受影响。行情数据按各数据源的授权使用。详见[随包声明](NOTICE)。
 
 此前已按 MIT 许可授出的材料保留原有权利和版权声明，见 [MIT 许可](LICENSE-MIT)和[许可说明](NOTICE)。
 
@@ -476,4 +478,4 @@ tivelo-data --root ./data import-provider --extension-state ./installation --cap
 
 部署者可以在安装目录下的 `research/engine/extensions/profiles/<provider_id>/<profile>.json` 放置供应商的非秘密配置 JSON 对象。默认配置为空。凭据由宿主的 `SyncContext.resolve_credentials` 按 `<provider_id>/<profile>` 读取。独立命令和 TSP 研究进程支持将 `TIVELO_DATA_CREDENTIALS_FILE` 指向受限的本地 JSON 文件，其结构为 `{"example.synthetic-bars":{"default":{"token":"…"}}}`。原生进程按需获得本次选中来源和配置的凭据。配置变更后，保存的旧计划会报告配置冲突。
 
-发行包在签名文件清单中包含 `payload/providers.json`，格式为 `{"format":"tivelo-dataset-providers-v1","providers":[…]}`。数组逐项对应清单中的能力，每项是一个 `ProviderDescriptor`，版本与发行版本相同。启用时，安装器在独立进程调用 `tivelo_probe()`、`describe_provider(capability_id)`，核对声明，并检查 `create_provider`。任务预览只读静态目录。实际同步在专用进程调用 `create_provider(plan=…, options=…, credential_ref=…, attempt_id=…, deployment=…)`，返回实现 `describe/check_ready/fetch/close` 的对象。商业包还需实现本机凭证校验并接收 `lease`、`device_public_key`、`prove_device`。每页最多 10,000 条，最终页需提供完整覆盖报告。真实原生代码以本机工作进程账号权限运行。[数据源接口](src/tivelo_data/providers.py)
+发行包在签名文件清单中包含 `payload/providers.json`，格式为 `{"format":"tivelo-dataset-providers-v1","providers":[…]}`。数组逐项对应清单中的能力，每项是一个 `ProviderDescriptor`，版本与发行版本相同。启用时，安装器在独立进程调用 `tivelo_probe()`、`describe_provider(capability_id)`，核对声明，并检查 `create_provider`。任务预览只读静态目录。实际同步在专用进程调用 `create_provider(plan=…, options=…, credential_ref=…, attempt_id=…, deployment=…)`，返回实现 `describe/check_ready/fetch/close` 的对象。需授权的扩展包还要校验本机凭证并接收 `lease`、`device_public_key`、`prove_device`。每页最多 10,000 条，最终页需提供完整覆盖报告。真实原生代码以本机工作进程账号权限运行。[数据源接口](src/tivelo_data/providers.py)
