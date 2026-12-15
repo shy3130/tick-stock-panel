@@ -3,11 +3,10 @@
 非路由数据集: tickflow 无对应能力, 直接经 custom_sources 调 fuyao provider;
 fuyao 未配置时返回 source_unavailable 状态, 前端降级提示。
 
-数据契约 (实测 2026-08-30, 60 交易日回测 353 样本):
-- 每日 5~6 只, 服务端筛选的竞价异动股, 附概念标签
-- 名单当日 (开盘买→收盘卖) 均值 +0.54% vs 全市场 +0.10%, 有真实当日策略能力;
-  但高开≥5% 子集当日 -1.97% (追高陷阱) → 前端对高开子集标「追高风险」
-- 次日无显著优势 (+0.08%), 定位为「当日观察名单」而非隔夜轮动信号
+数据契约:
+- 每日 5~6 只, 第三方数据接口返回的盘前竞价异动样本, 附概念标签
+- enrich 叠加客观行情对照: day0_oc (当日开盘至收盘涨跌幅) / day0_pct (全天涨跌幅) / d1_pct (次日涨跌幅)
+- 仅作客观行情数据统计展示与复盘上下文, 不构成买卖信号或投资建议
 
 缓存策略 (与 dragon_tiger 同模式):
 - 历史名单不可变 → 按日落 JSON 缓存 (data/auction_benchmark/date=YYYY-MM-DD.json),
@@ -123,7 +122,7 @@ def _read_kline_closes(data_dir: Path, d: date_cls) -> dict[str, float]:
 
 
 def _enrich(data_dir: Path, trade_date: date_cls, items: list[dict]) -> list[dict]:
-    """名单叠加真实收益: day0_oc (开盘买→收盘卖) / day0_pct (全天) / d1_pct (次日)。
+    """名单叠加客观行情统计: day0_oc (当日开盘至收盘涨跌幅) / day0_pct (全天) / d1_pct (次日)。
 
     用相邻 kline_daily 分区现算, 不落缓存 — 次日分区晚到时先给 None, 到了自然补上。
     """
@@ -274,14 +273,14 @@ def build_recap_context(data_dir: Path) -> str:
             seg = (f"{i.get('name')}({i.get('thscode')}) 竞价{(i.get('auction_pct') or 0):+.2f}%"
                    f"[{'·'.join(i.get('tags') or [])}]")
             if i.get("day0_oc") is not None:
-                seg += f" → 当日开盘买{i['day0_oc']*100:+.2f}%"
+                seg += f" → 当日开收{i['day0_oc']*100:+.2f}%"
             if i.get("d1_pct") is not None:
                 seg += f", 次日{i['d1_pct']*100:+.2f}%"
             segs.append(seg)
         lines.append("盘前风向标名单: " + "; ".join(segs))
         ocs = [i["day0_oc"] for i in items if i.get("day0_oc") is not None]
         if ocs:
-            lines.append(f"名单当日(开盘买→收盘卖)均值 {sum(ocs)/len(ocs)*100:+.2f}%")
+            lines.append(f"名单当日(开盘至收盘)均值 {sum(ocs)/len(ocs)*100:+.2f}%")
         return "\n".join(lines)
     except Exception as e:  # noqa: BLE001 — 摘要失败不影响复盘主流程
         logger.debug("盘前风向标复盘摘要构建失败: %s", e)

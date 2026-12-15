@@ -170,7 +170,8 @@ def test_build_recap_context_contains_summary(data_dir, monkeypatch):
     ctx = ab.build_recap_context(data_dir)
     assert "盘前风向标名单" in ctx and "贵州茅台" in ctx
     assert "白酒" in ctx  # 概念标签
-    assert "当日" in ctx  # 收益对照
+    assert "当日开收" in ctx  # 客观行情对照
+    assert "开盘买" not in ctx
 
 
 def test_build_recap_context_empty_without_source(data_dir, monkeypatch):

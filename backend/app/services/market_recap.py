@@ -93,16 +93,29 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的市场�
 现在请基于下方数据进行复盘。"""
 
 
+# 用户自定义系统提示词时强制附加的合规底线: 防止自定义内容覆盖“仅客观分析”约束与免责声明。
+_COMPLIANCE_GUARDRAIL = (
+    "\n\n## 系统合规底线(不可覆盖)\n"
+    "- 仅基于公开行情数据做客观陈述与结构分析, 严禁输出任何具体个股推荐、涨跌预测、"
+    "目标价、买卖指令或仓位/操作建议(如买入/卖出/加仓/减仓/轻仓/重仓/进攻/防守/追高/低吸)。\n"
+    "- 报告末尾必须附一行: "
+    "\"> ⚠️ 本内容由 AI 基于公开行情数据生成,仅客观陈述市场状态,不构成任何投资建议或买卖指令。交易有风险,入市需谨慎。\""
+)
+
+
 def effective_system_prompt() -> str:
     """实际下发给 LLM 的系统提示词: 用户自定义优先, 空/未配置回退内置默认模板。
 
+    用户自定义时会保留原文并附加不可覆盖的合规底线 (_COMPLIANCE_GUARDRAIL),
+    保证复盘输出始终受「仅客观分析、不输出买卖建议」约束。
     读取走 preferences 的 mtime 缓存, 每次复盘调用一次, 开销可忽略。
-    自定义值是保存时刻的快照 —— 后续版本升级默认模板不会自动同步到已自定义用户
-    (设置页 UI 有提示); 脏值由 setter 层拦截, 这里只做空值回退双保险。
     """
     from app.services import preferences
 
-    return preferences.get_market_recap_system_prompt() or _SYSTEM_PROMPT
+    custom = preferences.get_market_recap_system_prompt()
+    if not custom:
+        return _SYSTEM_PROMPT
+    return f"{custom}{_COMPLIANCE_GUARDRAIL}"
 
 
 # ================================================================

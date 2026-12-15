@@ -26,14 +26,14 @@ import { cn } from '@/lib/cn'
 import { HistoryChart, REGIME_DIMENSIONS, SCORE_LEVELS, STATE_ORDER } from './HistoryChart'
 import './Regime.css'
 
-/** 阶段含义与应对提示 — meaning 与后端 market_phase.py 判定规则对齐, 供当前阶段卡展示 */
-const MARKET_PHASE_GUIDE: Record<MarketPhase, { meaning: string; action: string }> = {
-  ice:     { meaning: '高度/宽度/首板同时贴地, 亏钱效应极致', action: '观望 · 跟踪率先异动股' },
-  ignite:  { meaning: '低位放量扩张, 晋级率回升', action: '试仓主线 · 快进快出' },
-  rally:   { meaning: '高度+宽度+晋级率共振', action: '持股 · 顺势而为' },
-  climax:  { meaning: '情绪极端宣泄, 批量二板+', action: '逐步兑现 · 不追高' },
-  ebb:     { meaning: '自高位回落, 晋级率坍塌', action: '防守 · 不接力' },
-  repair:  { meaning: '多空拉锯, 无明确方向', action: '轻仓试错 · 控回撤' },
+/** 阶段含义与典型特征 — meaning 与后端 market_phase.py 判定规则对齐, 供当前阶段卡展示（仅客观统计描述，不含操作建议） */
+const MARKET_PHASE_GUIDE: Record<MarketPhase, { meaning: string; feature: string }> = {
+  ice:     { meaning: '高度/宽度/首板同时贴地, 弱势特征显著', feature: '连板高度与首板数均处于低位区间' },
+  ignite:  { meaning: '低位放量扩张, 晋级率回升', feature: '首板与连板宽度自低位抬升' },
+  rally:   { meaning: '高度+宽度+晋级率共振', feature: '连板高度、宽度与晋级率同步偏强' },
+  climax:  { meaning: '情绪极端活跃, 批量二板+', feature: '涨停家数与连板数达历史高位区间' },
+  ebb:     { meaning: '自高位回落, 晋级率明显走弱', feature: '连板晋级率与高度自高位回落' },
+  repair:  { meaning: '多空拉锯, 暂无单一周期特征', feature: '各项梯队指标处于常规震荡区间' },
 }
 
 // ── 时间范围 ──────────────────────────────────────────────
@@ -385,7 +385,7 @@ export function Regime() {
           <section className="regime-phase-current" aria-label="当前情绪阶段" style={{ '--metric-color': MARKET_PHASE_COLORS[phaseStreak.phase] } as CSSProperties}>
             <h2 className="regime-card-heading">当前阶段</h2>
             <p className="regime-phase-name regime-tone"
-                title={phaseStreak ? `${MARKET_PHASE_GUIDE[phaseStreak.phase].meaning}\n应对: ${MARKET_PHASE_GUIDE[phaseStreak.phase].action}` : undefined}
+                title={phaseStreak ? `${MARKET_PHASE_GUIDE[phaseStreak.phase].meaning}\n特征: ${MARKET_PHASE_GUIDE[phaseStreak.phase].feature}` : undefined}
               >
                 <span className="regime-state-dot" style={{ backgroundColor: MARKET_PHASE_COLORS[phaseStreak?.phase ?? 'repair'] }} />
                 {MARKET_PHASE_LABELS[phaseStreak?.phase ?? 'repair']}
@@ -393,7 +393,7 @@ export function Regime() {
             </p>
             {phaseStreak && (
               <p title={MARKET_PHASE_GUIDE[phaseStreak.phase].meaning}>
-                {MARKET_PHASE_GUIDE[phaseStreak.phase].action}
+                {MARKET_PHASE_GUIDE[phaseStreak.phase].feature}
               </p>
             )}
             <div className="regime-mainline-tags" aria-label="当前主线">

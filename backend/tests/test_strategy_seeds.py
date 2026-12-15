@@ -100,3 +100,18 @@ def test_seeded_strategies_load_in_engine(tmp_path):
 
     assert not engine.load_errors(), engine.load_errors()
     assert len(engine.list_strategies()) == 25
+
+
+def test_seeded_strategy_metadata_avoids_action_directives(tmp_path):
+    from app.strategy.engine import StrategyEngine
+
+    _make_upgrade_dir(tmp_path)
+    seed_missing_builtins(tmp_path)
+    engine = StrategyEngine(strategy_dirs=[tmp_path / "strategies" / "custom"])
+    banned = ("买入", "卖出", "低吸", "抄底", "追涨", "荐股")
+    for meta in engine.list_strategies():
+        desc = meta.get("description", "")
+        tags = " ".join(meta.get("tags") or ())
+        text = f"{desc} {tags}"
+        for word in banned:
+            assert word not in text, f"{meta.get('id')} 包含操作导向文案: {word}"

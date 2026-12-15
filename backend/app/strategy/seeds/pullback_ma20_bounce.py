@@ -1,4 +1,4 @@
-"""均线回踩反弹 — 价格在 MA20 附近(±2%)且 MA 多头排列, 回踩买入"""
+"""均线回踩反弹 — 价格在 MA20 附近(±2%)且 MA 多头排列的回踩形态"""
 
 import numpy as np
 
@@ -15,7 +15,7 @@ from app.backtest.matrix import (
 META = {
     "id": "pullback_ma20_bounce",
     "name": "均线回踩反弹",
-    "description": "价格在MA20附近(±2%)且MA5>MA20>MA60多头排列, 回踩买入",
+    "description": "价格在MA20附近(±2%)且MA5>MA20>MA60多头排列的均线回踩形态",
     "tags": ["回踩", "均线", "反弹"],
     "asset_types": ["stock"],
     "timeframes": ["1d"],
