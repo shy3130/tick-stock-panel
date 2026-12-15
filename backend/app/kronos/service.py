@@ -1495,6 +1495,14 @@ def _progress_window_summary(window: dict[str, Any]) -> dict[str, Any]:
 def _window_metrics(
     forecast: list[dict[str, Any]], actual: list[dict[str, Any]], origin_close: float,
 ) -> dict[str, Any]:
+    if not forecast:
+        raise KronosUnavailableError("Kronos 回测预测为空, 无法计算窗口指标")
+    if not actual:
+        raise KronosDataError("回测实际 K 线为空, 无法计算窗口指标")
+    if len(forecast) != len(actual):
+        raise KronosUnavailableError(
+            f"Kronos 回测预测长度与实际长度不匹配: 期望 {len(actual)} 根, 实际 {len(forecast)} 根"
+        )
     pred_close = [float(bar["close"]) for bar in forecast]
     actual_close = [float(bar["close"]) for bar in actual]
     errors = [abs(pred - real) for pred, real in zip(pred_close, actual_close, strict=False)]
