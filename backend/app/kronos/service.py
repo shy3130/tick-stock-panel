@@ -58,6 +58,8 @@ _AFTERNOON_OPEN = 13 * 3600
 _AFTERNOON_CLOSE = 15 * 3600
 _MORNING_MINUTES = 120
 _AFTERNOON_MINUTES = 120
+# 预测价格下限必须在 round(..., 4) 后仍严格为正；1e-6 四舍五入会变成 0.0。
+MIN_FORECAST_PRICE = 0.0001
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,12 @@ def _with_amount(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 
+def _intraday_bucket_index(elapsed: pl.Expr, minutes: int) -> pl.Expr:
+    """分钟桶号：全程 Int64 向上取整，避免整除边界上的浮点 ceil 溢出。"""
+    step_seconds = pl.lit(minutes * 60, dtype=pl.Int64)
+    return ((elapsed + step_seconds - 1) // step_seconds).clip(lower_bound=1)
+
+
 def resample_intraday(df: pl.DataFrame, minutes: int) -> pl.DataFrame:
     """把分钟 K 聚合成 5/15/30/60 分钟 K。
 
@@ -137,13 +145,9 @@ def resample_intraday(df: pl.DataFrame, minutes: int) -> pl.DataFrame:
     elapsed = (
         pl.when(morning).then(seconds - _MORNING_OPEN)
         .otherwise(seconds - _AFTERNOON_OPEN)
-    )
-    bucket_index = (
-        (elapsed.cast(pl.Float64) / float(minutes * 60))
-        .ceil()
-        .clip(lower_bound=1)
         .cast(pl.Int64)
     )
+    bucket_index = _intraday_bucket_index(elapsed, minutes)
     bucket_seconds = (
         pl.when(morning).then(_MORNING_OPEN + bucket_index * minutes * 60)
         .otherwise(_AFTERNOON_OPEN + bucket_index * minutes * 60)
@@ -1031,10 +1035,10 @@ def _forecast_rows(pred_df, timestamps: list[str]) -> list[dict[str, Any]]:
     for timestamp, item in zip(timestamps, values, strict=True):
         open_, high, low, close, volume, amount = _repair_forecast(item)
         # 模型输出可能破坏 OHLC 关系; 只修正到可绘制的合法 K 线, 不做涨跌停裁剪。
-        open_ = max(open_, 1e-6)
-        close = max(close, 1e-6)
-        high = max(high, open_, close, 1e-6)
-        low = min(max(low, 1e-6), open_, close, high)
+        open_ = max(open_, MIN_FORECAST_PRICE)
+        close = max(close, MIN_FORECAST_PRICE)
+        high = max(high, open_, close, MIN_FORECAST_PRICE)
+        low = min(max(low, MIN_FORECAST_PRICE), open_, close, high)
         high = max(high, low)
         rows.append({
             "t": timestamp,
@@ -1495,6 +1499,14 @@ def _progress_window_summary(window: dict[str, Any]) -> dict[str, Any]:
 def _window_metrics(
     forecast: list[dict[str, Any]], actual: list[dict[str, Any]], origin_close: float,
 ) -> dict[str, Any]:
+    if not forecast:
+        raise KronosUnavailableError("Kronos 回测预测为空, 无法计算窗口指标")
+    if not actual:
+        raise KronosDataError("回测实际 K 线为空, 无法计算窗口指标")
+    if len(forecast) != len(actual):
+        raise KronosUnavailableError(
+            f"Kronos 回测预测长度与实际长度不匹配: 期望 {len(actual)} 根, 实际 {len(forecast)} 根"
+        )
     pred_close = [float(bar["close"]) for bar in forecast]
     actual_close = [float(bar["close"]) for bar in actual]
     errors = [abs(pred - real) for pred, real in zip(pred_close, actual_close, strict=False)]

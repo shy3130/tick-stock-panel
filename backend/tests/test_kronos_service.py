@@ -365,7 +365,13 @@ def test_api_status_and_predict(monkeypatch):
         "available": True, "reason": None, "model": "m", "tokenizer": "t",
         "cache_dir": "/tmp", "loaded": False, "device": None,
     })
-    monkeypatch.setattr(service, "predict", lambda *args, **kwargs: {"symbol": "600000.SH", "ok": True})
+    captured: dict = {}
+
+    def fake_predict(repo, symbol, **kwargs):
+        captured.update(repo=repo, symbol=symbol, kwargs=kwargs)
+        return {"symbol": symbol, "ok": True}
+
+    monkeypatch.setattr(service, "predict", fake_predict)
 
     client = TestClient(app)
     status = client.get("/api/kronos/status")
@@ -373,27 +379,125 @@ def test_api_status_and_predict(monkeypatch):
     assert status.json()["min_context"] == service.MIN_CONTEXT
     assert {item["value"] for item in status.json()["timeframes"]} == set(service.TIMEFRAMES)
 
-    response = client.post("/api/kronos/predict", json={
-        "symbol": "600000.SH", "timeframe": "1d", "lookback": 64, "pred_len": 3,
-    })
+    request_body = {
+        "symbol": " 600000.sh ", "timeframe": "5m", "lookback": 64, "pred_len": 3,
+        "temperature": 0.7, "top_p": 0.8, "sample_count": 4,
+    }
+    response = client.post("/api/kronos/predict", json=request_body)
     assert response.status_code == 200
-    assert response.json()["ok"] is True
+    assert response.json() == {"symbol": "600000.SH", "ok": True}
+    assert captured["symbol"] == "600000.SH"
+    assert captured["kwargs"] == {
+        "timeframe": "5m", "lookback": 64, "pred_len": 3,
+        "temperature": 0.7, "top_p": 0.8, "sample_count": 4,
+    }
 
 
 def test_api_backtest(monkeypatch):
     app = FastAPI()
     app.include_router(kronos_api.router)
     app.state.repo = _FakeRepo()
-    monkeypatch.setattr(service, "backtest", lambda *args, **kwargs: {
-        "symbol": "600000.SH", "aggregate": {"windows": 2},
-    })
+    captured: dict = {}
+
+    def fake_backtest(repo, symbol, start_date, end_date, **kwargs):
+        captured.update(
+            repo=repo, symbol=symbol, start_date=start_date, end_date=end_date, kwargs=kwargs,
+        )
+        return {"symbol": symbol, "aggregate": {"windows": 2}}
+
+    monkeypatch.setattr(service, "backtest", fake_backtest)
     client = TestClient(app)
-    response = client.post("/api/kronos/backtest", json={
-        "symbol": "600000.SH", "start_date": "2026-01-01", "end_date": "2026-03-01",
-        "lookback": 120, "pred_len": 5, "step": 5,
-    })
+    request_body = {
+        "symbol": " 600000.sh ",
+        "start_date": "2026-01-01",
+        "end_date": "2026-03-01",
+        "timeframe": "1d",
+        "lookback": 120,
+        "pred_len": 4,
+        "step": 6,
+        "temperature": 0.8,
+        "top_p": 0.85,
+        "sample_count": 2,
+        "max_windows": 9,
+        "seed": 123,
+    }
+    response = client.post("/api/kronos/backtest", json=request_body)
     assert response.status_code == 200
     assert response.json()["aggregate"]["windows"] == 2
+    assert captured["symbol"] == "600000.SH"
+    assert captured["start_date"] == date(2026, 1, 1)
+    assert captured["end_date"] == date(2026, 3, 1)
+    assert captured["kwargs"] == {
+        "timeframe": "1d",
+        "lookback": 120,
+        "pred_len": 4,
+        "step": 6,
+        "temperature": 0.8,
+        "top_p": 0.85,
+        "sample_count": 2,
+        "max_windows": 9,
+        "seed": 123,
+    }
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/kronos/predict", {
+        "symbol": "   ", "timeframe": "1d", "lookback": 64, "pred_len": 3,
+    }),
+    ("/api/kronos/backtest", {
+        "symbol": "   ", "start_date": "2026-01-01", "end_date": "2026-03-01",
+        "lookback": 120, "pred_len": 5, "step": 5,
+    }),
+])
+def test_api_whitespace_symbol_returns_400(path, body):
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    app.state.repo = _FakeRepo()
+    response = TestClient(app).post(path, json=body)
+    assert response.status_code == 400
+    assert "symbol 不能为空" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/api/kronos/predict", {
+        "symbol": "600000.SH", "timeframe": "1d", "lookback": 64, "pred_len": 3,
+    }),
+    ("/api/kronos/backtest", {
+        "symbol": "600000.SH", "start_date": "2026-01-01", "end_date": "2026-03-01",
+        "lookback": 120, "pred_len": 5, "step": 5,
+    }),
+])
+def test_api_repo_missing_returns_503(path, body):
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    app.state.repo = None
+    response = TestClient(app).post(path, json=body)
+    assert response.status_code == 503
+    assert "数据仓库尚未就绪" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("path,body,method_name,prefix", [
+    ("/api/kronos/predict", {
+        "symbol": "600000.SH", "timeframe": "1d", "lookback": 64, "pred_len": 3,
+    }, "predict", "Kronos 预测失败"),
+    ("/api/kronos/backtest", {
+        "symbol": "600000.SH", "start_date": "2026-01-01", "end_date": "2026-03-01",
+        "lookback": 120, "pred_len": 5, "step": 5,
+    }, "backtest", "Kronos 回测失败"),
+])
+def test_api_generic_exception_returns_500(monkeypatch, path, body, method_name, prefix):
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    app.state.repo = _FakeRepo()
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("模拟未预期异常")
+
+    monkeypatch.setattr(service, method_name, boom)
+    response = TestClient(app).post(path, json=body)
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert detail == f"{prefix}: 模拟未预期异常"
 
 
 @pytest.mark.parametrize("error,status_code", [
@@ -1360,3 +1464,466 @@ def test_status_does_not_create_cache_dir_when_data_dir_is_writable(tmp_path, mo
     monkeypatch.setattr(service, "_requirements", lambda: (False, ["torch"]))
     service.engine_status()
     assert not (tmp_path / "kronos" / "hub").exists()
+
+
+# ================================================================
+# 评审补强: 回测聚合、指标口径、入参校验、数据加载回退与边界
+# ================================================================
+
+
+class _AggBacktestRepo:
+    """40 根确定日 K；仅第 32/33/38/39 根的收盘与成交量不同，用于闭式聚合断言。"""
+
+    def __init__(self) -> None:
+        self.dates = [date(2026, 1, 1) + timedelta(days=i) for i in range(40)]
+        self.closes = [100.0] * 40
+        for index, close in {32: 98.0, 33: 96.0, 38: 104.0, 39: 101.0}.items():
+            self.closes[index] = close
+        self.volumes = [1000.0] * 40
+        for index, volume in {32: 800.0, 33: 1250.0, 38: 1000.0, 39: 500.0}.items():
+            self.volumes[index] = volume
+
+    def resolve_asset_type(self, symbol: str) -> str:
+        return "stock"
+
+    def get_instruments_asset(self, asset_type: str):
+        return pl.DataFrame()
+
+    def get_name_map(self, symbols: list[str]) -> dict[str, str]:
+        return {symbols[0]: "测试股份"}
+
+    def get_backtest_raw_daily(self, symbols, start, end):
+        return pl.DataFrame({
+            "symbol": [symbols[0]] * len(self.dates),
+            "date": self.dates,
+            "raw_open": [close - 0.1 for close in self.closes],
+            "raw_high": [close + 0.2 for close in self.closes],
+            "raw_low": [close - 0.2 for close in self.closes],
+            "raw_close": self.closes,
+        })
+
+    def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+        return pl.DataFrame({
+            "date": self.dates,
+            "volume": self.volumes,
+            "amount": [v * c for v, c in zip(self.volumes, self.closes, strict=True)],
+        })
+
+
+def test_aggregate_windows_numeric_values_with_closed_form_fake_inference(monkeypatch):
+    """用 fake 推理构造 2 个窗口，闭式断言聚合指标；模型比随机游走差时 skill 必须为负。"""
+    repo = _AggBacktestRepo()
+    pred_by_date = {
+        (date(2026, 1, 1) + timedelta(days=32)).isoformat(): 102.0,
+        (date(2026, 1, 1) + timedelta(days=33)).isoformat(): 105.0,
+        (date(2026, 1, 1) + timedelta(days=38)).isoformat(): 102.0,
+        (date(2026, 1, 1) + timedelta(days=39)).isoformat(): 106.0,
+    }
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count, seed=None):
+        return [
+            {
+                "t": timestamp,
+                "open": pred_by_date[timestamp],
+                "high": pred_by_date[timestamp] + 0.5,
+                "low": pred_by_date[timestamp] - 0.5,
+                "close": pred_by_date[timestamp],
+                "volume": 1000.0,
+                "amount": pred_by_date[timestamp] * 1000.0,
+            }
+            for timestamp in timestamps
+        ]
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.backtest(
+        repo,
+        "600000.SH",
+        date(2026, 1, 1),
+        date(2026, 3, 1),
+        lookback=32,
+        pred_len=2,
+        step=6,
+        max_windows=10,
+        seed=7,
+    )
+    assert [window["origin_date"] for window in payload["windows"]] == [
+        "2026-02-01", "2026-02-07",
+    ]
+    aggregate = payload["aggregate"]
+    # 预测 102/105、102/106；实际 98/96、104/101；起点均为 100。
+    assert aggregate["windows"] == 2
+    assert aggregate["bars"] == 4
+    assert aggregate["mape_pct"] == pytest.approx(5.083, abs=0.001)
+    assert aggregate["baseline_mape_pct"] == pytest.approx(2.761, abs=0.001)
+    assert aggregate["skill_pct"] == pytest.approx(-84.09, abs=0.01)
+    assert aggregate["skill_pct"] < 0
+    assert aggregate["rmse"] == pytest.approx(5.6125, abs=0.0001)
+    assert aggregate["direction_accuracy_pct"] == pytest.approx(50.0)
+    assert aggregate["bar_direction_accuracy_pct"] == pytest.approx(25.0)
+    assert aggregate["volume_mape_pct"] == pytest.approx(36.25, abs=0.001)
+    assert aggregate["return_pearson"] == pytest.approx(1.0)
+    step_mape = aggregate["step_mape"]
+    assert [item["step"] for item in step_mape] == [1, 2]
+    assert [item["mape_pct"] for item in step_mape] == [
+        pytest.approx(3.002, abs=0.001), pytest.approx(7.163, abs=0.001),
+    ]
+    assert [item["baseline_mape_pct"] for item in step_mape] == [
+        pytest.approx(2.943, abs=0.001), pytest.approx(2.578, abs=0.001),
+    ]
+
+
+def test_compute_metrics_asserts_full_fields_and_uses_forecast_drawdown():
+    """锁定全部指标口径；历史路径最大回撤 -60%，预测路径 -10%，两者不可混用。"""
+    history = [
+        {"t": str(i), "open": close, "high": close, "low": close,
+         "close": close, "volume": 100.0, "amount": close * 100.0}
+        for i, close in enumerate([200.0, 80.0, 90.0, 95.0, 100.0])
+    ]
+    forecast = [
+        {"t": "f1", "open": 100.0, "high": 112.0, "low": 98.0, "close": 110.0,
+         "volume": 100.0, "amount": 11000.0},
+        {"t": "f2", "open": 110.0, "high": 110.0, "low": 96.0, "close": 99.0,
+         "volume": 200.0, "amount": 19800.0},
+        {"t": "f3", "open": 99.0, "high": 108.0, "low": 95.0, "close": 105.0,
+         "volume": 300.0, "amount": 31500.0},
+    ]
+    metrics = service.compute_metrics(history, forecast)
+    assert metrics["last_close"] == pytest.approx(100.0)
+    assert metrics["forecast_close"] == pytest.approx(105.0)
+    assert metrics["change_abs"] == pytest.approx(5.0)
+    assert metrics["change_pct"] == pytest.approx(5.0)
+    assert metrics["forecast_high"] == pytest.approx(112.0)
+    assert metrics["forecast_low"] == pytest.approx(95.0)
+    assert metrics["forecast_high_pct"] == pytest.approx(12.0)
+    assert metrics["forecast_low_pct"] == pytest.approx(-5.0)
+    assert metrics["max_drawdown_pct"] == pytest.approx(-10.0)
+    # 若误把历史闭包传给 _max_drawdown_pct，这里会得到 80/200-1 = -60%。
+    assert metrics["max_drawdown_pct"] != pytest.approx(-60.0)
+    assert metrics["hist_vol_pct"] == pytest.approx(29.49, abs=0.01)
+    assert metrics["forecast_vol_pct"] == pytest.approx(8.03, abs=0.01)
+    assert metrics["slope_pct"] == pytest.approx(-2.5)
+    assert metrics["volume_ratio"] == pytest.approx(2.0)
+    assert metrics["volume_state"] == "放量"
+    assert metrics["direction"] == "上涨"
+    assert metrics["up_bars"] == 2
+    assert metrics["down_bars"] == 1
+
+
+def test_backtest_validation_rejects_non_daily_timeframe():
+    with pytest.raises(service.KronosDataError, match="暂支持日线"):
+        service.backtest(
+            _backtest_repo(), "600000.SH", date(2026, 1, 1), date(2026, 3, 1), timeframe="5m",
+        )
+
+
+def test_backtest_validation_rejects_reversed_dates():
+    with pytest.raises(service.KronosDataError, match="评估开始日期不能晚于结束日期"):
+        service.backtest(
+            _backtest_repo(), "600000.SH", date(2026, 3, 1), date(2026, 1, 1),
+        )
+
+
+def test_backtest_validation_rejects_range_over_three_years():
+    with pytest.raises(service.KronosDataError, match="评估区间最长 3 年"):
+        service.backtest(
+            _backtest_repo(), "600000.SH", date(2020, 1, 1), date(2023, 2, 1),
+        )
+
+
+@pytest.mark.parametrize("asset_type", ["etf", "index"])
+def test_backtest_validation_rejects_non_stock_assets(asset_type):
+    repo = types.SimpleNamespace(resolve_asset_type=lambda _symbol: asset_type)
+    with pytest.raises(service.KronosDataError, match="暂支持 A 股正股"):
+        service.backtest(repo, "510300.SH", date(2026, 1, 1), date(2026, 3, 1))
+
+
+def test_backtest_validation_rejects_interval_shorter_than_context_and_prediction():
+    with pytest.raises(service.KronosDataError, match="没有可用的预测窗口"):
+        service.backtest(
+            _backtest_repo(),
+            "600000.SH",
+            date(2026, 1, 1),
+            date(2026, 1, 10),
+            lookback=32,
+            pred_len=5,
+            step=5,
+        )
+
+
+def test_api_backtest_maps_data_error_to_400(monkeypatch):
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    app.state.repo = _FakeRepo()
+
+    def boom(*args, **kwargs):
+        raise service.KronosDataError("评估开始日期不能晚于结束日期")
+
+    monkeypatch.setattr(service, "backtest", boom)
+    response = TestClient(app).post("/api/kronos/backtest", json={
+        "symbol": "600000.SH", "start_date": "2026-01-01", "end_date": "2026-03-01",
+        "lookback": 120, "pred_len": 5, "step": 5,
+    })
+    assert response.status_code == 400
+    assert "评估开始日期不能晚于结束日期" in response.json()["detail"]
+
+
+def test_load_history_daily_empty_raises(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+
+    class _EmptyDailyRepo(_FakeRepo):
+        def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+            self.calls.append((asset_type, symbol, start, end, columns))
+            return pl.DataFrame()
+
+    with pytest.raises(service.KronosDataError, match="没有日 K 数据"):
+        service.load_history(_EmptyDailyRepo(), "600000.SH", "1d", 32)
+
+
+def test_load_history_minute_empty_raises(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    with pytest.raises(service.KronosDataError, match="没有 1 分钟 K 线数据"):
+        service.load_history(_FakeRepo(rows=0), "600000.SH", "1m", 32)
+
+
+def test_load_history_minute_by_dates_failure_falls_back_to_range(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+
+    class _MinuteFallbackRepo(_FakeRepo):
+        def __init__(self):
+            super().__init__(rows=5)
+            self.range_called = False
+
+        def get_minute_by_dates(self, symbols, dates, asset_type):
+            raise RuntimeError("分钟分区损坏")
+
+        def get_minute_range(self, symbols, start, end, asset_type):
+            self.range_called = True
+            return _minute_frame(datetime(2026, 12, 15, 9, 31), 10)
+
+    repo = _MinuteFallbackRepo()
+    bars, asset = service.load_history(repo, "600000.SH", "1m", 32)
+    assert repo.range_called is True
+    assert asset == "stock"
+    assert len(bars) == 10
+    assert bars[-1]["t"] == "2026-12-15T09:40:00"
+
+
+def test_load_history_minute_duck_types_repo_without_by_dates(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+
+    class _RangeOnlyRepo:
+        def __init__(self):
+            self.range_calls = 0
+
+        def resolve_asset_type(self, symbol):
+            return "stock"
+
+        def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+            return pl.DataFrame()
+
+        def get_minute_range(self, symbols, start, end, asset_type):
+            self.range_calls += 1
+            return _minute_frame(datetime(2026, 12, 15, 13, 1), 10)
+
+    repo = _RangeOnlyRepo()
+    assert not hasattr(repo, "get_minute_by_dates")
+    bars, _asset = service.load_history(repo, "600000.SH", "5m", 32)
+    assert repo.range_calls == 1
+    assert bars
+    assert bars[-1]["t"] == "2026-12-15T13:10:00"
+
+
+class _MonthlyPredictRepo:
+    """2023-12 ~ 2026-11 每月两行日 K；月线路径必须先聚合再取最后 32 根。"""
+
+    def __init__(self) -> None:
+        self.dates: list[date] = []
+        self.closes: list[float] = []
+        year, month = 2023, 12
+        for _ in range(36):
+            if month == 12:
+                next_year, next_month = year + 1, 1
+            else:
+                next_year, next_month = year, month + 1
+            last = date(next_year, next_month, 1) - timedelta(days=1)
+            for day in (1, last.day):
+                self.dates.append(date(year, month, day))
+            year, month = next_year, next_month
+        for index in range(len(self.dates)):
+            self.closes.append(10.0 + index * 0.01)
+
+    def resolve_asset_type(self, symbol: str) -> str:
+        return "stock"
+
+    def latest_daily_date(self):
+        return date(2026, 11, 30)
+
+    def get_instruments_asset(self, asset_type: str):
+        return pl.DataFrame({"symbol": ["600000.SH"], "name": ["测试股份"]})
+
+    def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+        return pl.DataFrame({
+            "date": self.dates,
+            "open": self.closes,
+            "high": [value + 0.1 for value in self.closes],
+            "low": [value - 0.1 for value in self.closes],
+            "close": self.closes,
+            "volume": [1000.0] * len(self.closes),
+            "amount": [value * 1000.0 for value in self.closes],
+        })
+
+
+def test_predict_monthly_end_to_end_resamples_daily_and_forecasts_month_end(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 11, 30))
+    captured: dict = {}
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        captured["bars"] = bars
+        captured["timestamps"] = timestamps
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(
+        _MonthlyPredictRepo(), "600000.SH", timeframe="1M", lookback=32, pred_len=2,
+    )
+    assert payload["timeframe"] == "1M"
+    assert payload["timeframe_label"] == "月线"
+    assert len(captured["bars"]) == 32
+    assert len({bar["t"][:7] for bar in captured["bars"]}) == 32
+    assert captured["bars"][-1]["t"] == "2026-11-30"
+    assert captured["timestamps"] == ["2026-12-31", "2027-01-31"]
+    assert [bar["t"] for bar in payload["history"]] == [
+        bar["t"] for bar in captured["bars"]
+    ]
+    assert [bar["t"] for bar in payload["forecast"]] == ["2026-12-31", "2027-01-31"]
+
+
+def test_repair_forecast_converts_non_finite_and_non_numeric_to_zero():
+    assert service._repair_forecast([
+        float("nan"), float("inf"), float("-inf"), None, "bad", -2.5, 3.25,
+    ]) == [0.0, 0.0, 0.0, 0.0, 0.0, -2.5, 3.25]
+
+
+def test_forecast_rows_repairs_non_finite_negative_and_inverted_ohlc():
+    predicates = pl.DataFrame({
+        "open": [float("nan"), -5.0, 10.0],
+        "high": [float("nan"), -10.0, 9.0],
+        "low": [10.0, -20.0, 12.0],
+        "close": [11.0, 0.0, -4.0],
+        "volume": [-100.0, 200.0, -1.0],
+        "amount": [None, -5.0, 2.0],
+    })
+    rows = service._forecast_rows(predicates, ["t1", "t2", "t3"])
+    assert [row["t"] for row in rows] == ["t1", "t2", "t3"]
+    for row in rows:
+        assert row["low"] > 0
+        assert row["open"] > 0
+        assert row["close"] > 0
+        assert row["high"] > 0
+        assert row["low"] <= row["open"] <= row["high"]
+        assert row["low"] <= row["close"] <= row["high"]
+        assert row["volume"] >= 0
+        assert row["amount"] >= 0
+    assert rows[0]["close"] == pytest.approx(11.0)
+    assert rows[1]["volume"] == pytest.approx(200.0)
+    assert rows[2]["open"] == pytest.approx(10.0)
+    assert rows[2]["high"] == pytest.approx(10.0)
+    assert rows[2]["close"] == pytest.approx(service.MIN_FORECAST_PRICE)
+    assert rows[2]["low"] == pytest.approx(service.MIN_FORECAST_PRICE)
+
+
+def test_forecast_rows_price_floor_handles_zero_negative_tiny_and_inverted_high_low():
+    frame = pl.DataFrame({
+        "open": [0.0, -1.0, 1e-9, 5.0],
+        "high": [0.0, 2.0, 2.0, 1.0],
+        "low": [0.0, 1.0, 1.0, 9.0],
+        "close": [0.0, -5.0, 1e-9, 0.0],
+        "volume": [0.0, -1.0, 0.0, 2.0],
+        "amount": [0.0, -2.0, 0.0, -3.0],
+    })
+    rows = service._forecast_rows(frame, ["zero", "neg", "tiny", "inverted"])
+    assert [row["t"] for row in rows] == ["zero", "neg", "tiny", "inverted"]
+    for row in rows:
+        assert row["open"] > 0
+        assert row["close"] > 0
+        assert row["high"] > 0
+        assert row["low"] > 0
+        assert row["low"] <= row["open"] <= row["high"]
+        assert row["low"] <= row["close"] <= row["high"]
+        assert row["volume"] >= 0
+        assert row["amount"] >= 0
+    assert rows[3]["open"] == pytest.approx(5.0)
+    assert rows[3]["high"] == pytest.approx(5.0)
+    assert rows[3]["low"] == pytest.approx(service.MIN_FORECAST_PRICE)
+    assert rows[3]["close"] == pytest.approx(service.MIN_FORECAST_PRICE)
+
+
+def test_window_metrics_rejects_forecast_actual_length_mismatch():
+    forecast = [
+        {"t": "2026-01-02", "close": 105.0, "volume": 100.0},
+        {"t": "2026-01-03", "close": 110.0, "volume": 100.0},
+    ]
+    actual = [
+        {"t": "2026-01-02", "close": 102.0, "volume": 100.0},
+    ]
+    with pytest.raises(service.KronosUnavailableError, match="期望 1 根, 实际 2 根"):
+        service._window_metrics(forecast, actual, 100.0)
+
+
+def test_window_metrics_rejects_empty_actual():
+    forecast = [
+        {"t": "2026-01-02", "close": 105.0, "volume": 100.0},
+    ]
+    with pytest.raises(service.KronosDataError, match="实际 K 线为空"):
+        service._window_metrics(forecast, [], 100.0)
+
+
+def test_resample_intraday_auction_bar_current_bucket_convention():
+    """09:30 竞价根按既有约定并入首个 5m 桶；整数桶号不得出现 4/6 桶错位。
+
+    含竞价根的 09:30~11:30 共 121 根应为 24 桶：首桶 6 根、其余 23 桶各 5 根；
+    常规不含竞价根的 09:31~11:30 共 120 根也是 24 桶、每桶 5 根。
+    """
+    with_auction = _minute_frame(datetime(2026, 12, 14, 9, 30), 121).with_columns(
+        pl.lit(1.0).alias("volume"),
+    )
+    out = service.resample_intraday(with_auction, 5)
+    assert out.height == 24
+    assert out["datetime"].to_list() == [
+        datetime(2026, 12, 14, 9, 35) + timedelta(minutes=5 * index)
+        for index in range(24)
+    ]
+    sizes = out["volume"].to_list()
+    assert sizes[0] == pytest.approx(6.0)
+    assert sizes[1:] == [pytest.approx(5.0)] * 23
+    assert 4.0 not in sizes
+
+    without_auction = _minute_frame(datetime(2026, 12, 14, 9, 31), 120).with_columns(
+        pl.lit(1.0).alias("volume"),
+    )
+    regular = service.resample_intraday(without_auction, 5)
+    assert regular.height == 24
+    assert regular["volume"].to_list() == [pytest.approx(5.0)] * 24
+
+
+def test_resample_intraday_bucket_index_boundaries_use_integer_ceiling():
+    """2100/4200/4500 秒边界必须落在 bucket_index 7/14/15 而非浮点 ceil 的 8/15/16。"""
+    frame = _minute_frame(datetime(2026, 12, 14, 9, 30), 121)
+    seconds = (
+        pl.col("datetime").dt.hour().cast(pl.Int64) * 3600
+        + pl.col("datetime").dt.minute().cast(pl.Int64) * 60
+        + pl.col("datetime").dt.second().cast(pl.Int64)
+    )
+    elapsed = (seconds - service._MORNING_OPEN).cast(pl.Int64)
+    with_indices = frame.with_columns(
+        service._intraday_bucket_index(elapsed, 5).alias("bucket_index"),
+    )
+    boundary_times = [
+        datetime(2026, 12, 14, 10, 5),
+        datetime(2026, 12, 14, 10, 40),
+        datetime(2026, 12, 14, 10, 45),
+    ]
+    boundary = with_indices.filter(pl.col("datetime").is_in(boundary_times))
+    assert boundary["datetime"].to_list() == boundary_times
+    assert boundary["bucket_index"].to_list() == [7, 14, 15]
+    assert boundary["bucket_index"].to_list() != [8, 15, 16]

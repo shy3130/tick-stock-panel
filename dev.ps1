@@ -124,7 +124,6 @@ Require-Cmd 'pnpm' 'npm i -g pnpm   OR   corepack enable; corepack prepare pnpm@
 $UvVersionLine = (& uv --version 2>$null | Out-String).Trim()
 $UvVersionMatch = [Regex]::Match($UvVersionLine, '^uv\s+(\d+)\.(\d+)')
 if (-not $UvVersionMatch.Success -or
-    ([int]$UvVersionMatch.Groups[1].Value -lt 0) -or
     ([int]$UvVersionMatch.Groups[1].Value -eq 0 -and [int]$UvVersionMatch.Groups[2].Value -lt 13)) {
     Log-Err "uv 版本过旧（项目要求 >= $UvMinVersion，推荐 $UvPinnedVersion）: $UvVersionLine"
     Write-Host "       固定版本安装: $UvInstallHint"

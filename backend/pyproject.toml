@@ -142,7 +142,12 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 # Vendored upstream Kronos model code (MIT); keep it byte-close to upstream.
+# 刻意忽略 F 的代价：vendored 目录里真实的未定义名 (F821) 与星号导入问题不会被
+# ruff 拦截，CI 也不会发现，需人工对照上游核查。
 "app/kronos/model/*.py" = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF", "BLE"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+markers = [
+    "integration: 需要真实 Kronos 模型与权重下载的集成冒烟测试（默认跳过，设 TSP_RUN_KRONOS_INTEGRATION=1 运行）",
+]
