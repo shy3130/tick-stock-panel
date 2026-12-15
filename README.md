@@ -50,10 +50,7 @@
 
 <p id="opendesign-go" align="center">
   <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="noopener noreferrer">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/sponsors/opendesign-go-white.svg">
-      <img src="docs/sponsors/opendesign-go-dark.svg" alt="OpenDesign Go — 一把 Key 聚合 100+ 主流大模型" width="260">
-    </picture>
+    <img src="docs/sponsors/opendesign-go-logo.png" alt="OpenDesign Go — 一把 Key 聚合 100+ 主流大模型" width="320">
   </a><br>
   <strong>合作伙伴 <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a">OpenDesign Go</a></strong> · 由 110K+ Stars 开源项目 OpenDesign 团队打造，一把 Key 通过标准 OpenAI 兼容接口聚合 100+ 主流大模型（DeepSeek / Claude / GPT / Gemini / GLM 等）。<br>
   支持 Workspace 团队无限人免费共享额度与零数据保留（ZDR），已在 TSP 设置页内置预设，填入 API Key 即开即用。<br>
