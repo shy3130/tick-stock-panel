@@ -274,6 +274,7 @@ export interface AiStockReport {
 
 // ===== Kronos 量价预测 =====
 export type KronosTimeframe = '1m' | '5m' | '15m' | '30m' | '60m' | '1d' | '1M'
+export type KronosCalendarSource = 'local_known' | 'weekday_approx' | 'month_end'
 
 export interface KronosBar {
   t: string
@@ -304,6 +305,7 @@ export interface KronosMetrics {
   down_bars: number
   slope_pct: number | null
   price_limit_pct: number | null
+  price_limit_pct_by_bar: (number | null)[]
   limit_clipped: boolean
 }
 
@@ -316,6 +318,10 @@ export interface KronosPrediction {
   lookback: number
   pred_len: number
   as_of: string
+  stale_sessions: number
+  is_stale: boolean
+  calendar_source: KronosCalendarSource
+  calendar_approx_after: string | null
   model: { id: string; tokenizer: string; device: string }
   history: KronosBar[]
   forecast: KronosBar[]
@@ -341,6 +347,7 @@ export interface KronosBacktestWindow {
   baseline_mape_pct: number | null
   volume_mape_pct: number | null
   price_limit_pct: number | null
+  price_limit_pct_by_bar: (number | null)[]
   limit_clipped: boolean
   forecast: KronosBar[]
   actual: KronosBar[]

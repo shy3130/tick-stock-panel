@@ -374,8 +374,21 @@ function PredictionResult({ result }: { result: KronosPrediction }) {
             <span className="text-[10px] font-mono text-muted">{result.symbol}</span>
             <span className="text-[10px] rounded border border-border/60 px-1.5 py-0.5 text-muted">{result.timeframe_label}</span>
           </div>
-          <div className="flex items-baseline gap-3 shrink-0 text-[10px] text-muted">
+          <div className="flex flex-wrap items-baseline gap-3 shrink-0 text-[10px] text-muted">
             <span>截至 {result.as_of}</span>
+            {result.is_stale && (
+              <span className="text-amber-300">
+                数据落后 {result.stale_sessions} 个交易日
+              </span>
+            )}
+            {result.calendar_source === 'weekday_approx' && (
+              <span
+                className="text-amber-300"
+                title={result.calendar_approx_after ? `${result.calendar_approx_after} 之后按工作日近似` : '按工作日近似'}
+              >
+                日历近似
+              </span>
+            )}
             <span>上下文 {result.lookback} 根</span>
             <span>预测 {result.pred_len} 根</span>
             <span>{result.model.device}</span>

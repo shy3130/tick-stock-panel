@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -27,13 +28,20 @@ import polars as pl
 
 from app.config import settings
 from app.market_time import cn_today
-from app.price_limits import board_limit_pct
+from app.price_limits import (
+    is_no_limit_day,
+    is_risk_warning_name,
+    parse_listing_date,
+    price_limit_pct,
+)
 
 logger = logging.getLogger(__name__)
 
 MIN_CONTEXT = 32
 MAX_CONTEXT = 512
 MAX_PRED_LEN = 60
+DAILY_STALE_LIMIT_SESSIONS = 5
+_DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
 DEFAULT_MODEL = "NeoQuasar/Kronos-small"
 DEFAULT_TOKENIZER = "NeoQuasar/Kronos-Tokenizer-base"
 DEFAULT_PRED_LEN = 10
@@ -196,6 +204,46 @@ def _daily_bounds(timeframe: str, lookback: int) -> tuple[date, date]:
     return end - timedelta(days=lookback * 2 + 60), end
 
 
+def _weekday_sessions_between(after: date, through: date) -> int:
+    """after 之后到 through(含)之间的工作日数; 用于新鲜度提示的交易日近似。"""
+    if through <= after:
+        return 0
+    count = 0
+    cursor = after + timedelta(days=1)
+    while cursor <= through:
+        if _is_weekday(cursor):
+            count += 1
+        cursor += timedelta(days=1)
+    return count
+
+
+def _market_latest_daily_date(repo) -> date | None:
+    getter = getattr(repo, "latest_daily_date", None)
+    if not callable(getter):
+        return None
+    try:
+        value = getter()
+    except Exception as exc:  # noqa: BLE001 - 读取失败时不阻断单次预测
+        logger.info("Kronos 读取全市场最新日K日期失败: %s", exc)
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    return value if isinstance(value, date) else None
+
+
+def _check_market_daily_freshness(repo, today: date) -> tuple[date | None, int]:
+    latest = _market_latest_daily_date(repo)
+    if latest is None:
+        return None, 0
+    lag = _weekday_sessions_between(latest, today)
+    if lag > DAILY_STALE_LIMIT_SESSIONS:
+        raise KronosDataError(
+            f"日K数据落后 {lag} 个交易日，请先在数据页同步后再预测"
+            f"（本地最新 {latest.isoformat()}）"
+        )
+    return latest, lag
+
+
 def _intraday_dates(repo, asset_type: str, symbol: str, lookback: int, spec: TimeframeSpec) -> list[date]:
     """用日线日期确定需要读取的分钟分区; 日线缺失时退化为自然日扫描。"""
     days_needed = math.ceil(lookback / max(spec.bars_per_day, 1)) + 5
@@ -205,9 +253,16 @@ def _intraday_dates(repo, asset_type: str, symbol: str, lookback: int, spec: Tim
         daily = repo.get_daily_asset(asset_type, symbol, start, end, columns=["date"])
         if not daily.is_empty():
             values = sorted({v for v in daily["date"].to_list() if isinstance(v, date)})
-            # 日线若明显落后于分钟数据, 用自然日范围兜底, 避免漏掉最新分钟分区。
-            if values and (end - values[-1]).days <= 14:
-                return values[-days_needed:]
+            if values:
+                # 日线只是索引: 保留最近的日线日期, 同时把日线末日至今天的自然日
+                # 候选并进去, 避免日线停更 1~14 天时漏掉最新分钟分区。
+                recent = values[-days_needed:]
+                tail_end = max(end, values[-1])
+                tail = [
+                    values[-1] + timedelta(days=offset)
+                    for offset in range(1, (tail_end - values[-1]).days + 1)
+                ]
+                return sorted(set(recent) | set(tail))
     except Exception as exc:  # noqa: BLE001 - 日线只是索引, 失败时回退分钟范围扫描
         logger.info("Kronos 读取分钟分区日期失败, 回退范围扫描: %s", exc)
     return [start + timedelta(days=i) for i in range((end - start).days + 1)]
@@ -310,15 +365,75 @@ def _is_weekday(value: date) -> bool:
     return value.weekday() < 5
 
 
-def future_timestamps(timeframe: str, last_t: str, count: int) -> list[str]:
-    """生成未来时间轴。
+def _local_trading_days(data_dir: Path | None = None) -> set[date]:
+    """本地日K分区目录名 = 已知交易日集合; 扫描失败返回空集。"""
+    root = Path(data_dir or settings.data_dir) / "kline_daily"
+    out: set[date] = set()
+    try:
+        for entry in root.iterdir():
+            match = _DATE_DIR_RE.match(entry.name)
+            if not match or not entry.is_dir():
+                continue
+            try:
+                out.add(date.fromisoformat(match.group(1)))
+            except ValueError:
+                continue
+    except OSError:
+        return set()
+    except Exception:  # noqa: BLE001 - 交易日历只是增强信息, 扫描失败回退工作日近似
+        return set()
+    return out
 
-    日线/分钟线按工作日近似 (节假日未在本地日历覆盖时不会误判为交易日, 仅用于
-    预测坐标; 模型输出不参与成交/回测)。月线取未来自然月的月末。
+
+def _future_trading_dates(
+    start: date, needed: int, known_days: set[date], *, fallback_anchor: date,
+) -> tuple[list[tuple[date, bool]], date | None]:
+    """从 start(含)起取 needed 个交易日; 已知区间用真实分区, 其余工作日近似。"""
+    if needed <= 0:
+        return [], None
+    known = sorted(known_days)
+    known_set = set(known)
+    known_min = known[0] if known else None
+    known_max = known[-1] if known else None
+    out: list[tuple[date, bool]] = []
+    approx_after: date | None = None
+    cursor = start
+    while len(out) < needed:
+        inside_known = (
+            known_min is not None and known_max is not None
+            and known_min <= cursor <= known_max
+        )
+        if inside_known:
+            is_trading = cursor in known_set
+            approximated = False
+        else:
+            is_trading = _is_weekday(cursor)
+            approximated = True
+        if is_trading:
+            out.append((cursor, approximated))
+            if approximated:
+                approx_after = (
+                    known_max
+                    if known_max is not None and cursor > known_max
+                    else fallback_anchor
+                )
+        cursor += timedelta(days=1)
+    return out, approx_after
+
+
+def future_timestamps_with_info(
+    timeframe: str, last_t: str, count: int, *,
+    known_days: set[date] | None = None,
+) -> tuple[list[str], str, str | None]:
+    """生成未来时间轴, 同时返回日历来源与近似起点。
+
+    - 日线/分钟线: 本地 kline_daily 分区能覆盖的日期使用真实已知交易日;
+      超出的未来日期按工作日近似 (不联网抓节假日表)。
+    - 月线: 保持自然月末, 来源标记为 month_end。
     """
     spec = TIMEFRAMES[timeframe]
     if count <= 0:
-        return []
+        return [], ("month_end" if timeframe == "1M" else "local_known"), None
 
     if timeframe == "1M":
         cursor = datetime.fromisoformat(last_t).date().replace(day=1)
@@ -328,16 +443,18 @@ def future_timestamps(timeframe: str, last_t: str, count: int) -> list[str]:
             month_end = cursor + timedelta(days=31)
             month_end = month_end.replace(day=1) - timedelta(days=1)
             out.append(month_end.isoformat())
-        return out
+        return out, "month_end", None
+
+    known = set(known_days) if known_days is not None else _local_trading_days()
 
     if timeframe == "1d":
-        cursor = datetime.fromisoformat(last_t).date()
-        out = []
-        while len(out) < count:
-            cursor += timedelta(days=1)
-            if _is_weekday(cursor):
-                out.append(cursor.isoformat())
-        return out
+        last_date = datetime.fromisoformat(last_t).date()
+        dates_info, approx_after = _future_trading_dates(
+            last_date + timedelta(days=1), count, known, fallback_anchor=last_date,
+        )
+        out = [day.isoformat() for day, _approx in dates_info]
+        source = "weekday_approx" if approx_after is not None else "local_known"
+        return out, source, approx_after.isoformat() if approx_after is not None else None
 
     # 分钟线: 上午 09:30-11:30 / 下午 13:00-15:00 分别成桶
     last = datetime.fromisoformat(last_t)
@@ -348,21 +465,32 @@ def future_timestamps(timeframe: str, last_t: str, count: int) -> list[str]:
     afternoon_ends = [
         _AFTERNOON_OPEN + i * minutes * 60 for i in range(1, _AFTERNOON_MINUTES // minutes + 1)
     ]
+    sessions_per_day = len(morning_ends) + len(afternoon_ends)
+    needed_dates = math.ceil(count / max(sessions_per_day, 1)) + 2
+    dates_info, approx_after = _future_trading_dates(
+        last.date(), needed_dates, known, fallback_anchor=last.date(),
+    )
     out = []
-    cursor = last.date()
-    while len(out) < count:
-        if not _is_weekday(cursor):
-            cursor += timedelta(days=1)
-            continue
+    for day, _approx in dates_info:
         for seconds in morning_ends + afternoon_ends:
-            moment = datetime.combine(cursor, dt_time()) + timedelta(seconds=seconds)
+            moment = datetime.combine(day, dt_time()) + timedelta(seconds=seconds)
             if moment <= last:
                 continue
             out.append(moment.isoformat(timespec="seconds"))
             if len(out) >= count:
                 break
-        cursor += timedelta(days=1)
-    return out
+        if len(out) >= count:
+            break
+    source = "weekday_approx" if approx_after is not None else "local_known"
+    return out, source, approx_after.isoformat() if approx_after is not None else None
+
+
+def future_timestamps(
+    timeframe: str, last_t: str, count: int, *,
+    known_days: set[date] | None = None,
+) -> list[str]:
+    """生成未来时间轴 (兼容旧调用方, 不带日历来源信息)。"""
+    return future_timestamps_with_info(timeframe, last_t, count, known_days=known_days)[0]
 
 
 # ================================================================
@@ -517,10 +645,18 @@ def _repair_forecast(values: list[float]) -> list[float]:
     return out
 
 
+def _validate_forecast_length(forecast: list[dict[str, Any]], expected: int) -> None:
+    if len(forecast) != expected:
+        raise KronosDataError(
+            f"Kronos 模型输出长度不匹配: 期望 {expected} 根, 实际 {len(forecast)} 根"
+        )
+
+
 def _forecast_rows(pred_df, timestamps: list[str]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
     values = pred_df[["open", "high", "low", "close", "volume", "amount"]].to_numpy().tolist()
-    for timestamp, item in zip(timestamps, values, strict=False):
+    _validate_forecast_length(values, len(timestamps))
+    rows: list[dict[str, Any]] = []
+    for timestamp, item in zip(timestamps, values, strict=True):
         open_, high, low, close, volume, amount = _repair_forecast(item)
         # 模型输出可能破坏 OHLC 关系; 只修正到可绘制的合法 K 线, 不做涨跌停裁剪。
         open_ = max(open_, 1e-6)
@@ -540,22 +676,82 @@ def _forecast_rows(pred_df, timestamps: list[str]) -> list[dict[str, Any]]:
     return rows
 
 
+def _instrument_meta(
+    repo, symbol: str, asset_type: str,
+) -> tuple[str | None, date | None]:
+    """从仓库 instruments 入口取展示名称与上市日 (失败只降级元数据)。"""
+    name: str | None = None
+    listing_date: date | None = None
+    getter = getattr(repo, "get_instruments_asset", None)
+    if callable(getter):
+        try:
+            instruments = getter(asset_type)
+            if (
+                isinstance(instruments, pl.DataFrame)
+                and not instruments.is_empty()
+                and "symbol" in instruments.columns
+            ):
+                columns = [
+                    column
+                    for column in ("symbol", "name", "listing_date")
+                    if column in instruments.columns
+                ]
+                hit = (
+                    instruments.filter(pl.col("symbol") == symbol)
+                    .select(columns)
+                    .head(1)
+                )
+                if not hit.is_empty():
+                    row = hit.to_dicts()[0]
+                    raw_name = row.get("name")
+                    if raw_name is not None and str(raw_name).strip():
+                        name = str(raw_name)
+                    listing_date = parse_listing_date(row.get("listing_date"))
+        except Exception as exc:  # noqa: BLE001 - 维表读取失败不阻断预测
+            logger.info("Kronos 读取 instruments 元数据失败: %s", exc)
+    if name is None:
+        try:
+            name = repo.get_name_map([symbol]).get(symbol)
+        except Exception as exc:  # noqa: BLE001 - 名称只是展示, 失败不阻断预测
+            logger.info("Kronos 读取标的名称失败: %s", exc)
+    return name, listing_date
+
+
+def _limits_to_percent(limits: list[float | None]) -> list[float | None]:
+    return [round(value * 100.0, 2) if value is not None else None for value in limits]
+
+
+def _summarize_limit_pct(limits_pct: list[float | None]) -> float | None:
+    values = [value for value in limits_pct if value is not None]
+    return max(values) if values else None
+
+
 def _clip_daily_forecast(
     forecast: list[dict[str, Any]], previous_close: float, symbol: str, asset_type: str,
-) -> tuple[list[dict[str, Any]], float | None, bool]:
-    """日线预测按板块涨跌停上限做近似修正。
+    *, name: str | None = None, listing_date: date | None = None,
+) -> tuple[list[dict[str, Any]], list[float | None], bool]:
+    """日线预测按逐日适用涨跌停上限做近似修正。
 
-    Kronos 是零样本生成模型, 单根日 K 可能给出超过交易所限制的跳空。这里只约束
-    日线预测的单根价格区间; 分钟线需要按交易日累计约束, 月线不适用单日涨跌停。
-    使用前复权价格计算名义涨跌幅, 除权日附近是近似值。
+    Kronos 是零样本生成模型, 单根日 K 可能给出超过交易所限制的跳空。规则复用
+    price_limits: 逐 bar 按交易日取限幅 (含 ST 日期分界), 上市初期无涨跌幅窗口
+    跳过裁剪, 指数豁免。使用前复权价格计算名义涨跌幅, 除权日附近是近似值。
     """
     if asset_type not in ("stock", "etf"):
-        return forecast, None, False
-    limit = board_limit_pct(symbol)
+        return forecast, [None] * len(forecast), False
+    is_risk_warning = asset_type == "stock" and is_risk_warning_name(name)
     prev = previous_close
     clipped = False
+    limits: list[float | None] = []
     out: list[dict[str, Any]] = []
     for row in forecast:
+        trade_date = date.fromisoformat(str(row["t"])[:10])
+        if is_no_limit_day(symbol, listing_date, trade_date):
+            limits.append(None)
+            prev = float(row["close"])
+            out.append(row)
+            continue
+        limit = price_limit_pct(symbol, trade_date, is_risk_warning=is_risk_warning)
+        limits.append(limit)
         upper = prev * (1.0 + limit)
         lower = prev * (1.0 - limit)
         open_, high, low, close = (float(row[key]) for key in ("open", "high", "low", "close"))
@@ -574,7 +770,7 @@ def _clip_daily_forecast(
             "low": round(low, 4),
             "close": round(close, 4),
         })
-    return out, limit, clipped
+    return out, limits, clipped
 
 
 def _run_inference(bars: list[dict[str, Any]], timestamps: list[str], pred_len: int,
@@ -717,7 +913,14 @@ def compute_metrics(history: list[dict[str, Any]], forecast: list[dict[str, Any]
     }
 
 
-def build_analysis(metrics: dict[str, Any], timeframe: str, count: int) -> list[str]:
+def build_analysis(
+    metrics: dict[str, Any], timeframe: str, count: int, *,
+    asset_type: str | None = None,
+    stale_sessions: int = 0,
+    last_bar_date: str | None = None,
+    calendar_source: str | None = None,
+    calendar_approx_after: str | None = None,
+) -> list[str]:
     label = TIMEFRAMES[timeframe].label
     if not metrics:
         return []
@@ -760,14 +963,42 @@ def build_analysis(metrics: dict[str, Any], timeframe: str, count: int) -> list[
     drawdown = metrics.get("max_drawdown_pct")
     if drawdown is not None:
         lines.append(f"预测路径内部最大回撤 {drawdown:.2f}%, 可作为路径风险的参考。")
-    limit_pct = metrics.get("price_limit_pct")
-    if limit_pct is not None and metrics.get("limit_clipped"):
+    if timeframe == "1d" and asset_type in ("stock", "etf"):
+        limits_pct = metrics.get("price_limit_pct_by_bar")
+        if isinstance(limits_pct, list) and limits_pct:
+            unique_limits = sorted({value for value in limits_pct if value is not None})
+            no_limit_count = sum(1 for value in limits_pct if value is None)
+            if not unique_limits:
+                lines.append(
+                    "本次预测日期处于无涨跌幅限制窗口，未施加单日涨跌停限制。"
+                )
+            else:
+                if len(unique_limits) == 1:
+                    limit_text = f"±{unique_limits[0]:.2f}%"
+                else:
+                    joined = "、".join(f"±{value:.2f}%" for value in unique_limits)
+                    limit_text = f"逐日适用上限（{joined}）"
+                if metrics.get("limit_clipped"):
+                    lines.append(
+                        f"模型原始输出存在超出单日涨跌停的价格, 已按 {limit_text} 近似修正; "
+                        "修正后的方向与幅度可能已偏离原始采样。"
+                    )
+                else:
+                    lines.append(
+                        f"日线预测已按 {limit_text} 的单日涨跌停上限校验。"
+                    )
+                if no_limit_count:
+                    lines.append(
+                        f"其中 {no_limit_count} 根处于无涨跌幅限制窗口，未施加单日涨跌停限制。"
+                    )
+    if stale_sessions > 0 and last_bar_date:
         lines.append(
-            f"模型原始输出存在超出单日涨跌停的价格, 已按板块 ±{limit_pct:.2f}% 近似修正; "
-            "修正后的方向与幅度可能已偏离原始采样。"
+            f"最后一根 K 线日期为 {last_bar_date}，其后 {stale_sessions} 个交易日无新数据。"
         )
-    elif limit_pct is not None:
-        lines.append(f"日线预测已按板块 ±{limit_pct:.2f}% 的单日涨跌停上限校验。")
+    if calendar_source == "weekday_approx" and calendar_approx_after:
+        lines.append(
+            f"未接入节假日日历，{calendar_approx_after} 之后的日期为工作日近似，可能包含休市日。"
+        )
     lines.append(
         f"预测 K 线中 {metrics['up_bars']} 根收阳、{metrics['down_bars']} 根收阴; "
         "Kronos 为生成式模型, 多路径采样后再平均, 本结果不是概率保证。"
@@ -1052,13 +1283,14 @@ def backtest(
     sample_count = max(1, min(10, int(sample_count)))
 
     bars, asset_type = _load_backtest_bars(repo, symbol, start_date, end_date, lookback)
+    name, listing_date = _instrument_meta(repo, symbol, asset_type)
     origins, candidate_count, sampled = _candidate_origins(
         bars, start_date, end_date, lookback, pred_len, step, max_windows,
     )
 
     windows: list[dict[str, Any]] = []
     clipped_windows = 0
-    limit_pct: float | None = None
+    clipped_limits: set[float] = set()
     for offset, index in enumerate(origins):
         context = bars[index - lookback + 1:index + 1]
         actual = bars[index + 1:index + 1 + pred_len]
@@ -1069,17 +1301,20 @@ def backtest(
             context, timestamps, pred_len, temperature, top_p, sample_count,
             seed=(seed + offset if seed is not None else None),
         )
-        forecast, window_limit, clipped = _clip_daily_forecast(
+        _validate_forecast_length(forecast, pred_len)
+        forecast, window_limits, clipped = _clip_daily_forecast(
             forecast, float(context[-1]["close"]), symbol, asset_type,
+            name=name, listing_date=listing_date,
         )
-        if window_limit is not None:
-            limit_pct = window_limit
+        window_limits_pct = _limits_to_percent(window_limits)
         if clipped:
             clipped_windows += 1
+            clipped_limits.update(value for value in window_limits if value is not None)
         window = _window_metrics(forecast, actual, float(context[-1]["close"]))
         window["origin_date"] = context[-1]["t"]
         window["origin_close"] = float(context[-1]["close"])
-        window["price_limit_pct"] = round(window_limit * 100.0, 2) if window_limit is not None else None
+        window["price_limit_pct"] = _summarize_limit_pct(window_limits_pct)
+        window["price_limit_pct_by_bar"] = window_limits_pct
         window["limit_clipped"] = clipped
         windows.append(window)
 
@@ -1087,11 +1322,6 @@ def backtest(
         raise KronosDataError("评估区间没有产生有效预测窗口, 请放宽区间或上下文限制")
 
     aggregate = _aggregate_windows(windows, pred_len)
-    name_map = {}
-    try:
-        name_map = repo.get_name_map([symbol])
-    except Exception as exc:  # noqa: BLE001 - 名称只是展示, 失败不阻断回测
-        logger.info("Kronos 回测读取标的名称失败: %s", exc)
     warnings: list[str] = []
     if sampled:
         warnings.append(
@@ -1101,14 +1331,17 @@ def backtest(
     if sample_count == 1:
         warnings.append("当前只采样 1 条路径, 结果会随随机种子波动; 建议用 3/5 条采样对比。")
     if clipped_windows:
+        limits_text = "、".join(
+            f"±{round(value * 100.0, 2):.2f}%" for value in sorted(clipped_limits)
+        )
         warnings.append(
-            f"{clipped_windows} 个窗口的原始输出超出单日涨跌停, 已按板块 ±"
-            f"{(limit_pct or 0) * 100:.2f}% 近似修正。"
+            f"{clipped_windows} 个窗口的原始输出超出单日涨跌停, 已按逐日适用规则近似修正"
+            f"（适用上限: {limits_text or '对应规则'}）。"
         )
     engine = _ENGINE
     return {
         "symbol": symbol,
-        "name": name_map.get(symbol),
+        "name": name,
         "asset_type": asset_type,
         "timeframe": timeframe,
         "start_date": start_date.isoformat(),
@@ -1158,32 +1391,46 @@ def predict(
             f"{symbol} 的 {TIMEFRAMES[timeframe].label} K 线只有 {len(history)} 根, "
             f"至少需要 {MIN_CONTEXT} 根; 请同步更多历史数据后重试"
         )
-    timestamps = future_timestamps(timeframe, history[-1]["t"], pred_len)
+    stale_sessions = 0
+    if timeframe in ("1d", "1M"):
+        today = cn_today()
+        latest_market, _ = _check_market_daily_freshness(repo, today)
+        last_bar_day = date.fromisoformat(str(history[-1]["t"])[:10])
+        reference_day = latest_market or today
+        stale_sessions = _weekday_sessions_between(last_bar_day, reference_day)
+    is_stale = stale_sessions > 0
+    name, listing_date = _instrument_meta(repo, symbol, asset_type)
+    timestamps, calendar_source, calendar_approx_after = future_timestamps_with_info(
+        timeframe, history[-1]["t"], pred_len,
+    )
     forecast = _run_inference(history, timestamps, pred_len, temperature, top_p, sample_count)
-    limit_pct = None
+    _validate_forecast_length(forecast, pred_len)
     limit_clipped = False
+    limits_pct: list[float | None] = []
     if timeframe == "1d":
-        forecast, limit_pct, limit_clipped = _clip_daily_forecast(
+        forecast, limits, limit_clipped = _clip_daily_forecast(
             forecast, float(history[-1]["close"]), symbol, asset_type,
+            name=name, listing_date=listing_date,
         )
+        limits_pct = _limits_to_percent(limits)
     metrics = compute_metrics(history, forecast)
-    metrics["price_limit_pct"] = round(limit_pct * 100.0, 2) if limit_pct is not None else None
+    metrics["price_limit_pct"] = _summarize_limit_pct(limits_pct)
+    metrics["price_limit_pct_by_bar"] = limits_pct
     metrics["limit_clipped"] = limit_clipped
-    name_map = {}
-    try:
-        name_map = repo.get_name_map([symbol])
-    except Exception as exc:  # noqa: BLE001 - 名称只是展示, 失败不阻断预测
-        logger.info("Kronos 读取标的名称失败: %s", exc)
     engine = _ENGINE
     return {
         "symbol": symbol,
-        "name": name_map.get(symbol),
+        "name": name,
         "asset_type": asset_type,
         "timeframe": timeframe,
         "timeframe_label": TIMEFRAMES[timeframe].label,
         "lookback": len(history),
         "pred_len": pred_len,
         "as_of": history[-1]["t"],
+        "stale_sessions": stale_sessions,
+        "is_stale": is_stale,
+        "calendar_source": calendar_source,
+        "calendar_approx_after": calendar_approx_after,
         "model": {
             "id": engine.model_id if engine else _model_id(),
             "tokenizer": engine.tokenizer_id if engine else _tokenizer_id(),
@@ -1192,6 +1439,13 @@ def predict(
         "history": history,
         "forecast": forecast,
         "metrics": metrics,
-        "analysis": build_analysis(metrics, timeframe, pred_len),
+        "analysis": build_analysis(
+            metrics, timeframe, pred_len,
+            asset_type=asset_type,
+            stale_sessions=stale_sessions,
+            last_bar_date=str(history[-1]["t"]),
+            calendar_source=calendar_source,
+            calendar_approx_after=calendar_approx_after,
+        ),
         "disclaimer": "Kronos 预测基于历史量价与生成式采样, 不代表未来真实走势, 不构成投资建议。",
     }

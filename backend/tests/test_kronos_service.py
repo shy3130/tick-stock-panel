@@ -124,8 +124,8 @@ def test_clip_daily_forecast_applies_board_limit():
         {"t": "2026-12-16", "open": 80.0, "high": 95.0, "low": 60.0, "close": 90.0,
          "volume": 1.0, "amount": 1.0},
     ]
-    out, limit, clipped = service._clip_daily_forecast(forecast, 100.0, "600000.SH", "stock")
-    assert limit == pytest.approx(0.10)
+    out, limits, clipped = service._clip_daily_forecast(forecast, 100.0, "600000.SH", "stock")
+    assert limits == [pytest.approx(0.10), pytest.approx(0.10)]
     assert clipped is True
     assert out[0]["high"] == pytest.approx(110.0)
     assert out[0]["low"] == pytest.approx(90.0)
@@ -139,8 +139,66 @@ def test_clip_daily_forecast_applies_board_limit():
 def test_clip_daily_forecast_skips_index():
     forecast = [{"t": "2026-12-15", "open": 130.0, "high": 140.0, "low": 70.0,
                  "close": 80.0, "volume": 1.0, "amount": 1.0}]
-    out, limit, clipped = service._clip_daily_forecast(forecast, 100.0, "000001.SH", "index")
-    assert limit is None and clipped is False
+    out, limits, clipped = service._clip_daily_forecast(forecast, 100.0, "000001.SH", "index")
+    assert limits == [None] and clipped is False
+    assert out == forecast
+
+
+def test_clip_daily_forecast_st_main_board_uses_5pct_before_reform_date():
+    forecast = [{"t": "2026-06-30", "open": 108.0, "high": 110.0, "low": 99.0,
+                 "close": 109.0, "volume": 1.0, "amount": 1.0}]
+    out, limits, clipped = service._clip_daily_forecast(
+        forecast, 100.0, "600000.SH", "stock", name="*ST测试",
+        listing_date=date(2000, 1, 1),
+    )
+    assert limits == [pytest.approx(0.05)]
+    assert clipped is True
+    assert out[0]["close"] == pytest.approx(105.0)
+    assert out[0]["high"] == pytest.approx(105.0)
+    assert out[0]["open"] == pytest.approx(105.0)
+    assert out[0]["low"] == pytest.approx(99.0)
+
+
+def test_clip_daily_forecast_st_main_board_follows_date_boundary():
+    forecast = [{"t": "2026-07-06", "open": 106.0, "high": 108.0, "low": 99.0,
+                 "close": 107.0, "volume": 1.0, "amount": 1.0}]
+    out, limits, clipped = service._clip_daily_forecast(
+        forecast, 100.0, "600000.SH", "stock", name="*ST测试",
+        listing_date=date(2000, 1, 1),
+    )
+    assert limits == [pytest.approx(0.10)]
+    assert clipped is False
+    assert out[0]["close"] == pytest.approx(107.0)
+
+
+def test_clip_daily_forecast_uses_per_bar_limit_and_chain_rebase():
+    forecast = [
+        {"t": "2026-07-03", "open": 100.0, "high": 112.0, "low": 99.0, "close": 110.0,
+         "volume": 1.0, "amount": 1.0},
+        {"t": "2026-07-06", "open": 110.0, "high": 125.0, "low": 100.0, "close": 120.0,
+         "volume": 1.0, "amount": 1.0},
+    ]
+    out, limits, clipped = service._clip_daily_forecast(
+        forecast, 100.0, "600000.SH", "stock", name="*ST测试",
+        listing_date=date(2000, 1, 1),
+    )
+    assert limits == [pytest.approx(0.05), pytest.approx(0.10)]
+    assert clipped is True
+    # 第一根按旧规则 ±5% 收到 105, 第二根以 105 为基准按新规则 ±10% 收到 115.5
+    assert out[0]["close"] == pytest.approx(105.0)
+    assert out[1]["close"] == pytest.approx(115.5)
+    assert out[1]["high"] == pytest.approx(115.5)
+
+
+def test_clip_daily_forecast_skips_no_limit_days_for_new_listing():
+    forecast = [{"t": "2026-06-02", "open": 140.0, "high": 160.0, "low": 90.0,
+                 "close": 150.0, "volume": 1.0, "amount": 1.0}]
+    out, limits, clipped = service._clip_daily_forecast(
+        forecast, 100.0, "600000.SH", "stock", name="新股测试",
+        listing_date=date(2026, 6, 1),
+    )
+    assert limits == [None]
+    assert clipped is False
     assert out == forecast
 
 
@@ -171,6 +229,12 @@ class _FakeRepo:
 
     def resolve_asset_type(self, symbol: str) -> str:
         return "stock"
+
+    def latest_daily_date(self):
+        return service.cn_today()
+
+    def get_instruments_asset(self, asset_type: str):
+        return pl.DataFrame()
 
     def get_name_map(self, symbols: list[str]) -> dict[str, str]:
         return {symbols[0]: "测试股份"}
@@ -425,6 +489,40 @@ def test_backtest_walk_forward_uses_only_past_context(monkeypatch):
     assert payload["asset_type"] == "stock"
 
 
+def test_backtest_applies_st_rule_and_exposes_per_bar_limits(monkeypatch):
+    class _StBacktestRepo(_BacktestRepo):
+        def get_name_map(self, symbols):
+            return {symbols[0]: "*ST测试"}
+
+        def get_instruments_asset(self, asset_type):
+            return pl.DataFrame({
+                "symbol": ["600000.SH"], "name": ["*ST测试"],
+                "listing_date": [date(2000, 1, 1)],
+            })
+
+    repo = _StBacktestRepo()
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count, seed=None):
+        base = float(bars[-1]["close"])
+        return [
+            {"t": t, "open": base, "high": base * 1.09, "low": base,
+             "close": base * 1.09, "volume": 1000.0, "amount": 10000.0}
+            for t in timestamps
+        ]
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.backtest(
+        repo, "600000.SH", date(2026, 2, 1), date(2026, 2, 20),
+        lookback=32, pred_len=2, step=5, max_windows=5,
+    )
+    assert payload["windows"]
+    for window in payload["windows"]:
+        assert window["limit_clipped"] is True
+        assert window["price_limit_pct"] == 5.0
+        assert window["price_limit_pct_by_bar"] == [5.0, 5.0]
+    assert any("±5.00%" in warning for warning in payload["warnings"])
+
+
 def test_backtest_sampling_warning(monkeypatch):
     repo = _backtest_repo()
 
@@ -445,3 +543,333 @@ def test_backtest_sampling_warning(monkeypatch):
     assert len(payload["windows"]) == 2
     assert payload["candidate_windows"] > 2
     assert any("均匀抽样" in warning for warning in payload["warnings"])
+
+
+class _MetaRepo(_FakeRepo):
+    """可配置日期/元数据的 fake repo, 供新鲜度/涨跌停/日历用例复用。"""
+
+    def __init__(
+        self, *, rows: int = 64, end_date: date | None = None,
+        latest_daily: date | None = None, name: str = "测试股份",
+        listing_date: date | None = None,
+    ) -> None:
+        super().__init__(rows=rows)
+        self.end_date = end_date or service.cn_today()
+        self.latest_daily = latest_daily
+        self.name = name
+        self.listing_date = listing_date
+
+    def latest_daily_date(self):
+        return self.latest_daily if self.latest_daily is not None else service.cn_today()
+
+    def get_name_map(self, symbols: list[str]) -> dict[str, str]:
+        return {symbols[0]: self.name}
+
+    def get_instruments_asset(self, asset_type: str):
+        if self.listing_date is None and self.name == "测试股份":
+            return pl.DataFrame()
+        return pl.DataFrame({
+            "symbol": ["600000.SH"],
+            "name": [self.name],
+            "listing_date": [self.listing_date],
+        })
+
+    def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+        self.calls.append((asset_type, symbol, start, end, columns))
+        dates = [self.end_date - timedelta(days=self.rows - 1 - i) for i in range(self.rows)]
+        return pl.DataFrame({
+            "date": dates,
+            "open": [10.0 + i * 0.01 for i in range(self.rows)],
+            "high": [10.2 + i * 0.01 for i in range(self.rows)],
+            "low": [9.8 + i * 0.01 for i in range(self.rows)],
+            "close": [10.1 + i * 0.01 for i in range(self.rows)],
+            "volume": [1000.0] * self.rows,
+            "amount": [10000.0] * self.rows,
+        })
+
+
+def _forecast_rows_for(timestamps, base: float, *, close_mult: float = 1.0):
+    return [
+        {
+            "t": timestamp, "open": base, "high": base * close_mult + 0.5,
+            "low": base - 0.5, "close": base * close_mult,
+            "volume": 1000.0, "amount": 10000.0,
+        }
+        for timestamp in timestamps
+    ]
+
+
+def test_predict_clips_st_main_board_forecast_and_reports_real_limit(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 3, 6))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(
+        end_date=date(2026, 3, 5), latest_daily=date(2026, 3, 6),
+        name="*ST测试", listing_date=date(2000, 1, 1),
+    )
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        base = float(bars[-1]["close"])
+        return _forecast_rows_for(timestamps, base, close_mult=1.09)
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+
+    base = 10.1 + 63 * 0.01
+    assert payload["forecast"][0]["close"] == pytest.approx(round(base * 1.05, 4))
+    assert payload["metrics"]["price_limit_pct"] == 5.0
+    assert payload["metrics"]["price_limit_pct_by_bar"] == [5.0, 5.0]
+    assert payload["metrics"]["limit_clipped"] is True
+    assert any("±5.00%" in line for line in payload["analysis"])
+    assert not any("±10.00%" in line for line in payload["analysis"])
+
+
+def test_predict_new_listing_no_limit_window_skips_clip_and_explains(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 3, 6))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(
+        end_date=date(2026, 3, 5), latest_daily=date(2026, 3, 6),
+        name="新股测试", listing_date=date(2026, 3, 5),
+    )
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        base = float(bars[-1]["close"])
+        return _forecast_rows_for(timestamps, base, close_mult=1.5)
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+
+    base = 10.1 + 63 * 0.01
+    assert payload["forecast"][0]["close"] == pytest.approx(round(base * 1.5, 4))
+    assert payload["metrics"]["price_limit_pct"] is None
+    assert payload["metrics"]["price_limit_pct_by_bar"] == [None, None]
+    assert payload["metrics"]["limit_clipped"] is False
+    assert any("未施加单日涨跌停限制" in line for line in payload["analysis"])
+    assert any("无涨跌幅限制窗口" in line for line in payload["analysis"])
+
+
+class _MinuteIndexRepo(_MetaRepo):
+    def __init__(self, *, daily_rows: int = 5, minute_days: set[date]) -> None:
+        super().__init__(rows=daily_rows, end_date=date(2026, 12, 12),
+                         latest_daily=date(2026, 12, 15))
+        self.minute_days = minute_days
+        self.requested_dates: list[date] = []
+
+    def get_minute_by_dates(self, symbols, dates, asset_type):
+        self.requested_dates = list(dates)
+        frames = []
+        for day in dates:
+            if day not in self.minute_days:
+                continue
+            start = datetime.combine(day, datetime.min.time()).replace(hour=9, minute=31)
+            frames.append(_minute_frame(start, 240))
+        return pl.concat(frames) if frames else pl.DataFrame()
+
+
+def test_intraday_dates_include_newest_minute_partitions_when_daily_lags(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    minute_days = {date(2026, 12, 12), date(2026, 12, 13),
+                   date(2026, 12, 14), date(2026, 12, 15)}
+    repo = _MinuteIndexRepo(minute_days=minute_days)
+    bars, _asset = service.load_history(repo, "600000.SH", "1m", 32)
+
+    for day in (date(2026, 12, 12), date(2026, 12, 13),
+                date(2026, 12, 14), date(2026, 12, 15)):
+        assert day in repo.requested_dates
+    assert bars[-1]["t"].startswith("2026-12-15")
+
+
+def test_intraday_dates_fallback_to_natural_days_when_daily_empty(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+
+    class _EmptyDailyRepo(_MetaRepo):
+        def get_daily_asset(self, asset_type, symbol, start, end, columns=None):
+            self.calls.append((asset_type, symbol, start, end, columns))
+            return pl.DataFrame()
+
+    repo = _EmptyDailyRepo(rows=0, end_date=date(2026, 12, 15))
+    dates = service._intraday_dates(repo, "stock", "600000.SH", 64, service.TIMEFRAMES["5m"])
+
+    assert dates[-1] == date(2026, 12, 15)
+    assert dates == [date(2026, 11, 11) + timedelta(days=i) for i in range(35)]
+
+
+def test_predict_market_freshness_guard_rejects_stale_daily(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    repo = _MetaRepo(end_date=date(2026, 12, 1), latest_daily=date(2026, 12, 1))
+    with pytest.raises(service.KronosDataError, match="日K数据落后 10 个交易日"):
+        service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+
+
+def test_predict_market_freshness_guard_accepts_today_and_marks_symbol_stale(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(end_date=date(2026, 12, 10), latest_daily=date(2026, 12, 15))
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+
+    assert payload["stale_sessions"] == 3
+    assert payload["is_stale"] is True
+    assert any(
+        "最后一根 K 线日期为 2026-12-10，其后 3 个交易日无新数据" in line
+        for line in payload["analysis"]
+    )
+
+
+def test_predict_fresh_market_and_symbol_has_no_stale_flag(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+
+    assert payload["stale_sessions"] == 0
+    assert payload["is_stale"] is False
+    assert not any("无新数据" in line for line in payload["analysis"])
+
+
+def test_predict_monthly_market_stale_guard_also_applies(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    bars = [
+        {"t": "2026-11-30", "open": 10.0, "high": 11.0, "low": 9.0,
+         "close": 10.5, "volume": 1000.0, "amount": 10000.0}
+        for _ in range(service.MIN_CONTEXT)
+    ]
+    monkeypatch.setattr(service, "load_history", lambda *args, **kwargs: (bars, "stock"))
+    repo = _MetaRepo(latest_daily=date(2026, 12, 1))
+    with pytest.raises(service.KronosDataError, match="日K数据落后 10 个交易日"):
+        service.predict(repo, "600000.SH", timeframe="1M", lookback=64, pred_len=2)
+
+
+def test_local_trading_days_scans_dirs_and_fallbacks(tmp_path):
+    root = tmp_path / "kline_daily"
+    for name in ("date=2026-09-29", "date=2026-09-30", "date=2026-10-08",
+                 "date=bad", "notes"):
+        (root / name).mkdir(parents=True)
+    (root / "date=2026-09-29" / "part.parquet").write_bytes(b"")
+
+    assert service._local_trading_days(tmp_path) == {
+        date(2026, 9, 29), date(2026, 9, 30), date(2026, 10, 8),
+    }
+    assert service._local_trading_days(tmp_path / "missing") == set()
+
+
+def test_future_timestamps_use_known_local_trading_days_and_skip_holiday():
+    known = {
+        date(2026, 9, 29), date(2026, 9, 30),
+        date(2026, 10, 8), date(2026, 10, 9), date(2026, 10, 12),
+    }
+    out, source, approx_after = service.future_timestamps_with_info(
+        "1d", "2026-09-30", 3, known_days=known,
+    )
+    assert out == ["2026-10-08", "2026-10-09", "2026-10-12"]
+    assert source == "local_known"
+    assert approx_after is None
+
+    minute_out, minute_source, minute_approx = service.future_timestamps_with_info(
+        "60m", "2026-09-30T15:00:00", 4, known_days=known,
+    )
+    assert minute_out == [
+        "2026-10-08T10:30:00", "2026-10-08T11:30:00",
+        "2026-10-08T14:00:00", "2026-10-08T15:00:00",
+    ]
+    assert minute_source == "local_known"
+    assert minute_approx is None
+
+
+def test_future_timestamps_beyond_known_calendar_marks_approx():
+    known = {date(2026, 9, 29), date(2026, 9, 30)}
+    out, source, approx_after = service.future_timestamps_with_info(
+        "1d", "2026-09-30", 3, known_days=known,
+    )
+    assert out == ["2026-10-01", "2026-10-02", "2026-10-05"]
+    assert source == "weekday_approx"
+    assert approx_after == "2026-09-30"
+
+
+def test_predict_calendar_approximation_visible_in_response_and_analysis(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 9, 30))
+    monkeypatch.setattr(
+        service, "_local_trading_days",
+        lambda: {date(2026, 9, 29), date(2026, 9, 30)},
+    )
+    repo = _MetaRepo(end_date=date(2026, 9, 30), latest_daily=date(2026, 9, 30))
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=3)
+
+    assert [bar["t"] for bar in payload["forecast"]] == [
+        "2026-10-01", "2026-10-02", "2026-10-05",
+    ]
+    assert payload["calendar_source"] == "weekday_approx"
+    assert payload["calendar_approx_after"] == "2026-09-30"
+    assert any(
+        "未接入节假日日历，2026-09-30 之后的日期为工作日近似，可能包含休市日" in line
+        for line in payload["analysis"]
+    )
+
+
+def test_predict_uses_known_calendar_when_covered(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 9, 30))
+    known = {
+        date(2026, 9, 29), date(2026, 9, 30),
+        date(2026, 10, 8), date(2026, 10, 9), date(2026, 10, 12),
+    }
+    monkeypatch.setattr(service, "_local_trading_days", lambda: known)
+    repo = _MetaRepo(end_date=date(2026, 9, 30), latest_daily=date(2026, 9, 30))
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=3)
+
+    assert [bar["t"] for bar in payload["forecast"]] == [
+        "2026-10-08", "2026-10-09", "2026-10-12",
+    ]
+    assert payload["calendar_source"] == "local_known"
+    assert payload["calendar_approx_after"] is None
+    assert not any("未接入节假日日历" in line for line in payload["analysis"])
+
+
+def test_predict_rejects_short_model_output_with_domain_error(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
+
+    def short_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps[:-1], float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", short_inference)
+    with pytest.raises(service.KronosDataError, match="期望 3 根, 实际 2 根"):
+        service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=3)
+
+
+def test_api_maps_short_model_output_to_400(monkeypatch):
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
+
+    def short_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps[:-1], float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", short_inference)
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    app.state.repo = repo
+    client = TestClient(app)
+    response = client.post("/api/kronos/predict", json={
+        "symbol": "600000.SH", "timeframe": "1d", "lookback": 64, "pred_len": 3,
+    })
+    assert response.status_code == 400
+    assert "期望 3 根, 实际 2 根" in response.json()["detail"]
