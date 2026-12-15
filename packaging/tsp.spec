@@ -190,6 +190,33 @@ datas += collect_data_files("tivelo_data", include_py_files=True, includes=[
 datas += collect_data_files("tivelo_market_cn", includes=["calendar_presets/*.json", "quantity_presets/*.json", "fee_presets/*.json", "price_presets/*.json"])
 datas += collect_data_files("tzdata")
 
+# ── Kronos 推理依赖 (torch / safetensors / huggingface_hub) ────────────
+# PyInstaller 的 hooks-contrib 提供 hook-torch，但冻结入口仍显式兜底收集
+# torch 子模块、数据目录与动态库（libtorch*.so/.dll/.dylib 等），以及 Kronos
+# 懒加载的 app.kronos.model / safetensors / huggingface_hub 子模块，避免
+# onedir 首次预测时才报缺 torch._C 或原生库。
+# 默认桌面构建不带 torch（release.yml 不安装 kronos extra），这段只对显式安装了
+# kronos extra 的环境生效；保留它以便需要打包带 Kronos 时仍可直接使用。
+if find_spec("torch") is not None:
+    _torch_datas, _torch_binaries, _torch_hidden = collect_all(
+        "torch",
+        include_py_files=False,
+        exclude_datas=[
+            "**/*.h", "**/*.hpp", "**/*.cuh", "**/*.lib",
+            "**/*.cpp", "**/*.pyi", "**/*.cmake",
+        ],
+    )
+    datas += _torch_datas
+    binaries += _torch_binaries
+    hiddenimports += _torch_hidden
+    hiddenimports += ["torch._C", "torch._VF", "torch.return_types", "torch.classes"]
+    hiddenimports += collect_submodules("app.kronos")
+    for pkg in ("safetensors", "huggingface_hub", "einops"):
+        if find_spec(pkg) is not None:
+            hiddenimports += collect_submodules(pkg)
+            datas += collect_data_files(pkg)
+            datas += _safe_metadata(pkg)
+
 # ── 随包资源 (只读, 放进 _MEIPASS) ────────────────────────────────────
 # 前端 dist → static/ (config.py frozen 模式读 _MEIPASS/static)
 datas += [(FRONTEND_DIST, "static")]

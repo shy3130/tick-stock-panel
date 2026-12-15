@@ -17,6 +17,7 @@ frontend/src/custom/<namespace>/Page.tsx
 | 目录 | 页面或入口 |
 | --- | --- |
 | `stock-analysis` | 个股分析 |
+| `kronos` | Kronos 量价预测 |
 | `limit-ladder` | 连板梯队 |
 | `concept-analysis` | 概念分析 |
 | `industry-analysis` | 行业分析 |

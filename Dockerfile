@@ -63,14 +63,15 @@ RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
 
 # 安装 uv(快) —— 国内镜像下三重兜底:主源 → 备用源 → 官方源,
 # 任一成功即可,避免单一镜像同步延迟/故障导致构建失败。
-# uv 发版极频繁,国内镜像同步存在时间窗口,不锁版本且无 fallback 时
-# 容易遇到 "from versions: none"(索引解析不到最新版)。
+# 固定到与 CI/Release 一致的版本，避免 Newer/older uv 改写 uv.lock 或触发
+# pyproject.toml 的 required-version 失败；三个源都仍保留兜底。
+ARG UV_VERSION=0.13.15
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
-      pip install --no-cache-dir uv -i "$PYPI_INDEX" || \
-      pip install --no-cache-dir uv -i "$PYPI_FALLBACK" || \
-      pip install --no-cache-dir uv; \
+      pip install --no-cache-dir "uv==$UV_VERSION" -i "$PYPI_INDEX" || \
+      pip install --no-cache-dir "uv==$UV_VERSION" -i "$PYPI_FALLBACK" || \
+      pip install --no-cache-dir "uv==$UV_VERSION"; \
     else \
-      pip install --no-cache-dir uv; \
+      pip install --no-cache-dir "uv==$UV_VERSION"; \
     fi
 
 # Backend deps
@@ -91,12 +92,15 @@ COPY packages/tivelo-backtest /packages/tivelo-backtest
 # 耗时 573s、pydantic-core 783s 仍未完成), 构建看起来永久卡住。
 # 去掉 --frozen 后 uv 仍以锁文件已解析的版本为准(不会升级), 只把下载地址
 # 换成镜像源, 同一套依赖实测 35s 完成。
+# Kronos 推理依赖（CPU 版 PyTorch）默认内置；BACKEND_EXTRAS 可追加 legacy-cpu 等。
 RUN if [ "$USE_CN_MIRROR" = "1" ]; then \
       export UV_DEFAULT_INDEX="$PYPI_INDEX" UV_EXTRA_INDEX_URL="$PYPI_FALLBACK"; \
     fi; \
-    set -- --no-dev; \
+    set -- --no-dev --extra kronos; \
     for extra in $BACKEND_EXTRAS; do \
-      set -- "$@" --extra "$extra"; \
+      if [ "$extra" != "kronos" ]; then \
+        set -- "$@" --extra "$extra"; \
+      fi; \
     done; \
     if [ "$USE_CN_MIRROR" = "1" ]; then \
       uv sync "$@"; \

@@ -31,6 +31,7 @@ from app.api import (
     indices,
     intraday,
     kline,
+    kronos,
     lab,
     lots,
     market_recap,
@@ -746,6 +747,7 @@ app.include_router(task_registry.router)
 app.include_router(engine_jobs.router)
 app.include_router(financials.router)
 app.include_router(stock_analysis.router)
+app.include_router(kronos.router)
 app.include_router(market_recap.router)
 app.include_router(settings_api.router)
 app.include_router(upgrade_guard_api.router)

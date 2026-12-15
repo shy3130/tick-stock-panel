@@ -75,11 +75,35 @@ dev = [
     "mypy>=1.10",
 ]
 
+# Kronos 量价预测可选推理依赖: PyTorch/模型运行时体积大, 默认不装。
+# 启用: uv sync --extra kronos
+kronos = [
+    "torch>=2.2",
+    "einops>=0.8.1",
+    "huggingface_hub>=0.33,<1",
+    "safetensors>=0.4",
+    "pandas>=2.2",
+    "tqdm>=4.67",
+]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# 锁文件为 revision = 5；旧版 uv 0.7.x 会把它改写为 revision 2 并替换下载源。
+# 低于此下界必须明确报错，避免本地一次 uv lock 静默破坏锁文件。
+required-version = ">=0.13"
+
+[[tool.uv.index]]
+# 打包产物（Docker/桌面）内置 CPU 版 PyTorch：PyPI 默认的 Linux 轮子会带
+# CUDA runtime 与数 GB NVIDIA 依赖，GPU 用户仍可自行安装匹配 CUDA 的 torch。
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
 [tool.uv.sources]
+torch = { index = "pytorch-cpu" }
 tivelo-extensions = { path = "../packages/tivelo-extensions", editable = true }
 tivelo-contracts = { path = "../packages/tivelo-contracts", editable = true }
 tivelo-data = { path = "../packages/tivelo-data", editable = true }
@@ -115,6 +139,10 @@ ignore = [
     "RUF002",  # Docstring contains ambiguous unicode character
     "RUF003",  # Comment contains ambiguous unicode character
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Vendored upstream Kronos model code (MIT); keep it byte-close to upstream.
+"app/kronos/model/*.py" = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF", "BLE"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

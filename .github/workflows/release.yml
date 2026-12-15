@@ -96,6 +96,8 @@ jobs:
           "
 
       - uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.13.15"
       - name: 构建五份公开引擎 wheel
         run: |
           for package in tivelo-contracts tivelo-data tivelo-market-cn tivelo-backtest tivelo-extensions; do
@@ -144,6 +146,7 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v3
         with:
+          version: "0.13.15"
           enable-cache: true
 
       - name: 设置 Python
@@ -156,6 +159,9 @@ jobs:
         #   让安装包同时兼容 AVX2 新 CPU 和无 AVX2 的老 CPU (NAS/老服务器/国产 CPU)。
         #   rtcompat 会在运行时自动探测 CPU 能力 —— 有 AVX2 用 AVX2, 没有则回退,
         #   对新 CPU 性能几乎无损 (Polars 1.x 官方推荐方案)。
+        # 桌面安装包不内置 Kronos/PyTorch 推理依赖（Docker 镜像仍内置，见 Dockerfile）；
+        # 需要 Kronos 的桌面用户首次使用需按 docs/kronos.md 自行安装推理依赖并重启。
+        # 模型权重仍首次联网下载到 data/kronos/hub。
         run: uv sync --frozen --no-editable --no-dev --extra desktop --extra legacy-cpu --python 3.12
 
       - name: 安装 PyInstaller

@@ -87,8 +87,22 @@ require_cmd() {
   fi
 }
 
-require_cmd uv   "curl -LsSf https://astral.sh/uv/install.sh | sh"
+UV_PINNED_VERSION="0.13.15"
+UV_MIN_VERSION="0.13"
+uv_install_hint="UV_VERSION=${UV_PINNED_VERSION} curl -LsSf https://astral.sh/uv/install.sh | sh"
+require_cmd uv   "$uv_install_hint（项目要求 uv >= ${UV_MIN_VERSION}，旧版会改写 uv.lock）"
 require_cmd pnpm "npm i -g pnpm   或   corepack enable && corepack prepare pnpm@9 --activate"
+uv_version="$(uv --version 2>/dev/null | awk '{print $2}')"
+uv_major="${uv_version%%.*}"
+uv_minor="${uv_version#*.}"
+uv_minor="${uv_minor%%.*}"
+if [[ ! "$uv_major" =~ ^[0-9]+$ || ! "$uv_minor" =~ ^[0-9]+$ ]] \
+  || (( uv_major < 0 )) \
+  || (( uv_major == 0 && uv_minor < 13 )); then
+  err "uv 版本过旧: ${uv_version:-未知}（项目要求 >= ${UV_MIN_VERSION}，推荐 ${UV_PINNED_VERSION}）"
+  echo "       固定版本安装: $uv_install_hint"
+  exit 1
+fi
 
 # ===== 2. 端口占用检查 —— 占用就直接 kill =====
 free_port() {

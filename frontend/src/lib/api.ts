@@ -272,6 +272,169 @@ export interface AiStockReport {
   created_at: string
 }
 
+// ===== Kronos 量价预测 =====
+export type KronosTimeframe = '1m' | '5m' | '15m' | '30m' | '60m' | '1d' | '1M'
+export type KronosCalendarSource = 'local_known' | 'weekday_approx' | 'month_end'
+
+export interface KronosBar {
+  t: string
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+  amount: number
+}
+
+export interface KronosMetrics {
+  last_close: number
+  forecast_close: number
+  change_abs: number
+  change_pct: number | null
+  forecast_high: number
+  forecast_low: number
+  forecast_high_pct: number | null
+  forecast_low_pct: number | null
+  max_drawdown_pct: number | null
+  hist_vol_pct: number | null
+  forecast_vol_pct: number | null
+  volume_ratio: number | null
+  volume_state: string
+  direction: string
+  up_bars: number
+  down_bars: number
+  slope_pct: number | null
+  price_limit_pct: number | null
+  price_limit_pct_by_bar: (number | null)[]
+  limit_clipped: boolean
+}
+
+export interface KronosPrediction {
+  symbol: string
+  name: string | null
+  asset_type: string
+  timeframe: KronosTimeframe
+  timeframe_label: string
+  lookback: number
+  pred_len: number
+  as_of: string
+  stale_sessions: number
+  is_stale: boolean
+  calendar_source: KronosCalendarSource
+  calendar_approx_after: string | null
+  model: {
+    id: string
+    tokenizer: string
+    device: string
+    model_revision: string
+    tokenizer_revision: string
+  }
+  history: KronosBar[]
+  forecast: KronosBar[]
+  metrics: KronosMetrics
+  analysis: string[]
+  disclaimer: string
+}
+
+export interface KronosBacktestWindow {
+  origin_date: string
+  target_end_date: string
+  origin_close: number
+  predicted_return_pct: number | null
+  actual_return_pct: number | null
+  direction_hit: boolean | null
+  bar_direction_hits: number
+  bars: number
+  mae: number | null
+  rmse: number | null
+  mape_pct: number | null
+  baseline_mae: number | null
+  baseline_rmse: number | null
+  baseline_mape_pct: number | null
+  volume_mape_pct: number | null
+  price_limit_pct: number | null
+  price_limit_pct_by_bar: (number | null)[]
+  limit_clipped: boolean
+  forecast: KronosBar[]
+  actual: KronosBar[]
+}
+
+export interface KronosBacktestAggregate {
+  windows: number
+  bars: number
+  mae: number | null
+  rmse: number | null
+  mape_pct: number | null
+  baseline_mae: number | null
+  baseline_rmse: number | null
+  baseline_mape_pct: number | null
+  skill_pct: number | null
+  direction_accuracy_pct: number | null
+  bar_direction_accuracy_pct: number | null
+  volume_mape_pct: number | null
+  return_pearson: number | null
+  step_mape: { step: number; mape_pct: number | null; baseline_mape_pct: number | null }[]
+}
+
+export interface KronosBacktest {
+  symbol: string
+  name: string | null
+  asset_type: string
+  timeframe: KronosTimeframe
+  start_date: string
+  end_date: string
+  data_start: string
+  data_end: string
+  lookback: number
+  pred_len: number
+  step: number
+  candidate_windows: number
+  sampled: boolean
+  model: {
+    id: string
+    device: string
+    model_revision: string
+    tokenizer_revision: string
+  }
+  windows: KronosBacktestWindow[]
+  aggregate: KronosBacktestAggregate
+  warnings: string[]
+  disclaimer: string
+}
+
+export type KronosBacktestStreamEvent =
+  | { type: 'accepted'; job_id: string; symbol?: string; status?: string }
+  | {
+      type: 'progress'
+      completed_windows: number
+      total_windows: number
+      window?: Record<string, unknown>
+      aggregate?: Partial<KronosBacktestAggregate>
+    }
+  | { type: 'done'; result: KronosBacktest }
+  | { type: 'error'; message: string }
+
+export interface KronosStatus {
+  available: boolean
+  reason: string | null
+  model: string
+  tokenizer: string
+  model_revision: string
+  tokenizer_revision: string
+  cache_dir: string
+  loaded: boolean
+  device: string | null
+  load_error: string | null
+  last_load_attempt: string | null
+  torch?: string
+  cuda?: boolean
+  torch_error?: string
+  min_context: number
+  max_context: number
+  max_pred_len: number
+  timeframes: { value: KronosTimeframe; label: string; default_lookback: number; intraday: boolean }[]
+}
+
 // ===== Kline =====
 export interface MinuteKlineRow {
   datetime: string
@@ -4830,6 +4993,156 @@ export const api = {
     }
     if (buf.trim()) {
       try { yield JSON.parse(buf.trim()) } catch { /* ignore */ }
+    }
+  },
+
+  // ===== Kronos 量价预测 =====
+  kronosStatus: () => request<KronosStatus>('/api/kronos/status', { quiet: true }),
+
+  /**
+   * 生成未来 K 线。首次调用可能触发模型下载/加载, 因此单独放宽超时。
+   * 预测是用户主动触发的高耗时计算, 失败由页面自行展示, 不弹全局 toast。
+   */
+  kronosPredict: (body: {
+    symbol: string
+    timeframe: KronosTimeframe
+    lookback: number
+    pred_len: number
+    temperature?: number
+    top_p?: number
+    sample_count?: number
+  }, signal?: AbortSignal) =>
+    request<KronosPrediction>('/api/kronos/predict', {
+      method: 'POST',
+      body: JSON.stringify(body),
+      quiet: true,
+      timeoutMs: 600_000,
+      signal,
+    }),
+
+  kronosBacktest: (body: {
+    symbol: string
+    start_date: string
+    end_date: string
+    lookback: number
+    pred_len: number
+    step: number
+    sample_count?: number
+    max_windows?: number
+    seed?: number | null
+  }, signal?: AbortSignal) =>
+    request<KronosBacktest>('/api/kronos/backtest', {
+      method: 'POST',
+      body: JSON.stringify({ ...body, timeframe: '1d' }),
+      quiet: true,
+      timeoutMs: 600_000,
+      signal,
+    }),
+
+  /**
+   * 提交后台回测任务并订阅 SSE 进度（accepted / progress / done / error）。
+   * 取消 signal 会同时中止提交请求与 SSE 连接，后端检测断连后停止后续窗口。
+   */
+  kronosBacktestStream: async function* (body: {
+    symbol: string
+    start_date: string
+    end_date: string
+    lookback: number
+    pred_len: number
+    step: number
+    sample_count?: number
+    max_windows?: number
+    seed?: number | null
+  }, signal?: AbortSignal): AsyncGenerator<KronosBacktestStreamEvent> {
+    const submitted = await request<{ job_id: string }>('/api/kronos/backtest/jobs', {
+      method: 'POST',
+      body: JSON.stringify({ ...body, timeframe: '1d' }),
+      quiet: true,
+      timeoutMs: 30_000,
+      signal,
+    })
+    const res = await fetch(`${BASE}/api/kronos/backtest/jobs/${encodeURIComponent(submitted.job_id)}/stream`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    })
+    if (!res.ok) {
+      let detail = ''
+      try {
+        const j = await res.json() as { detail?: unknown; message?: unknown }
+        const raw = j.detail ?? j.message ?? ''
+        detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
+      } catch { /* ignore */ }
+      throw new ApiError(detail || `${res.status} ${res.statusText}`, res.status)
+    }
+    if (!res.body) throw new Error('响应无 body')
+
+    const parseFrame = (frame: string): KronosBacktestStreamEvent | null => {
+      let event = 'message'
+      const dataLines: string[] = []
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('event:')) event = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+      }
+      if (!dataLines.length) return null
+      let payload: unknown
+      try {
+        payload = JSON.parse(dataLines.join('\n'))
+      } catch {
+        return null
+      }
+      if (event === 'accepted') {
+        const record = payload as { job_id?: unknown; symbol?: unknown; status?: unknown }
+        return {
+          type: 'accepted',
+          job_id: String(record.job_id ?? ''),
+          symbol: record.symbol == null ? undefined : String(record.symbol),
+          status: record.status == null ? undefined : String(record.status),
+        }
+      }
+      if (event === 'progress') {
+        const record = payload as {
+          completed_windows?: unknown
+          total_windows?: unknown
+          window?: Record<string, unknown>
+          aggregate?: Partial<KronosBacktestAggregate>
+        }
+        return {
+          type: 'progress',
+          completed_windows: Number(record.completed_windows ?? 0),
+          total_windows: Number(record.total_windows ?? 0),
+          window: record.window,
+          aggregate: record.aggregate,
+        }
+      }
+      if (event === 'done') return { type: 'done', result: payload as KronosBacktest }
+      if (event === 'error') {
+        const record = payload as { message?: unknown }
+        const message = typeof record.message === 'string' ? record.message : ''
+        return { type: 'error', message: message || 'Kronos 回测失败' }
+      }
+      return null
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let boundary = buf.indexOf('\n\n')
+      while (boundary >= 0) {
+        const frame = buf.slice(0, boundary)
+        buf = buf.slice(boundary + 2)
+        const event = parseFrame(frame)
+        if (event) yield event
+        boundary = buf.indexOf('\n\n')
+      }
+    }
+    if (buf.trim()) {
+      const event = parseFrame(buf)
+      if (event) yield event
     }
   },
 
