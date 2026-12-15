@@ -116,8 +116,20 @@ function Require-Cmd($cmd, $hint) {
     }
 }
 
-Require-Cmd 'uv'   'powershell -c "irm https://astral.sh/uv/install.ps1 | iex"   OR   winget install --id=astral-sh.uv'
+$UvPinnedVersion = '0.13.15'
+$UvMinVersion = '0.13'
+$UvInstallHint = "`$env:UV_VERSION='$UvPinnedVersion'; powershell -c `"irm https://astral.sh/uv/install.ps1 | iex`"   OR   winget install --id=astral-sh.uv"
+Require-Cmd 'uv'   "$UvInstallHint（项目要求 uv >= $UvMinVersion，旧版会改写 uv.lock）"
 Require-Cmd 'pnpm' 'npm i -g pnpm   OR   corepack enable; corepack prepare pnpm@9 --activate'
+$UvVersionLine = (& uv --version 2>$null | Out-String).Trim()
+$UvVersionMatch = [Regex]::Match($UvVersionLine, '^uv\s+(\d+)\.(\d+)')
+if (-not $UvVersionMatch.Success -or
+    ([int]$UvVersionMatch.Groups[1].Value -lt 0) -or
+    ([int]$UvVersionMatch.Groups[1].Value -eq 0 -and [int]$UvVersionMatch.Groups[2].Value -lt 13)) {
+    Log-Err "uv 版本过旧（项目要求 >= $UvMinVersion，推荐 $UvPinnedVersion）: $UvVersionLine"
+    Write-Host "       固定版本安装: $UvInstallHint"
+    exit 1
+}
 
 # ===== 2. Port check - kill anything listening on the target ports =====
 function Free-Port($name, $port) {

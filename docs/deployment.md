@@ -2,7 +2,9 @@
 
 本项目的几种运行方式，按推荐程度排序。配置项详解见 [configuration.md](./configuration.md)。
 
-> 📌 前置依赖(仅方式 D 需要):Python ≥ 3.11 · Node ≥ 20 · [`uv`](https://docs.astral.sh/uv/) · `pnpm`（`npm i -g pnpm`）
+> 📌 前置依赖(仅方式 D 需要):Python ≥ 3.11 · Node ≥ 20 · [`uv`](https://docs.astral.sh/uv/) ≥ 0.13（推荐固定 `0.13.15`；旧版会改写 `uv.lock`，`backend/pyproject.toml` 的 `required-version` 会明确报错） · `pnpm`（`npm i -g pnpm`）
+>
+> 安装固定版本 uv：`UV_VERSION=0.13.15 curl -LsSf https://astral.sh/uv/install.sh | sh`（Windows：`$env:UV_VERSION='0.13.15'; powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`）。
 
 ---
 

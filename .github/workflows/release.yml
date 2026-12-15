@@ -96,6 +96,8 @@ jobs:
           "
 
       - uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.13.15"
       - name: 构建五份公开引擎 wheel
         run: |
           for package in tivelo-contracts tivelo-data tivelo-market-cn tivelo-backtest tivelo-extensions; do
@@ -144,6 +146,7 @@ jobs:
       - name: 安装 uv
         uses: astral-sh/setup-uv@v3
         with:
+          version: "0.13.15"
           enable-cache: true
 
       - name: 设置 Python

@@ -90,6 +90,11 @@ kronos = [
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.uv]
+# 锁文件为 revision = 5；旧版 uv 0.7.x 会把它改写为 revision 2 并替换下载源。
+# 低于此下界必须明确报错，避免本地一次 uv lock 静默破坏锁文件。
+required-version = ">=0.13"
+
 [[tool.uv.index]]
 # 打包产物（Docker/桌面）内置 CPU 版 PyTorch：PyPI 默认的 Linux 轮子会带
 # CUDA runtime 与数 GB NVIDIA 依赖，GPU 用户仍可自行安装匹配 CUDA 的 torch。
