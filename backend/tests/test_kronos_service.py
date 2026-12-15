@@ -1816,17 +1816,46 @@ def test_forecast_rows_repairs_non_finite_negative_and_inverted_ohlc():
     rows = service._forecast_rows(predicates, ["t1", "t2", "t3"])
     assert [row["t"] for row in rows] == ["t1", "t2", "t3"]
     for row in rows:
+        assert row["low"] > 0
+        assert row["open"] > 0
+        assert row["close"] > 0
+        assert row["high"] > 0
         assert row["low"] <= row["open"] <= row["high"]
         assert row["low"] <= row["close"] <= row["high"]
-        assert row["low"] >= 0
         assert row["volume"] >= 0
         assert row["amount"] >= 0
     assert rows[0]["close"] == pytest.approx(11.0)
     assert rows[1]["volume"] == pytest.approx(200.0)
     assert rows[2]["open"] == pytest.approx(10.0)
     assert rows[2]["high"] == pytest.approx(10.0)
-    assert rows[2]["close"] == pytest.approx(0.0)
-    assert rows[2]["low"] == pytest.approx(0.0)
+    assert rows[2]["close"] == pytest.approx(service.MIN_FORECAST_PRICE)
+    assert rows[2]["low"] == pytest.approx(service.MIN_FORECAST_PRICE)
+
+
+def test_forecast_rows_price_floor_handles_zero_negative_tiny_and_inverted_high_low():
+    frame = pl.DataFrame({
+        "open": [0.0, -1.0, 1e-9, 5.0],
+        "high": [0.0, 2.0, 2.0, 1.0],
+        "low": [0.0, 1.0, 1.0, 9.0],
+        "close": [0.0, -5.0, 1e-9, 0.0],
+        "volume": [0.0, -1.0, 0.0, 2.0],
+        "amount": [0.0, -2.0, 0.0, -3.0],
+    })
+    rows = service._forecast_rows(frame, ["zero", "neg", "tiny", "inverted"])
+    assert [row["t"] for row in rows] == ["zero", "neg", "tiny", "inverted"]
+    for row in rows:
+        assert row["open"] > 0
+        assert row["close"] > 0
+        assert row["high"] > 0
+        assert row["low"] > 0
+        assert row["low"] <= row["open"] <= row["high"]
+        assert row["low"] <= row["close"] <= row["high"]
+        assert row["volume"] >= 0
+        assert row["amount"] >= 0
+    assert rows[3]["open"] == pytest.approx(5.0)
+    assert rows[3]["high"] == pytest.approx(5.0)
+    assert rows[3]["low"] == pytest.approx(service.MIN_FORECAST_PRICE)
+    assert rows[3]["close"] == pytest.approx(service.MIN_FORECAST_PRICE)
 
 
 def test_window_metrics_rejects_forecast_actual_length_mismatch():

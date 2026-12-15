@@ -58,6 +58,8 @@ _AFTERNOON_OPEN = 13 * 3600
 _AFTERNOON_CLOSE = 15 * 3600
 _MORNING_MINUTES = 120
 _AFTERNOON_MINUTES = 120
+# 预测价格下限必须在 round(..., 4) 后仍严格为正；1e-6 四舍五入会变成 0.0。
+MIN_FORECAST_PRICE = 0.0001
 
 
 @dataclass(frozen=True)
@@ -1033,10 +1035,10 @@ def _forecast_rows(pred_df, timestamps: list[str]) -> list[dict[str, Any]]:
     for timestamp, item in zip(timestamps, values, strict=True):
         open_, high, low, close, volume, amount = _repair_forecast(item)
         # 模型输出可能破坏 OHLC 关系; 只修正到可绘制的合法 K 线, 不做涨跌停裁剪。
-        open_ = max(open_, 1e-6)
-        close = max(close, 1e-6)
-        high = max(high, open_, close, 1e-6)
-        low = min(max(low, 1e-6), open_, close, high)
+        open_ = max(open_, MIN_FORECAST_PRICE)
+        close = max(close, MIN_FORECAST_PRICE)
+        high = max(high, open_, close, MIN_FORECAST_PRICE)
+        low = min(max(low, MIN_FORECAST_PRICE), open_, close, high)
         high = max(high, low)
         rows.append({
             "t": timestamp,
