@@ -530,9 +530,10 @@ def _requirements() -> tuple[bool, list[str]]:
     return not missing, missing
 
 
-def model_cache_dir() -> Path:
+def model_cache_dir(*, create: bool = True) -> Path:
     path = settings.data_dir / "kronos" / "hub"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
@@ -951,7 +952,7 @@ def engine_status() -> dict[str, Any]:
     last_attempt = _ENGINE_LAST_LOAD_ATTEMPT
     model_id = _model_id()
     tokenizer_id = _tokenizer_id()
-    cache_dir = model_cache_dir()
+    cache_dir = model_cache_dir(create=False)
     available = bool(deps_available and load_error is None)
     if missing:
         reason = "未安装: " + ", ".join(missing)
@@ -994,7 +995,7 @@ def engine_status() -> dict[str, Any]:
 def _revisions_for_response(engine: _Engine | None) -> tuple[str, str]:
     if engine is not None:
         return engine.model_revision, engine.tokenizer_revision
-    cache_dir = model_cache_dir()
+    cache_dir = model_cache_dir(create=False)
     return (
         _revision_for_status(_model_id(), _model_revision(), cache_dir),
         _revision_for_status(_tokenizer_id(), _tokenizer_revision(), cache_dir),

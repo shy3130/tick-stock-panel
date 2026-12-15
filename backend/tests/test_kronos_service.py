@@ -1226,7 +1226,7 @@ def test_get_engine_puts_tokenizer_and_model_in_eval_mode(tmp_path, monkeypatch)
     monkeypatch.setattr(service, "_requirements", lambda: (True, []))
     monkeypatch.setattr(service, "_ENGINE", None)
     monkeypatch.setattr(service, "_device", lambda: "cpu")
-    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(service, "model_cache_dir", lambda **_: tmp_path)
     monkeypatch.setenv("TSP_KRONOS_REVISION", "model-rev")
     monkeypatch.setenv("TSP_KRONOS_TOKENIZER_REVISION", "tok-rev")
     calls = []
@@ -1264,7 +1264,7 @@ def test_get_engine_caches_failure_during_cooldown_and_status_reports_it(tmp_pat
     monkeypatch.setattr(service, "_requirements", lambda: (True, []))
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace())
     monkeypatch.setitem(sys.modules, "app.kronos.model", _fake_kronos_model_module())
-    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(service, "model_cache_dir", lambda **_: tmp_path)
     calls = []
 
     def failing_load(*args, **kwargs):
@@ -1299,7 +1299,7 @@ def test_get_engine_caches_failure_during_cooldown_and_status_reports_it(tmp_pat
 
 def test_engine_status_available_false_when_dependencies_missing(tmp_path, monkeypatch):
     monkeypatch.setattr(service, "_requirements", lambda: (False, ["torch"]))
-    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(service, "model_cache_dir", lambda **_: tmp_path)
     status = service.engine_status()
     assert status["available"] is False
     assert "未安装" in status["reason"]
@@ -1316,7 +1316,7 @@ def test_api_status_exposes_load_error_and_last_attempt(tmp_path, monkeypatch):
             cuda=types.SimpleNamespace(is_available=lambda: False),
         ),
     )
-    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(service, "model_cache_dir", lambda **_: tmp_path)
     monkeypatch.setattr(service, "_ENGINE_LOAD_ERROR", "权重键不匹配")
     monkeypatch.setattr(
         service, "_ENGINE_LAST_LOAD_ATTEMPT",
@@ -1332,3 +1332,31 @@ def test_api_status_exposes_load_error_and_last_attempt(tmp_path, monkeypatch):
     assert payload["load_error"] == "权重键不匹配"
     assert payload["last_load_attempt"] == "2026-12-15T01:02:03+00:00"
     assert "最近加载失败" in payload["reason"]
+
+
+def test_status_is_read_only_and_survives_unwritable_data_dir(tmp_path, monkeypatch):
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    monkeypatch.setattr(service.settings, "data_dir", blocked / "data")
+    monkeypatch.setattr(service, "_requirements", lambda: (False, ["torch"]))
+
+    status = service.engine_status()
+
+    expected = blocked / "data" / "kronos" / "hub"
+    assert status["cache_dir"] == str(expected)
+    assert not expected.exists()
+
+    app = FastAPI()
+    app.include_router(kronos_api.router)
+    client = TestClient(app)
+    response = client.get("/api/kronos/status")
+    assert response.status_code == 200
+    assert response.json()["cache_dir"] == str(expected)
+    assert not expected.exists()
+
+
+def test_status_does_not_create_cache_dir_when_data_dir_is_writable(tmp_path, monkeypatch):
+    monkeypatch.setattr(service.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(service, "_requirements", lambda: (False, ["torch"]))
+    service.engine_status()
+    assert not (tmp_path / "kronos" / "hub").exists()
