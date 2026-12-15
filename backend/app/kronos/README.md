@@ -65,6 +65,7 @@ extra 保持一致。
 
 `backend/app/kronos/model/` 是 [shiyu-coder/Kronos](https://github.com/shiyu-coder/Kronos)
 的只读副本（MIT License，见 `model/LICENSE`），仅把导入改为相对导入。
+vendored 代码含未被使用的 `get_model_class`，为保持与上游一致而不删除。
 模型输出为生成式采样均值；`sample_count>1` 会在模型内部平均多条路径，
 不代表概率置信区间。
 

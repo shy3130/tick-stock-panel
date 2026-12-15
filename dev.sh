@@ -97,7 +97,6 @@ uv_major="${uv_version%%.*}"
 uv_minor="${uv_version#*.}"
 uv_minor="${uv_minor%%.*}"
 if [[ ! "$uv_major" =~ ^[0-9]+$ || ! "$uv_minor" =~ ^[0-9]+$ ]] \
-  || (( uv_major < 0 )) \
   || (( uv_major == 0 && uv_minor < 13 )); then
   err "uv 版本过旧: ${uv_version:-未知}（项目要求 >= ${UV_MIN_VERSION}，推荐 ${UV_PINNED_VERSION}）"
   echo "       固定版本安装: $uv_install_hint"
