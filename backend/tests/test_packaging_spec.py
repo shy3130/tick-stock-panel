@@ -37,14 +37,6 @@ def test_spec_declares_builtin_plugin_fuyao():
     assert "app/plugins/fuyao" in SPEC_CODE
 
 
-def test_spec_declares_builtin_plugin_tdx():
-    """tdx 插件双声明不被回归 (与 fuyao 同一处理方式; probe 子进程入口也要可导入)。"""
-    assert "app.plugins.tdxquant.provider" in SPEC_CODE
-    assert "app.plugins.tdxquant.client" in SPEC_CODE
-    assert "app.plugins.tdxquant.probe" in SPEC_CODE
-    assert '"plugins" / "tdxquant" / "plugin.yaml"' in SPEC_CODE  # 源路径必须指向现存目录
-
-
 def test_installer_launches_desktop_only_once():
     """重复 postinstall 条目会同时拉起两个桌面后端。"""
     text = (REPO_ROOT / "packaging" / "tsp.iss").read_text(encoding="utf-8")

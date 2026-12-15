@@ -52,7 +52,7 @@ from typing import Any
 
 import polars as pl
 
-from app.market_time import cn_now, cn_today, in_continuous_session
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
 from app.repository.minute_mixin import MINUTE_KEYS
 from app.services import minute_adjust, preferences
 
@@ -104,6 +104,7 @@ class MinuteRefreshService:
     def __init__(self, repo) -> None:
         self._repo = repo
         self._app_state: Any | None = None
+        self._observer: Any | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._state = _RefreshState()
@@ -129,14 +130,31 @@ class MinuteRefreshService:
         if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
             return True
         self._stop = threading.Event()
+        try:
+            from app.strategy_library import provider
+
+            attach = getattr(provider(), "start_minute_observer", None)
+            if attach is not None:
+                self._observer = attach(self._repo.store.data_dir)
+        except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+            logger.warning("本机分钟观察扩展未启动 (%s)", type(exc).__name__)
         self._thread = threading.Thread(
             target=self._loop, args=(self._stop,), name="minute-refresh", daemon=True,
         )
         self._thread.start()
         return True
 
+    def _detach_observer(self) -> None:
+        observer, self._observer = self._observer, None
+        if observer is not None:
+            try:
+                observer.close()
+            except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+                logger.warning("本机分钟观察扩展停止失败 (%s)", type(exc).__name__)
+
     def stop(self) -> None:
         self._stop.set()
+        self._detach_observer()
         try:
             self._flush_pending(force=True)
         except Exception as exc:
@@ -341,7 +359,9 @@ class MinuteRefreshService:
             if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
                 mode = "full"
             mode_label = "增量" if mode == "increment" else "全天修复"
-            reset_version = self._repo._minute_reset_version
+            repo = self._repo
+            reset_version = repo._minute_reset_version
+            started_ns = time.time_ns()
             basis_raw = minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)
             if mode == "increment":
                 # fetch 计时只覆盖网络取数; full 分支的 universe 维表读取不计入
@@ -396,8 +416,9 @@ class MinuteRefreshService:
                 df = self._filter_increment_df(df, minute_dir, today_day)
             write_started = time.perf_counter()
             df = df.drop_nulls(MINUTE_KEYS)
+            observed = df  # 保留合并前的来源，避免把上轮临时行情当作本轮确认。
             with self._repo._write_lock:
-                if (stop.is_set() or reset_version != self._repo._minute_reset_version
+                if (stop.is_set() or repo is not self._repo or reset_version != self._repo._minute_reset_version
                         or basis_raw != minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)):
                     return  # 停服、清空、价格基准切换后，不再接收旧请求。
                 if mode == "full":
@@ -410,7 +431,35 @@ class MinuteRefreshService:
                     self._last_disk_flush_at = time.monotonic()
                 else:
                     written = self._apply_increment(df, today_day, minute_dir, basis_raw, force_flush)
+                observer = self._observer
+                if observer is not None:
+                    pending = repo._pending_stock_minutes
+                    partition = self._today_part_stat(minute_dir, today_day)
             write_ms = (time.perf_counter() - write_started) * 1000
+
+        # 扩展在锁外接收只读快照，须自行异步处理。修复轮只传本轮取数
+        # 开始时已结束的这一分钟，避免保留全天大表或传入未收线的报价。
+        if observer is not None and observer is self._observer and not stop.is_set():
+            try:
+                if mode == "full":
+                    cut = datetime.fromtimestamp(started_ns // 1_000_000_000, CN_TZ).replace(
+                        tzinfo=None, second=0, microsecond=0,
+                    )
+                    observed = observed.filter(pl.col("datetime") == cut)
+                observer.publish(
+                    day=today_day, started_ns=started_ns, received_ns=time.time_ns(),
+                    raw_basis=basis_raw, partition=partition,
+                    increment=observed.clone(), mode=mode,
+                    pending=pending.bars.clone() if pending is not None and pending.day == today_day else None,
+                    valid=lambda: (
+                        not stop.is_set() and repo is self._repo
+                        and reset_version == repo._minute_reset_version
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+                logger.warning("本机分钟观察扩展已停用 (%s)", type(exc).__name__)
+                if observer is self._observer:
+                    self._detach_observer()
 
         self._state.rounds += 1
         self._state.last_round_at = time.time()

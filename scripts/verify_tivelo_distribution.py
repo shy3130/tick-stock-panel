@@ -175,7 +175,7 @@ def main() -> None:
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--extensions", action="store_const", dest="profile", const="extensions")
     profiles.add_argument("--cn-http", action="store_const", dest="profile", const="cn-http")
-    for vendor in ("tickflow", "fuyao", "tdxquant"):
+    for vendor in ("tickflow", "fuyao"):
         profiles.add_argument(f"--cn-{vendor}", action="store_const", dest="profile", const=f"cn-{vendor}")
     profiles.add_argument("--cn-repository", action="store_const", dest="profile", const="cn-repository")
     args = parser.parse_args()
@@ -244,8 +244,6 @@ def main() -> None:
             supported[name].add("httpx")
         if args.profile != "cn-http":
             supported[name].add("yaml")
-        if args.profile != "cn-tdxquant":
-            supported[name].add("tdxaidata")
         if args.profile != "cn-tickflow":
             supported[name].add("tickflow")
     dependency_options = []
@@ -350,9 +348,6 @@ def main() -> None:
         if args.profile == "cn-fuyao":
             run("installed_fuyao_history_profile",
                 [*prefix, "-c", "import httpx, tivelo_market_cn, tivelo_data.fuyao_daily, tivelo_data.fuyao_factors"], directory)
-        if args.profile == "cn-tdxquant":
-            run("installed_tdx_history_profile",
-                [*prefix, "-c", "import tdxaidata, tivelo_market_cn, tivelo_data.tdx_daily, tivelo_data.tdx_factors"], directory)
         tests = package / "tests"
         if name == "tivelo_data" and args.profile == "extensions":
             extracted = Path(directory) / "distribution"

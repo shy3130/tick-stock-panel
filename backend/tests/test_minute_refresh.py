@@ -627,3 +627,98 @@ def test_top_minute_on_disk_is_read_again_only_when_partition_changes(tmp_path, 
     replacement.replace(part)
     assert svc._today_coverage_lag_minutes() == 2
     assert reads == [part, part]
+
+
+def test_local_minute_observer_sees_accepted_buffer_and_stops(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from app import strategy_library
+    from app.services import kline_sync
+
+    svc = _svc(tmp_path, monkeypatch)
+    day = date(2026, 8, 25)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: day)
+    monkeypatch.setattr(svc, "_loop", lambda stop: stop.wait(3))
+    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", lambda: (_inc_df(), 1))
+    provider = Mock()
+    observer = provider.start_minute_observer.return_value
+    monkeypatch.setattr(strategy_library, "provider", lambda: provider)
+    svc.start()
+    try:
+        svc.start()
+        provider.start_minute_observer.assert_called_once_with(tmp_path)
+        svc._last_disk_flush_at = minute_refresh.time.monotonic()
+        svc._run_round()
+        observer.publish.assert_called_once()
+        update = observer.publish.call_args.kwargs
+        assert update["day"] == day
+        assert update["started_ns"] <= update["received_ns"]
+        assert update["partition"] is None
+        assert update["valid"]()
+        pending = svc._repo.get_pending_stock_minutes(day)
+        assert not pending.is_empty() and pending.equals(update["pending"])
+        assert update["pending"] is not pending
+        svc._repo.invalidate_live_minute_cache()
+        assert not update["valid"]()
+    finally:
+        svc.stop()
+    observer.close.assert_called_once()
+
+
+@pytest.mark.parametrize("fail", ["start", "publish", "close"])
+def test_observer_failure_keeps_refresh_working(tmp_path, monkeypatch, fail):
+    from unittest.mock import Mock
+
+    from app import strategy_library
+    from app.services import kline_sync
+
+    svc = _svc(tmp_path, monkeypatch)
+    day = date(2026, 8, 25)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: day)
+    monkeypatch.setattr(svc, "_loop", lambda stop: stop.wait(3))
+    monkeypatch.setattr(svc, "_select_mode", lambda: "increment")
+    monkeypatch.setattr(kline_sync, "fetch_intraday_universe_increment", lambda: (_inc_df(), 1))
+    provider = Mock()
+    attach = provider.start_minute_observer
+    task = attach if fail == "start" else getattr(attach.return_value, fail)
+    task.side_effect = RuntimeError("unavailable")
+    monkeypatch.setattr(strategy_library, "provider", lambda: provider)
+    svc.start()
+    try:
+        svc._run_round()
+        assert svc._state.rounds == 1 and svc._state.last_error is None
+        assert (tmp_path / "kline_minute" / f"date={day}" / "part.parquet").is_file()
+    finally:
+        svc.stop()
+    task.assert_called_once()
+
+
+
+def test_observer_repair_only_confirms_rows_in_current_fetch(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.services import kline_sync
+
+    svc = _svc(tmp_path, monkeypatch)
+    day = date(2026, 8, 25)
+    now = datetime(2026, 8, 25, 10, 0, 4, tzinfo=minute_refresh.CN_TZ)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: day)
+    monkeypatch.setattr(minute_refresh.time, "time_ns", lambda: int(now.timestamp()) * 10**9)
+    monkeypatch.setattr(svc, "_select_mode", lambda: "full")
+    svc._observer = Mock()
+    svc._repo.stage_stock_minutes(day, _inc_df(), False)
+    fresh = _inc_df().head(1).with_columns(pl.lit(10.3).alias("close"))
+    frame = pl.concat([
+        fresh.with_columns(pl.lit(datetime(2026, 8, 25, 9, 59)).alias("datetime")),
+        fresh,
+        fresh.with_columns(pl.lit(datetime(2026, 8, 25, 10, 1)).alias("datetime")),
+    ])
+    monkeypatch.setattr(kline_sync, "fetch_intraday_full_market_burst", lambda *args: (frame, 1))
+
+    svc._run_round()
+
+    update = svc._observer.publish.call_args.kwargs
+    assert update["mode"] == "full" and update["partition"] is not None
+    assert update["pending"] is None and update["increment"].equals(fresh)
+    assert svc._repo._pending_stock_minutes is None

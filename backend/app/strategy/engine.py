@@ -297,6 +297,8 @@ class StrategyEngine:
         self._strategy_dirs = strategy_dirs or []
         self._realtime_matrices: dict[str, _RealtimeMatrixEntry] = {}
         self._realtime_matrix_lock = threading.RLock()
+        self._opening_session = None
+        self._opening_lock = threading.Lock()
         # run_all 共享矩阵进程级缓存: 矩阵 = 纯函数(history, 字段并集), 矩阵数组
         # 构建后只读, 同 generation 同窗口复用免重建 (全市场矩阵构建数秒)。
         # 失效: 指纹含 enriched generation + 窗口范围 (数据/窗口变化自动重建),
@@ -989,6 +991,24 @@ class StrategyEngine:
         as_of = context.as_of
         overrides = overrides or {}
         params = self.resolve_params(s, params, overrides)
+        if s.meta.get("entry_execution") == "post_auction":
+            from app.market_time import cn_now
+            from app.strategy_library import required_adapter
+
+            opening = required_adapter(s).opening()
+            basic = opening.order_basic_filter(s, overrides)
+            now = cn_now()
+            with self._opening_lock:
+                if self._opening_session is None or self._opening_session[0] != as_of:
+                    live = as_of == now.date() and now.time() < opening.ENTRY_AT
+                    self._opening_session = (as_of, opening.OpeningOrders(self._user_data_dir() or settings.data_dir, live=live))
+                picked = self._opening_session[1].select(as_of, s, params, basic)
+            if pool and not picked.is_empty():
+                picked = picked.filter(pl.col("symbol").is_in(pool))
+            return StrategyResult(
+                as_of=as_of, strategy_id=strategy_id, rows=picked.to_dicts(), total=picked.height,
+                elapsed_ms=(time.perf_counter() - t0) * 1000,
+            )
         entry_signals = self._effective_signals(overrides, "entry_signals", s.entry_signals)
         exit_signals = self._effective_signals(overrides, "exit_signals", s.exit_signals)
         overlay_conditions = self._effective_overlay(overrides)

@@ -1,0 +1,72 @@
+version: 2
+# Use python3 scripts/dependency_updates.py on|off to switch all three
+# version-update queues and the scheduled checks together.
+updates:
+  # Version updates stay inside reviewed bounds. Security updates have their
+  # own queue and are deliberately not grouped with the weekly updates.
+  - package-ecosystem: "uv"
+    directory: "/backend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "08:30"
+      timezone: "Asia/Taipei"
+    versioning-strategy: "lockfile-only"
+    open-pull-requests-limit: 8
+    allow:
+      - dependency-type: "all"
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # These are editable packages from this checkout.
+      - dependency-name: "tivelo-contracts"
+      - dependency-name: "tivelo-data"
+      - dependency-name: "tivelo-extensions"
+      - dependency-name: "tivelo-market-cn"
+    groups:
+      # Polars and its platform runtimes must move together.
+      polars-runtime:
+        applies-to: "version-updates"
+        patterns: ["polars", "polars-runtime-*"]
+      backend-routine:
+        applies-to: "version-updates"
+        patterns: ["*"]
+        exclude-patterns:
+          - "tivelo-*"
+          - "polars*"
+          - "numpy"
+          - "numba"
+          - "llvmlite"
+          - "pyarrow"
+          - "duckdb"
+
+  - package-ecosystem: "npm"
+    directory: "/frontend"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:30"
+      timezone: "Asia/Taipei"
+    versioning-strategy: "lockfile-only"
+    open-pull-requests-limit: 2
+    groups:
+      frontend-routine:
+        applies-to: "version-updates"
+        patterns: ["*"]
+
+  - package-ecosystem: "uv"
+    directory: "/mcp-server"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "10:30"
+      timezone: "Asia/Taipei"
+    versioning-strategy: "lockfile-only"
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      mcp-routine:
+        applies-to: "version-updates"
+        patterns: ["*"]

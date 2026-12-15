@@ -323,6 +323,69 @@ def test_exit_reuses_daily_next_open(scenario):
     assert trade["exit_price"] == pytest.approx(next_open, abs=1e-6)
 
 
+@pytest.mark.parametrize("mode", ["position", "full"])
+@pytest.mark.parametrize(("exit_on_seal", "sealed", "overrides", "exit_delay"), [
+    (False, True, {}, 1),
+    (False, True, {"max_hold_days": 3}, 3),
+    (False, False, {"max_hold_days": 2}, 2),
+    (True, True, {}, 1),
+    (True, False, {}, 2),
+    (True, False, {"max_hold_days": 1}, 1),
+    (True, True, {"max_hold_days": 3}, 1),
+    (True, False, {"max_hold_days": 3}, 3),
+    (True, False, {"max_hold_days": None}, 2),
+])
+def test_next_minute_limit_and_seal_exit(tmp_path, mode, exit_on_seal, sealed, overrides, exit_delay):
+    days = _trading_days(12)
+    day = days[7]
+    symbol = "000001.SZ"
+    panel = _daily_panel(days, [symbol]).with_columns(
+        ((pl.col("date") == day) & pl.lit(sealed)).alias("signal_limit_up")
+    )
+    bars = _minute_frame(day, [(symbol, "09:34", 10.35), (symbol, "09:35", 10.23)])
+    service = _make_service(tmp_path, panel, {day: bars})
+    s = service.strategy_engine.get("test_minute_ping")
+    s.meta.update(minute_entry="next_minute_limit", exit_on_entry_seal=exit_on_seal, minute_position_limit=2)
+    s.max_hold_days = 2 if exit_on_seal else 1
+
+    def candidate(df, params, *, daily=None):
+        return df.head(1).select(
+            "symbol", "close", pl.col("datetime").alias("last_datetime"),
+            signal_price=pl.lit(10.35), limit_price=pl.lit(10.27),
+            upper_price=pl.lit(11.15), reference_shares=pl.lit(1900),
+        )
+
+    s.filter_minute_history_fn = candidate
+    config = _config(day, days[-1], overrides=overrides, holding_days=5, mode=mode)
+    result = service.run(config)
+    assert not result.error, result.error
+    assert len(result.trades) == 1
+    trade = result.trades[0]
+    assert trade["entry_date"].startswith(f"{day} 09:35")
+    assert trade["entry_price"] == pytest.approx(10.27, abs=1e-6)
+    assert trade["exit_date"][:10] == str(days[7 + exit_delay])
+    assert trade["duration"] == exit_delay
+    effective_days = overrides.get("max_hold_days") or s.max_hold_days
+    assert result.strategy_info["max_hold_days"] == effective_days
+    assert result.strategy_info["full_horizon_days"] == effective_days
+    assert s.max_hold_days == (2 if exit_on_seal else 1)
+    assert result.config["max_positions"] == 2
+    # Two slots instead of ten must not turn a 10% ticket into a 50% ticket.
+    assert result.config["max_exposure_pct"] == pytest.approx(.2)
+    service.engine.repo.minute_frames[day] = bars.head(1)
+    assert not service.run(config).trades
+
+
+@pytest.mark.parametrize("invalid", [0, -2, 1.5, True, "3"])
+def test_next_minute_limit_rejects_invalid_holding_days(scenario, invalid):
+    service, _, days, _ = scenario
+    strategy = service.strategy_engine.get("test_minute_ping")
+    strategy.meta.update(minute_entry="next_minute_limit", minute_position_limit=1)
+    strategy.max_hold_days = 1
+    result = service.run(_config(days["t1"], days["t3"], overrides={"max_hold_days": invalid}))
+    assert "最长持仓" in (result.error or "")
+
+
 def test_full_minute_holding_window_overflow_is_reported(scenario):
     service, _, days, _ = scenario
     result = service.run(_config(days["t1"], days["t3"], mode="full", overrides={"max_hold_days": 10**9}))

@@ -51,6 +51,8 @@ def data_source_stamp() -> tuple:
     data.pop("stock_preview_daily_bars", None)
     data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("screener_result_columns", None)
+    data.pop("screener_column_profiles", None)
     data.pop("index_intraday_equal_weight_enabled", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):

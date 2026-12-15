@@ -20,7 +20,6 @@ import {
   Landmark,
   Database,
   Puzzle,
-  Coins,
   Route,
   Code2,
   ExternalLink,
@@ -321,7 +320,7 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
 
 // ===== Step 2: 配置数据源 =====
 // 面板行 = 数据源的全部信息聚合 (图标 / 名称 / 能力 / Key / 说明), 取代"卡片只读 + 表单另排"
-// 的上下分离结构。三个源均为第三方数据服务 (与步骤 0 免责声明同口径): 归属只在名称行以弱化
+// 的上下分离结构。所列数据源均为第三方数据服务 (与步骤 0 免责声明同口径): 归属只在名称行以弱化
 // 文字标注, 角色差异交给图标色与文案表达, 不再堆叠徽标。Key 为可选增强: 未配置直接给输入框,
 // 已配置折叠为脱敏串。
 
@@ -342,15 +341,12 @@ type SourceRow = {
   display: string
   env: string
   datasets: string[]
-  /** 图标块: Comp 取 lucide 组件, cls 同时给底色与图标色 (蓝=默认源 / 绿=增强 / 琥珀=积分) */
+  /** 图标块: Comp 取 lucide 组件, cls 同时给底色与图标色 (蓝=默认源 / 绿=增强) */
   icon: { Comp: typeof LineChart; cls: string }
-  paid?: boolean        // 积分计费源: 名称行追加琥珀小标 (费用提示)
-  warn?: string         // 计费警示句: 频率/批量对积分消耗的影响, 行内以琥珀警示行展示
   configured: boolean
   masked: string
   desc: string
   link: { label: string; url: string } | null
-  slowProbe?: boolean   // TdxQuant: 子进程实探 ~30s, 按钮文案预定预告耗时
   autoFocus?: boolean
 }
 
@@ -374,7 +370,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
   const customCount = (sources.data?.custom ?? []).length
   const tfItem = builtin.find(b => b.name === 'tickflow')
   const fyPlugin = plugins.find(p => p.name === 'fuyao')
-  const tdxPlugin = plugins.find(p => p.name === 'tdxquant')
 
   // 内联 Key 配置 (先探后存): 验证通过才落盘
   const saveKey = useMutation<any, Error, { name: string; key: string }>({
@@ -401,9 +396,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
           // fuyao 定位为增强源: 仅实时行情 + 除权因子路由过去, 其余数据集保持 TickFlow
           routeFuyaoEnhanced.mutate()
           setSaved('fuyao Key 已保存:实时行情与除权因子已切换到 fuyao,其余数据集保持 TickFlow')
-        } else if (vars.name === 'tdxquant' && data.plugin_available) {
-          // 积分计费源不自动切路由: 消耗积分的选择权留给用户
-          setSaved(`TdxQuant Key 已保存。${data.probe_message || ''}该源按积分计费，请在「设置 → 数据源」按需启用。`)
         } else if (data.plugin_available) {
           setSaved('Key 已保存,该数据源已就绪')
         }
@@ -450,24 +442,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
       desc: '同花顺金融数据 API。保存后实时行情与除权因子自动切换到 fuyao,其余能力保持 TickFlow。',
       link: { label: '前往官网申请 Key', url: 'https://fuyao.aicubes.cn' },
     },
-    {
-      name: 'tdxquant',
-      display: tdxPlugin?.display_name || 'TdxQuant',
-      env: tdxPlugin?.api_key_env || 'TDXQUANT_API_KEY',
-      datasets: tdxPlugin?.datasets ?? [],
-      icon: { Comp: Coins, cls: 'bg-warning/12 text-warning' },
-      paid: true,
-      configured: !!tdxPlugin?.api_key_masked,
-      masked: tdxPlugin?.api_key_masked ?? '',
-      desc: '通达信 TdxAiData 数据服务,覆盖实时快照、盘口、日K、除权、分钟K 等六项能力。配置后不自动切换路由,可在「设置 → 数据源」按需启用。',
-      // 计费提示优先用清单 billing_note (单一来源); 缺失时用下方兜底文案
-      warn: tdxPlugin?.billing_note
-        || '积分消耗与频率、范围直接相关: 间隔越短、范围越大消耗越高,具体以商城「积分明细」为准。',
-      link: tdxPlugin?.key_manage_url
-        ? { label: '管理 Key / 查询积分', url: tdxPlugin.key_manage_url }
-        : { label: '通达信量化平台', url: 'https://help.tdx.com.cn/quant/' },
-      slowProbe: true,
-    },
   ]
 
   return (
@@ -480,7 +454,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
       </div>
       <p className="mt-2.5 text-sm text-secondary leading-relaxed">
         下方数据服务均由第三方提供。TickFlow 不填 Key 即可用,填写后按档位解锁更多能力;
-        其余服务填写 Key 后启用。所有 Key 仅存本地,保存前会先验证。
+        扶摇填写 Key 后启用。所有 Key 仅存本地,保存前会先验证。
       </p>
 
       {/* 数据源面板: 每行一个源, 行内完成「看懂 → 配 Key」的闭环 */}
@@ -502,19 +476,16 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
               return (
                 <div key={row.name} className="px-4 py-4">
                   <div className="flex gap-3">
-                    {/* 图标块: 每行视觉锚点 (蓝=默认源 / 绿=增强 / 琥珀=积分) */}
+                    {/* 图标块: 每行视觉锚点 (蓝=默认源 / 绿=增强) */}
                     <div className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${row.icon.cls}`}>
                       <Icon className="h-4 w-4" />
                     </div>
 
                     <div className="min-w-0 flex-1">
-                      {/* 名称行: 名称 + 弱化归属 + 费用小标 + 右侧状态胶囊 */}
+                      {/* 名称行: 名称 + 弱化归属 + 右侧状态胶囊 */}
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                         <span className="text-[15px] font-semibold leading-5 text-foreground">{row.display}</span>
                         <span className="text-[10px] leading-none text-muted/45">第三方</span>
-                        {row.paid && (
-                          <span className="rounded bg-warning/12 px-1 py-0.5 text-[9px] font-medium leading-none text-warning">消耗积分</span>
-                        )}
                         <span className="ml-auto shrink-0">
                           {row.configured ? (
                             <span className="inline-flex items-center gap-1 rounded-full bg-bear/10 px-1.5 py-0.5 text-[10px] font-medium leading-none text-bear">
@@ -570,7 +541,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
                               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-white hover:bg-accent/90 disabled:opacity-50 transition-colors"
                             >
                               {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
-                              {pending ? (row.slowProbe ? '验证中(约 30 秒)…' : '验证中…') : '验证并保存'}
+                              {pending ? '验证中…' : '验证并保存'}
                             </button>
                             {row.configured && (
                               <button
@@ -607,14 +578,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
                           </a>
                         )}
                       </div>
-
-                      {/* 计费警示 (如积分消耗与频率/范围的关系) */}
-                      {row.warn && (
-                        <p className="mt-1.5 flex items-start gap-1.5 rounded-md bg-warning/[0.08] px-2 py-1.5 text-[11px] leading-relaxed text-warning/90">
-                          <AlertCircle className="mt-0.5 h-3 w-3 shrink-0" />
-                          <span className="min-w-0">{row.warn}</span>
-                        </p>
-                      )}
 
                       {err && (
                         <p className="mt-1.5 flex items-center gap-1 text-[11px] text-danger" role="alert">

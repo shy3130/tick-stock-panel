@@ -64,10 +64,17 @@ jobs:
         run: uv python install 3.12
 
       - name: 安装依赖 (含 dev 测试链)
-        run: uv sync --extra dev --frozen --python 3.12
+        run: uv sync --extra dev --locked --python 3.12
 
       - name: 后端全量测试
         run: uv run --no-sync pytest tests -q
+
+      - name: 验证 MCP 锁文件和服务模块加载
+        working-directory: mcp-server
+        run: |
+          uv sync --locked --python 3.12
+          uv pip check
+          uv run --no-sync python -I -c "import tsp_mcp_server.server"
 
   frontend:
     runs-on: ubuntu-latest
@@ -144,6 +151,6 @@ jobs:
           UV_PROJECT_ENVIRONMENT: .venv-314
         run: >-
           uv run --frozen --python 3.14 --extra dev pytest -q
-          tests/test_dev_backend.py tests/test_tivelo_backtest_bridge.py
+          tests/test_dev_backend.py tests/test_tivelo_backtest_bridge.py tests/backtest/test_dependency_replay.py
           tests/backtest/test_engine_portfolio.py tests/test_minute_adjust.py
           tests/backtest/test_minute_backtest.py

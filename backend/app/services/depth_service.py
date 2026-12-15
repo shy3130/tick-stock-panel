@@ -648,7 +648,7 @@ class DepthService:
     def _has_capability(self) -> bool:
         """五档能力是否可用 — 以【生效源】为准, 与取数路径 (_call_depth_batch) 同口径。
 
-        不能只看 TickFlow 档位: 五档路由到声明了 depth5 的插件 (如 tdxquant) 时,
+        不能只看 TickFlow 档位: 五档路由到声明了 depth5 的插件时,
         TickFlow 档位无关; 反之路由到 TickFlow 但档位不足时, 插件声明不该算数。
         本轮修复前此处只查 capset, 导致「五档已切到插件但启动补跑被跳过」。
         """

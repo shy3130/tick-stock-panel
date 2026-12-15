@@ -61,7 +61,10 @@ export interface ListColumnCustomizerProps {
   baselineStore?: {
     get: () => ColumnConfig[] | null
     set: (cols: ColumnConfig[]) => void
+    /** 有多套方案时，将本地默认快照称为还原点，避免和全局方案混淆。 */
+    profileDefaults?: ColumnConfig[]
   }
+  toolbar?: React.ReactNode
   /** 需要显式保存的调用方可提供提交区。 */
   footer?: React.ReactNode
   submitting?: boolean
@@ -447,6 +450,7 @@ export function ListColumnCustomizerInner({
   showStandaloneToggle = false,
   disableBackdropBlur = false,
   baselineStore,
+  toolbar,
   footer,
   submitting = false,
 }: ListColumnCustomizerProps) {
@@ -693,7 +697,7 @@ function extGranularityOf(
     const prev = columnsRef.current
     setConfigOpenId(null)
 
-    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? null)
+    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? baselineStore?.profileDefaults)
     if (restored) {
       onChangeRef.current(restored)
       return
@@ -1845,7 +1849,8 @@ function extGranularityOf(
             aria-label={title}
             aria-modal="true"
             aria-busy={submitting || undefined}
-            className="relative w-[900px] max-w-[94vw] max-h-[min(720px,82vh)] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden"
+            className={`relative w-[900px] max-w-[94vw] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden
+              ${toolbar ? 'h-[min(780px,92dvh)]' : 'max-h-[min(720px,82vh)]'}`}
           >
             {/* 头部: 标题 + 全局搜索 + 已选计数 + 关闭 */}
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 px-4 py-2.5 border-b border-border shrink-0">
@@ -1867,11 +1872,11 @@ function extGranularityOf(
                   onClick={saveAsBaseline}
                   disabled={submitting}
                   className="ml-auto sm:ml-0 shrink-0 h-7 px-2.5 rounded-btn bg-elevated border border-border text-[11px] text-secondary hover:text-foreground hover:border-accent/50 transition-colors disabled:opacity-50"
-                  title="把当前列配置设为默认方案；之后「恢复默认」回到这份设置"
+                  title={baselineStore.profileDefaults ? '保存后在本机记住当前方案的列配置，供以后还原' : '把当前列配置设为默认方案；之后「恢复默认」回到这份设置'}
                 >
                   {baselineSavedAt && Date.now() - baselineSavedAt < 2000
-                    ? (footer ? '✓ 已设为默认' : '✓ 已保存')
-                    : (footer ? '设为默认方案' : '保存为默认方案')}
+                    ? (baselineStore.profileDefaults ? '✓ 已标记' : footer ? '✓ 已设为默认' : '✓ 已保存')
+                    : (baselineStore.profileDefaults ? '设为还原点' : footer ? '设为默认方案' : '保存为默认方案')}
                 </button>
               )}
               <button onClick={onClose} disabled={submitting} aria-label="关闭列设置" className="p-1 rounded hover:bg-elevated text-muted hover:text-foreground transition-colors shrink-0 disabled:opacity-50">
@@ -1879,10 +1884,11 @@ function extGranularityOf(
               </button>
             </div>
 
+            {toolbar}
             {/* 两栏: 左=所有可选列, 右=已选择 (配置在已选行下方就地展开)。
                 弹窗高度自适应内容: min-h 下限防列少时过扁, 超过 max-h 时本行
                 收缩、两栏列表各自滚动。 */}
-            <div className="flex-1 flex flex-col sm:flex-row min-h-[260px]">
+            <div className={`flex-1 flex flex-col sm:flex-row ${toolbar ? 'min-h-0' : 'min-h-[260px]'}`}>
               {/* ── 左栏: 所有列 ── */}
               <div className="w-full sm:w-[340px] max-h-40 sm:max-h-none shrink-0 border-b sm:border-b-0 sm:border-r border-border flex flex-col min-h-0 bg-surface/20">
                 <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/50 shrink-0">
@@ -2044,7 +2050,7 @@ function extGranularityOf(
                       onClick={() => setConfirmReset(true)}
                       className="text-[10px] text-muted hover:text-foreground transition-colors"
                     >
-                      恢复默认
+                      {baselineStore?.profileDefaults && hasBaseline ? '还原列配置' : '恢复默认'}
                     </button>
                   </div>
                 </div>
@@ -2092,9 +2098,11 @@ function extGranularityOf(
                   className="w-[360px] rounded-card border border-border bg-base p-4 shadow-2xl"
                   onClick={e => e.stopPropagation()}
                 >
-                  <h4 className="text-sm font-medium text-foreground mb-1.5">确认恢复默认？</h4>
+                  <h4 className="text-sm font-medium text-foreground mb-1.5">{baselineStore?.profileDefaults ? '确认还原当前列方案？' : '确认恢复默认？'}</h4>
                   <p className="text-[11px] text-secondary leading-relaxed">
-                    {hasBaseline
+                    {baselineStore?.profileDefaults
+                      ? (hasBaseline ? '将恢复到此方案在本机设置的还原点。' : '本机尚未设置还原点，将恢复内置列并隐藏扩展列和合成列。')
+                      : hasBaseline
                       ? '将回到你保存的「默认方案」——列的顺序、显隐和所有列配置都会恢复成保存时的样子。'
                       : '还没有保存过默认方案，将回到内置默认：清空所有列配置、扩展列移出列表。'}
                   </p>
@@ -2112,7 +2120,7 @@ function extGranularityOf(
                       onClick={() => { resetAllColumns(); setConfirmReset(false) }}
                       className="px-3 py-1.5 rounded-btn bg-danger/90 text-white text-xs font-medium hover:bg-danger transition-colors"
                     >
-                      {hasBaseline ? '恢复到默认方案' : '恢复内置默认'}
+                      {hasBaseline ? (baselineStore?.profileDefaults ? '还原列配置' : '恢复到默认方案') : '恢复内置默认'}
                     </button>
                   </div>
                 </div>

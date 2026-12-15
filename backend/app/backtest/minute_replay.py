@@ -20,6 +20,7 @@ from tivelo_backtest.legacy.minute_replay import MinuteReplayResult, replay_minu
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
 
 from app.backtest.dynamic_daily import current_replay
+from app.backtest.minute_limit import next_minute_limit
 from app.backtest.price_basis import BacktestPriceBasis
 from app.price_limits import is_risk_warning_name, price_limit_pct
 from app.services.minute_adjust import ADJUSTED_COLS
@@ -119,6 +120,17 @@ class MinuteSignalReplayer:
         universe = symbols or panel.get_column("symbol").unique().to_list()
         audit_days = evidence.minute_sample_days(minute_days) if evidence is not None else set()
         dynamic = price_basis == "dynamic"
+        next_limit = strategy.meta.get("minute_entry") == "next_minute_limit"
+        scanner = None
+        resolver = next_minute_limit if next_limit else None
+        active = None
+        if next_limit:
+            from app.strategy_library import adapter
+
+            api = adapter(strategy)
+            bindings = api.minute_inputs(strategy.meta, repo.store.data_dir, params) if api else None
+            if bindings is not None:
+                scanner, active, resolver = bindings
         sampled_signal = False
         reader = (
             repo.get_minute_for_backtest if dynamic or price_basis == "hfq"
@@ -126,6 +138,11 @@ class MinuteSignalReplayer:
         )
 
         def load_day(day):
+            if scanner is not None:
+                history = scanner.read(repo, universe, day)
+                if evidence is not None and not history.is_empty():
+                    evidence.record_frame(f"minute_replay/{day}", history)
+                return history
             history = reader(universe, [day], "stock")
             if history.is_empty():
                 return history
@@ -154,16 +171,21 @@ class MinuteSignalReplayer:
             )
 
             def evaluate(inputs):
-                return self.strategy_engine.run(strategy.meta["id"], inputs, pool, params, overrides)
+                token = active.set(scanner) if active is not None else None
+                try:
+                    return self.strategy_engine.run(strategy.meta["id"], inputs, pool, params, overrides)
+                finally:
+                    if token is not None:
+                        active.reset(token)
 
             try:
                 result = evaluate(context)
             except ValueError:
-                if dynamic:
+                if dynamic or next_limit:
                     raise
                 return None
             # 额外检查动态回测的首个信号日，保留原有日历抽样。
-            first_signal = dynamic and not sampled_signal and bool(result.rows)
+            first_signal = (dynamic or scanner is not None) and not sampled_signal and bool(result.rows)
             if evidence is not None and (day in audit_days or first_signal):
                 evidence.check_minute(
                     history, result, lambda variant: evaluate(replace(context, history=variant)),
@@ -179,8 +201,9 @@ class MinuteSignalReplayer:
             "limit_for": lambda symbol, day, name: price_limit_pct(
                 symbol, day, is_risk_warning=is_risk_warning_name(name),
             ),
-            "minute_prices_are_raw": dynamic,
+            "minute_prices_are_raw": dynamic or scanner is not None,
             "price_view": current_replay() if dynamic else None,
+            "resolve_entry": resolver,
             "format_time": _trigger_hhmm,
         }
 

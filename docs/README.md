@@ -21,6 +21,7 @@
 | 连接外部 AI 客户端、脚本或工具 | [MCP 客户端配置](../mcp-server/README.md) · [Open API 可运行示例](../examples/open-api/README.md) |
 | 让 AI 生成和迭代策略 | [策略写法](./strategy.md) · [迭代、台账与验证](./strategy-iteration.md) |
 | 让 AI 改源码、接入插槽或注册后端能力 | [AI 开发入口](../AGENTS.md) · [二次开发与任务模板](./secondary-development.md) · [贡献指南](../CONTRIBUTING.md) |
+| 评估依赖更新、Python 新版本和回测结果变化 | [依赖升级与回测验收](./dependency-upgrades.md) |
 
 ## 扩展契约与示例
 

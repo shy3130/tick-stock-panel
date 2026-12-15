@@ -320,6 +320,9 @@ const normalizeStrategyOverrides = (detail: StrategyDetail, values?: Record<stri
   // 叠加条件: 旧 localStorage 草稿没有该键时回填策略当前配置,
   // 保证策略页改了叠加条件后回测至少按新配置跑 (签名变化会整体重载草稿)。
   if (next.overlay_filter === undefined) next.overlay_filter = detail.overlay_filter ?? []
+  if (detail.minute_entry === 'next_minute_limit' && next.max_hold_days == null) {
+    next.max_hold_days = detail.max_hold_days
+  }
   if (next.hold_limit_up === undefined) next.hold_limit_up = Boolean(detail.hold_limit_up)
   if (next.take_profit_mode === undefined) next.take_profit_mode = detail.take_profit_mode === 'close' ? 'close' : 'intraday'
   return next
@@ -1009,7 +1012,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   snapshotInput?: DailySnapshotScope & { ref: DailySnapshotRef }
 }) {
   const queryClient = useQueryClient()
-  const signalNames = useSignalNames()
+  const customSignalNames = useSignalNames()
   const [saved] = useState(() => storage.strategyBacktestLast.get(null))
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(saved?.selectedStrategy ?? null)
   const [symbols, setSymbols] = useState(snapshotInput?.symbols.join(',') ?? saved?.symbols ?? '')
@@ -1336,20 +1339,41 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   }, [backtestTask])
 
   const isMinuteStrategy = strategyDetail.data?.execution_backend === 'minute_filter'
+  const isMinuteLimit = isMinuteStrategy && strategyDetail.data?.minute_entry === 'next_minute_limit'
+  const maxHoldDays = overrides.max_hold_days ?? (isMinuteLimit ? strategyDetail.data?.max_hold_days : null)
+  const expiryOpen = maxHoldDays == null ? '到期日开盘' : `T+${maxHoldDays} 开盘`
+  const earlySealExit = strategyDetail.data?.exit_on_entry_seal && maxHoldDays > 1
+  const hasMinuteExit = isMinuteLimit && !!strategyDetail.data?.minute_exit
+  const minuteDisplay = strategyDetail.data?.minute_display
+  const selectedTerm = minuteDisplay?.options?.find(option => option.days === maxHoldDays)
+  const preset = minuteDisplay?.preset
+  const signalNames = { ...minuteDisplay?.signals, ...customSignalNames }
+  const minuteExit = hasMinuteExit ? minuteDisplay?.exit_label ?? '动态卖点' : earlySealExit ? `T+1 或 ${expiryOpen}` : expiryOpen
+  const minuteExitHint = hasMinuteExit
+    ? (minuteDisplay?.exit_hint ?? '') + (selectedTerm?.hint ?? '')
+    : earlySealExit
+    ? `当天封板则 T+1 开盘退出，未封板则 ${expiryOpen}退出。`
+    : `${expiryOpen}退出。`
+  const minuteEntry = isMinuteLimit ? '下一分钟限价' : '信号分钟收盘'
+  const isPostAuction = strategyDetail.data?.entry_execution === 'post_auction'
+  const requestedEntryFill = isPostAuction ? 'open_t' : entryFill
+  const requestedExitFill = isPostAuction || isMinuteLimit ? 'open_t+1' : exitFill
   const dynamicProblem = !dynamicMode ? null
     : !dynamicAvailable ? (dynamicChoice?.version && !dynamicChoice.ordinary_backtest
       ? '请在已安装扩展升级 Tivelo Pro 至 0.1.0a2 或更高版本。'
       : '请在已安装扩展检查 Tivelo Pro 授权。')
       : assetType !== 'stock' ? '动态复权仅支持 A 股策略。'
-        : exitFill === 'signal_next_minute' ? '请先选一种日线清仓口径。' : null
-  const extensionFilterAvailable = assetType === 'stock' && !isMinuteStrategy
+        : requestedExitFill === 'signal_next_minute' ? '请先选一种日线清仓口径。' : null
+  const extensionFilterAvailable = assetType === 'stock' && !isMinuteStrategy && !isPostAuction
   const useBuiltinMarketFilter = marketFilterSource === 'builtin' && (regimeStates.length > 0 || regimeMinScore !== '')
   const activeEntryFilters: EntryFilters = {
     market: marketFilterSource === 'extension' ? entryFilters.market : [],
     stocks: entryFilters.stocks,
   }
   const hasExtensionFilters = activeEntryFilters.market.length > 0 || activeEntryFilters.stocks.length > 0
-  const filterProblem = marketFilterSource === 'extension' && !activeEntryFilters.market.length
+  const filterProblem = hasMinuteExit && useBuiltinMarketFilter
+    ? '该动态卖点策略不叠加市场过滤，请关闭市场过滤。'
+    : marketFilterSource === 'extension' && !activeEntryFilters.market.length
     ? '请添加市场级条件，或关闭市场过滤。'
     : hasExtensionFilters && !extensionFilterAvailable ? '请清除扩展条件或选择 A 股日线策略。'
       : [...activeEntryFilters.market, ...activeEntryFilters.stocks].some(rule => !rule.value.trim())
@@ -1360,7 +1384,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     && lastFilterConfig?.snapshot?.snapshot_id === snapshotInput?.ref.snapshot_id
     ? lastFilterConfig?.filter_data_version as string | undefined : undefined
   const canRun = !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
-    && (!snapshotInput || (!!strategyDetail.data && !isMinuteStrategy))
+    && (!snapshotInput || (!!strategyDetail.data && !isMinuteStrategy && !isPostAuction))
   const handleRun = (force = false, useLatest = false) => {
     if (!canRun || !selectedStrategy) return
     const requestOverrides = detail
@@ -1375,23 +1399,23 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       start: start || null,
       end: end || undefined,
       matching,
-      entry_fill: entryFill,
-      exit_fill: exitFill,
+      entry_fill: requestedEntryFill,
+      exit_fill: requestedExitFill,
       commission_pct: Number(fees) / 10000,
       stamp_tax_pct: Number(stampTax) / 1000,
       slippage_bps: Number(slippage),
       max_positions: Number(maxPositions),
       max_exposure_pct: Number(maxExposure) / 100,
       initial_capital: Number(initialCapital),
-      position_sizing: positionSizing,
-      ...(positionSizing === 'policy' && positionPolicyId
+      position_sizing: (isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing,
+      ...(!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && positionPolicyId
         ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams }
         : {}),
       params: strategyParams,
       overrides: requestOverrides,
       mode: simMode,
       holding_days: Number(holdingDays) || 5,
-      minute_fill: !dynamicMode && !isMinuteStrategy && highGranularity,
+      minute_fill: !dynamicMode && !isMinuteStrategy && !isPostAuction && highGranularity,
       regime_filter: useBuiltinMarketFilter
         ? {
             ...(regimeStates.length > 0 ? { states: regimeStates } : {}),
@@ -1734,7 +1758,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const trailingStopPct = overrides.trailing_stop == null ? '' : String(round4(Math.abs(Number(overrides.trailing_stop)) * 100))
   const trailingTakeProfitActivatePct = overrides.trailing_take_profit_activate == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_activate)) * 100))
   const trailingTakeProfitDrawdownPct = overrides.trailing_take_profit_drawdown == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_drawdown)) * 100))
-  const maxHoldDaysValue = overrides.max_hold_days == null ? '' : String(overrides.max_hold_days)
+  const maxHoldDaysValue = maxHoldDays == null ? '' : String(maxHoldDays)
   const targetPositionPct = Number(maxPositions) > 0 ? Number(maxExposure) / Number(maxPositions) : 0
 
   const updateOverride = (key: string, value: any) => {
@@ -1759,7 +1783,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     ]
     if (detail.params.length > 0) chips.push(`参数 ${detail.params.length}`)
     chips.push(basicFilter.enabled !== false ? '基础过滤开' : '基础过滤关')
-    chips.push(`买 ${entrySignals.length} / 卖 ${exitSignals.length}`)
+    chips.push(hasMinuteExit ? '动态卖点' : `买 ${entrySignals.length} / 卖 ${exitSignals.length}`)
     if (scoringCount > 0) chips.push(`评分因子 ${scoringCount}`)
     if (scoreMinValue !== '' || scoreMaxValue !== '') chips.push(scoreFilterSummary)
     if (stopLossPct !== '') chips.push(`止损 ${stopLossPct}%`)
@@ -1771,13 +1795,13 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     }
     if (maxHoldDaysValue !== '') chips.push(`最长 ${maxHoldDaysValue} 天`)
     return chips
-  }, [detail, stockPoolCount, basicFilter.enabled, entrySignals.length, exitSignals.length, scoringCount, scoreMinValue, scoreMaxValue, scoreFilterSummary, stopLossPct, takeProfitPct, takeProfitMode, holdLimitUp, trailingStopPct, trailingTakeProfitActivatePct, trailingTakeProfitDrawdownPct, maxHoldDaysValue])
+  }, [detail, hasMinuteExit, stockPoolCount, basicFilter.enabled, entrySignals.length, exitSignals.length, scoringCount, scoreMinValue, scoreMaxValue, scoreFilterSummary, stopLossPct, takeProfitPct, takeProfitMode, holdLimitUp, trailingStopPct, trailingTakeProfitActivatePct, trailingTakeProfitDrawdownPct, maxHoldDaysValue])
   const advancedSummary = detail
     ? [
         detail.params.length > 0 ? `参数 ${detail.params.length}` : '无策略参数',
         basicFilter.enabled !== false ? '过滤开' : '过滤关',
-        `买点 ${entrySignals.length}`,
-        `卖点 ${exitSignals.length}`,
+        hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : `买点 ${entrySignals.length}`,
+        hasMinuteExit ? '动态卖点' : `卖点 ${exitSignals.length}`,
         scoreFilterSummary,
         stopLossPct !== '' ? `止损 ${stopLossPct}%` : null,
         takeProfitPct !== '' ? `止盈 ${takeProfitPct}%` : null,
@@ -1826,6 +1850,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const executionSummary = [
     ['buy_no_slot', '满仓未买'],
     ['buy_exposure', '仓位上限'],
+    ['buy_volume', '买入量不足'],
     ['buy_score_filter', '评分过滤'],
     ['buy_limit_up', '涨停未买'],
     ['buy_suspended', '停牌未买'],
@@ -1853,7 +1878,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         </select>
       </label>
       {dynamicMode && <p id="strategy-dynamic-price-help" className="text-xs leading-5 text-secondary">
-        {isMinuteStrategy
+        {hasMinuteExit
+          ? '历史日 K 按当日已生效的因子换算，按原始分钟价买入，按原始竞价或分钟价卖出。'
+          : isMinuteStrategy
           ? '历史日 K 按当日已生效的因子换算，按原始分钟价买入、原始日 K 卖出。'
           : '按除权日计算策略信号，按原始日 K 撮合。行情与除权因子自动读取。'}
       </p>}
@@ -1893,7 +1920,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           <div className="mb-1.5 flex items-center justify-between">
             <label className="text-xs font-medium text-secondary">选择策略</label>
             {/* 分钟K成交 — 日线策略专属 (分钟策略入场天然按触发分钟成交) */}
-            {!snapshotInput && !dynamicMode && !isMinuteStrategy && (
+            {!snapshotInput && !dynamicMode && !isMinuteStrategy && !isPostAuction && (
             <div className="flex items-center gap-1">
               <Gauge className={`h-3 w-3 ${highGranularity ? 'text-amber-400' : 'text-muted/50'}`} />
               <button
@@ -1937,9 +1964,27 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <Clock className="mt-px h-3 w-3 shrink-0 text-sky-400" />
               <div className="text-[10px] leading-snug text-sky-400/90">
                 <span className="font-medium">分钟策略回测</span>
-                {' 逐日回放分钟 K，信号分钟收盘价买入。日线条件按前一交易日收盘数据评估。'}
+                {isMinuteLimit ? (
+                  <>
+                    {hasMinuteExit
+                      ? ` 信号结束后${Number(strategyParams.wait_minutes ?? 1) === 1 ? '等一整分钟' : '立即挂单'}，只核验下一分钟限价成交。`
+                      : minuteDisplay?.entry_hint ?? ' 只核验下一分钟限价成交。'}
+                    {minuteExitHint}
+                    {hasMinuteExit && ' 历史竞价按行情时间模拟，无法核实实时送达。'}
+                    {' '}仓位模拟最多持有 {Math.min(Number(maxPositions), Number(strategyParams.max_picks ?? detail?.minute_position_limit ?? 1))} 只，空余名额保留现金。
+                    {hasMinuteExit && preset && simMode === 'position' && (
+                      <span className="mt-1 block">
+                        当前单笔预算约为账户的 {targetPositionPct.toFixed(1)}%。
+                        <button type="button" className="ml-1 cursor-pointer underline underline-offset-2"
+                          onClick={() => { setInitialCapital(String(preset.capital)); setMaxPositions(String(preset.positions)); setMaxExposure(String(preset.exposure)); setPositionSizing('equal') }}>
+                          {preset.label}
+                        </button>
+                      </span>
+                    )}
+                  </>
+                ) : ' 逐日回放分钟 K，信号分钟收盘价买入。日线条件按前一交易日收盘数据评估。'}
                 {minuteDataStatus?.minute?.earliest_date
-                  ? ` 本地分钟K ${minuteDataStatus.minute.earliest_date} ~ ${minuteDataStatus.minute.latest_date}（${minuteDataStatus.minute.trading_days} 个交易日），缺分区的日子自动跳过。`
+                  ? ` 本地分钟K ${minuteDataStatus.minute.earliest_date} ~ ${minuteDataStatus.minute.latest_date}（${minuteDataStatus.minute.trading_days} 个交易日）。${hasMinuteExit ? '持仓日缺分钟数据时停止回测。' : '缺分区的日子自动跳过。'}`
                   : ' 本地暂无分钟K数据，请先在数据页拉取。'}
                 {minuteStartMismatch && (
                   <span className="mt-0.5 block text-amber-400">
@@ -1950,7 +1995,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
           )}
           {/* 分钟K开启时的提示条 */}
-          {!snapshotInput && !dynamicMode && highGranularity && hasMinuteBatch && !isMinuteStrategy && (
+          {!snapshotInput && !dynamicMode && highGranularity && hasMinuteBatch && !isMinuteStrategy && !isPostAuction && (
             <div className="mt-2 flex items-start gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/5 px-2.5 py-2">
               <Zap className="mt-px h-3 w-3 shrink-0 text-amber-400" />
               <div className="text-[10px] leading-snug text-amber-400/90">
@@ -2120,12 +2165,16 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             <div>
               <div className="mb-1 flex items-center gap-1">
                 <label className="text-[11px] text-secondary">建仓口径</label>
-                <FillRuleHint />
+                {!isMinuteLimit && <FillRuleHint />}
               </div>
-              {isMinuteStrategy ? (
-                <div className={`${INPUT_CLS} flex items-center gap-1.5`} title="信号在盘中触发分钟成交，无次日开盘口径">
+              {isPostAuction ? (
+                <div className={`${INPUT_CLS} text-secondary`} title="09:26 生成限价单，按连续竞价第一分钟开盘价检验成交">
+                  09:30 连续竞价限价
+                </div>
+              ) : isMinuteStrategy ? (
+                <div className={`${INPUT_CLS} flex items-center gap-1.5`} title={isMinuteLimit ? '信号结束后挂限价，仅下一分钟有效' : '信号在盘中触发分钟成交，无次日开盘口径'}>
                   <Clock className="h-3 w-3 shrink-0 text-sky-400" />
-                  <span className="truncate text-secondary">信号分钟收盘</span>
+                  <span className="truncate text-secondary">{minuteEntry}</span>
                 </div>
               ) : (
                 <select value={entryFill} onChange={e => setEntryFill(e.target.value as 'close_t' | 'open_t' | 'open_t+1')} className={INPUT_CLS}>
@@ -2137,31 +2186,39 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
             <div>
               <label className="mb-1 block text-[11px] text-secondary">清仓口径</label>
-            <select
-              value={exitFill}
-              onChange={e => setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')}
-              className={INPUT_CLS}
-            >
-              <option value="close_t">信号日收盘（推荐）</option>
-              <option value="open_t+1">次日开盘</option>
-              {!dynamicMode && highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
-                <option value="signal_next_minute">信号触发卖出 BETA</option>
+              {isPostAuction ? (
+                <div className={`${INPUT_CLS} text-secondary`}>到期日开盘</div>
+              ) : isMinuteLimit ? (
+                <div className={`${INPUT_CLS} truncate text-secondary`} title={minuteExitHint}>
+                  {minuteExit}
+                </div>
+              ) : (
+                <select
+                  value={exitFill}
+                  onChange={e => setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')}
+                  className={INPUT_CLS}
+                >
+                  <option value="close_t">信号日收盘（推荐）</option>
+                  <option value="open_t+1">次日开盘</option>
+                  {!dynamicMode && highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
+                    <option value="signal_next_minute">信号触发卖出 BETA</option>
+                  )}
+                </select>
               )}
-            </select>
             </div>
           </div>
-          {!isMinuteStrategy && (entryFill === 'close_t' || exitFill === 'close_t') && (
+          {!isMinuteStrategy && !isPostAuction && (entryFill === 'close_t' || exitFill === 'close_t') && (
             <div className="flex items-start gap-1 text-[10px] leading-4 text-warning">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
               <span>信号日收盘仅适合收盘前已确认的信号</span>
             </div>
           )}
-          {exitFill === 'signal_next_minute' && (
+          {requestedExitFill === 'signal_next_minute' && (
             <div className="text-[10px] leading-4 text-accent">
               分钟收盘确认卖出信号后，按下一分钟开盘成交；尾盘或分钟数据缺失时顺延到下一交易日开盘
             </div>
           )}
-          {!dynamicMode && highGranularity && effectiveExitSignals.length > 0 && !minuteExitTriggerSupported && (
+          {!isPostAuction && !dynamicMode && highGranularity && effectiveExitSignals.length > 0 && !minuteExitTriggerSupported && (
             <div className="flex items-start gap-1 text-[10px] leading-4 text-muted">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
               <span>当前卖出信号暂不支持分钟触发回放</span>
@@ -2186,10 +2243,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-secondary">买入权重</label>
-                <select value={positionSizing} onChange={e => setPositionSizing(e.target.value as any)} className={INPUT_CLS}>
+                <select value={(isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing} onChange={e => setPositionSizing(e.target.value as any)} className={INPUT_CLS}>
                   <option value="equal">等权买入</option>
                   <option value="score_weight">评分加权</option>
-                  <option value="policy">自定义策略</option>
+                  {!isPostAuction && !hasMinuteExit && <option value="policy">自定义策略</option>}
                 </select>
               </div>
               <div>
@@ -2203,7 +2260,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   className={INPUT_CLS} />
               </div>
             </div>
-            {positionSizing === 'policy' && (
+            {!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && (
               <div className="space-y-2 rounded-input border border-border/70 bg-base/40 p-2">
                 <select
                   value={positionPolicyId}
@@ -2581,7 +2638,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                           <span key={sig} className="rounded border border-bull/25 bg-bull/10 px-1.5 py-0.5 text-[11px] text-bull">
                             {cnSignal(sig, signalNames)}
                           </span>
-                        )) : <span className="text-secondary">默认条件</span>}
+                        )) : <span className="text-secondary">{hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : '默认条件'}</span>}
                       </div>
                     </div>
                     <div className="flex items-start gap-2">
@@ -2591,7 +2648,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                           <span key={sig} className="rounded border border-bear/25 bg-bear/10 px-1.5 py-0.5 text-[11px] text-bear">
                             {cnSignal(sig, signalNames)}
                           </span>
-                        )) : <span className="text-secondary">仅按风控/持仓上限退出</span>}
+                        )) : <span className="text-secondary">{hasMinuteExit
+                          ? selectedTerm?.rule ?? minuteExit
+                          : '仅按风控/持仓上限退出'}</span>}
                       </div>
                     </div>
                     <div className="flex items-start gap-2">
@@ -2631,9 +2690,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                     <div>
                       <dt className="text-[10px] text-muted">成交口径</dt>
                       <dd className="mt-0.5 text-foreground">
-                        {isMinuteStrategy ? '信号分钟收盘' : entryFill === 'open_t' ? '当日开盘' : entryFill === 'close_t' ? '信号日收盘' : '次日开盘'}
+                        {isPostAuction ? '09:30 连续竞价限价' : isMinuteStrategy ? minuteEntry : entryFill === 'open_t' ? '当日开盘' : entryFill === 'close_t' ? '信号日收盘' : '次日开盘'}
                         {' / '}
-                        {exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
+                        {isPostAuction ? '到期日开盘' : isMinuteLimit ? minuteExit : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
                       </dd>
                     </div>
                   </dl>
@@ -2708,10 +2767,32 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
         {result && !result.error && resultPriceBasis === 'dynamic' && (
           <p className="text-xs leading-5 text-secondary">
-            {result.strategy_info?.execution_backend === 'minute_filter'
+            {result.config?.minute_exit
+              ? '按原始分钟价买入，按原始竞价或分钟价卖出。'
+              : result.strategy_info?.execution_backend === 'minute_filter'
               ? '按原始分钟价买入、原始日 K 卖出。'
               : '成交使用原始日 K。'}
             跨除权收益按本地因子计算，因子按除权生效日重建。
+          </p>
+        )}
+        {result?.config?.minute_exit && (
+          <p className="text-xs leading-5 text-secondary">
+            动态卖点按信号和实际模拟成交分开记录。{result.config?.strategy_id === strategyDetail.data?.id && minuteDisplay?.timing_note}
+            {!!result.stats?.open_positions?.length && ` 期末仍有 ${result.stats.open_positions.length} 笔持仓，仅按收盘估值，未计入平仓胜率。`}
+          </p>
+        )}
+        {result?.stats?.opening_orders?.covered_trading_days != null && (
+          <p className="text-xs leading-5 text-secondary">
+            竞价回测数据覆盖{' '}
+            <strong className="font-medium tabular-nums text-foreground">
+              {result.stats.opening_orders.covered_trading_days} / {result.stats.opening_orders.trading_days}
+            </strong>{' '}个交易日
+            {result.stats.opening_orders.missing_status_candidates > 0 && (
+              <span>，{result.stats.opening_orders.missing_status_candidates} 个候选因缺少历史 ST 或退市状态已跳过</span>
+            )}
+            {result.stats.opening_orders.missing_auction_dates?.length > 0 && (
+              <span>，{result.stats.opening_orders.missing_auction_dates.length} 天缺少正式竞价数据</span>
+            )}
           </p>
         )}
         {result && <BacktestEvidencePanel key={result.run_id} evidence={result.evidence} />}
@@ -2933,7 +3014,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 ))}
                 {Number(selectionStats?.entry_trigger_filtered ?? 0) > 0 && (
                   <span className="ml-auto rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-400">
-                    入场触发器过滤 {Number(selectionStats?.entry_trigger_filtered)} 个
+                    {result.config?.minute_exit ? '限价未成交' : '入场触发器过滤'} {Number(selectionStats?.entry_trigger_filtered)} 个
                   </span>
                 )}
               </div>
@@ -3538,13 +3619,29 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <div className="rounded-btn border border-accent/25 bg-accent/5 px-3 py-2.5 text-[11px] leading-5 text-secondary">
                   <div className="font-medium text-foreground">触发 / 成交 / 仓位关系</div>
                   <div className="mt-1">触发器决定什么时候产生买卖信号；评分只在多个买点同时出现时排序。</div>
-                <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
-                  <div>退出优先级：止损/移动止损 &gt; 卖点信号 &gt; 到期平仓；到期只作兜底，不抢占卖点或风控。</div>
+                  {isMinuteLimit ? (
+                    <div>买入日为 T，持仓按交易日计算。{minuteExitHint}</div>
+                  ) : (
+                    <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
+                  )}
+                  {!hasMinuteExit && <div>退出优先级：止损/移动止损 &gt; 卖点信号 &gt; 到期平仓；到期只作兜底，不抢占卖点或风控。</div>}
                   <div>最大持仓数控制同时持股数量，最大总仓位控制资金投入比例；剩余现金不等于可新增持仓名额。</div>
                   {matrixStrategy && <div className="text-accent">当前为 Matrix 策略，进出场信号由策略公式生成，不能用列信号覆盖。</div>}
                 </div>
 
                 <ConfigSection title="风控与持仓纪律">
+                  {hasMinuteExit ? (
+                    <label className="block text-[11px] text-secondary">
+                      最长持仓
+                      <select className={INPUT_CLS} value={maxHoldDaysValue}
+                        onChange={e => updateOverride('max_hold_days', Number(e.target.value))}>
+                        {minuteDisplay?.options?.map(option => (
+                          <option key={option.days} value={option.days}>{option.label}</option>
+                        ))}
+                      </select>
+                      <span className="mt-1 block text-muted">使用策略内置卖点，不叠加日线止盈止损。跌停或成交量不足时顺延。</span>
+                    </label>
+                  ) : (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block">
                       <span className="mb-1 block text-[11px] text-secondary">止损(%)</span>
@@ -3607,6 +3704,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                         onChange={n => updateOverride('max_hold_days', n == null ? null : Math.round(n))}
                         className={INPUT_CLS}
                       />
+                      {isMinuteLimit && <span className="mt-1 block text-[10px] text-muted">
+                        {detail.max_hold_days == null
+                          ? '清空后恢复策略默认值。'
+                          : `策略默认 ${detail.max_hold_days} 个交易日，清空即可恢复。`}
+                      </span>}
                     </label>
                     <label className="block">
                       <span className="mb-1 block text-[11px] text-secondary">固定止盈时机</span>
@@ -3630,10 +3732,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       <span className="text-[10px] text-muted">封死涨停日跳过固定止盈，收盘出场模式下到期日封板顺延</span>
                     </label>
                   </div>
+                  )}
                 </ConfigSection>
 
                 {/* matrix/composite 的触发器由策略公式/子策略决定, 不可覆盖 */}
-                {!matrixStrategy && !compositeStrategy && (
+                {!matrixStrategy && !compositeStrategy && !hasMinuteExit && (
                   <>
                     <ConfigSection
                       title="入场触发器"

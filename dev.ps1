@@ -238,7 +238,7 @@ if (-not (Test-Path $ModulesDir)) {
 if ($FrontendSyncReason) {
     Log-Info $FrontendSyncReason
     Push-Location $FrontendDir
-    try { & pnpm install } finally { Pop-Location }
+    try { & pnpm install --frozen-lockfile } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { Log-Err 'pnpm install failed'; exit 1 }
     Write-DepsStamp $FrontendStamp (Get-DepsFingerprint '' $FrontendDeps)
     Log-Ok 'frontend deps installed'

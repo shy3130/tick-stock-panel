@@ -22,7 +22,7 @@ export const MINUTE_DATA_QUERY_PREFIXES = new Set([
 /** 扩展数据写入后的结构、序列和列表消费方。日K仅刷新携带扩展列的查询。 */
 export const EXT_DATA_QUERY_PREFIXES = new Set([
   'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'ext-series',
-  'watchlist-enriched', 'screener-cached', 'dimension-members', 'dimension-intraday',
+  'watchlist-enriched', 'screener-cached', 'screener-result-ext', 'dimension-members', 'dimension-intraday',
   'table-schema', 'custom-signals-options',
 ])
 
@@ -89,6 +89,9 @@ export const QK = {
 
   // Screener
   screener:             ['screener'] as const,
+  screenerColumnProfiles: ['screener-column-profiles'] as const,
+  screenerResultExt: (asset: string, strategy: string, day: string, fields: string, symbols: string[]) =>
+    ['screener-result-ext', asset, strategy, day, fields, symbols] as const,
   screenerTradingDates: (assetType: 'stock' | 'etf') => ['screener-trading-dates', assetType] as const,
   screenerStrategies:   (assetType: string = 'stock', timeframe: '1d' | '1m' | 'all' = '1d') => ['screener-strategies', assetType, timeframe] as const,
   /** 策略池 v2 (后端权威: 条目/分组/档案库), 排序是本地视图偏好不进 key */

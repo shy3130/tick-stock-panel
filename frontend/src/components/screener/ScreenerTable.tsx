@@ -29,6 +29,7 @@ import {
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { cn } from '@/lib/cn'
 import { ExtSparkChart } from '@/components/screener/ExtSparkChart'
+import { MinuteLimitLine } from './MinuteLimitLine'
 
 interface ScreenerTableProps {
   rows: any[]
@@ -340,6 +341,7 @@ export function ScreenerTable({
                 )
               )}
             </div>
+            {r.valid_until && r.limit_price != null && <MinuteLimitLine row={r} />}
           </td>
         )
       }

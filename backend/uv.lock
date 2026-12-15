@@ -1798,15 +1798,6 @@ wheels = [
 ]
 
 [[package]]
-name = "tdxaidata"
-version = "1.2.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/0f/a8/3b1a4341769c081b3bdbc4e6c9991ac05c49585e256965cd9402f066daa6/tdxaidata-1.2.2.tar.gz", hash = "sha256:794011131704a7827746b89da490e43345ddd442644d6100890d39063485171e", size = 4430612, upload-time = "2026-09-30T10:08:12.158Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/dc/c1/29b840db422aa32c87baedf2d402ccb8cbba8964d33caff3b20e5b3ddad4/tdxaidata-1.2.2-py3-none-any.whl", hash = "sha256:ceaf0be18cb54cd197e79cca5590d4ba7d7c3620b899e818d472d032f2c33849", size = 4443080, upload-time = "2026-09-30T10:08:07.807Z" },
-]
-
-[[package]]
 name = "tickflow"
 version = "0.1.25"
 source = { registry = "https://pypi.org/simple" }
@@ -1854,11 +1845,10 @@ dependencies = [
     { name = "python-multipart" },
     { name = "pyyaml" },
     { name = "sse-starlette" },
-    { name = "tdxaidata" },
     { name = "tickflow", extra = ["all"] },
     { name = "tivelo-backtest" },
     { name = "tivelo-contracts", extra = ["signatures"] },
-    { name = "tivelo-data", extra = ["cn-fuyao", "cn-tdxquant", "cn-tickflow"] },
+    { name = "tivelo-data", extra = ["cn-fuyao", "cn-tickflow"] },
     { name = "tivelo-extensions" },
     { name = "tivelo-market-cn" },
     { name = "uvicorn", extra = ["standard"] },
@@ -1911,11 +1901,10 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.5" },
     { name = "sse-starlette", specifier = ">=2.0" },
-    { name = "tdxaidata", specifier = ">=1.2.2" },
     { name = "tickflow", extras = ["all"], specifier = ">=0.1.23" },
     { name = "tivelo-backtest", specifier = ">=0.1.0a8,<0.2" },
     { name = "tivelo-contracts", extras = ["signatures"], editable = "../packages/tivelo-contracts" },
-    { name = "tivelo-data", extras = ["cn-fuyao", "cn-tdxquant", "cn-tickflow"], editable = "../packages/tivelo-data" },
+    { name = "tivelo-data", extras = ["cn-fuyao", "cn-tickflow"], editable = "../packages/tivelo-data" },
     { name = "tivelo-extensions", editable = "../packages/tivelo-extensions" },
     { name = "tivelo-extensions", extras = ["linux-desktop"], marker = "sys_platform == 'linux' and extra == 'desktop'", editable = "../packages/tivelo-extensions" },
     { name = "tivelo-market-cn", editable = "../packages/tivelo-market-cn" },
@@ -1985,10 +1974,6 @@ cn-fuyao = [
     { name = "httpx" },
     { name = "tivelo-market-cn" },
 ]
-cn-tdxquant = [
-    { name = "tdxaidata" },
-    { name = "tivelo-market-cn" },
-]
 cn-tickflow = [
     { name = "httpx" },
     { name = "tickflow" },
@@ -2005,17 +1990,15 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=24,<25" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<10" },
     { name = "pyyaml", marker = "extra == 'cn-http'", specifier = ">=6,<7" },
-    { name = "tdxaidata", marker = "extra == 'cn-tdxquant'", specifier = "==1.2.2" },
     { name = "tickflow", marker = "extra == 'cn-tickflow'", specifier = "==0.1.25" },
     { name = "tivelo-contracts", editable = "../packages/tivelo-contracts" },
     { name = "tivelo-extensions", marker = "extra == 'extensions'", editable = "../packages/tivelo-extensions" },
     { name = "tivelo-market-cn", marker = "extra == 'cn-fuyao'", editable = "../packages/tivelo-market-cn" },
     { name = "tivelo-market-cn", marker = "extra == 'cn-http'", editable = "../packages/tivelo-market-cn" },
     { name = "tivelo-market-cn", marker = "extra == 'cn-repository'", editable = "../packages/tivelo-market-cn" },
-    { name = "tivelo-market-cn", marker = "extra == 'cn-tdxquant'", editable = "../packages/tivelo-market-cn" },
     { name = "tivelo-market-cn", marker = "extra == 'cn-tickflow'", editable = "../packages/tivelo-market-cn" },
 ]
-provides-extras = ["extensions", "cn-repository", "cn-http", "cn-fuyao", "cn-tdxquant", "cn-tickflow", "test"]
+provides-extras = ["extensions", "cn-repository", "cn-http", "cn-fuyao", "cn-tickflow", "test"]
 
 [[package]]
 name = "tivelo-extensions"

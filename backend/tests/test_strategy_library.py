@@ -106,3 +106,4 @@ def test_release_rejects_renamed_and_nested_files(tmp_path):
         out.writestr("renamed.py", "ExAmple123")
     with pytest.raises(bad):
         guard.content("test.whl", archive.getvalue())
+

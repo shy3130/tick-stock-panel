@@ -100,14 +100,9 @@ def _stock_source(args):
             else:
                 from .fuyao_daily import FuyaoDailyProvider as Provider
         else:
-            from .tdx_daily import TdxQuantDailyConfig as Config
-
-            if factors:
-                from .tdx_factors import TdxQuantFactorProvider as Provider
-            else:
-                from .tdx_daily import TdxQuantDailyProvider as Provider
+            raise TiveloError(ErrorCode.UNSUPPORTED_CAPABILITY, "Unsupported stock source")
     except ModuleNotFoundError as exc:
-        if exc.name not in {"httpx", "tickflow", "tdxaidata", "tivelo_market_cn"}:
+        if exc.name not in {"httpx", "tickflow", "tivelo_market_cn"}:
             raise
         raise TiveloError(
             ErrorCode.UNSUPPORTED_CAPABILITY,
@@ -238,8 +233,6 @@ def main(argv=None, *, map_paths=None) -> int:
                 "tickflow-factors",
                 "fuyao",
                 "fuyao-factors",
-                "tdxquant",
-                "tdxquant-factors",
             )
             for op in ("plan", "sync", "import")
         ),
@@ -267,7 +260,7 @@ def main(argv=None, *, map_paths=None) -> int:
             )
             continue
         is_http = name.endswith(("-http", "-http-factors", "-http-minute"))
-        if is_http or name.endswith(("-tickflow", "-fuyao", "-tdxquant", "-factors")):
+        if is_http or name.endswith(("-tickflow", "-fuyao", "-factors")):
             command.set_defaults(
                 open_source=_http_source if is_http else _stock_source, operation=operation
             )

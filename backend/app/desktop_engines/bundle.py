@@ -34,7 +34,7 @@ _NATIVE_DISTRIBUTIONS = frozenset({"tivelo-backtest"})
 _PURE_WHEEL_SUFFIXES = {"", ".py", ".pyi", ".typed", ".txt", ".json", ".md"}
 _NATIVE_WHEEL_SUFFIXES = _PURE_WHEEL_SUFFIXES | {".so", ".pyd", ".dll", ".dylib"}
 REQUIREMENTS = (
-    "tivelo-data[cn-http,cn-fuyao,cn-tdxquant,cn-tickflow,extensions]",
+    "tivelo-data[cn-http,cn-fuyao,cn-tickflow,extensions]",
     "tivelo-backtest[extensions]",
     "tivelo-market-cn",
 )

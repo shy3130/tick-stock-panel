@@ -405,11 +405,16 @@ def load_evidence(data_dir: Path, run_id: str) -> dict:
 def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
     """检查已记录的信号日与成交日，不把期末估值记录当成次日信号成交。"""
     differences, compared, examples = 0, 0, []
+    post_auction = config.get("entry_execution") == "post_auction"
     for trade in trades:
         for side in ("entry", "exit"):
             signal = trade.get(f"{side}_signal_date")
             fill = trade.get(f"{side}_date")
+            timed_exit = backend == "minute_filter" and bool(config.get("minute_exit"))
             if not signal or not fill:
+                if timed_exit:
+                    differences += 1
+                    compared += 1
                 continue
             signal, fill = str(signal)[:10], str(fill)[:10]
             next_open = config.get(f"{side}_fill") == "open_t+1"
@@ -418,7 +423,29 @@ def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
             if side == "exit" and trade.get("exit_reason") != "signal":
                 next_open = False
             compared += 1
-            if signal > fill or (next_open and signal == fill):
+            wrong_clock = post_auction and side == "entry" and (
+                signal != fill or trade.get("entry_signal_time") != "09:26" or trade.get("entry_fill_time") != "09:30"
+            )
+            same_day_sale = post_auction and side == "exit" and fill <= str(trade.get("entry_date"))[:10]
+            if timed_exit:
+                next_open = False
+                actual = str(trade[f"{side}_date"])[11:16]
+                stamp = trade.get(f"{side}_signal_time")
+                wrong_clock = (
+                    not stamp or not actual or trade.get(f"{side}_fill_time") != actual
+                    or (signal == fill and stamp >= actual)
+                )
+                if side == "entry":
+                    order = trade.get("entry_order_time")
+                    wrong_clock = wrong_clock or signal != fill or not order or not stamp <= order < actual
+                else:
+                    same_day_sale = signal <= str(trade.get("entry_date") or "")[:10]
+                    legs = [(x.get("date", ""), x.get("time", "")) for x in trade.get("exit_fills") or []]
+                    wrong_clock = (
+                        wrong_clock or not legs or legs[-1] != (fill, actual)
+                        or legs[0] <= (signal, stamp) or legs != sorted(set(legs))
+                    )
+            if wrong_clock or same_day_sale or signal > fill or (next_open and signal == fill):
                 differences += 1
                 if len(examples) < _EXAMPLES:
                     examples.append({
@@ -459,7 +486,7 @@ def runtime_version() -> dict:
     root = Path(__file__).resolve().parents[1]
     paths = [
         "backtest/evidence.py", "backtest/engine.py", "backtest/strategy.py",
-        "backtest/dynamic_daily.py", "backtest/native_minute.py",
+        "backtest/dynamic_daily.py", "backtest/native_minute.py", "backtest/minute_limit.py",
         "backtest/matrix.py", "backtest/fundamentals.py", "backtest/minute_replay.py",
         "strategy_library.py", "strategy/market_data.py",
         "strategy/engine.py", "strategy/scoring.py", "indicators/pipeline.py",
@@ -661,5 +688,6 @@ class EvidenceRecorder:
                     "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate", "n_trades",
                 )
             },
+            **({"opening_orders": result.stats["opening_orders"]} if "opening_orders" in result.stats else {}),
             "limitations": limitations,
         }

@@ -157,7 +157,6 @@ def freeze(store, request):
             dependencies = {
                 "tickflow": ("httpx", "tickflow"),
                 "fuyao": ("httpx", "tivelo-market-cn"),
-                "tdxquant": ("tdxaidata", "tivelo-market-cn"),
             }
             required.update(dependencies.get(source.expected_provider, ("httpx", "PyYAML")))
         if isinstance(source, NativeDataInput):

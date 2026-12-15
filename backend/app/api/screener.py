@@ -518,6 +518,22 @@ def strategies(
     return {"presets": presets, "load_errors": engine.load_errors()}
 
 
+class ResultExtRequest(BaseModel):
+    symbols: list[str]
+    as_of: date
+    ext_columns: str
+
+
+@router.post("/result-ext")
+def result_ext(req: ResultExtRequest, request: Request):
+    """只为已有命中标的补取结果日扩展字段，避免改列时重跑分钟或 ETF 策略。"""
+    if not req.symbols or not req.ext_columns:
+        return {"values": {}}
+    maps = _load_ext_value_maps(request.app.state.repo, req.ext_columns, as_of=str(req.as_of))
+    values = {symbol: _row_with_ext({}, maps, symbol) for symbol in dict.fromkeys(req.symbols)}
+    return {"values": values}
+
+
 @router.post("/run")
 def run_custom(req: CustomRequest, request: Request):
     repo = request.app.state.repo

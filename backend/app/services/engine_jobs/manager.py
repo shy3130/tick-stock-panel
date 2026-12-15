@@ -464,9 +464,7 @@ class EngineJobManager:
                     if role == "sync":
                         index = int(name.rsplit("_", 1)[1])
                         selected = locked.preparation.sources[index]
-                        task["native_data"] = selected.plan.extension is not None or (
-                            selected.source.kind == "tsp_daily" and selected.source.expected_provider == "tdxquant"
-                        )
+                        task["native_data"] = selected.plan.extension is not None
                     last_progress = [0.0, None]
 
                     def progress(message):

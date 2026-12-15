@@ -203,7 +203,7 @@ elif deps_stale "$FRONTEND_DEPS_STAMP" "" "$FRONTEND_DIR/package.json" "$FRONTEN
 fi
 if [ -n "$frontend_sync_reason" ]; then
   info "$frontend_sync_reason"
-  ( cd "$FRONTEND_DIR" && pnpm install )
+  ( cd "$FRONTEND_DIR" && pnpm install --frozen-lockfile )
   deps_fingerprint "" "$FRONTEND_DIR/package.json" "$FRONTEND_DIR/pnpm-lock.yaml" > "$FRONTEND_DEPS_STAMP" 2>/dev/null || true
   ok "前端依赖装好了"
 fi

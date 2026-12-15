@@ -828,6 +828,20 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
 
                   {/* 风控触发 */}
                   <div className={page === 'trading' ? PAGE_ANIM : 'hidden'}>
+                    {detail.minute_exit && detail.minute_display?.options?.length ? (
+                      <Card icon={TrendingUp} title="动态分钟卖点" accent="text-emerald-400">
+                        <label className="flex items-center gap-2">
+                          <span className={FIELD_LABEL_CLS}>最长持仓</span>
+                          <select value={maxHoldDays ?? detail.minute_display.options[0].days} onChange={e => setMaxHoldDays(Number(e.target.value))}
+                            className={FIELD_INPUT_CLS}>
+                            {detail.minute_display.options.map(option => (
+                              <option key={option.days} value={option.days}>{option.label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <p className="mt-2 text-[11px] leading-5 text-muted">{detail.minute_display.summary}</p>
+                      </Card>
+                    ) : (
                     <div className="space-y-3">
                       <p className="text-[11px] leading-5 text-muted/70">控制买卖时点：出入场触发器对回测与监控生效（任一命中即触发）；策略扫描不消费触发器，仍按策略自身规则。风控与持仓纪律作为策略默认值保存，回测 / 优化 / 走查打开时自动继承。</p>
                       <Card icon={TrendingUp} title="风控与持仓纪律" accent="text-emerald-400">
@@ -851,7 +865,9 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
                               <span className={FIELD_LABEL_CLS}>最长持仓</span>
                               <input type="number" value={maxHoldDays ?? ''} onChange={e => setMaxHoldDays(e.target.value === '' ? null : Number(e.target.value))} step={1} min={1}
                                 className={`${FIELD_INPUT_CLS} w-[76px] px-2 text-center`} />
-                              <span className="text-[10px] text-muted">天{maxHoldDays == null && '（不限）'}</span>
+                              <span className="text-[10px] text-muted">天{maxHoldDays == null && (
+                                detail.minute_entry === 'next_minute_limit' ? '（使用策略默认值）' : '（不限）'
+                              )}</span>
                             </div>
                             <label className="flex items-center gap-2 cursor-pointer">
                               <span className={FIELD_LABEL_CLS}>涨停锁仓</span>
@@ -905,6 +921,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveF
                         </Card>
                       </div>
                     </div>
+                    )}
                   </div>
 
                   {/* 叠加策略: 子策略列表 + 权重 (composite 专属) */}

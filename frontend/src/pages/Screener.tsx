@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { lazy, Suspense, useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal, ChevronLeft, ChevronRight, ChevronLast } from 'lucide-react'
@@ -46,19 +46,14 @@ import { cn } from '@/lib/cn'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
 import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
-import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
+import { useResultExt, type ProjectedResult } from '@/components/screener/useResultExt'
 import { useTableSort } from '@/components/stock-table/useTableSort'
 import { resolveCandleConfig } from '@/lib/list-columns'
 import { useAuctionConfig, useAuctionSeries } from '@/lib/intraday-auction'
-import {
-  SCREENER_BUILTIN_COLUMNS,
-  SCREENER_COLUMN_GROUPS,
-  buildExtColumnsParam,
-  loadScreenerColumnConfig,
-  saveScreenerColumnConfig,
-  refreshExtColumns,
-  type ColumnConfig,
-} from '@/lib/screener-columns'
+import { buildExtColumnsParam, refreshExtColumns, type ColumnConfig } from '@/lib/screener-columns'
+import { columnProfilesQuery, createProfileResolver, localDefaultColumns } from '@/lib/screenerColumnProfiles'
+
+const ColumnProfilesDialog = lazy(() => import('@/components/screener/ColumnProfilesDialog'))
 
 // 获取策略为占位功能, 暂时隐藏入口; 恢复时改回 true
 const SHOW_STRATEGY_STORE = false
@@ -101,7 +96,7 @@ export function Screener() {
   // 执行按每个策略自己声明的 timeframes 路由 (日线走盘后缓存, 分钟走本地分钟K分区)
   const [tfFilter, setTfFilter] = useState<'all' | '1d' | '1m'>('all')
   const [activeStrategy, setActiveStrategy] = useState<string | null>(null)
-  const [receivedResult, setResult] = useState<ScreenerResult | null>(null)
+  const [receivedResult, setResult] = useState<ProjectedResult | null>(null)
   const tradingDates = useQuery({
     queryKey: QK.screenerTradingDates(assetType),
     queryFn: () => api.screenerTradingDates(assetType),
@@ -116,7 +111,7 @@ export function Screener() {
   const dateIndex = useMemo(() => orderedDates?.indexOf(asOf) ?? -1, [orderedDates, asOf])
   const today = cnToday()
   const historical = !!asOf && asOf < today
-  const result = receivedResult?.as_of === asOf && receivedResult.strategy === activeStrategy ? receivedResult : null
+  const selectedResult = receivedResult?.as_of === asOf && receivedResult.strategy === activeStrategy ? receivedResult : null
   const selectedSession = useRef<StrategySession>({ assetType, date: asOf })
   selectedSession.current = { assetType, date: asOf }
   const isSelectedSession = ({ assetType, date }: StrategySession) =>
@@ -176,35 +171,22 @@ export function Screener() {
   const [showAll, setShowAll] = useState(false)
   const [showFilter, setShowFilter] = useState(false)
   const [filter, setFilter] = useState<ScreenerFilterType>(loadScreenerFilter)
-  const extRunRefetchRef = useRef<string>('')
   const runAllDateRef = useRef<string | null>(null)
   const minuteRunDateRef = useRef<string | null>(null)
   const qc = useQueryClient()
 
-  // 结果列配置 — 默认内置列，异步合并后端/localStorage 偏好
-  const [columns, setColumns] = useState<ColumnConfig[]>([...SCREENER_BUILTIN_COLUMNS])
+  // 全页只加载一次。策略绑定按稳定 ID 解析，未绑定和「全部」跟随全局。
   const [customizerOpen, setCustomizerOpen] = useState(false)
-  const columnsLoaded = useRef(false)
-  const candleColumn = columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible)
-  const { days: candleDays, eventColors } = resolveCandleConfig(candleColumn?.candleConfig)
-  const dailyKVisible = !!candleColumn && dailyKChartVisible
-  const includeCandleEvents = dailyKVisible && eventColors
-
-  useEffect(() => {
-    if (columnsLoaded.current) return
-    columnsLoaded.current = true
-    loadScreenerColumnConfig().then(setColumns)
-  }, [])
-
-  const handleColumnsChange = useCallback((next: ColumnConfig[]) => {
-    setColumns(next)
-    saveScreenerColumnConfig(next)
-  }, [])
+  const closeCustomizer = useCallback(() => setCustomizerOpen(false), [])
+  const profiles = useQuery(columnProfilesQuery)
+  const profileFor = useMemo(() => createProfileResolver(profiles.data ?? {
+    revision: '', columns: localDefaultColumns(), profiles: [], bindings: {},
+  }), [profiles.data])
+  const activeProfile = profileFor(showAll ? null : activeStrategy)
 
   // 扩展表 schema: 用实时字段标签刷新 ext 列显示名，同时为条件过滤面板提供扩展字段目录。
   // 与列定制弹窗同一 query key, 共享缓存; 无 ext 列、未展开过滤且无 ext 过滤条件时不请求。
-  // 引用相等收敛 — 无变化时 setColumns 传原引用, 不触发重渲染。
-  const hasExtColumns = columns.some(c => c.source.type === 'ext')
+  const hasExtColumns = activeProfile.columns.some(c => c.source.type === 'ext')
   const hasExtFilter = filter.conditions.some(c => c.field.type === 'ext')
   const extSchema = useQuery({
     queryKey: QK.extDataSchemaAll,
@@ -213,19 +195,17 @@ export function Screener() {
     staleTime: 60_000,
   })
   const extTables = extSchema.data?.items
-  useEffect(() => {
-    setColumns(prev => refreshExtColumns(prev, extTables))
-  }, [extTables])
+  const columns = useMemo(() => refreshExtColumns(activeProfile.columns, extTables), [activeProfile, extTables])
+  const candleColumn = columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible)
+  const { days: candleDays, eventColors } = resolveCandleConfig(candleColumn?.candleConfig)
+  const dailyKVisible = !!candleColumn && dailyKChartVisible
+  const includeCandleEvents = dailyKVisible && eventColors
 
-  const baseExtColumnsParam = useMemo(
-    () => buildExtColumnsParam(columns, extTables),
-    [columns, extTables],
-  )
-  // 条件过滤引用的扩展字段自动并入 ext_columns（即使未加入表格展示列也能直接过滤）
-  const extColumnsParam = useMemo(
-    () => mergeExtColumnsParam(baseExtColumnsParam, filter, columns, extTables),
-    [baseExtColumnsParam, filter, columns, extTables],
-  )
+  // 过滤字段也要取。列的拖动顺序不影响请求或缓存键。
+  const fieldsFor = useCallback((cols: ColumnConfig[]) =>
+    mergeExtColumnsParam(buildExtColumnsParam(cols, extTables), filter, cols, extTables)
+      .split(',').sort().join(','), [filter, extTables])
+  const extColumnsParam = useMemo(() => fieldsFor(columns), [fieldsFor, columns])
 
   // 各策略命中数 (进入页面自动跑)
   const [hitCounts, setHitCounts] = useState<Record<string, number>>({})
@@ -250,13 +230,6 @@ export function Screener() {
   useEffect(() => {
     saveScreenerFilter(filter)
   }, [filter])
-
-  // 对原始结果应用过滤 (memo: 否则每次渲染都对全部结果行过滤,
-  // 且新数组身份会击穿下游 displayRows 的 memo)
-  const filteredRows = useMemo(
-    () => (result ? applyFilter(result.rows, filter, extTables) : []),
-    [result, filter, extTables],
-  )
 
   const { data: prefs } = usePreferences()
   const screenerAutoRun = prefs?.screener_auto_run ?? true
@@ -302,31 +275,35 @@ export function Screener() {
     queryKey: QK.screenerCached(asOf, extColumnsParam, includeCandleEvents),
     queryFn: () => api.screenerCached(extColumnsParam || undefined, includeCandleEvents, asOf),
     meta: { historicalScreener: historical },
-    enabled: assetType === 'stock' && tfFilter !== '1m' && showAll && !!asOf,
-    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf ? prev : undefined,
+    enabled: !profiles.isPending && assetType === 'stock' && tfFilter !== '1m' && showAll && !!asOf,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf && prevQuery.queryKey[3] === extColumnsParam ? prev : undefined,
     refetchInterval: historical ? false : resultPollInterval,
   })
 
+  const hasCachedDetail = assetType === 'stock' && activeStrategyTimeframe === '1d' && !showAll
+    && !!activeStrategy && summaryQuery.data?.results[activeStrategy]?.as_of === asOf
   const singleCachedQuery = useQuery({
     queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam, includeCandleEvents),
     queryFn: async () => {
       const id = activeStrategy!
       const cached = await api.screenerCachedResult(id, extColumnsParam || undefined, includeCandleEvents, asOf)
-      if (cached.result?.as_of === asOf) return cached
+      if (cached.result?.as_of === asOf) return { ...cached, result: { ...cached.result, requestedExt: extColumnsParam } }
       // 摘要与明细之间，另一轮批算可能已将磁盘缓存切换到其他交易日。
       const computed = await api.screenerRunPreset(id, undefined, asOf, extColumnsParam || undefined, 'stock', '1d', true)
-      return { ...cached, result: resultForDate(computed, asOf), today_ever_rows: null, strategy_ids_by_symbol: {} }
+      return { ...cached, result: { ...resultForDate(computed, asOf), requestedExt: extColumnsParam }, today_ever_rows: null, strategy_ids_by_symbol: {} }
     },
     meta: { historicalScreener: historical },
-    enabled: assetType === 'stock'
-      && activeStrategyTimeframe === '1d'
-      && !showAll
-      && !!activeStrategy
-      && summaryQuery.data?.results[activeStrategy]?.as_of === asOf,
+    enabled: !profiles.isPending && hasCachedDetail,
     placeholderData: (prev, prevQuery) =>
       prevQuery?.queryKey[2] === (activeStrategy ?? '') && prevQuery?.queryKey[3] === asOf ? prev : undefined,
     refetchInterval: historical ? false : resultPollInterval,
   })
+
+  const { result, projection } = useResultExt(selectedResult, assetType, extColumnsParam, hasCachedDetail)
+  const filteredRows = useMemo(
+    () => (result ? applyFilter(result.rows, filter, extTables) : []),
+    [result, filter, extTables],
+  )
 
   const strategyPresets = useMemo(
     () => (strategies.data?.presets ?? []).filter(s => s.asset_types.includes(assetType)),
@@ -680,15 +657,17 @@ export function Screener() {
   // 计算当前策略的失效行: 今日曾命中但当前已不命中。
   const expiredRows = useMemo(() => {
     const everRows = singleCachedQuery.data?.today_ever_rows
-    if (assetType !== 'stock' || !everRows || !result || singleCachedQuery.data?.result?.as_of !== asOf) return []
+    if (assetType !== 'stock' || !everRows || !result || singleCachedQuery.data?.result?.as_of !== asOf
+      || singleCachedQuery.data.result.requestedExt !== extColumnsParam) return []
     const currentSymbols = new Set(result.rows.map((row: any) => row.symbol))
     return Object.entries(everRows)
       .filter(([symbol]) => !currentSymbols.has(symbol))
       .map(([, row]) => ({ ...row, _expired: true }))
-  }, [singleCachedQuery.data, result, asOf, assetType])
+  }, [singleCachedQuery.data, result, asOf, assetType, extColumnsParam])
 
   // 表头排序（受控）：用户点击列则按该列；未点时下方按评分默认降序
-  const { sort, toggle, sortRows } = useTableSort()
+  const { sort: currentSort, toggle, sortRows } = useTableSort(undefined, activeProfile.id)
+  const sort = currentSort && columns.some(c => c.id === currentSort.key && c.visible) ? currentSort : null
 
   // 当前显示的行数据 (全部模式 或 单策略模式) + 失效行
   const displayRows = useMemo(() => {
@@ -822,7 +801,8 @@ export function Screener() {
   const extChartColumns = useMemo(
     () => columns.filter(c =>
       c.visible && c.source.type === 'ext'
-      && (c.extDisplay?.snapshotRender === 'bar' || c.extDisplay?.snapshotRender === 'line')),
+      && (c.extDisplay?.snapshotRender === 'bar' || c.extDisplay?.snapshotRender === 'line'))
+      .sort((a, b) => a.id.localeCompare(b.id)),
     [columns],
   )
   const extChartColsKey = extChartColumns
@@ -900,8 +880,15 @@ export function Screener() {
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({
     mutationFn: async ({ id, date, assetType, timeframe: tf, ensure = false }: StrategySession & { id: string; timeframe: '1d' | '1m'; ensure?: boolean }) => {
-      const data = await api.screenerRunPreset(id, undefined, date, extColumnsParam || undefined, assetType, tf, ensure)
-      return resultForDate(data, date)
+      // 点击时 setActiveStrategy 尚未生效，必须按目标卡片选列。首屏沿用正在加载的请求。
+      let resolve = profileFor
+      if (profiles.isPending) {
+        const loaded = await qc.ensureQueryData(columnProfilesQuery).catch(() => null)
+        if (loaded) resolve = createProfileResolver(loaded)
+      }
+      const requestedExt = fieldsFor(resolve(id).columns)
+      const data = await api.screenerRunPreset(id, undefined, date, requestedExt || undefined, assetType, tf, ensure)
+      return { ...resultForDate(data, date), requestedExt }
     },
     onSuccess: (data, vars) => {
       // 同步更新卡片上的命中数
@@ -927,25 +914,13 @@ export function Screener() {
       && run.variables.assetType === assetType && run.variables.date === asOf && run.data.as_of === asOf) setResult(run.data)
   }, [run.data, run.variables, activeStrategy, asOf, assetType, showAll])
 
-  // ETF / 分钟策略走实时单跑 (不经过 singleCachedQuery): 新增扩展字段过滤条件时自动补拉一次
-  useEffect(() => {
-    if (showAll || !activeStrategy || !result || result.strategy !== activeStrategy) return
-    if (assetType === 'stock' && activeStrategyTimeframe === '1d') return
-    if (run.isPending || !extSchema.isSuccess) return
-    if (!hasPendingFilterExtData(result.rows, filter, extTables)) return
-    const key = `${asOf}|${assetType}|${activeStrategy}|${activeStrategyTimeframe}|${extColumnsParam}`
-    if (extRunRefetchRef.current === key) return
-    extRunRefetchRef.current = key
-    run.mutate({ id: activeStrategy, date: asOf, assetType, timeframe: activeStrategyTimeframe, ensure: true })
-  }, [showAll, activeStrategy, result, assetType, activeStrategyTimeframe, asOf, run, extSchema.isSuccess, filter, extTables, extColumnsParam])
-
   const rawResultRows = showAll ? allRows : (result?.rows ?? [])
   const readingSelection = run.isPending || singleCachedQuery.isFetching || summaryQuery.isFetching
-    || runAll.isPending || (!!activeStrategy && pendingRunIds.has(activeStrategy))
+    || profiles.isPending || runAll.isPending || (!!activeStrategy && pendingRunIds.has(activeStrategy))
   const extFilterPending = useMemo(
     () => hasPendingFilterExtData(rawResultRows, filter, extTables)
-      && (showAll ? fullCachedQuery.isFetching : (singleCachedQuery.isFetching || run.isPending)),
-    [rawResultRows, filter, extTables, showAll, fullCachedQuery.isFetching, singleCachedQuery.isFetching, run.isPending],
+      && (showAll ? fullCachedQuery.isFetching : (singleCachedQuery.isFetching || run.isPending || projection.isFetching)),
+    [rawResultRows, filter, extTables, showAll, fullCachedQuery.isFetching, singleCachedQuery.isFetching, run.isPending, projection.isFetching],
   )
   const isFilterActive = useMemo(() => filterActive(filter, extTables), [filter, extTables])
   const activeFilterCount = useMemo(() => countActiveFilters(filter, extTables), [filter, extTables])
@@ -954,7 +929,6 @@ export function Screener() {
     if (!asOf || (run.isPending && run.variables.id === s.id && run.variables.date === asOf)) return
     // 缓存命中时不会发起新计算，须主动清除上个卡片的错误和订阅。
     run.reset()
-    extRunRefetchRef.current = ''
     setActiveStrategy(s.id)
     setShowAll(false)
     if (result?.strategy !== s.id || result.as_of !== asOf) setResult(null)
@@ -965,7 +939,11 @@ export function Screener() {
       return
     }
     // 摘要命中时由 singleCachedQuery 按需加载明细；缺失时才单独计算。
-    if (summaryQuery.data?.results[s.id]?.as_of === asOf
+    // 查询结果可能已进入缓存，订阅通知还在下一帧。此时也不要重复计算。
+    const summary = summaryQuery.data ?? qc.getQueryData<NonNullable<typeof summaryQuery.data>>(
+      QK.screenerSummaryForDate(asOf, pendingRun?.taskId),
+    )
+    if (summary?.results[s.id]?.as_of === asOf
       || (runAll.isPending && runAll.variables?.date === asOf) || pendingRunIds.has(s.id)) return
     run.mutate({ id: s.id, date: asOf, assetType, timeframe: tf, ensure: true })
   }
@@ -1379,6 +1357,17 @@ export function Screener() {
 
         {/* 结果 */}
         <section>
+          {showAll && !effectiveResults && (profiles.isPending || fullCachedQuery.isFetching) && (
+            <div role="status" className="py-8 text-center text-sm text-muted">
+              {profiles.isPending ? '正在读取列方案…' : `正在读取 ${asOf} 的策略结果…`}
+            </div>
+          )}
+          {showAll && !effectiveResults && fullCachedQuery.isError && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-danger">
+              {asOf} 的策略结果读取失败。{fullCachedQuery.error.message}
+              <button type="button" className="text-accent" onClick={() => void fullCachedQuery.refetch()}>重试</button>
+            </div>
+          )}
           {run.isError && (
             <div className="text-sm text-danger bg-danger/10 border border-danger/30 rounded-btn px-3 py-2">
               {String((run.error as any).message)}
@@ -1399,7 +1388,7 @@ export function Screener() {
               transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
               className="space-y-3"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-medium text-foreground flex flex-wrap items-center gap-2">
                   {!showAll && activeStrategy && (
                     <span className="text-secondary">{strategyIdToName[activeStrategy] ?? ''}</span>
@@ -1419,7 +1408,7 @@ export function Screener() {
                     <span className="text-[11px] text-muted animate-pulse">扫描中…</span>
                   )}
                 </h2>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   {(showAll ? allRows.length > 0 : !!result?.rows.length) && (
                     <div className="inline-flex items-stretch h-7 rounded-btn border border-border bg-surface overflow-hidden">
                       <button
@@ -1471,15 +1460,20 @@ export function Screener() {
                     </WatchlistAddMenu>
                   )}
                   <button
-                    onClick={() => setCustomizerOpen(true)}
+                    onClick={() => profiles.isError ? void profiles.refetch() : setCustomizerOpen(true)}
+                    disabled={profiles.isFetching}
                     title="列表配置"
-                    className={`inline-flex items-center justify-center h-7 w-7 rounded-btn border text-xs font-medium transition-colors cursor-pointer
+                    aria-label={profiles.isError ? '列方案读取失败，点击重试' : '列表配置'}
+                    className={`inline-flex items-center justify-center gap-1.5 h-7 px-2 rounded-btn border text-xs font-medium transition-colors cursor-pointer disabled:opacity-60
                       ${customizerOpen
                         ? 'border-accent/50 bg-accent/10 text-accent'
                         : 'border-border bg-surface text-secondary hover:text-accent hover:border-accent/50'
                       }`}
                   >
-                    <Settings2 className="h-3 w-3" />
+                    <Settings2 className="h-3.5 w-3.5 shrink-0" />
+                    <span title={activeProfile.name} className={cn('truncate max-w-32', profiles.isError && 'text-warning')}>
+                      {profiles.isFetching ? '读取列方案…' : profiles.isError ? '列方案读取失败，重试' : activeProfile.name}
+                    </span>
                   </button>
                   {batchMsg && (
                     <span className="text-xs text-accent animate-pulse">{batchMsg}</span>
@@ -1507,6 +1501,12 @@ export function Screener() {
                 </div>
               </div>
 
+              {(projection.isError || (!showAll && result && result.requestedExt !== extColumnsParam && hasCachedDetail && singleCachedQuery.isError)) && (
+                <div role="alert" className="flex gap-2 text-xs text-warning">
+                  扩展字段读取失败
+                  <button className="text-accent" onClick={() => projection.isError ? void projection.refetch() : void singleCachedQuery.refetch()}>重试</button>
+                </div>
+              )}
               {/* 条件过滤面板: 只要原始结果有数据就显示 (哪怕滤完后为空, 用户才能改条件) */}
               {showFilter && (showAll ? allRows.length > 0 : !!result?.rows.length) && (
                 <FilterPanel
@@ -1575,7 +1575,7 @@ export function Screener() {
 
           {!showAll && asOf && !result && !run.isError && !singleCachedQuery.isError && activeStrategy && (
             <div role="status" className="py-8 text-center text-sm text-muted">
-              {readingSelection ? `正在读取 ${asOf} 的策略结果…` : (
+              {readingSelection ? (profiles.isPending ? '正在读取列方案…' : `正在读取 ${asOf} 的策略结果…`) : (
                 <button type="button" className="text-accent" onClick={() => run.mutate({
                   id: activeStrategy, date: asOf, assetType, timeframe: activeStrategyTimeframe, ensure: true,
                 })}>计算 {asOf} 的策略结果</button>
@@ -1605,20 +1605,19 @@ export function Screener() {
         </section>
       </div>
 
-      <ListColumnCustomizer
-        columns={columns}
-        groups={SCREENER_COLUMN_GROUPS}
-        onChange={handleColumnsChange}
-        open={customizerOpen}
-        onClose={() => setCustomizerOpen(false)}
-        title="自定义策略结果列"
-        builtinSectionLabel="策略内置列"
-        extColumnAlign="center"
-        baselineStore={{
-          get: () => storage.screenerResultColumnsBaseline.get(null) as ColumnConfig[] | null,
-          set: cols => storage.screenerResultColumnsBaseline.set(cols),
-        }}
-      />
+      {customizerOpen && profiles.data && (
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-50 grid place-items-center bg-black/40 text-sm text-foreground">正在打开列表配置…</div>}>
+          <ColumnProfilesDialog
+            initial={profiles.data}
+            currentId={showAll ? null : activeStrategy}
+            strategies={strategies.data?.presets ?? []}
+            pool={pool}
+            groups={groups}
+            metaMap={metaMap}
+            onClose={closeCustomizer}
+          />
+        </Suspense>
+      )}
 
       <StockPreviewDialog
         symbol={preview?.symbol ?? null}

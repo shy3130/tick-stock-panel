@@ -23,6 +23,7 @@ vi.mock('@/lib/api', async importOriginal => {
   return { ...original, api: { ...original.api,
     screenerTradingDates: vi.fn(), screenerStrategies: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
     screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(), klineDailyBatch: vi.fn(),
+    screenerColumnProfiles: vi.fn(), screenerResultExt: vi.fn(),
     strategyGet: vi.fn(async (id: string) => ({
       id, name: id === 'daily' ? '日线策略' : '分钟策略', source: 'custom', description: '', tags: [],
       execution_backend: id === 'daily' ? 'polars_expr' : 'minute_filter', asset_types: ['stock'],
@@ -64,14 +65,6 @@ vi.mock('@/lib/useStrategyPool', () => ({ useStrategyPool: () => ({
   prune: state.prune, isInPool: (id: string) => state.pool.includes(id),
 }) }))
 vi.mock('@/lib/useSharedMutations', () => ({ useWatchlistBatchAdd: () => ({ mutate: vi.fn(), isPending: false }) }))
-vi.mock('@/lib/screener-columns', () => ({
-  SCREENER_BUILTIN_COLUMNS: [], SCREENER_COLUMN_GROUPS: [],
-  buildExtColumnsParam: () => '', loadScreenerColumnConfig: async () => state.showCandle ? [{
-    id: 'builtin:candle', visible: true, source: { type: 'builtin', key: 'candle' }, label: '日K',
-    candleConfig: { days: 2, eventColors: true },
-  }] : [],
-  saveScreenerColumnConfig: vi.fn(), refreshExtColumns: (columns: unknown) => columns,
-}))
 vi.mock('@/components/ListColumnCustomizer', () => ({ ListColumnCustomizer: () => null }))
 vi.mock('@/components/screener/StrategyBuilderDialog', () => ({ StrategyBuilderDialog: (props: { onSavedId: typeof state.builderSaved }) => {
   state.builderSaved = props.onSavedId
@@ -79,8 +72,8 @@ vi.mock('@/components/screener/StrategyBuilderDialog', () => ({ StrategyBuilderD
 } }))
 vi.mock('@/components/StockPreviewDialog', () => ({ StockPreviewDialog: () => null }))
 vi.mock('@/components/screener/ScreenerTable', () => ({
-  ScreenerTable: ({ rows, klineData }: { rows: { symbol: string; close?: number; change_pct?: number }[]; klineData: Record<string, KlineRow[]> }) => (
-    <output data-candles={JSON.stringify(klineData)}>{rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}</output>
+  ScreenerTable: ({ rows, klineData }: { rows: { symbol: string; close?: number; change_pct?: number; rank__bid?: number }[]; klineData: Record<string, KlineRow[]> }) => (
+    <output data-candles={JSON.stringify(klineData)} data-bid={rows[0]?.rank__bid}>{rows.map(row => `${row.symbol} ${row.close ?? ''} ${row.change_pct ?? ''}`).join(',')}</output>
   ),
 }))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
@@ -127,6 +120,12 @@ beforeEach(() => {
   document.body.append(host)
   root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  vi.mocked(api.screenerColumnProfiles).mockImplementation(async () => ({
+    revision: '1', bindings: {}, profiles: [], columns: state.showCandle ? [{
+      id: 'builtin:candle', visible: true, source: { type: 'builtin', key: 'candle' }, label: '日K',
+      candleConfig: { days: 2, eventColors: true },
+    }] : null,
+  }))
   vi.mocked(api.screenerTradingDates).mockResolvedValue({ available_dates: ['2026-11-04', day], holiday_dates: ['2026-10-01'] })
   vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [
     { id: 'minute', name: '分钟策略', source: 'custom', asset_types: ['stock'], timeframes: ['1m'] },
@@ -182,6 +181,119 @@ async function clickCard(name: string) {
   await act(async () => button!.click())
   await tick()
 }
+
+it('requests only the selected columns on the first run and does not reload profiles per card', async () => {
+  const ext = (fieldName: string) => ({
+    id: 'ext:rank:' + fieldName, label: fieldName, visible: true,
+    source: { type: 'ext' as const, configId: 'rank', fieldName },
+  })
+  vi.mocked(api.screenerColumnProfiles).mockResolvedValueOnce({
+    revision: '1', columns: [ext('daily')], bindings: { minute: 'auction' },
+    profiles: [{ id: 'auction', name: '竞价专用', columns: [ext('bid')] }],
+  })
+  vi.mocked(api.screenerRunPreset).mockResolvedValueOnce({
+    strategy: 'minute', as_of: day, total: 1, elapsed_ms: 0, rows: [{ symbol: 'A', rank__bid: 1 }],
+  })
+  await render()
+  await clickCard('日线策略')
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'rank.daily', false, day)
+  await clickCard('分钟策略')
+  expect(api.screenerRunPreset).toHaveBeenCalledWith('minute', undefined, day, 'rank.bid', 'stock', '1m', true)
+  expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('竞价专用')
+  await clickCard('日线策略')
+  expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('全局默认')
+  expect(api.screenerColumnProfiles).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+  expect(api.screenerResultExt).not.toHaveBeenCalled()
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+})
+
+it('reuses an in-flight preference read on a quick click, and projects changed fields without rescanning', async () => {
+  const bid = (snapshotAt: string) => ({
+    id: 'ext:rank:bid', label: '竞价', visible: true,
+    source: { type: 'ext' as const, configId: 'rank', fieldName: 'bid' },
+    extDisplay: { displayMode: 'text' as const, snapshotAt },
+  })
+  const dataAt = (time: string) => ({
+    revision: time, columns: [], bindings: { minute: 'auction' },
+    profiles: [{ id: 'auction', name: '竞价专用', columns: [bid(time)] }],
+  })
+  let ready!: (value: ReturnType<typeof dataAt>) => void
+  vi.mocked(api.screenerColumnProfiles).mockImplementationOnce(() => new Promise(resolve => { ready = resolve }))
+  vi.mocked(api.screenerRunPreset).mockResolvedValueOnce({
+    strategy: 'minute', as_of: day, total: 1, elapsed_ms: 0, rows: [{ symbol: 'A', rank__bid: 10 }],
+  })
+  await render()
+  await clickCard('分钟策略')
+  expect(api.screenerRunPreset).not.toHaveBeenCalled()
+  expect(host.textContent).toContain('正在读取列方案')
+  await act(async () => ready(dataAt('09:20')))
+  await tick()
+  expect(api.screenerColumnProfiles).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunPreset).toHaveBeenCalledWith('minute', undefined, day, 'rank.bid@09:20', 'stock', '1m', true)
+  expect(host.querySelector('output')?.dataset.bid).toBe('10')
+
+  let finish!: (value: Awaited<ReturnType<typeof api.screenerResultExt>>) => void
+  vi.mocked(api.screenerResultExt).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  client.setQueryData(QK.screenerColumnProfiles, dataAt('09:25'))
+  await tick()
+  expect(api.screenerResultExt).toHaveBeenCalledWith(['A'], day, 'rank.bid@09:25')
+  expect(host.querySelector('output')?.dataset.bid).toBeUndefined()
+  await act(async () => finish({ values: { A: { rank__bid: 20 } } }))
+  await tick()
+  expect(host.querySelector('output')?.dataset.bid).toBe('20')
+  client.setQueryData(QK.screenerColumnProfiles, dataAt('09:20'))
+  await tick()
+  expect(host.querySelector('output')?.dataset.bid).toBe('10')
+  expect(api.screenerResultExt).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+})
+
+it('uses local defaults on read failure and retries without overwriting any profiles', async () => {
+  vi.mocked(api.screenerColumnProfiles).mockRejectedValueOnce(new Error('offline'))
+  localStorage.setItem('screener_result_columns', JSON.stringify([{
+    id: 'ext:local:n', visible: true, label: '本地字段', source: { type: 'ext', configId: 'local', fieldName: 'n' },
+  }]))
+  await render()
+  await clickCard('日线策略')
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'local.n', false, day)
+  await clickCard('列方案读取失败，重试')
+  expect(api.screenerColumnProfiles).toHaveBeenCalledTimes(2)
+  expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('全局默认')
+  expect(api.screenerRunPreset).not.toHaveBeenCalled()
+})
+
+it('uses a bound ETF layout even with zero hits and does not request a second time for layout changes', async () => {
+  const library = await api.screenerStrategies()
+  vi.mocked(api.screenerStrategies).mockResolvedValue({
+    ...library, presets: library.presets.map(s => ({ ...s, asset_types: ['stock', 'etf'] })),
+  })
+  const columns = ['z', 'a'].map(fieldName => ({
+    id: 'ext:fund:' + fieldName, visible: true, label: fieldName, source: { type: 'ext' as const, configId: 'fund', fieldName },
+  }))
+  const snapshot = {
+    revision: '1', columns: [], profiles: [{ id: 'p', name: '基金', columns }], bindings: { daily: 'p' },
+  }
+  vi.mocked(api.screenerColumnProfiles).mockResolvedValueOnce(snapshot)
+  vi.mocked(api.screenerRunPreset).mockResolvedValueOnce({
+    strategy: 'daily', as_of: day, total: 0, elapsed_ms: 0, rows: [],
+  })
+  await render()
+  await clickCard('ETF')
+  await clickCard('日线策略')
+  expect(api.screenerRunPreset).toHaveBeenCalledWith('daily', undefined, day, 'fund.a,fund.z', 'etf', '1d', true)
+  expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('基金')
+  expect(host.textContent).toContain('无命中')
+  client.setQueryData(QK.screenerColumnProfiles, {
+    ...snapshot, profiles: [{ id: 'p', name: '基金量价', columns: [...columns].reverse() }],
+  })
+  await tick()
+  expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('基金量价')
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+  expect(api.screenerCachedResult).not.toHaveBeenCalled()
+  expect(api.screenerResultExt).not.toHaveBeenCalled()
+})
 
 async function openStrategySettings(name: string) {
   const card = [...host.querySelectorAll('button')].find(el => el.textContent?.includes(name))!.parentElement!

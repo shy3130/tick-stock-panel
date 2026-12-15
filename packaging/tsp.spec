@@ -59,18 +59,6 @@ for pkg in ("polars", "pyarrow", "duckdb", "fastexcel"):
     binaries += b
     hiddenimports += h
 
-# tdxaidata (TdxQuant 插件依赖) — 后端对其全部懒导入, 必须显式声明:
-#   纯 Python 接口 (包 __init__ + tdxaidata.py) 进 PYZ; lib/ 是跨平台原生库
-#   合集 (win dll / mac dylib / linux so 同包), 运行时由 client.materialize_lib
-#   复制物化后 ctypes 加载, 属数据文件 — 只能整目录按 datas 复制。
-#   注意不能用 collect_all / collect_submodules: lib/ 下的 libTdxAiData.so
-#   会被当成 Python 扩展子模块收进 binaries, mac 构建的 macholib 解析
-#   Linux ELF 直接崩。
-if (spec_tdx := find_spec("tdxaidata")) is not None and spec_tdx.origin:
-    _tdx_pkg = Path(spec_tdx.origin).parent
-    datas += [(str(_tdx_pkg / "lib"), "tdxaidata/lib")]
-    hiddenimports += ["tdxaidata", "tdxaidata.tdxaidata"]
-
 # Polars 的发行包名为 polars-runtime-32 / polars-runtime-compat, 但实际
 # Python 导入包带前导下划线。release.yml 安装 legacy-cpu 后必须收集二者，
 # 否则 onedir 产物无法在没有 AVX2/FMA 的旧 CPU 上加载兼容内核。
@@ -92,15 +80,10 @@ hiddenimports += collect_submodules("polars")
 # 注: 其他内置插件如需进桌面包, 仿照 fuyao 双声明添加。
 datas += [
     (str(ROOT / "backend" / "app" / "plugins" / "fuyao" / "plugin.yaml"), "app/plugins/fuyao"),
-    (str(ROOT / "backend" / "app" / "plugins" / "tdxquant" / "plugin.yaml"), "app/plugins/tdxquant"),
 ]
 hiddenimports += [
     "app.plugins.fuyao.provider",
     "app.plugins.fuyao.client",
-    "app.plugins.tdxquant.auth_breaker",
-    "app.plugins.tdxquant.provider",
-    "app.plugins.tdxquant.client",
-    "app.plugins.tdxquant.probe",
 ]
 
 # ── 后端源码扩展 (app/custom/*) ──────────────────────────────────────
@@ -161,7 +144,7 @@ for pkg in (
     "tickflow",  # tickflow/__version__.py 用 importlib.metadata 读版本
     "uvicorn", "polars", "duckdb", "pyarrow", "httpx", "numpy", "pandas",
     "openai", "platformdirs", "winotify", "plyer", "apscheduler",
-    "python-dotenv", "fastexcel", "tdxaidata",
+    "python-dotenv", "fastexcel",
     "tivelo-contracts", "tivelo-data", "tivelo-market-cn", "tivelo-backtest", "tivelo-extensions", "tzdata",
 ):
     datas += _safe_metadata(pkg)
@@ -189,9 +172,9 @@ hiddenimports += collect_submodules("tivelo_backtest")
 hiddenimports += collect_submodules("tivelo_extensions")
 # Built-in supplier plans use the same source-byte identity in editable, wheel and frozen installs.
 datas += collect_data_files("tivelo_data", include_py_files=True, includes=[
-    "fuyao_daily.py", "tdx_daily.py", "_source_process.py",
+    "fuyao_daily.py", "_source_process.py",
     "adapters/stock_history.py", "adapters/cn_daily.py", "adapters/cn_observation.py", "adapters/v1.py",
-    "legacy/fuyao_history.py", "legacy/tdx_runtime.py", "legacy/frame.py", "legacy/pacing.py",
+    "legacy/fuyao_history.py", "legacy/frame.py", "legacy/pacing.py",
 ])
 datas += collect_data_files("tivelo_market_cn", includes=["calendar_presets/*.json", "quantity_presets/*.json", "fee_presets/*.json", "price_presets/*.json"])
 datas += collect_data_files("tzdata")

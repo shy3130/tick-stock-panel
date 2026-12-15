@@ -12,17 +12,22 @@ export interface SortState {
   dir: 'asc' | 'desc'
 }
 
-export function useTableSort<T>(getSortValue: (r: T, col: ColumnConfig) => any = defaultGetSortValue) {
-  const [sort, setSort] = useState<SortState | null>(null)
+export function useTableSort<T>(getSortValue: (r: T, col: ColumnConfig) => any = defaultGetSortValue, scope = '') {
+  // 不同方案可有相同列 ID、不同合成公式。按方案保留本次浏览的排序。
+  const [sorts, setSorts] = useState(() => new Map<string, SortState>())
+  const sort = sorts.get(scope) ?? null
 
   /** 点击表头：同列轮换 asc→desc→清除；不同列重置为 asc */
   const toggle = useCallback((colId: string) => {
-    setSort(prev => {
-      if (!prev || prev.key !== colId) return { key: colId, dir: 'asc' }
-      if (prev.dir === 'asc') return { key: colId, dir: 'desc' }
-      return null
+    setSorts(previous => {
+      const next = new Map(previous)
+      const prev = previous.get(scope)
+      if (prev?.key !== colId) next.set(scope, { key: colId, dir: 'asc' })
+      else if (prev.dir === 'asc') next.set(scope, { key: colId, dir: 'desc' })
+      else next.delete(scope)
+      return next
     })
-  }, [])
+  }, [scope])
 
   /** 对行集合按当前 sort 排序（返回新数组）。无 sort 或列不存在时原样返回；
    *  取值为 null 的行排在最后。表头是否可点由 StockDataTable 控制。 */

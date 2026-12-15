@@ -36,9 +36,9 @@ def test_known_event_without_observed_raw_price_has_location(missing):
     assert "600000.SH" in str(exc.value) and b.isoformat() in str(exc.value)
 
 
-def factor_capture(vendor, symbols):
+def factor_capture(symbols):
     return {
-        "expected_provider": vendor,
+        "expected_provider": "fuyao",
         "representation": "cumulative_forward",
         "baseline_date": "2025-07-01",
         "symbols": [
@@ -62,7 +62,7 @@ def factor_capture(vendor, symbols):
 
 
 @pytest.fixture
-def wire(request, tmp_path, monkeypatch):
+def wire(tmp_path, monkeypatch):
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,33 +79,21 @@ def wire(request, tmp_path, monkeypatch):
         STOCK,
         parquet_bytes,
         raw_bars,
-        tdx_replies,
     )
     from test_stock_history_sources import run
 
-    vendor = request.param
     config = {"rpm": 60000}
-    scope = factor_capture(vendor, (STOCK, EMPTY, MISSING))
+    scope = factor_capture((STOCK, EMPTY, MISSING))
     root = tmp_path / "data"
     state = SimpleNamespace(
         calls=[],
         root=root,
         scope=scope,
         config=config,
-        vendor=vendor,
-        key="local-tdx-a" if vendor == "tdxquant" else "local-fuyao-test",
+        key="local-fuyao-test",
     )
-    monkeypatch.setenv("TDXQUANT_API_KEY" if vendor == "tdxquant" else "FUYAO_API_KEY", state.key)
-    state.run = lambda op, *rest: run(root, f"{op}-{vendor}-factors", config, scope, *rest)
-    if vendor == "tdxquant":
-        pytest.importorskip("tdxaidata")
-        from stock_history_fixture import install_tdx_transport
-
-        state.log, state.data = install_tdx_transport(tmp_path, monkeypatch, {})
-        state.replies = tdx_replies()
-        state.data.write_text(json.dumps(state.replies))
-        yield state
-        return
+    monkeypatch.setenv("FUYAO_API_KEY", state.key)
+    state.run = lambda op, *rest: run(root, f"{op}-fuyao-factors", config, scope, *rest)
     pytest.importorskip("httpx")
     state.archive, state.bars = parquet_bytes(), raw_bars()
     state.release = OBJECT
@@ -175,16 +163,15 @@ def wire(request, tmp_path, monkeypatch):
         thread.join()
 
 
-@pytest.mark.parametrize("wire", ["fuyao", "tdxquant"], indirect=True)
 @pytest.mark.parametrize("representation", ["event_ratio", "cumulative_forward"])
 def test_independent_plan_import_and_observed_coverage(
     wire, tmp_path, capsys, caplog, representation
 ):
+    import hashlib
     import json
     from datetime import UTC, datetime
-    from pathlib import Path
 
-    from stock_factor_fixture import DUMP, EVENTS, OBJECT, RAW, STOCK
+    from stock_factor_fixture import DUMP, EVENTS, OBJECT, RAW
     from tivelo_contracts.data import HistoryQuery
 
     from tivelo_data import DataEngine
@@ -196,7 +183,7 @@ def test_independent_plan_import_and_observed_coverage(
     caplog.set_level("INFO", logger="httpx")
     assert w.run("plan") == 0
     plan = capsys.readouterr().out
-    assert not w.calls and not w.root.exists() and (w.vendor != "tdxquant" or not w.log.exists())
+    assert not w.calls and not w.root.exists()
     assert w.key not in plan and "ex-terms.cent-halfup.ratio-dec12" in plan
     lock = tmp_path / "plan.json"
     lock.write_text(plan)
@@ -227,25 +214,14 @@ def test_independent_plan_import_and_observed_coverage(
         assert [f.value for f in facts if f.instrument_id == "stock-1"] == (
             [] if representation == "event_ratio" else [1]
         )
-        assert all(before <= f.available_at <= after and f.source_id == w.vendor for f in facts)
-        if w.vendor == "fuyao":
-            import hashlib
-
-            assert all(hashlib.sha256(w.archive).hexdigest() in f.revision_id for f in facts)
-    if w.vendor == "fuyao":
-        assert [p for p, _, _ in w.calls] == [DUMP, OBJECT, RAW, EVENTS]
-        assert [key for _, _, key in w.calls] == [w.key, None, w.key, w.key]
-        assert w.calls[2][1]["adjust"] == ["none"]
-        assert "synthetic-object-marker" not in caplog.text
-    else:
-        calls = [json.loads(line) for line in w.log.read_text().splitlines()]
-        assert len({p for p, _, _ in calls}) == 1 and all(not Path(d).exists() for _, d, _ in calls)
-        assert calls[0][2] == [STOCK, "2025-07-01 00:00:00", "2025-07-03 00:00:00"]
-        assert calls[1][2] == [STOCK, "", "2025-07-03 00:00:00", "1d", "none", 3]
-        assert len(calls) == 4
+        assert all(before <= f.available_at <= after and f.source_id == "fuyao" for f in facts)
+        assert all(hashlib.sha256(w.archive).hexdigest() in f.revision_id for f in facts)
+    assert [p for p, _, _ in w.calls] == [DUMP, OBJECT, RAW, EVENTS]
+    assert [key for _, _, key in w.calls] == [w.key, None, w.key, w.key]
+    assert w.calls[2][1]["adjust"] == ["none"]
+    assert "synthetic-object-marker" not in caplog.text
 
 
-@pytest.mark.parametrize("wire", ["fuyao", "tdxquant"], indirect=True)
 @pytest.mark.parametrize(
     "failure",
     ["credentials", "rate", "price_gap", "wrong_close", "bad_rights", "duplicate", "bad_wire"],
@@ -257,42 +233,22 @@ def test_source_failure_never_publishes_a_partial_factor_chain(wire, capsys, mon
 
     w = wire
     if failure == "credentials":
-        monkeypatch.delenv("TDXQUANT_API_KEY" if w.vendor == "tdxquant" else "FUYAO_API_KEY")
-    if w.vendor == "fuyao":
-        if failure == "rate":
-            w.object_status = 429
-        if failure == "price_gap":
-            w.bars = w.bars[1:]
-        if failure == "wrong_close":
-            w.bars[1].update(open_price=11, high_price=11, close_price=11)
-        if failure in ("bad_rights", "duplicate"):
-            rows = archive_rows()
-            if failure == "bad_rights":
-                rows[1]["allotment_price"] = 0
-            else:
-                rows.append(rows[0])
-            w.archive = parquet_bytes(rows)
-        if failure == "bad_wire":
-            w.adjust = "forward"
-    else:
-        events = w.replies["replies"]["events"]
-        data = w.replies["replies"]["history"][STOCK]["Value"]
-        if failure == "rate":
-            events[STOCK] = {"ErrorId": 429, "Error": "too many requests, local-tdx-a"}
-        if failure == "price_gap":
-            for k in data:
-                data[k] = data[k][1:]
-        if failure == "wrong_close":
-            for key in ("Open", "High", "Close"):
-                data[key][1] = 11
+        monkeypatch.delenv("FUYAO_API_KEY")
+    if failure == "rate":
+        w.object_status = 429
+    if failure == "price_gap":
+        w.bars = w.bars[1:]
+    if failure == "wrong_close":
+        w.bars[1].update(open_price=11, high_price=11, close_price=11)
+    if failure in ("bad_rights", "duplicate"):
+        rows = archive_rows()
         if failure == "bad_rights":
-            events[STOCK]["Value"][-1][1] = 0
-        if failure == "duplicate":
-            for field in ("Date", "Type", "Value"):
-                events[STOCK][field].append(events[STOCK][field][-1])
-        if failure == "bad_wire":
-            events[STOCK]["Value"] = []
-        w.data.write_text(json.dumps(w.replies))
+            rows[1]["allotment_price"] = 0
+        else:
+            rows.append(rows[0])
+        w.archive = parquet_bytes(rows)
+    if failure == "bad_wire":
+        w.adjust = "forward"
     assert w.run("import") == 1
     error = json.loads(capsys.readouterr().err)
     assert (
@@ -312,10 +268,9 @@ def test_source_failure_never_publishes_a_partial_factor_chain(wire, capsys, mon
     assert w.key not in str(error) and "synthetic-object-marker" not in str(error)
     assert not list((w.root / "snapshots").glob("*.json"))
     if failure == "credentials":
-        assert not w.calls and (w.vendor != "tdxquant" or not w.log.exists())
+        assert not w.calls
 
 
-@pytest.mark.parametrize("wire", ["fuyao"], indirect=True)
 @pytest.mark.parametrize(
     "case",
     [
@@ -388,38 +343,18 @@ def test_reconstructed_ratio_is_independent_of_decimal_context_and_allows_consol
         ] == Decimal("0.501253132832")
 
 
-@pytest.mark.parametrize("wire", ["fuyao", "tdxquant"], indirect=True)
 def test_first_ex_date_can_follow_a_long_halt(wire, capsys):
-    import copy
     import json
 
-    from stock_factor_fixture import DAY_MS, STOCK
+    from stock_factor_fixture import DAY_MS, RAW
 
     from tivelo_data import DataEngine
 
     w = wire
-    if w.vendor == "fuyao":
-        w.bars[0]["date_ms"] -= 90 * DAY_MS
-    else:
-        history = w.replies["replies"]["history"]
-        current = history[STOCK]
-        earlier = copy.deepcopy(current)
-        for key, column in earlier["Value"].items():
-            earlier["Value"][key] = [20250401] if key == "Date" else column[:1]
-        # The one earlier row in the initial count is a suspended placeholder.
-        for key in ("Open", "High", "Volume", "Amount"):
-            current["Value"][key][0] = 0
-        history[STOCK] = {"by_end": {"2025-07-03": current, "2025-07-01": earlier}}
-        w.data.write_text(json.dumps(w.replies))
+    w.bars[0]["date_ms"] -= 90 * DAY_MS
     assert w.run("import") == 0
     with DataEngine(w.root).open_reader(
         json.loads(capsys.readouterr().out)["snapshot_id"]
     ) as reader:
         assert reader.datasets[0].contents.coverage.row_count == 4
-    if w.vendor == "tdxquant":
-        calls = [json.loads(line) for line in w.log.read_text().splitlines()]
-        assert calls[2][2][-2:] == ["none", 2600]
-    else:
-        from stock_factor_fixture import RAW
-
-        assert len([call for call in w.calls if call[0] == RAW]) == 2
+    assert len([call for call in w.calls if call[0] == RAW]) == 2

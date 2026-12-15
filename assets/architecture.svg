@@ -74,7 +74,7 @@
   <g>
     <rect x="96" y="664" width="176" height="44" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
     <text x="184" y="682" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">数据源插件</text>
-    <text x="184" y="699" text-anchor="middle" font-size="10" fill="#64748B">TickFlow · fuyao · TdxQuant</text>
+    <text x="184" y="699" text-anchor="middle" font-size="10" fill="#64748B">TickFlow · fuyao</text>
     <rect x="284" y="664" width="176" height="44" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
     <text x="372" y="682" text-anchor="middle" font-size="11.5" font-weight="600" fill="#334155">扩展数据表</text>
     <text x="372" y="699" text-anchor="middle" font-size="10" fill="#64748B">两级拉取 · 读 + 写</text>

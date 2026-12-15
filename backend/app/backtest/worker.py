@@ -214,6 +214,8 @@ def encode_backtest_config(config) -> dict[str, Any]:
         payload["entry_filters"] = filters.model_dump()
     if payload.get("filter_data_version") is None:
         payload.pop("filter_data_version", None)
+    if payload.get("entry_execution") is None:
+        payload.pop("entry_execution", None)
     return payload
 
 

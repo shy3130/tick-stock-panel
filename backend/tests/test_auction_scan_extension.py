@@ -8,7 +8,7 @@
 - 缺少本地日K基准 fail-closed 报错
 - 部分批次失败保留成功结果并记录 partial 状态；整批失败记 error，不伪装空成功
 - 同日重复触发幂等 + 多日历史倒序查询 (最新日 & 指定日)
-- 独立于 Fuyao 数据源（使用 TdxQuant 等通用 realtime 源正常工作）
+- 独立于 Fuyao 数据源（使用其他 realtime 源正常工作）
 """
 from __future__ import annotations
 
@@ -294,7 +294,7 @@ def test_auction_scan_e2e_partial_batch_idempotency_and_history(tmp_path, monkey
         registry,
     )
 
-    # 模拟非 Fuyao 通用实时源 (如 TdxQuant): 不依赖 Fuyao 配置
+    # 模拟非 Fuyao 通用实时源: 不依赖 Fuyao 配置
     fake_provider = SimpleNamespace(
         last_realtime_meta=None,
         get_realtime=lambda: [],
@@ -303,9 +303,9 @@ def test_auction_scan_e2e_partial_batch_idempotency_and_history(tmp_path, monkey
     from app.data_providers import custom as custom_sources
     from app.services import preferences
 
-    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "tdx")
-    monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "tdx"})
-    monkeypatch.setattr(custom_sources, "provider_has_dataset", lambda name, ds: name == "tdx" and ds == "realtime")
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "demo_realtime")
+    monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "demo_realtime"})
+    monkeypatch.setattr(custom_sources, "provider_has_dataset", lambda name, ds: name == "demo_realtime" and ds == "realtime")
     monkeypatch.setattr(custom_sources, "get_provider", lambda name: fake_provider)
 
     client = TestClient(app)

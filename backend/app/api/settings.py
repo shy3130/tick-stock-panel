@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app import secrets_store
 from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.services import screener_column_profiles
 from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
 from app.services.stock_info_bar import StockInfoBarLayout
 from app.tickflow import client as tf_client
@@ -1119,6 +1120,19 @@ def get_screener_result_columns() -> dict:
     from app.services import preferences
     cols = preferences.get_screener_result_columns()
     return {"columns": cols}
+
+
+@router.get("/preferences/screener-column-profiles")
+def get_screener_column_profiles() -> dict:
+    return screener_column_profiles.read()
+
+
+@router.put("/preferences/screener-column-profiles")
+def update_screener_column_profiles(req: screener_column_profiles.ColumnProfiles) -> dict:
+    try:
+        return {"revision": screener_column_profiles.write(req)}
+    except screener_column_profiles.StaleProfilesError as exc:
+        raise HTTPException(409, "列方案已在其他页面更新，请重新加载后再编辑。") from exc
 
 
 class StockPreviewPrefsIn(BaseModel):

@@ -175,7 +175,7 @@ def test_background_minute_sync_marks_provider_denial_as_failed(monkeypatch, tmp
     monkeypatch.setattr("app.tickflow.pools.get_pool", lambda name: ["600519.SH"])
     monkeypatch.setattr("app.api.data.invalidate_storage_cache", lambda: None)
     def denied(*args, **kwargs):
-        raise ProviderRequestError("TdxQuant 凭据、接口权限或额度不可用")
+        raise ProviderRequestError("数据源凭据、接口权限或额度不可用")
     monkeypatch.setattr(kline_sync, "sync_and_persist_minute", denied)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_index_symbol_set=lambda: set())
     async def run():

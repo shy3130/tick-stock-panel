@@ -36,6 +36,16 @@ def _make_engine() -> tuple[StrategyEngine, StrategyDataContext]:
     )
 
 
+def test_limit_minute_holding_days_use_saved_value_or_strategy_default():
+    engine, _ = _make_engine()
+    strategy = engine.get("saved_params")
+    strategy.max_hold_days = 1
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": None})["max_hold_days"] is None
+    strategy.meta["minute_entry"] = "next_minute_limit"
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": None})["max_hold_days"] == 1
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": 3})["max_hold_days"] == 3
+
+
 def test_run_applies_saved_strategy_params():
     engine, context = _make_engine()
     result = engine.run(
