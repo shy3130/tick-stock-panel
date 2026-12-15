@@ -1850,24 +1850,51 @@ def test_window_metrics_rejects_empty_actual():
 
 
 def test_resample_intraday_auction_bar_current_bucket_convention():
-    """记录当前行为（存疑，未改实现）：09:30 竞价根被 ceil+clip 并入首个 5m 桶。
+    """09:30 竞价根按既有约定并入首个 5m 桶；整数桶号不得出现 4/6 桶错位。
 
-    含竞价根的 09:30~09:40 共 11 根被分成 2 桶：首桶 6 根、次桶 5 根；
-    常规 09:31~09:40 共 10 根同样是 2 桶：每桶 5 根。是否应把竞价根独立/排除由所有者决定。
+    含竞价根的 09:30~11:30 共 121 根应为 24 桶：首桶 6 根、其余 23 桶各 5 根；
+    常规不含竞价根的 09:31~11:30 共 120 根也是 24 桶、每桶 5 根。
     """
-    with_auction = _minute_frame(datetime(2026, 12, 14, 9, 30), 11).with_columns(
+    with_auction = _minute_frame(datetime(2026, 12, 14, 9, 30), 121).with_columns(
         pl.lit(1.0).alias("volume"),
     )
     out = service.resample_intraday(with_auction, 5)
-    assert out.height == 2
+    assert out.height == 24
     assert out["datetime"].to_list() == [
-        datetime(2026, 12, 14, 9, 35), datetime(2026, 12, 14, 9, 40),
+        datetime(2026, 12, 14, 9, 35) + timedelta(minutes=5 * index)
+        for index in range(24)
     ]
-    assert out["volume"].to_list() == [pytest.approx(6.0), pytest.approx(5.0)]
+    sizes = out["volume"].to_list()
+    assert sizes[0] == pytest.approx(6.0)
+    assert sizes[1:] == [pytest.approx(5.0)] * 23
+    assert 4.0 not in sizes
 
-    without_auction = _minute_frame(datetime(2026, 12, 14, 9, 31), 10).with_columns(
+    without_auction = _minute_frame(datetime(2026, 12, 14, 9, 31), 120).with_columns(
         pl.lit(1.0).alias("volume"),
     )
     regular = service.resample_intraday(without_auction, 5)
-    assert regular.height == 2
-    assert regular["volume"].to_list() == [pytest.approx(5.0), pytest.approx(5.0)]
+    assert regular.height == 24
+    assert regular["volume"].to_list() == [pytest.approx(5.0)] * 24
+
+
+def test_resample_intraday_bucket_index_boundaries_use_integer_ceiling():
+    """2100/4200/4500 秒边界必须落在 bucket_index 7/14/15 而非浮点 ceil 的 8/15/16。"""
+    frame = _minute_frame(datetime(2026, 12, 14, 9, 30), 121)
+    seconds = (
+        pl.col("datetime").dt.hour().cast(pl.Int64) * 3600
+        + pl.col("datetime").dt.minute().cast(pl.Int64) * 60
+        + pl.col("datetime").dt.second().cast(pl.Int64)
+    )
+    elapsed = (seconds - service._MORNING_OPEN).cast(pl.Int64)
+    with_indices = frame.with_columns(
+        service._intraday_bucket_index(elapsed, 5).alias("bucket_index"),
+    )
+    boundary_times = [
+        datetime(2026, 12, 14, 10, 5),
+        datetime(2026, 12, 14, 10, 40),
+        datetime(2026, 12, 14, 10, 45),
+    ]
+    boundary = with_indices.filter(pl.col("datetime").is_in(boundary_times))
+    assert boundary["datetime"].to_list() == boundary_times
+    assert boundary["bucket_index"].to_list() == [7, 14, 15]
+    assert boundary["bucket_index"].to_list() != [8, 15, 16]

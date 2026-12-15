@@ -108,6 +108,12 @@ def _with_amount(df: pl.DataFrame) -> pl.DataFrame:
     return df
 
 
+def _intraday_bucket_index(elapsed: pl.Expr, minutes: int) -> pl.Expr:
+    """分钟桶号：全程 Int64 向上取整，避免整除边界上的浮点 ceil 溢出。"""
+    step_seconds = pl.lit(minutes * 60, dtype=pl.Int64)
+    return ((elapsed + step_seconds - 1) // step_seconds).clip(lower_bound=1)
+
+
 def resample_intraday(df: pl.DataFrame, minutes: int) -> pl.DataFrame:
     """把分钟 K 聚合成 5/15/30/60 分钟 K。
 
@@ -137,13 +143,9 @@ def resample_intraday(df: pl.DataFrame, minutes: int) -> pl.DataFrame:
     elapsed = (
         pl.when(morning).then(seconds - _MORNING_OPEN)
         .otherwise(seconds - _AFTERNOON_OPEN)
-    )
-    bucket_index = (
-        (elapsed.cast(pl.Float64) / float(minutes * 60))
-        .ceil()
-        .clip(lower_bound=1)
         .cast(pl.Int64)
     )
+    bucket_index = _intraday_bucket_index(elapsed, minutes)
     bucket_seconds = (
         pl.when(morning).then(_MORNING_OPEN + bucket_index * minutes * 60)
         .otherwise(_AFTERNOON_OPEN + bucket_index * minutes * 60)
