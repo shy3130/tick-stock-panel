@@ -454,7 +454,7 @@ def _get_engine() -> _Engine:
             raise KronosUnavailableError(
                 "Kronos 运行依赖未安装: "
                 + ", ".join(missing)
-                + "; 在 backend 目录执行 `uv pip install -r requirements-kronos.txt` 后重启"
+                + "; 在 backend 目录执行 `uv sync --extra kronos` 后重启"
             )
         try:
             import torch  # noqa: F401 - 显式确认 torch 可导入
