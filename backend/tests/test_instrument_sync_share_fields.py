@@ -169,3 +169,38 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
     assert row["limit_up"] == (6.50 if current_limits else None)
     assert row["limit_down"] == (5.32 if current_limits else None)
     assert row["float_shares"] == 765140730.0
+
+
+def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
+    """SZ 接口 503 时, 不能把已有深市名称/股本整表清空。"""
+    from types import SimpleNamespace
+
+    _write_existing(tmp_path)
+    sh_item = {
+        "symbol": "600000.SH", "name": "浦发银行", "code": "600000",
+        "exchange": "SH", "region": "CN", "type": "stock",
+        "ext": {"listing_date": "1999-11-10", "float_shares": 2.9e10},
+    }
+    bj_item = {
+        "symbol": "430047.BJ", "name": "诺思兰德", "code": "430047",
+        "exchange": "BJ", "region": "CN", "type": "stock", "ext": {},
+    }
+
+    def get_instruments(exchange, instrument_type="stock"):
+        if exchange == "SZ":
+            raise RuntimeError("503 Service Unavailable")
+        return [sh_item if exchange == "SH" else bj_item]
+
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)
+    monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
+        exchanges=SimpleNamespace(get_instruments=get_instruments),
+    ))
+
+    isync.sync_instruments(tmp_path)
+
+    df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
+    by_symbol = {row["symbol"]: row for row in df.to_dicts()}
+    assert by_symbol["600000.SH"]["name"] == "浦发银行"
+    assert by_symbol["000001.SZ"]["name"] == "平安银行"
+    assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
+    assert by_symbol["430047.BJ"]["name"] == "诺思兰德"

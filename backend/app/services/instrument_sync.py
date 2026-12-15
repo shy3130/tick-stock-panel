@@ -78,6 +78,8 @@ def sync_instruments(data_dir: Path) -> int:
 
     返回写入的行数。
     """
+    out = data_dir / "instruments" / "instruments.parquet"
+    failed_exchanges: list[str] = []
     all_rows = _fetch_instruments_via_provider()
     if all_rows is None:
         # 未命中非 tickflow provider → 走 tickflow 直连
@@ -91,7 +93,10 @@ def sync_instruments(data_dir: Path) -> int:
                 if items:
                     all_rows.extend(_flatten_instruments(items, current_limits=current_limits))
                     logger.info("instruments %s: %d stocks", ex, len(items))
-            except Exception as e:
+                else:
+                    failed_exchanges.append(ex)
+            except Exception as e:  # noqa: BLE001 - 单交易所失败不能阻断其他市场同步
+                failed_exchanges.append(ex)
                 logger.warning("get_instruments(%s) failed: %s", ex, e)
 
     if not all_rows:
@@ -100,8 +105,9 @@ def sync_instruments(data_dir: Path) -> int:
     df = pl.DataFrame(all_rows)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
+    if failed_exchanges:
+        df = _preserve_failed_exchanges(df, out, failed_exchanges)
 
-    out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(df, out)
 
@@ -172,6 +178,40 @@ def _preserve_instrument_fields(df: pl.DataFrame, data_dir: Path) -> pl.DataFram
             "instruments provider 缺 %s, 已逐行从历史维表补全 (首列非空 %d/%d)",
             "/".join(filled), restored, merged.height,
         )
+    return merged
+
+
+def _preserve_failed_exchanges(
+    df: pl.DataFrame, path: Path, failed_exchanges: list[str],
+) -> pl.DataFrame:
+    """某交易所同步失败时保留旧行, 避免一次 503 把该市场名称/股本整表清空。
+
+    只追加新表里不存在的旧 symbol; 已成功交易所的旧行仍按新结果替换, 退市标的
+    不会被无限保留。旧行的 as_of 保持原值, 新行使用本次同步日期, 不伪装成今日数据。
+    """
+    if not failed_exchanges or not path.exists() or "symbol" not in df.columns:
+        return df
+    try:
+        existing = pl.read_parquet(path, glob=False)
+    except Exception as exc:  # noqa: BLE001 - 旧表读不了时退回本次部分结果
+        logger.warning("instruments 部分交易所失败, 旧维表读取失败: %s", exc)
+        return df
+    if "exchange" not in existing.columns or "symbol" not in existing.columns:
+        return df
+    preserve = existing.filter(pl.col("exchange").is_in(failed_exchanges)).filter(
+        ~pl.col("symbol").is_in(df["symbol"].to_list())
+    )
+    if preserve.is_empty():
+        return df
+    if "as_of" in df.columns and "as_of" not in preserve.columns:
+        preserve = preserve.with_columns(pl.lit(cn_today()).alias("as_of"))
+    common = [column for column in df.columns if column in preserve.columns]
+    merged = pl.concat([df.select(common), preserve.select(common)], how="vertical_relaxed")
+    merged = merged.unique(subset=["symbol"], keep="first").sort("symbol")
+    logger.warning(
+        "instruments 部分交易所同步失败 (%s), 已保留历史标的 %d 条",
+        "/".join(failed_exchanges), preserve.height,
+    )
     return merged
 
 
