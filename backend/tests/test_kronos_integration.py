@@ -1,9 +1,11 @@
 """Kronos 真实模型冒烟测试 (默认跳过)。
 
 运行方式:
-    TSP_RUN_KRONOS_INTEGRATION=1 uv run pytest tests/test_kronos_integration.py -q
+    uv sync --extra dev --extra kronos
+    TSP_RUN_KRONOS_INTEGRATION=1 uv run --extra dev --extra kronos pytest tests/test_kronos_integration.py -q
 
-需要已安装 kronos 可选依赖 (`uv sync --extra kronos`), 且首次运行允许下载模型权重。
+需要已安装 kronos 可选依赖 (`uv sync --extra kronos` 或 `uv sync --extra dev --extra kronos`),
+且首次运行允许下载模型权重。
 """
 from __future__ import annotations
 
