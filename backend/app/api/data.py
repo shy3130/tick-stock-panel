@@ -277,10 +277,15 @@ def _safe_aggregate_instruments(repo) -> dict | None:
     """instruments 视图统计(无 date 列,用 as_of)。"""
     try:
         row = repo.execute_one(
-            """SELECT count(*) AS rows,
+            """WITH bounds AS (SELECT max(as_of) AS latest_as_of FROM instruments)
+               SELECT count(*) AS rows,
                       count(DISTINCT symbol) AS symbols,
                       max(as_of) AS latest_as_of,
-                      count_if(name IS NOT NULL AND name != '') AS named
+                      min(as_of) AS earliest_as_of,
+                      count_if(name IS NOT NULL AND name != '') AS named,
+                      count_if(
+                          as_of IS NULL OR as_of < (SELECT latest_as_of FROM bounds)
+                      ) AS stale_as_of_rows
                FROM instruments"""
         )
     except Exception as e:  # noqa: BLE001
@@ -292,7 +297,11 @@ def _safe_aggregate_instruments(repo) -> dict | None:
         "rows": int(row[0]),
         "symbols_covered": int(row[1] or 0),
         "latest_as_of": str(row[2]) if row[2] else None,
-        "named": int(row[3] or 0),
+        "earliest_as_of": str(row[3]) if row[3] else None,
+        "named": int(row[4] or 0),
+        # 部分交易所失败后保留的历史行 as_of 旧于最新同步日, 单独暴露给调用方
+        # 以区分「全部已更新」与「最新 as_of 掩盖了历史保留行」。
+        "stale_as_of_rows": int(row[5] or 0),
     }
 
 

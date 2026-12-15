@@ -210,8 +210,8 @@ def _preserve_failed_exchanges(
         for column in ("limit_up", "limit_down")
         if column in preserve.columns
     ])
-    if "as_of" in df.columns and "as_of" not in preserve.columns:
-        preserve = preserve.with_columns(pl.lit(cn_today()).alias("as_of"))
+    # 旧行的 as_of 保持原值（旧表没有该列时由下面缺失列补齐为 null），不能
+    # 伪造成本次同步日期；新行才使用 cn_today()。
     # 以本次新表的列集合为准合并: 旧表缺少的新列由保留行填 null, 不能丢掉
     # 新表独有的列; 旧表独有的列明确丢弃, 避免 provider 删列后 schema 漂移。
     target_columns = df.columns

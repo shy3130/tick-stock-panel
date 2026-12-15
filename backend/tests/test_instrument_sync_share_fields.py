@@ -7,6 +7,7 @@ enriched 的 turnover_rate 随之全空, 依赖换手率与流通市值的策略
 """
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -196,6 +197,7 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
         exchanges=SimpleNamespace(get_instruments=get_instruments),
     ))
     monkeypatch.setattr(isync.tf_client, "current_mode", lambda: "free")
+    monkeypatch.setattr(isync, "cn_today", lambda: date(2026, 12, 15))
 
     isync.sync_instruments(tmp_path)
 
@@ -206,7 +208,73 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     assert by_symbol["000001.SZ"]["float_shares"] == pytest.approx(1.9e10)
     assert by_symbol["000001.SZ"]["limit_up"] is None
     assert by_symbol["000001.SZ"]["limit_down"] is None
+    assert by_symbol["000001.SZ"]["as_of"] is None
+    assert by_symbol["600000.SH"]["as_of"] == date(2026, 12, 15)
     assert by_symbol["430047.BJ"]["name"] == "诺思兰德"
+
+
+def test_failed_exchange_preserved_rows_keep_old_as_of(tmp_path, monkeypatch) -> None:
+    """旧表有 as_of 时保留行维持历史日期，新行才写本次同步日期。"""
+    from types import SimpleNamespace
+
+    _write_existing(tmp_path)
+    out = tmp_path / "instruments" / "instruments.parquet"
+    existing = pl.read_parquet(out).with_columns(
+        pl.Series("as_of", [date(2026, 12, 12), date(2026, 12, 12)]),
+    )
+    existing.write_parquet(out)
+    sh_item = {
+        "symbol": "600000.SH", "name": "浦发银行", "code": "600000",
+        "exchange": "SH", "region": "CN", "type": "stock",
+        "ext": {"listing_date": "1999-11-10", "float_shares": 2.9e10},
+    }
+
+    def get_instruments(exchange, instrument_type="stock"):
+        if exchange == "SZ":
+            raise RuntimeError("503 Service Unavailable")
+        return [sh_item] if exchange == "SH" else []
+
+    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)
+    monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
+        exchanges=SimpleNamespace(get_instruments=get_instruments),
+    ))
+    monkeypatch.setattr(isync.tf_client, "current_mode", lambda: "free")
+    monkeypatch.setattr(isync, "cn_today", lambda: date(2026, 12, 15))
+
+    isync.sync_instruments(tmp_path)
+
+    by_symbol = {
+        row["symbol"]: row
+        for row in pl.read_parquet(out).to_dicts()
+    }
+    assert by_symbol["000001.SZ"]["as_of"] == date(2026, 12, 12)
+    assert by_symbol["600000.SH"]["as_of"] == date(2026, 12, 15)
+
+
+def test_instruments_stats_expose_stale_as_of_rows(tmp_path) -> None:
+    """维表统计需暴露历史保留行，避免 max(as_of) 掩盖部分失败。"""
+    from app.api import data as data_api
+    from app.tickflow.repository import DataStore, KlineRepository
+
+    out = tmp_path / "instruments" / "instruments.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ"],
+        "name": ["浦发银行", "平安银行"],
+        "as_of": [date(2026, 12, 15), date(2026, 12, 12)],
+    }).write_parquet(out)
+    repo = KlineRepository(DataStore(tmp_path))
+    try:
+        stats = data_api._safe_aggregate_instruments(repo)
+    finally:
+        repo.store.close()
+
+    assert stats is not None
+    assert stats["rows"] == 2
+    assert stats["latest_as_of"] == "2026-12-15"
+    assert stats["earliest_as_of"] == "2026-12-12"
+    assert stats["stale_as_of_rows"] == 1
+    assert stats["named"] == 2
 
 
 def test_failed_exchange_merge_keeps_new_table_columns(tmp_path) -> None:
