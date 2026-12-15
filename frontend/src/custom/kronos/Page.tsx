@@ -48,6 +48,13 @@ interface StoredResult<T> {
   data: T
 }
 
+interface RunningTask {
+  mode: Mode
+  message: string
+  completedWindows?: number
+  totalWindows?: number
+}
+
 interface KronosSession {
   version: 1
   mode: Mode
@@ -198,7 +205,7 @@ export function KronosPage() {
   const [backtestEntry, setBacktestEntry] = useState<StoredResult<KronosBacktest> | null>(
     initialSession.backtestResult,
   )
-  const [runningTask, setRunningTask] = useState<{ mode: Mode; message: string } | null>(null)
+  const [runningTask, setRunningTask] = useState<RunningTask | null>(null)
   const [errors, setErrors] = useState<Record<Mode, string | null>>({
     predict: null,
     backtest: null,
@@ -326,7 +333,8 @@ export function KronosPage() {
     clearError(runMode)
     try {
       if (runMode === 'backtest') {
-        const data = await api.kronosBacktest({
+        let data: KronosBacktest | null = null
+        for await (const event of api.kronosBacktestStream({
           symbol: runSymbol,
           start_date: runBacktest.start,
           end_date: runBacktest.end,
@@ -335,8 +343,24 @@ export function KronosPage() {
           step: runBacktest.step,
           sample_count: runBacktest.sampleCount,
           max_windows: runBacktest.maxWindows,
-        }, controller.signal)
+        }, controller.signal)) {
+          if (controller.signal.aborted || !mountedRef.current) return
+          if (event.type === 'progress') {
+            setRunningTask(prev => prev && prev.mode === 'backtest'
+              ? {
+                  ...prev,
+                  completedWindows: event.completed_windows,
+                  totalWindows: event.total_windows,
+                }
+              : prev)
+          } else if (event.type === 'error') {
+            throw new Error(event.message)
+          } else if (event.type === 'done') {
+            data = event.result
+          }
+        }
         if (controller.signal.aborted || !mountedRef.current) return
+        if (!data) throw new Error('Kronos 回测未返回结果')
         setBacktestEntry({
           key: backtestFingerprint(runSymbol, runBacktest),
           data,
@@ -671,6 +695,21 @@ export function KronosPage() {
           <section className="rounded-card border border-border/60 bg-surface/40 py-24 flex flex-col items-center justify-center gap-3">
             <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
             <div className="text-sm text-secondary">{runningTask.message}</div>
+            {runningTask.totalWindows != null && runningTask.totalWindows > 0 && (() => {
+              const completed = runningTask.completedWindows ?? 0
+              const percent = Math.min(100, Math.round(completed / runningTask.totalWindows * 100))
+              return (
+                <div className="w-full max-w-sm space-y-1.5" role="status" aria-live="polite">
+                  <div className="flex items-center justify-between text-[11px] text-muted">
+                    <span>已完成 {completed}/{runningTask.totalWindows} 个窗口</span>
+                    <span className="font-mono">{percent}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-elevated overflow-hidden">
+                    <div className="h-full bg-sky-400 transition-all" style={{ width: `${percent}%` }} />
+                  </div>
+                </div>
+              )
+            })()}
             <div className="text-[11px] text-muted">首次运行需要加载模型；回测窗口越多耗时越长，请保持页面打开</div>
           </section>
         ) : error ? (

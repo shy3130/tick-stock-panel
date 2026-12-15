@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
@@ -90,6 +91,10 @@ class KronosUnavailableError(RuntimeError):
 
 class KronosDataError(ValueError):
     """标的数据不足或数据口径无法用于预测。"""
+
+
+class KronosCancelledError(RuntimeError):
+    """用户取消或任务超时导致回测中止。"""
 
 
 # ================================================================
@@ -1478,6 +1483,15 @@ def _pearson(xs: list[float], ys: list[float]) -> float | None:
     return covariance / math.sqrt(var_x * var_y)
 
 
+def _progress_window_summary(window: dict[str, Any]) -> dict[str, Any]:
+    """进度事件只需要窗口关键指标，不重复传输完整预测/实际 K 线。"""
+    return {
+        key: value
+        for key, value in window.items()
+        if key not in ("forecast", "actual")
+    }
+
+
 def _window_metrics(
     forecast: list[dict[str, Any]], actual: list[dict[str, Any]], origin_close: float,
 ) -> dict[str, Any]:
@@ -1635,8 +1649,14 @@ def backtest(
     sample_count: int = 1,
     max_windows: int = DEFAULT_BACKTEST_WINDOWS,
     seed: int | None = 42,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """滚动起点评估 Kronos 的历史准确率, 不使用评估点之后的数据。"""
+    """滚动起点评估 Kronos 的历史准确率, 不使用评估点之后的数据。
+
+    progress_callback 每完成一个窗口调用一次, 传入窗口进度与累计聚合中间值;
+    cancel_event 在每个窗口开始前检查, 置位后抛出 KronosCancelledError 中止后续窗口。
+    """
     if timeframe != "1d":
         raise KronosDataError("历史准确率回测暂支持日线; 分钟线请使用单次预测")
     if start_date > end_date:
@@ -1656,9 +1676,12 @@ def backtest(
     )
 
     windows: list[dict[str, Any]] = []
+    total_windows = len(origins)
     clipped_windows = 0
     clipped_limits: set[float] = set()
     for offset, index in enumerate(origins):
+        if cancel_event is not None and cancel_event.is_set():
+            raise KronosCancelledError("Kronos 回测已取消")
         context = bars[index - lookback + 1:index + 1]
         actual = bars[index + 1:index + 1 + pred_len]
         if len(actual) < pred_len:
@@ -1684,6 +1707,13 @@ def backtest(
         window["price_limit_pct_by_bar"] = window_limits_pct
         window["limit_clipped"] = clipped
         windows.append(window)
+        if progress_callback is not None:
+            progress_callback({
+                "completed_windows": len(windows),
+                "total_windows": total_windows,
+                "window": _progress_window_summary(window),
+                "aggregate": _aggregate_windows(windows, pred_len),
+            })
 
     if not windows:
         raise KronosDataError("评估区间没有产生有效预测窗口, 请放宽区间或上下文限制")

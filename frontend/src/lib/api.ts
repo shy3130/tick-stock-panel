@@ -402,6 +402,18 @@ export interface KronosBacktest {
   disclaimer: string
 }
 
+export type KronosBacktestStreamEvent =
+  | { type: 'accepted'; job_id: string; symbol?: string; status?: string }
+  | {
+      type: 'progress'
+      completed_windows: number
+      total_windows: number
+      window?: Record<string, unknown>
+      aggregate?: Partial<KronosBacktestAggregate>
+    }
+  | { type: 'done'; result: KronosBacktest }
+  | { type: 'error'; message: string }
+
 export interface KronosStatus {
   available: boolean
   reason: string | null
@@ -5026,6 +5038,113 @@ export const api = {
       timeoutMs: 600_000,
       signal,
     }),
+
+  /**
+   * 提交后台回测任务并订阅 SSE 进度（accepted / progress / done / error）。
+   * 取消 signal 会同时中止提交请求与 SSE 连接，后端检测断连后停止后续窗口。
+   */
+  kronosBacktestStream: async function* (body: {
+    symbol: string
+    start_date: string
+    end_date: string
+    lookback: number
+    pred_len: number
+    step: number
+    sample_count?: number
+    max_windows?: number
+    seed?: number | null
+  }, signal?: AbortSignal): AsyncGenerator<KronosBacktestStreamEvent> {
+    const submitted = await request<{ job_id: string }>('/api/kronos/backtest/jobs', {
+      method: 'POST',
+      body: JSON.stringify({ ...body, timeframe: '1d' }),
+      quiet: true,
+      timeoutMs: 30_000,
+      signal,
+    })
+    const res = await fetch(`${BASE}/api/kronos/backtest/jobs/${encodeURIComponent(submitted.job_id)}/stream`, {
+      method: 'GET',
+      headers: { Accept: 'text/event-stream' },
+      signal,
+    })
+    if (!res.ok) {
+      let detail = ''
+      try {
+        const j = await res.json() as { detail?: unknown; message?: unknown }
+        const raw = j.detail ?? j.message ?? ''
+        detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
+      } catch { /* ignore */ }
+      throw new ApiError(detail || `${res.status} ${res.statusText}`, res.status)
+    }
+    if (!res.body) throw new Error('响应无 body')
+
+    const parseFrame = (frame: string): KronosBacktestStreamEvent | null => {
+      let event = 'message'
+      const dataLines: string[] = []
+      for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('event:')) event = line.slice(6).trim()
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart())
+      }
+      if (!dataLines.length) return null
+      let payload: unknown
+      try {
+        payload = JSON.parse(dataLines.join('\n'))
+      } catch {
+        return null
+      }
+      if (event === 'accepted') {
+        const record = payload as { job_id?: unknown; symbol?: unknown; status?: unknown }
+        return {
+          type: 'accepted',
+          job_id: String(record.job_id ?? ''),
+          symbol: record.symbol == null ? undefined : String(record.symbol),
+          status: record.status == null ? undefined : String(record.status),
+        }
+      }
+      if (event === 'progress') {
+        const record = payload as {
+          completed_windows?: unknown
+          total_windows?: unknown
+          window?: Record<string, unknown>
+          aggregate?: Partial<KronosBacktestAggregate>
+        }
+        return {
+          type: 'progress',
+          completed_windows: Number(record.completed_windows ?? 0),
+          total_windows: Number(record.total_windows ?? 0),
+          window: record.window,
+          aggregate: record.aggregate,
+        }
+      }
+      if (event === 'done') return { type: 'done', result: payload as KronosBacktest }
+      if (event === 'error') {
+        const record = payload as { message?: unknown }
+        const message = typeof record.message === 'string' ? record.message : ''
+        return { type: 'error', message: message || 'Kronos 回测失败' }
+      }
+      return null
+    }
+
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buf = ''
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      buf += decoder.decode(value, { stream: true })
+      let boundary = buf.indexOf('\n\n')
+      while (boundary >= 0) {
+        const frame = buf.slice(0, boundary)
+        buf = buf.slice(boundary + 2)
+        const event = parseFrame(frame)
+        if (event) yield event
+        boundary = buf.indexOf('\n\n')
+      }
+    }
+    if (buf.trim()) {
+      const event = parseFrame(buf)
+      if (event) yield event
+    }
+  },
 
   // ===== 大盘复盘 =====
   reviewReportsList: () =>

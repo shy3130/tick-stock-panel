@@ -219,6 +219,11 @@ beforeEach(() => {
   vi.spyOn(api, 'kronosStatus').mockResolvedValue(statusFixture)
   vi.spyOn(api, 'kronosPredict').mockResolvedValue(predictionFixture())
   vi.spyOn(api, 'kronosBacktest').mockResolvedValue(backtestFixture())
+  vi.spyOn(api, 'kronosBacktestStream').mockImplementation(() => (async function* () {
+    yield { type: 'accepted' as const, job_id: 'job-test' }
+    yield { type: 'progress' as const, completed_windows: 2, total_windows: 2 }
+    yield { type: 'done' as const, result: backtestFixture() }
+  })())
 })
 
 afterEach(async () => {
@@ -320,6 +325,64 @@ it('keeps prediction and backtest results when switching modes', async () => {
   await click('单次预测')
   expect(host.textContent).toContain('测试预测解读')
   await click('历史准确率回测')
+  expect(host.textContent).toContain('逐窗口误差')
+})
+
+it('shows backtest window progress from the streaming endpoint', async () => {
+  let finish!: () => void
+  vi.mocked(api.kronosBacktestStream).mockImplementationOnce(() => (async function* () {
+    yield { type: 'accepted' as const, job_id: 'job-progress' }
+    yield { type: 'progress' as const, completed_windows: 1, total_windows: 3 }
+    yield { type: 'progress' as const, completed_windows: 2, total_windows: 3 }
+    await new Promise<void>(resolve => { finish = resolve })
+    yield { type: 'done' as const, result: backtestFixture() }
+  })())
+
+  await renderPage()
+  await click('历史准确率回测')
+  await click('开始回测')
+  expect(host.textContent).toContain('已完成 2/3 个窗口')
+  expect(host.textContent).toContain('67%')
+
+  await act(async () => finish())
+  await flush()
+  expect(host.textContent).toContain('逐窗口误差')
+})
+
+it('aborts the backtest stream and returns to a retryable state', async () => {
+  let capturedSignal: AbortSignal | undefined
+  vi.mocked(api.kronosBacktestStream).mockImplementationOnce((_body, signal) => {
+    capturedSignal = signal
+    return (async function* () {
+      yield { type: 'accepted' as const, job_id: 'job-cancel' }
+      yield { type: 'progress' as const, completed_windows: 1, total_windows: 3 }
+      await new Promise<void>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => {
+          const error = new Error('Aborted')
+          error.name = 'AbortError'
+          reject(error)
+        })
+      })
+    })()
+  })
+
+  await renderPage()
+  await click('历史准确率回测')
+  await click('开始回测')
+  expect(host.textContent).toContain('已完成 1/3 个窗口')
+  expect(host.textContent).toContain('回测中…')
+
+  await click('取消')
+  expect(capturedSignal?.aborted).toBe(true)
+  expect(host.textContent).not.toContain('回测中…')
+  expect(host.textContent).not.toContain('回测失败')
+  expect(button('开始回测').disabled).toBe(false)
+
+  vi.mocked(api.kronosBacktestStream).mockImplementationOnce(() => (async function* () {
+    yield { type: 'accepted' as const, job_id: 'job-retry' }
+    yield { type: 'done' as const, result: backtestFixture() }
+  })())
+  await click('开始回测')
   expect(host.textContent).toContain('逐窗口误差')
 })
 
