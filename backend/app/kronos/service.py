@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import logging
 import math
@@ -549,22 +550,160 @@ def _device() -> str:
     return "cpu"
 
 
-def _load_pretrained(cls, model_id: str, cache_dir: Path):
-    """兼容 HF 仓库 ID 与本地目录 (config.json + model.safetensors)。"""
+def _download_hf_file(
+    repo_id: str, filename: str, cache_dir: Path, *, revision: str | None = None,
+) -> Path:
+    """从本地 HF 缓存或远程下载单个文件; 本地命中时不访问网络。"""
+    from huggingface_hub import hf_hub_download
+
+    try:
+        path = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+            cache_dir=str(cache_dir),
+            local_files_only=True,
+        )
+        return Path(path)
+    except Exception as exc:  # noqa: BLE001 - 缓存未命中才需要联网下载
+        logger.info("Kronos 本地缓存未命中, 尝试下载 %s/%s: %s", repo_id, filename, exc)
+    try:
+        path = hf_hub_download(
+            repo_id=repo_id,
+            filename=filename,
+            revision=revision,
+            cache_dir=str(cache_dir),
+        )
+    except Exception as exc:
+        raise KronosUnavailableError(
+            f"Kronos 权重下载失败 ({repo_id}/{filename}): {exc}"
+        ) from exc
+    return Path(path)
+
+
+def _read_model_config(path: Path, source: str) -> dict[str, Any]:
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise KronosUnavailableError(
+            f"Kronos config.json 读取失败 ({source}, {path}): {exc}"
+        ) from exc
+    if not isinstance(config, dict):
+        raise KronosUnavailableError(f"Kronos config.json 必须是 JSON 对象 ({source}, {path})")
+    return config
+
+
+def _filter_model_config(cls, config: dict[str, Any], source: str) -> dict[str, Any]:
+    """按 __init__ 签名过滤 config 未知键, 并对缺失必填字段给出明确错误。"""
+    params = inspect.signature(cls.__init__).parameters
+    allows_kwargs = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    allowed = {
+        name for name, param in params.items()
+        if name != "self" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    unknown = sorted(key for key in config if key not in allowed)
+    if unknown and not allows_kwargs:
+        logger.warning(
+            "Kronos %s config.json 忽略未知字段: %s",
+            source, ", ".join(unknown[:10]),
+        )
+    filtered = dict(config) if allows_kwargs else {
+        key: value for key, value in config.items() if key in allowed
+    }
+    required = [
+        name for name, param in params.items()
+        if name != "self"
+        and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+        and param.default is inspect.Parameter.empty
+    ]
+    missing = [name for name in required if name not in filtered]
+    if missing:
+        raise KronosUnavailableError(
+            f"Kronos 模型配置缺少字段 ({source}): {', '.join(missing)}"
+        )
+    return filtered
+
+
+def _instantiate_model(cls, config: dict[str, Any], source: str):
+    filtered = _filter_model_config(cls, config, source)
+    try:
+        return cls(**filtered)
+    except KronosUnavailableError:
+        raise
+    except Exception as exc:
+        raise KronosUnavailableError(
+            f"Kronos 模型初始化失败 ({source}): {exc}"
+        ) from exc
+
+
+def _safetensors_load_file(path: str):
+    from safetensors.torch import load_file
+
+    return load_file(path)
+
+
+def _load_safetensors_weights(path: Path, source: str) -> dict[str, Any]:
+    try:
+        state_dict = _safetensors_load_file(str(path))
+    except Exception as exc:
+        raise KronosUnavailableError(
+            f"Kronos 权重文件读取失败 ({source}, {path}): {exc}"
+        ) from exc
+    if not isinstance(state_dict, dict):
+        raise KronosUnavailableError(f"Kronos 权重格式无效 ({source}, {path})")
+    return state_dict
+
+
+def _load_state_dict_strict(model, state_dict: dict[str, Any], source: str) -> None:
+    expected_keys = set(model.state_dict().keys())
+    checkpoint_keys = set(state_dict.keys())
+    missing = sorted(expected_keys - checkpoint_keys)
+    unexpected = sorted(checkpoint_keys - expected_keys)
+    if missing or unexpected:
+        raise KronosUnavailableError(
+            f"Kronos 权重与模型结构不匹配 ({source}): 缺失 {len(missing)} 个键, "
+            f"多余 {len(unexpected)} 个键; "
+            f"缺失示例: {', '.join(missing[:5]) or '无'}; "
+            f"多余示例: {', '.join(unexpected[:5]) or '无'}"
+        )
+    try:
+        model.load_state_dict(state_dict, strict=True)
+    except Exception as exc:
+        raise KronosUnavailableError(
+            f"Kronos 权重加载失败 ({source}): {exc}"
+        ) from exc
+
+
+def _load_pretrained(
+    cls, model_id: str, cache_dir: Path, *, revision: str | None = None,
+):
+    """兼容 HF 仓库 ID 与本地目录; 两条路径都严格校验 state_dict 键集。"""
     local = Path(model_id).expanduser()
     if local.is_dir():
-        from safetensors.torch import load_file
-
-        config = json.loads((local / "config.json").read_text(encoding="utf-8"))
-        model = cls(**config)
-        model.load_state_dict(load_file(str(local / "model.safetensors")))
+        source = str(local)
+        config = _read_model_config(local / "config.json", source)
+        model = _instantiate_model(cls, config, source)
+        state_dict = _load_safetensors_weights(local / "model.safetensors", source)
+        _load_state_dict_strict(model, state_dict, source)
         return model
-    # 先用本地缓存: 离线/内网部署时 HF 不可达, 不能让 HEAD 重试把请求拖到超时。
-    try:
-        return cls.from_pretrained(model_id, cache_dir=str(cache_dir), local_files_only=True)
-    except Exception as exc:  # noqa: BLE001 - 缓存未命中才需要联网下载
-        logger.info("Kronos 本地缓存未命中, 尝试下载 %s: %s", model_id, exc)
-    return cls.from_pretrained(model_id, cache_dir=str(cache_dir))
+    source = model_id
+    config_path = _download_hf_file(
+        model_id, "config.json", cache_dir, revision=revision,
+    )
+    weights_path = _download_hf_file(
+        model_id, "model.safetensors", cache_dir, revision=revision,
+    )
+    config = _read_model_config(config_path, source)
+    model = _instantiate_model(cls, config, source)
+    state_dict = _load_safetensors_weights(weights_path, source)
+    _load_state_dict_strict(model, state_dict, source)
+    return model
 
 
 def _get_engine() -> _Engine:

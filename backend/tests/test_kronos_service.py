@@ -1,6 +1,7 @@
 """Kronos 量价预测服务测试: 周期聚合、时间轴、指标与 API 错误映射。"""
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
 
 import polars as pl
@@ -873,3 +874,111 @@ def test_api_maps_short_model_output_to_400(monkeypatch):
     })
     assert response.status_code == 400
     assert "期望 3 根, 实际 2 根" in response.json()["detail"]
+
+
+class _FakeStrictModel:
+    def __init__(self, width: int, bias: bool = True) -> None:
+        self.width = width
+        self.bias = bias
+        self._state = {"weight": 0.0, "bias": 0.0}
+        self.loaded = None
+
+    def state_dict(self):
+        return self._state
+
+    def load_state_dict(self, state_dict, strict=True):
+        assert strict is True
+        self.loaded = state_dict
+
+
+def _write_local_model(tmp_path, config, weights=b"weights"):
+    local = tmp_path / "local_model"
+    local.mkdir()
+    (local / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    (local / "model.safetensors").write_bytes(weights)
+    return local
+
+
+def test_load_pretrained_local_filters_unknown_config_and_strict_loads(tmp_path, monkeypatch):
+    local = _write_local_model(
+        tmp_path, {"width": 3, "bias": False, "unknown_extra": 123},
+    )
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "bias": 2.0},
+    )
+
+    model = service._load_pretrained(_FakeStrictModel, str(local), tmp_path / "cache")
+
+    assert model.width == 3
+    assert model.bias is False
+    assert model.loaded == {"weight": 1.0, "bias": 2.0}
+
+
+def test_load_pretrained_local_reports_missing_config_fields(tmp_path):
+    local = _write_local_model(tmp_path, {"bias": False})
+    with pytest.raises(service.KronosUnavailableError, match=r"缺少字段.*width"):
+        service._load_pretrained(_FakeStrictModel, str(local), tmp_path / "cache")
+
+
+def test_load_pretrained_local_rejects_missing_and_unexpected_keys(tmp_path, monkeypatch):
+    local = _write_local_model(tmp_path, {"width": 3})
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "extra_weight": 2.0},
+    )
+
+    with pytest.raises(service.KronosUnavailableError) as exc_info:
+        service._load_pretrained(_FakeStrictModel, str(local), tmp_path / "cache")
+
+    message = str(exc_info.value)
+    assert "缺失 1 个键" in message
+    assert "多余 1 个键" in message
+    assert "bias" in message
+    assert "extra_weight" in message
+
+
+def test_load_pretrained_hf_downloads_files_and_reports_key_mismatch(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    config_path = tmp_path / "config.json"
+    weights_path = tmp_path / "model.safetensors"
+    config_path.write_text(json.dumps({"width": 4}), encoding="utf-8")
+    weights_path.write_bytes(b"weights")
+    calls = []
+
+    def fake_download(repo_id, filename, cache_dir, *, revision=None):
+        calls.append((repo_id, filename, cache_dir, revision))
+        return config_path if filename == "config.json" else weights_path
+
+    monkeypatch.setattr(service, "_download_hf_file", fake_download)
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "extra_a": 2.0, "extra_b": 3.0},
+    )
+
+    with pytest.raises(service.KronosUnavailableError) as exc_info:
+        service._load_pretrained(
+            _FakeStrictModel, "NeoQuasar/Kronos-small", cache,
+        )
+
+    assert [call[1] for call in calls] == ["config.json", "model.safetensors"]
+    assert calls[0][2] == cache
+    message = str(exc_info.value)
+    assert "缺失 1 个键" in message
+    assert "多余 2 个键" in message
+    assert "bias" in message
+    assert "extra_a" in message
+
+
+def test_load_pretrained_reports_truncated_weight_file(tmp_path, monkeypatch):
+    local = _write_local_model(tmp_path, {"width": 3})
+
+    def broken_load(path):
+        raise ValueError("truncated safetensors file")
+
+    monkeypatch.setattr(service, "_safetensors_load_file", broken_load)
+    with pytest.raises(
+        service.KronosUnavailableError, match=r"权重文件读取失败.*truncated",
+    ):
+        service._load_pretrained(_FakeStrictModel, str(local), tmp_path / "cache")
