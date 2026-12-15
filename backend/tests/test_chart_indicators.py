@@ -15,6 +15,7 @@ from app.api.chart_indicators import router
 from app.indicators.chart import ChartIndicator, evaluate_frame
 from app.indicators.chart_presets import BUILTIN_CHART_INDICATORS
 from app.services import chart_indicators, preferences
+from tests.legacy_chart_indicators import presets
 
 
 def definition(formula="MA(C,N)", **changes):
@@ -445,6 +446,73 @@ def test_division_by_zero_is_a_gap_not_a_fake_zero_or_infinity(client):
     assert client.post("/api/chart-indicators/evaluate", json=body).json()["results"][0]["outputs"][
         0
     ]["values"] == [None, 10]
+
+
+def test_intraday_kdj_marks_flat_minutes_without_changing_values_or_recurrence(client):
+    current = next(d for d in BUILTIN_CHART_INDICATORS if d.id == "builtin_kdj")
+    legacy = next(d for d in presets() if d.id == "preset_kdj")
+    start = datetime(2026, 1, 6, 9, 50)
+    rows = [
+        {"time": str(start + timedelta(minutes=i)), "high": p, "low": p, "close": p}
+        for i, p in enumerate([10, 12, 10, *([11] * 11), 10])
+    ]
+    body = {
+        "symbol": "x",
+        "timeframe": "minute",
+        "rows": rows,
+        "definitions": [d.model_dump() for d in (current, legacy)],
+    }
+    response = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not response["errors"]
+    assert len(response["results"]) == 2
+    for result in response["results"]:
+        rsv, k, d, j = [o["values"] for o in result["outputs"]]
+        assert rsv[8:] == [50, 50, 100, None, None, None, 0]
+        assert result.get("held_from") == {"11": 10, "12": 10, "13": 10}
+        assert all(line[11:14] == [None] * 3 for line in (k, d, j))
+        assert [k[10], d[10], j[10]] == pytest.approx([200 / 3, 500 / 9, 800 / 9])
+        assert [k[14], d[14], j[14]] == pytest.approx([400 / 9, 1400 / 27, 800 / 27])
+
+    # 同一份数据只给分时图的原版公式提供显示标记。
+    resampled = client.post(
+        "/api/chart-indicators/evaluate", json={**body, "period_code": 1}
+    ).json()
+    assert not resampled["errors"]
+    assert all("held_from" not in r for r in resampled["results"])
+    body["definitions"][0]["outputs"][-1]["formula"] = "K-D"
+    body["definitions"][1]["id"] = "my_kdj"
+    custom = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not custom["errors"]
+    assert all("held_from" not in r for r in custom["results"])
+
+
+@pytest.mark.parametrize(
+    "time, high, expected",
+    [
+        ("2026-01-06 13:00:00", 11, {"4": 3}),
+        ("2026-01-06 13:01:00", 11, {"4": 3}),
+        ("2026-01-06 13:01:00", None, {}),
+        ("2026-01-06 13:02:00", 11, {}),
+        ("2026-01-07 09:30:00", 11, {}),
+    ],
+)
+def test_intraday_kdj_allows_lunch_but_not_missing_data_or_overnight(client, time, high, expected):
+    legacy = next(d for d in presets() if d.id == "preset_kdj")
+    legacy.parameters[0].value = 3
+    rows = [
+        {"time": f"2026-01-06 11:{m}:00", "high": p, "low": p, "close": p}
+        for m, p in enumerate([10, 12, 11, 11], start=27)
+    ]
+    rows.append({"time": time, "high": high, "low": 11, "close": 11})
+    body = {
+        "symbol": "x",
+        "timeframe": "minute",
+        "rows": rows,
+        "definitions": [legacy.model_dump()],
+    }
+    response = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not response["errors"]
+    assert response["results"][0].get("held_from", {}) == expected
 
 
 @pytest.mark.parametrize(

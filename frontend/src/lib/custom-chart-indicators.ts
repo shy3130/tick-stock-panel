@@ -43,6 +43,8 @@ export interface IndicatorBar {
 export interface IndicatorResult extends Omit<ChartIndicatorDefinition, 'parameters' | 'outputs'> {
   outputs: (Omit<IndicatorOutput, 'formula'> & { values: (number | null)[]; colors?: string[] })[]
   drawings?: IndicatorDrawing[]
+  /** 分时平价时的显示下标，指向同日最后一次有效读数。 */
+  held_from?: Partial<Record<number, number>>
 }
 export interface IndicatorEvaluation {
   times: string[]; results: IndicatorResult[]; errors: { id: string; name: string; message: string }[]
@@ -123,7 +125,7 @@ export function indicatorPlotSeries(evaluation: IndicatorEvaluation | undefined,
       let segment: PlotData[] = [], previousDay = ''
       const flush = () => { if (segment.length) segments.push(segment); segment = [] }
       evaluation.times.forEach((sourceTime, index) => {
-        const value = out.values[index]
+        const value = out.values[indicator.held_from?.[index] ?? index]
         if (value == null || !Number.isFinite(value)) { flush(); return }
         const time = indicatorPlotTime(sourceTime, view, preserveLunch), day = sourceTime.slice(0, 10)
         // Lunch endpoints may share x. Separate series preserve both original
@@ -193,8 +195,12 @@ export function indicatorReadouts(evaluation: IndicatorEvaluation | undefined, t
   if (!evaluation) return []
   const found = time ? evaluation.times.indexOf(time) : -1
   const index = found >= 0 ? found : evaluation.times.length - 1
-  return evaluation.results.filter(r => r.pane === pane).map(indicator => indicator.outputs.filter(o => !o.hidden).map(output => {
-    const value = output.values[index]
-    return { text: `${output.label} ${value == null || !Number.isFinite(value) ? '—' : value.toFixed(indicator.precision)}${indicator.format === 'percent' ? '%' : ''}`, color: output.color }
-  }))
+  return evaluation.results.filter(r => r.pane === pane).map(indicator => {
+    const held = indicator.held_from?.[index]
+    const items = indicator.outputs.filter(o => !o.hidden).map(output => {
+      const value = output.values[held ?? index]
+      return { text: `${output.label} ${value == null || !Number.isFinite(value) ? '—' : value.toFixed(indicator.precision)}${indicator.format === 'percent' ? '%' : ''}`, color: output.color }
+    })
+    return held == null ? items : [...items, { text: `沿用 ${evaluation.times[held].slice(11, 16)}`, color: undefined }]
+  })
 }

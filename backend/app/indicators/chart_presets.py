@@ -1,5 +1,7 @@
 """Built-in chart formulas and defaults for an unconfigured workspace."""
 
+from datetime import datetime, timedelta
+
 from app.indicators.chart import (
     ChartIndicator,
     ChartLibrary,
@@ -102,6 +104,56 @@ BUILTIN_CHART_INDICATORS = (
         ],
     ),
 )
+
+
+# 已保存的内置指标也可编辑。仅原公式启用分时平价显示，不能按名称或 ID 补值。
+_KDJ = next(d for d in BUILTIN_CHART_INDICATORS if d.id == "builtin_kdj")
+_KDJ_FORMULAS = {
+    _KDJ.id: tuple(o.formula for o in _KDJ.outputs),
+    "preset_kdj": (
+        "(C-LLV(L,N))/(HHV(H,N)-LLV(L,N))*100",
+        "SMA_FIRST(RSV,SMOOTH1,1)",
+        "SMA_FIRST(KVAL,SMOOTH2,1)",
+        "3*KVAL-2*DVAL",
+    ),
+}
+
+
+def intraday_kdj_holds(
+    definition: ChartIndicator, rows: list[dict], outputs: list[dict]
+) -> dict[int, int]:
+    """仅标记可见分时点沿用的读数下标。原始空值不参与 K、D 递推。"""
+    formulas = _KDJ_FORMULAS.get(definition.id)
+    if (
+        not formulas
+        or definition.syntax != "expression"
+        or tuple(o.formula for o in definition.outputs) != formulas
+        or not definition.outputs[0].hidden
+    ):
+        return {}
+
+    held: dict[int, int] = {}
+    last: int | None = None
+    for i, rsv in enumerate(outputs[0]["values"]):
+        if rsv is not None:
+            last = i
+            continue
+        if last is None:
+            continue
+        # 从完整窗口开始，逐分钟排除缺价、缺分钟和跨日，剩余的空 RSV 才是零振幅。
+        prev, curr = rows[i - 1], rows[i]
+        before, now = prev["time"], curr["time"]
+        lunch = before[11:16] == "11:30" and now[11:16] in ("13:00", "13:01")
+        gap = datetime.fromisoformat(now) - datetime.fromisoformat(before)
+        if (
+            before[:10] != now[:10]
+            or (not lunch and gap != timedelta(minutes=1))
+            or not (curr["high"] == curr["low"] == curr["close"] == prev["close"])
+        ):
+            last = None
+            continue
+        held[i] = last
+    return held
 
 
 def default_chart_library() -> ChartLibrary:

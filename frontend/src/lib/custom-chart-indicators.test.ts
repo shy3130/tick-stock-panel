@@ -43,6 +43,29 @@ it('draws equal lunch x coordinates as separate series, keeps panes and null bre
   expect(indicatorPlotSeries(main, 'minute', 2)[0].pane).toBe(0)
 })
 
+it('holds the three intraday KDJ lines and identifies the original minute only on marked bars', () => {
+  const times = ['09:59', '10:00', '10:01', '10:02', '10:03', '10:04'].map(t => `2026-01-06 ${t}:00`)
+  const evaluation: IndicatorEvaluation = {
+    times, errors: [], warnings: [], cache_hit: false, elapsed_ms: 1,
+    results: [{
+      ...newChartIndicator('blank'), id: 'preset_kdj', name: 'KDJ', held_from: { 2: 1, 3: 1 },
+      outputs: ['K', 'D', 'J'].map((key, i) => ({
+        key, label: key, style: 'line', color: '#abcdef',
+        values: [null, [90, 80, 110][i], null, null, [60, 70, 40][i], null],
+      })),
+    }],
+  }
+  const lines = indicatorPlotSeries(evaluation, 'minute')
+  expect(lines.map(line => line.data.map(p => 'value' in p && p.value))).toEqual([
+    [90, 90, 90, 60], [80, 80, 80, 70], [110, 110, 110, 40],
+  ])
+  const read = (time?: string) => indicatorReadouts(evaluation, time)[0].map(r => r.text)
+  expect(read(times[3])).toEqual(['K 90.00', 'D 80.00', 'J 110.00', '沿用 10:00'])
+  expect(read(times[4])).toEqual(['K 60.00', 'D 70.00', 'J 40.00'])
+  expect(read()).toEqual(['K —', 'D —', 'J —'])
+  expect(evaluation.results[0].outputs[0].values[2]).toBeNull()
+})
+
 it('invalidates changed earlier bars even when the last bar is identical', () => {
   const first = [{ close: 10 }, { close: 20 }]
   const corrected = [{ close: 11 }, first[1]]

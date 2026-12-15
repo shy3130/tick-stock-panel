@@ -29,6 +29,7 @@ from app.indicators.chart import (
 from app.indicators.chart_presets import (
     BUILTIN_CHART_INDICATORS,
     default_chart_library,
+    intraday_kdj_holds,
     migrate_library,
 )
 from app.services import preferences
@@ -384,6 +385,10 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
                 output["values"] = output["values"][len(history) :]
                 if "colors" in output:
                     output["colors"] = output["colors"][len(history) :]
+            if request.timeframe == "minute" and request.period_code is None:
+                held = intraday_kdj_holds(definition, source, result["outputs"])
+                if held:
+                    result["held_from"] = held
             for drawing in result.get("drawings", []):
                 drawing["points"] = [
                     point
