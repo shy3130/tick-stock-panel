@@ -10,9 +10,9 @@
 3. 设置上下文根数（最近 N 根，32-512）和预测根数（1-60）。
 4. 点击「开始预测」。
 
-首次预测需要下载 Kronos 权重（`Kronos-small` 约 99MB + Tokenizer 约 16MB），
-并加载模型；之后会复用进程内模型，后续预测只需推理时间。预测在服务端串行执行，
-避免并发推理争抢 GPU 显存。
+首次预测需要下载 Kronos 权重（`Kronos-small` 约 99MB + Tokenizer 约 16MB；体积为
+2026-12-15 的粗略记录，未能独立核实，实际以下载为准），并加载模型；之后会复用进程内
+模型，后续预测只需推理时间。预测在服务端串行执行，避免并发推理争抢 GPU 显存。
 
 ## 结果怎么读
 
@@ -53,7 +53,8 @@ Docker 镜像已内置 Kronos 推理依赖（**CPU 版 PyTorch**），无需再�
 `backend` 目录执行 `uv sync --extra kronos` 后重启后端，页面会显示安装指引。
 
 **模型权重不在镜像或安装包内**：首次预测会联网下载 `Kronos-small`（约 99MB）和
-`Kronos-Tokenizer-base`（约 16MB）到 `data/kronos/hub`。离线/内网部署请先预热该缓存
+`Kronos-Tokenizer-base`（约 16MB）到 `data/kronos/hub`（体积为 2026-12-15 的粗略记录，
+未能独立核实，实际以下载为准）。离线/内网部署请先预热该缓存
 目录（或通过 `TSP_KRONOS_MODEL` / `TSP_KRONOS_TOKENIZER` 指向本地模型目录），并把
 缓存目录挂载/备份到持久化数据目录。
 
