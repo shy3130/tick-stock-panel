@@ -7,7 +7,7 @@ import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
 import { LastStockChip } from '@/components/LastStockChip'
 import { StockFinancialSearch } from '@/components/financials/StockFinancialSearch'
-import { api, type KronosBacktest, type KronosPrediction, type KronosTimeframe } from '@/lib/api'
+import { ApiError, api, type KronosBacktest, type KronosPrediction, type KronosTimeframe } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useLastStock } from '@/lib/useLastStock'
 import { KronosChart } from './KronosChart'
@@ -122,7 +122,8 @@ export function KronosPage() {
       // 首次成功调用后模型已常驻进程, 刷新状态避免仍显示「未加载」。
       void queryClient.invalidateQueries({ queryKey: QK.kronosStatus })
     } catch (err) {
-      setError(err instanceof Error ? err.message : mode === 'backtest' ? '回测失败' : '预测失败')
+      const message = err instanceof Error ? err.message : 'Kronos 模型推理失败，请稍后重试'
+      setError(err instanceof ApiError && err.status === 503 ? `模型暂不可用：${message}` : message)
     } finally {
       setLoading(false)
     }

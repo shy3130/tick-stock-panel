@@ -385,8 +385,6 @@ def _local_trading_days(data_dir: Path | None = None) -> set[date]:
                 continue
     except OSError:
         return set()
-    except Exception:  # noqa: BLE001 - 交易日历只是增强信息, 扫描失败回退工作日近似
-        return set()
     return out
 
 
@@ -1016,7 +1014,7 @@ def _repair_forecast(values: list[float]) -> list[float]:
 
 def _validate_forecast_length(forecast: list[dict[str, Any]], expected: int) -> None:
     if len(forecast) != expected:
-        raise KronosDataError(
+        raise KronosUnavailableError(
             f"Kronos 模型输出长度不匹配: 期望 {expected} 根, 实际 {len(forecast)} 根"
         )
 

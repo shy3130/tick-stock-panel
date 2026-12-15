@@ -853,7 +853,7 @@ def test_predict_uses_known_calendar_when_covered(monkeypatch):
     assert not any("未接入节假日日历" in line for line in payload["analysis"])
 
 
-def test_predict_rejects_short_model_output_with_domain_error(monkeypatch):
+def test_predict_rejects_short_model_output_with_unavailable_error(monkeypatch):
     monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
     monkeypatch.setattr(service, "_local_trading_days", lambda: set())
     repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
@@ -862,11 +862,11 @@ def test_predict_rejects_short_model_output_with_domain_error(monkeypatch):
         return _forecast_rows_for(timestamps[:-1], float(bars[-1]["close"]))
 
     monkeypatch.setattr(service, "_run_inference", short_inference)
-    with pytest.raises(service.KronosDataError, match="期望 3 根, 实际 2 根"):
+    with pytest.raises(service.KronosUnavailableError, match="期望 3 根, 实际 2 根"):
         service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=3)
 
 
-def test_api_maps_short_model_output_to_400(monkeypatch):
+def test_api_maps_short_model_output_to_503(monkeypatch):
     monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
     monkeypatch.setattr(service, "_local_trading_days", lambda: set())
     repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
@@ -882,7 +882,7 @@ def test_api_maps_short_model_output_to_400(monkeypatch):
     response = client.post("/api/kronos/predict", json={
         "symbol": "600000.SH", "timeframe": "1d", "lookback": 64, "pred_len": 3,
     })
-    assert response.status_code == 400
+    assert response.status_code == 503
     assert "期望 3 根, 实际 2 根" in response.json()["detail"]
 
 
