@@ -883,6 +883,9 @@ def _get_engine() -> _Engine:
                 Kronos, model_id, cache_dir,
                 revision=_model_revision(), role="model",
             )
+            # tokenizer 的 TransformerBlock/FeedForward 含 dropout; 推理路径
+            # auto_regressive_inference 已在 torch.no_grad() 下调用 encode/decode。
+            tokenizer.eval()
             model.eval()
             device = _device()
             predictor = KronosPredictor(model, tokenizer, device=device, max_context=MAX_CONTEXT)

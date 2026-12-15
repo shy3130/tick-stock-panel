@@ -1179,3 +1179,66 @@ def test_engine_status_and_responses_include_model_revisions(monkeypatch):
     )
     assert backtest_payload["model"]["model_revision"] == "c" * 40
     assert backtest_payload["model"]["tokenizer_revision"] == "d" * 40
+
+
+def test_get_engine_puts_tokenizer_and_model_in_eval_mode(tmp_path, monkeypatch):
+    class _FakeTokenizer:
+        def __init__(self):
+            self.eval_called = False
+            self.training = True
+
+        def eval(self):
+            self.eval_called = True
+            self.training = False
+            return self
+
+    class _FakeKronos:
+        def __init__(self):
+            self.eval_called = False
+            self.training = True
+
+        def eval(self):
+            self.eval_called = True
+            self.training = False
+            return self
+
+    class _FakePredictor:
+        def __init__(self, model, tokenizer, device=None, max_context=512):
+            self.model = model
+            self.tokenizer = tokenizer
+            self.device = device
+            self.max_context = max_context
+
+    fake_model_module = types.ModuleType("app.kronos.model")
+    fake_model_module.Kronos = _FakeKronos
+    fake_model_module.KronosTokenizer = _FakeTokenizer
+    fake_model_module.KronosPredictor = _FakePredictor
+    monkeypatch.setitem(sys.modules, "app.kronos.model", fake_model_module)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace())
+    monkeypatch.setattr(service, "_requirements", lambda: (True, []))
+    monkeypatch.setattr(service, "_ENGINE", None)
+    monkeypatch.setattr(service, "_device", lambda: "cpu")
+    monkeypatch.setattr(service, "model_cache_dir", lambda: tmp_path)
+    monkeypatch.setenv("TSP_KRONOS_REVISION", "model-rev")
+    monkeypatch.setenv("TSP_KRONOS_TOKENIZER_REVISION", "tok-rev")
+    calls = []
+
+    def fake_load(cls, model_id, cache_dir, *, revision=None, role="model"):
+        calls.append((cls, model_id, revision, role))
+        if cls is _FakeTokenizer:
+            return _FakeTokenizer(), "e" * 40
+        return _FakeKronos(), "f" * 40
+
+    monkeypatch.setattr(service, "_load_pretrained_tracked", fake_load)
+
+    engine = service._get_engine()
+
+    assert engine.predictor.tokenizer.eval_called is True
+    assert engine.predictor.tokenizer.training is False
+    assert engine.predictor.model.eval_called is True
+    assert engine.model_revision == "f" * 40
+    assert engine.tokenizer_revision == "e" * 40
+    assert calls[0][2] == "tok-rev"
+    assert calls[1][2] == "model-rev"
+    assert calls[0][3] == "tokenizer"
+    assert calls[1][3] == "model"
