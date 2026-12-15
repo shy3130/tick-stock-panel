@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 import polars as pl
+import tickflow
 
 from app.data_providers.base import AssetType, ProviderCapabilities, ProviderRequestError
 from app.data_providers.minute_normalizer import (
@@ -20,14 +22,17 @@ from app.data_providers.normalizer import (
     normalize_daily,
     normalize_instruments,
 )
-from app.market_time import CN_TZ
-from app.tickflow.client import get_client
+from app.data_providers.rate_limits import apply_safety_rpm
+from app.market_time import CN_TZ, cn_today
+from app.tickflow.client import get_client, get_minute_client
 from app.tickflow.request_guard import _sdk_call_with_deadline
 
 logger = logging.getLogger(__name__)
 
 _EXCHANGES = ["SH", "SZ", "BJ"]
 _MINUTE_PACER = RequestPacer()
+_MINUTE_HISTORY_DAYS = 365
+_MINUTE_TRANSIENT_ERRORS = (tickflow.ConnectionError, tickflow.TimeoutError, tickflow.InternalServerError)
 
 
 @dataclass(frozen=True)
@@ -146,6 +151,27 @@ class TickFlowProvider:
         ) if not df.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
+    def _minute_batch(self, client, batch, params, rpm, checkpoint) -> pl.DataFrame | None:
+        """每个 HTTP 尝试都占一个限速槽。保留 SDK 原有的三次瞬时故障重试。"""
+        for attempt in range(4):
+            if attempt:
+                time.sleep(2 ** (attempt - 1))
+                checkpoint()
+            _MINUTE_PACER.wait("history", rpm, checkpoint)
+            try:
+                # SDK 默认每 100 只再拆一次并发请求，显式指定批量才能让一次预约对应一次发送。
+                raw = self._minute_call(lambda: client.klines.batch(batch, batch_size=len(batch), **params))
+                return _normalize_minute(
+                    _compact_klines_to_df(raw), default_symbol=batch[0] if len(batch) == 1 else None,
+                )
+            except tickflow.RateLimitError as exc:
+                raise ProviderRequestError("TickFlow 分钟请求触发限流，已停止本轮同步，请稍后重试") from exc
+            except Exception as exc:  # noqa: BLE001 -- 同步结束时统一报告失败批次
+                if attempt < 3 and isinstance(exc, _MINUTE_TRANSIENT_ERRORS):
+                    continue
+                logger.warning("TickFlow 分钟请求失败(%d只): %s", len(batch), type(exc).__name__)
+                return None
+
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
         asset_type: AssetType = "stock", freq: str = "1m",
@@ -155,13 +181,21 @@ class TickFlowProvider:
         if not symbols or freq != "1m":
             return
         options = self._minute_options
-        size = options.batch_size or len(symbols)
+        size = min(options.batch_size or 100, 200)
         if size <= 0:
             raise ProviderRequestError("TickFlow 分钟批量大小必须大于0")
+        rpm = options.rpm if options.rpm and options.rpm > 0 else apply_safety_rpm(30)
         start = start_time if start_time is None or start_time.tzinfo else start_time.replace(tzinfo=CN_TZ)
         end = end_time if end_time is None or end_time.tzinfo else end_time.replace(tzinfo=CN_TZ)
         segments = []
+        # 供应商按自然日限制历史深度，锚定北京时间今天，不能从每段结束日重新起算。
+        earliest = datetime.combine(
+            cn_today() - timedelta(days=_MINUTE_HISTORY_DAYS - 1), datetime.min.time(), CN_TZ,
+        )
+        if end is not None and end <= earliest:
+            return
         if start is not None and end is not None:
+            start = max(start, earliest)
             span = timedelta(days=max(1, int(options.segment_trading_days * 7 / 5)))
             while start < end:
                 stop = min(start + span, end)
@@ -169,8 +203,10 @@ class TickFlowProvider:
                 start = stop
         else:
             segments = [(None, None)]
+        if not segments:
+            return
         total = len(segments) * ((len(symbols) + size - 1) // size)
-        client = self._minute_client if self._minute_client is not None else get_client()
+        client = self._minute_client if self._minute_client is not None else get_minute_client()
         done = failures = 0
         for first, last in segments:
             label = f"{first:%m-%d}~{last:%m-%d}" if first and last else "最新"
@@ -183,22 +219,17 @@ class TickFlowProvider:
 
             for offset in range(0, len(symbols), size):
                 batch = symbols[offset:offset + size]
-                _MINUTE_PACER.wait("history", options.rpm, lambda cur=done: report(cur))
                 kwargs = {"period": "1m", "count": options.count or 1200,
                           "adjust": "none" if options.raw_basis else "forward",
                           "as_dataframe": False, "show_progress": False}
                 if first is not None and last is not None:
                     kwargs.update(start_time=_datetime_to_ms(first), end_time=_datetime_to_ms(last), count=10000)
-                done += 1
-                try:
-                    raw = self._minute_call(lambda wanted=batch, params=kwargs: client.klines.batch(wanted, **params))
-                    frame = _normalize_minute(_compact_klines_to_df(raw))
-                except Exception as exc:  # noqa: BLE001 -- every SDK failure leaves the job incomplete
-                    logger.warning("TickFlow 分钟请求失败(%d只): %s", len(batch), type(exc).__name__)
+                frame = self._minute_batch(client, batch, kwargs, rpm, lambda cur=done: report(cur))
+                if frame is None:
                     failures += 1
-                else:
-                    if not frame.is_empty():
-                        yield frame
+                elif not frame.is_empty():
+                    yield frame
+                done += 1
                 report(done)
         if failures:
             raise ProviderRequestError(f"TickFlow 分钟同步未完成: {failures}/{total} 批请求失败, 已保存的数据保留")

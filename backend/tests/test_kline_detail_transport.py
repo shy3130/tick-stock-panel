@@ -26,6 +26,7 @@ def _isolated_settings_and_clock(monkeypatch):
     monkeypatch.setattr("app.services.preferences.get_minute_batch_compress", lambda: True)
     monkeypatch.setattr(kline, "cn_today", lambda: _TRADE_DATE)
     monkeypatch.setattr(kline, "cn_now", lambda: datetime(2026, 1, 15, 10, 30))
+    monkeypatch.setattr("app.data_providers.tickflow_provider.cn_today", lambda: _TRADE_DATE)
     monkeypatch.setattr("app.services.quote_freshness.cn_now", lambda: datetime(2026, 1, 15, 10, 30, tzinfo=CN_TZ))
     monkeypatch.setattr(kline, "in_continuous_session", lambda: True)
 
@@ -192,7 +193,7 @@ def test_detail_kline_responses_use_configured_gzip(
 def test_free_tier_skips_tickflow_minute_fallback(monkeypatch, live):
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
 
     response = _client(_DetailRepo(pl.DataFrame())).get(
         "/api/kline/minute",
@@ -214,7 +215,7 @@ def test_custom_minute_source_remains_available_without_tickflow_capability(monk
     )
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
 
     response = _client(_DetailRepo(pl.DataFrame())).get(
         "/api/kline/minute",
@@ -237,7 +238,7 @@ def test_failed_custom_source_does_not_fall_back_to_unsupported_tickflow(monkeyp
     )
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
 
     capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits()})
     response = _client(_DetailRepo(pl.DataFrame()), capset).get(
@@ -305,7 +306,7 @@ def test_pro_tier_keeps_tickflow_minute_fallback(monkeypatch):
     tickflow.klines.batch.side_effect = RuntimeError("upstream unavailable")
     get_client = MagicMock(return_value=tickflow)
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
 
     response = _client(_DetailRepo(pl.DataFrame()), capset).get(
         "/api/kline/minute",
@@ -320,7 +321,7 @@ def test_pro_tier_keeps_tickflow_minute_fallback(monkeypatch):
 def test_free_tier_skips_tickflow_index_minute_fallback(monkeypatch):
     get_client = MagicMock(side_effect=AssertionError("must not call TickFlow"))
     monkeypatch.setattr("app.services.preferences.get_minute_data_provider", lambda: "tickflow")
-    monkeypatch.setattr("app.services.kline_sync.get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
 
     response = _client(_IndexRepo()).get(
         "/api/index/minute",

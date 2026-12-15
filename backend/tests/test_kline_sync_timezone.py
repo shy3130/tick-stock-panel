@@ -33,7 +33,8 @@ def test_fetch_minute_single_window_is_beijing_wall_clock(monkeypatch):
         klines = _FakeKlines
 
     monkeypatch.setattr(kline_sync, "_try_custom_minute", _fake_try_custom_minute)
-    monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr("app.data_providers.tickflow_provider.cn_today", lambda: date(2026, 8, 14))
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: _FakeClient())
 
     kline_sync.fetch_minute_single(
         "600000.SH",
@@ -143,7 +144,8 @@ def _capture_tickflow_minute_batch(monkeypatch) -> tuple[list[tuple[datetime, da
         return real_to_ms(dt)
 
     monkeypatch.setattr(kline_sync, "_try_custom_minute", lambda *a, **kw: (None, True))
-    monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeClient())
+    monkeypatch.setattr("app.data_providers.tickflow_provider.cn_today", lambda: date(2026, 8, 14))
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: _FakeClient())
     monkeypatch.setattr("app.data_providers.tickflow_provider._datetime_to_ms", _spy_to_ms)
     return windows, offsets
 

@@ -114,7 +114,7 @@ def test_unavailable_selected_provider_does_not_fall_back_to_tickflow(monkeypatc
     monkeypatch.setattr(kline_sync.preferences, "get_minute_data_provider", lambda: "tickflow")
     monkeypatch.setattr("app.data_providers.custom.names", lambda: set())
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     result = kline_sync.sync_minute_batch(
         ["600519.SH"], start_time=datetime(2026, 1, 15, 9, 25),
@@ -132,7 +132,7 @@ def test_custom_provider_exception_does_not_fall_back_to_tickflow(monkeypatch):
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     df_single = kline_sync.fetch_minute_single(
         "600519.SH", date(2026, 1, 15), asset_type="stock",
@@ -204,7 +204,7 @@ def test_custom_success_skips_tickflow(monkeypatch):
 
     # get_client 设为 spy, 若被调说明路由失败
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     df = kline_sync.fetch_minute_single(
         "600519.SH", date(2026, 1, 15), asset_type="stock", capset=_empty_capset(),
@@ -229,7 +229,7 @@ def test_sync_minute_batch_custom_success_returns_directly(monkeypatch):
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     df = kline_sync.sync_minute_batch(
         ["600519.SH"],
@@ -471,7 +471,7 @@ def test_sync_minute_batch_custom_calls_on_segment(monkeypatch):
     _setup_custom_provider(monkeypatch, mock_provider, has_dataset=True)
 
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     on_segment_spy = MagicMock(name="on_segment_spy")
     df = kline_sync.sync_minute_batch(
@@ -529,7 +529,7 @@ def test_sync_and_persist_minute_custom_failure_does_not_call_tickflow(monkeypat
     write_spy = MagicMock()
     monkeypatch.setattr(kline_sync, "_write_minute_partition", write_spy)
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     repo = MagicMock()
     repo.store.data_dir = tmp_path
@@ -565,7 +565,7 @@ def test_sync_and_persist_minute_custom_persists(monkeypatch, tmp_path):
 
     # get_client spy: 自定义源成功时不应走 TickFlow
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
 
     # mock repo
     mock_repo = MagicMock()
@@ -912,7 +912,7 @@ def test_intraday_monitor_custom_failure_does_not_request_tickflow(monkeypatch):
     provider.get_minute.side_effect = httpx.TimeoutException("timeout")
     _setup_custom_provider(monkeypatch, provider, has_dataset=True)
     get_client_spy = MagicMock(name="get_client_spy")
-    monkeypatch.setattr(kline_sync, "get_client", get_client_spy)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client_spy)
     capset = CapabilitySet({Cap.KLINE_MINUTE_BATCH: CapabilityLimits()})
 
     result = kline_sync.fetch_intraday_monitor_batch(

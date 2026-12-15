@@ -52,7 +52,7 @@ class StreamSource:
 def route(monkeypatch, provider):
     monkeypatch.setattr(kline_sync, "_selected_minute_provider_name", lambda: "stream")
     monkeypatch.setattr(kline_sync, "_resolve_minute_provider", lambda _: (provider, False, None))
-    monkeypatch.setattr(kline_sync, "get_client", lambda: pytest.fail("不可跨源取数"))
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: pytest.fail("不可跨源取数"))
 
 
 def test_core_passes_full_universe_once_and_respects_provider_batch(monkeypatch):
