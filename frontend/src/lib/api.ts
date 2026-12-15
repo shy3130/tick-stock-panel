@@ -322,7 +322,13 @@ export interface KronosPrediction {
   is_stale: boolean
   calendar_source: KronosCalendarSource
   calendar_approx_after: string | null
-  model: { id: string; tokenizer: string; device: string }
+  model: {
+    id: string
+    tokenizer: string
+    device: string
+    model_revision: string
+    tokenizer_revision: string
+  }
   history: KronosBar[]
   forecast: KronosBar[]
   metrics: KronosMetrics
@@ -384,7 +390,12 @@ export interface KronosBacktest {
   step: number
   candidate_windows: number
   sampled: boolean
-  model: { id: string; device: string }
+  model: {
+    id: string
+    device: string
+    model_revision: string
+    tokenizer_revision: string
+  }
   windows: KronosBacktestWindow[]
   aggregate: KronosBacktestAggregate
   warnings: string[]
@@ -396,6 +407,8 @@ export interface KronosStatus {
   reason: string | null
   model: string
   tokenizer: string
+  model_revision: string
+  tokenizer_revision: string
   cache_dir: string
   loaded: boolean
   device: string | null

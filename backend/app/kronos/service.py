@@ -46,6 +46,9 @@ _DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
 DEFAULT_MODEL = "NeoQuasar/Kronos-small"
 DEFAULT_TOKENIZER = "NeoQuasar/Kronos-Tokenizer-base"
 DEFAULT_PRED_LEN = 10
+KRONOS_MAX_DOWNLOAD_BYTES = 4 * 1024 ** 3
+_ALLOWED_HF_ORG_PREFIX = "NeoQuasar/"
+_SHA_RE = re.compile(r"^[0-9a-f]{40}$", re.IGNORECASE)
 
 _MORNING_OPEN = 9 * 3600 + 30 * 60
 _MORNING_CLOSE = 11 * 3600 + 30 * 60
@@ -505,6 +508,8 @@ class _Engine:
     model_id: str
     tokenizer_id: str
     device: str
+    model_revision: str = "unknown"
+    tokenizer_revision: str = "unknown"
 
 
 _ENGINE_LOCK = threading.Lock()
@@ -532,6 +537,122 @@ def _model_id() -> str:
 
 def _tokenizer_id() -> str:
     return os.environ.get("TSP_KRONOS_TOKENIZER", DEFAULT_TOKENIZER)
+
+
+def _model_revision() -> str | None:
+    return os.environ.get("TSP_KRONOS_REVISION", "").strip() or None
+
+
+def _tokenizer_revision() -> str | None:
+    return os.environ.get("TSP_KRONOS_TOKENIZER_REVISION", "").strip() or None
+
+
+def _max_download_bytes() -> int:
+    raw = os.environ.get("TSP_KRONOS_MAX_DOWNLOAD_BYTES", "").strip()
+    if not raw:
+        return KRONOS_MAX_DOWNLOAD_BYTES
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning("TSP_KRONOS_MAX_DOWNLOAD_BYTES 不是整数, 使用默认上限: %s", raw)
+        return KRONOS_MAX_DOWNLOAD_BYTES
+    if value <= 0:
+        logger.warning("TSP_KRONOS_MAX_DOWNLOAD_BYTES 必须为正数, 使用默认上限")
+        return KRONOS_MAX_DOWNLOAD_BYTES
+    return value
+
+
+def _is_local_model_path(model_id: str) -> bool:
+    expanded = Path(model_id).expanduser()
+    if expanded.exists() or expanded.is_absolute():
+        return True
+    return model_id.startswith(("~", ".", "/", "\\"))
+
+
+def _validate_repo_id(repo_id: str, role: str) -> None:
+    if _is_local_model_path(repo_id):
+        return
+    if repo_id.startswith(_ALLOWED_HF_ORG_PREFIX) and ".." not in repo_id:
+        return
+    allow_any = os.environ.get("TSP_KRONOS_ALLOW_ANY_REPO", "").strip().lower()
+    if allow_any in {"1", "true", "yes", "on"}:
+        return
+    raise KronosUnavailableError(
+        f"Kronos {role} 仓库 ID 不在白名单内: {repo_id}; 默认只允许 "
+        f"{_ALLOWED_HF_ORG_PREFIX} 下的仓库或本地目录; 如确认信任其他来源, "
+        "请设置 TSP_KRONOS_ALLOW_ANY_REPO=1 后重启进程"
+    )
+
+
+def _check_download_size(path: Path, repo_id: str) -> None:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise KronosUnavailableError(
+            f"Kronos 下载文件大小读取失败 ({repo_id}, {path}): {exc}"
+        ) from exc
+    limit = _max_download_bytes()
+    if size > limit:
+        raise KronosUnavailableError(
+            f"Kronos 模型文件超过下载体积上限: {repo_id} {path.name} "
+            f"= {size} 字节, 上限 {limit} 字节（{limit / (1024 ** 3):.2f} GB）; "
+            "可设置 TSP_KRONOS_MAX_DOWNLOAD_BYTES 调整"
+        )
+
+
+def _revision_from_path(path: Path) -> str | None:
+    try:
+        parts = path.expanduser().resolve().parts
+    except OSError:
+        parts = path.parts
+    for part in reversed(parts):
+        if _SHA_RE.fullmatch(part):
+            return part.lower()
+    return None
+
+
+def _loaded_revision(path: Path, *, local: bool) -> str:
+    try:
+        if local:
+            return _revision_from_path(path) or "local"
+        sha = _revision_from_path(path)
+        if sha:
+            return sha
+        return "local-cache" if path.exists() else "unknown"
+    except Exception:  # noqa: BLE001 - 版本来源只是元数据, 不允许阻断加载
+        return "unknown"
+
+
+def _revision_for_status(model_id: str, revision: str | None, cache_dir: Path) -> str:
+    """只读本地缓存元数据推断版本; 不访问网络, 失败返回 unknown。"""
+    try:
+        local = Path(model_id).expanduser()
+        if _is_local_model_path(model_id):
+            if not local.is_dir():
+                return "unknown"
+            return _revision_from_path(local) or "local"
+        repo_dir = Path(cache_dir) / ("models--" + model_id.replace("/", "--"))
+        if not repo_dir.exists():
+            return "unknown"
+        refs = repo_dir / "refs"
+        ref_path = refs / (revision or "main")
+        if ref_path.is_file():
+            value = ref_path.read_text(encoding="utf-8").strip()
+            if _SHA_RE.fullmatch(value):
+                return value.lower()
+        snapshots = repo_dir / "snapshots"
+        if snapshots.is_dir():
+            if revision and _SHA_RE.fullmatch(revision) and (snapshots / revision).is_dir():
+                return revision.lower()
+            sha_dirs = sorted(
+                part.name for part in snapshots.iterdir()
+                if part.is_dir() and _SHA_RE.fullmatch(part.name)
+            )
+            if len(sha_dirs) == 1:
+                return sha_dirs[0].lower()
+        return "local-cache"
+    except Exception:  # noqa: BLE001 - 状态推断失败不影响 /status
+        return "unknown"
 
 
 def _device() -> str:
@@ -680,29 +801,51 @@ def _load_state_dict_strict(model, state_dict: dict[str, Any], source: str) -> N
         ) from exc
 
 
-def _load_pretrained(
+def _load_pretrained_tracked(
     cls, model_id: str, cache_dir: Path, *, revision: str | None = None,
-):
-    """兼容 HF 仓库 ID 与本地目录; 两条路径都严格校验 state_dict 键集。"""
+    role: str = "model",
+) -> tuple[Any, str]:
+    """兼容 HF 仓库 ID 与本地目录; 返回 (model, 实际使用版本)。"""
+    _validate_repo_id(model_id, role)
     local = Path(model_id).expanduser()
-    if local.is_dir():
+    if _is_local_model_path(model_id):
+        if not local.is_dir():
+            raise KronosUnavailableError(f"Kronos 本地模型目录不存在: {local}")
         source = str(local)
         config = _read_model_config(local / "config.json", source)
         model = _instantiate_model(cls, config, source)
         state_dict = _load_safetensors_weights(local / "model.safetensors", source)
         _load_state_dict_strict(model, state_dict, source)
-        return model
+        return model, _loaded_revision(local, local=True)
     source = model_id
     config_path = _download_hf_file(
         model_id, "config.json", cache_dir, revision=revision,
     )
+    _check_download_size(config_path, model_id)
     weights_path = _download_hf_file(
         model_id, "model.safetensors", cache_dir, revision=revision,
     )
+    _check_download_size(weights_path, model_id)
     config = _read_model_config(config_path, source)
     model = _instantiate_model(cls, config, source)
     state_dict = _load_safetensors_weights(weights_path, source)
     _load_state_dict_strict(model, state_dict, source)
+    resolved_revision = (
+        _revision_from_path(weights_path)
+        or _revision_from_path(config_path)
+        or _loaded_revision(weights_path, local=False)
+    )
+    return model, resolved_revision
+
+
+def _load_pretrained(
+    cls, model_id: str, cache_dir: Path, *, revision: str | None = None,
+    role: str = "model",
+):
+    """兼容旧调用方: 返回已严格加载的模型, 不返回解析后的版本元数据。"""
+    model, _resolved = _load_pretrained_tracked(
+        cls, model_id, cache_dir, revision=revision, role=role,
+    )
     return model
 
 
@@ -732,13 +875,26 @@ def _get_engine() -> _Engine:
             cache_dir = model_cache_dir()
             model_id = _model_id()
             tokenizer_id = _tokenizer_id()
-            tokenizer = _load_pretrained(KronosTokenizer, tokenizer_id, cache_dir)
-            model = _load_pretrained(Kronos, model_id, cache_dir)
+            tokenizer, tokenizer_revision = _load_pretrained_tracked(
+                KronosTokenizer, tokenizer_id, cache_dir,
+                revision=_tokenizer_revision(), role="tokenizer",
+            )
+            model, model_revision = _load_pretrained_tracked(
+                Kronos, model_id, cache_dir,
+                revision=_model_revision(), role="model",
+            )
             model.eval()
             device = _device()
             predictor = KronosPredictor(model, tokenizer, device=device, max_context=MAX_CONTEXT)
-            _ENGINE = _Engine(predictor, model_id, tokenizer_id, device)
-            logger.info("Kronos 模型已加载: model=%s tokenizer=%s device=%s", model_id, tokenizer_id, device)
+            _ENGINE = _Engine(
+                predictor, model_id, tokenizer_id, device,
+                model_revision=model_revision,
+                tokenizer_revision=tokenizer_revision,
+            )
+            logger.info(
+                "Kronos 模型已加载: model=%s@%s tokenizer=%s@%s device=%s",
+                model_id, model_revision, tokenizer_id, tokenizer_revision, device,
+            )
             return _ENGINE
         except KronosUnavailableError:
             raise
@@ -752,12 +908,23 @@ def _get_engine() -> _Engine:
 def engine_status() -> dict[str, Any]:
     available, missing = _requirements()
     engine = _ENGINE
+    model_id = _model_id()
+    tokenizer_id = _tokenizer_id()
+    cache_dir = model_cache_dir()
     status: dict[str, Any] = {
         "available": available,
         "reason": None if available else "未安装: " + ", ".join(missing),
-        "model": _model_id(),
-        "tokenizer": _tokenizer_id(),
-        "cache_dir": str(model_cache_dir()),
+        "model": model_id,
+        "tokenizer": tokenizer_id,
+        "model_revision": (
+            engine.model_revision if engine
+            else _revision_for_status(model_id, _model_revision(), cache_dir)
+        ),
+        "tokenizer_revision": (
+            engine.tokenizer_revision if engine
+            else _revision_for_status(tokenizer_id, _tokenizer_revision(), cache_dir)
+        ),
+        "cache_dir": str(cache_dir),
         "loaded": engine is not None,
         "device": engine.device if engine else None,
     }
@@ -770,6 +937,16 @@ def engine_status() -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001 - 状态接口不因探测失败而不可用
             status["torch_error"] = str(exc)
     return status
+
+
+def _revisions_for_response(engine: _Engine | None) -> tuple[str, str]:
+    if engine is not None:
+        return engine.model_revision, engine.tokenizer_revision
+    cache_dir = model_cache_dir()
+    return (
+        _revision_for_status(_model_id(), _model_revision(), cache_dir),
+        _revision_for_status(_tokenizer_id(), _tokenizer_revision(), cache_dir),
+    )
 
 
 def _repair_forecast(values: list[float]) -> list[float]:
@@ -1478,6 +1655,7 @@ def backtest(
             f"（适用上限: {limits_text or '对应规则'}）。"
         )
     engine = _ENGINE
+    model_revision, tokenizer_revision = _revisions_for_response(engine)
     return {
         "symbol": symbol,
         "name": name,
@@ -1495,6 +1673,8 @@ def backtest(
         "model": {
             "id": engine.model_id if engine else _model_id(),
             "device": engine.device if engine else _device(),
+            "model_revision": model_revision,
+            "tokenizer_revision": tokenizer_revision,
         },
         "windows": windows,
         "aggregate": aggregate,
@@ -1557,6 +1737,7 @@ def predict(
     metrics["price_limit_pct_by_bar"] = limits_pct
     metrics["limit_clipped"] = limit_clipped
     engine = _ENGINE
+    model_revision, tokenizer_revision = _revisions_for_response(engine)
     return {
         "symbol": symbol,
         "name": name,
@@ -1574,6 +1755,8 @@ def predict(
             "id": engine.model_id if engine else _model_id(),
             "tokenizer": engine.tokenizer_id if engine else _tokenizer_id(),
             "device": engine.device if engine else _device(),
+            "model_revision": model_revision,
+            "tokenizer_revision": tokenizer_revision,
         },
         "history": history,
         "forecast": forecast,

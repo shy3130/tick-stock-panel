@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from datetime import date, datetime, timedelta
 
 import polars as pl
@@ -982,3 +984,198 @@ def test_load_pretrained_reports_truncated_weight_file(tmp_path, monkeypatch):
         service.KronosUnavailableError, match=r"权重文件读取失败.*truncated",
     ):
         service._load_pretrained(_FakeStrictModel, str(local), tmp_path / "cache")
+
+
+def test_load_pretrained_passes_revision_and_reports_snapshot_sha(tmp_path, monkeypatch):
+    sha = "a" * 40
+    snapshot = tmp_path / "models--NeoQuasar--Kronos-small" / "snapshots" / sha
+    snapshot.mkdir(parents=True)
+    config_path = snapshot / "config.json"
+    weights_path = snapshot / "model.safetensors"
+    config_path.write_text(json.dumps({"width": 4}), encoding="utf-8")
+    weights_path.write_bytes(b"weights")
+    calls = []
+
+    def fake_download(repo_id, filename, cache_dir, *, revision=None):
+        calls.append((repo_id, filename, revision, cache_dir))
+        return config_path if filename == "config.json" else weights_path
+
+    monkeypatch.setattr(service, "_download_hf_file", fake_download)
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "bias": 2.0},
+    )
+    model, revision = service._load_pretrained_tracked(
+        _FakeStrictModel, "NeoQuasar/Kronos-small", tmp_path,
+        revision="v1.2.3",
+    )
+
+    assert model.width == 4
+    assert revision == sha
+    assert [call[1] for call in calls] == ["config.json", "model.safetensors"]
+    assert all(call[2] == "v1.2.3" for call in calls)
+
+
+def test_load_pretrained_revision_falls_back_to_local_cache_without_sha(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    config_path = tmp_path / "config.json"
+    weights_path = tmp_path / "model.safetensors"
+    config_path.write_text(json.dumps({"width": 4}), encoding="utf-8")
+    weights_path.write_bytes(b"weights")
+
+    def fake_download(repo_id, filename, cache_dir, *, revision=None):
+        return config_path if filename == "config.json" else weights_path
+
+    monkeypatch.setattr(service, "_download_hf_file", fake_download)
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "bias": 2.0},
+    )
+    _model, revision = service._load_pretrained_tracked(
+        _FakeStrictModel, "NeoQuasar/Kronos-small", cache,
+    )
+    assert revision == "local-cache"
+
+
+def test_revision_env_helpers(monkeypatch):
+    monkeypatch.delenv("TSP_KRONOS_REVISION", raising=False)
+    monkeypatch.delenv("TSP_KRONOS_TOKENIZER_REVISION", raising=False)
+    assert service._model_revision() is None
+    assert service._tokenizer_revision() is None
+    monkeypatch.setenv("TSP_KRONOS_REVISION", " abc123 ")
+    monkeypatch.setenv("TSP_KRONOS_TOKENIZER_REVISION", " def456 ")
+    assert service._model_revision() == "abc123"
+    assert service._tokenizer_revision() == "def456"
+
+
+def test_repo_whitelist_rejects_untrusted_without_download(tmp_path, monkeypatch):
+    def fail_download(*args, **kwargs):
+        raise AssertionError("不应尝试下载白名单外仓库")
+
+    monkeypatch.setattr(service, "_download_hf_file", fail_download)
+    monkeypatch.delenv("TSP_KRONOS_ALLOW_ANY_REPO", raising=False)
+    with pytest.raises(service.KronosUnavailableError, match="白名单"):
+        service._load_pretrained_tracked(
+            _FakeStrictModel, "evil/model", tmp_path, role="model",
+        )
+
+    config_path = tmp_path / "config.json"
+    weights_path = tmp_path / "model.safetensors"
+    config_path.write_text(json.dumps({"width": 4}), encoding="utf-8")
+    weights_path.write_bytes(b"weights")
+    monkeypatch.setattr(
+        service, "_download_hf_file",
+        lambda repo_id, filename, cache_dir, *, revision=None: (
+            config_path if filename == "config.json" else weights_path
+        ),
+    )
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: {"weight": 1.0, "bias": 2.0},
+    )
+    monkeypatch.setenv("TSP_KRONOS_ALLOW_ANY_REPO", "1")
+    model, _revision = service._load_pretrained_tracked(
+        _FakeStrictModel, "evil/model", tmp_path, role="model",
+    )
+    assert model.width == 4
+
+
+def test_download_size_limit_rejects_oversized_file(tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    config_path = tmp_path / "config.json"
+    weights_path = tmp_path / "model.safetensors"
+    config_path.write_text(json.dumps({"width": 4}), encoding="utf-8")
+    weights_path.write_bytes(b"x" * 100)
+    monkeypatch.setattr(
+        service, "_download_hf_file",
+        lambda repo_id, filename, cache_dir, *, revision=None: (
+            config_path if filename == "config.json" else weights_path
+        ),
+    )
+    monkeypatch.setattr(
+        service, "_safetensors_load_file",
+        lambda path: (_ for _ in ()).throw(AssertionError("不应读取超限文件")),
+    )
+    monkeypatch.setenv("TSP_KRONOS_MAX_DOWNLOAD_BYTES", "50")
+    with pytest.raises(service.KronosUnavailableError, match=r"下载体积上限.*100 字节"):
+        service._load_pretrained_tracked(
+            _FakeStrictModel, "NeoQuasar/Kronos-small", cache,
+        )
+
+
+def test_revision_for_status_reads_local_cache_without_network(tmp_path, monkeypatch):
+    sha = "b" * 40
+    repo_dir = tmp_path / "models--NeoQuasar--Kronos-small"
+    (repo_dir / "refs").mkdir(parents=True)
+    (repo_dir / "refs" / "main").write_text(sha, encoding="utf-8")
+    monkeypatch.setattr(
+        service, "_download_hf_file",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("状态查询不得访问网络")
+        ),
+    )
+    assert service._revision_for_status(
+        "NeoQuasar/Kronos-small", None, tmp_path,
+    ) == sha
+    assert service._revision_for_status(
+        "NeoQuasar/Kronos-small", None, tmp_path / "missing",
+    ) == "unknown"
+    cache_only = tmp_path / "cache-only"
+    (cache_only / "models--NeoQuasar--Kronos-small").mkdir(parents=True)
+    assert service._revision_for_status(
+        "NeoQuasar/Kronos-small", None, cache_only,
+    ) == "local-cache"
+
+
+def _fake_engine_with_revisions():
+    return service._Engine(
+        predictor=object(),
+        model_id="NeoQuasar/Kronos-small",
+        tokenizer_id="NeoQuasar/Kronos-Tokenizer-base",
+        device="cpu",
+        model_revision="c" * 40,
+        tokenizer_revision="d" * 40,
+    )
+
+
+def test_engine_status_and_responses_include_model_revisions(monkeypatch):
+    engine = _fake_engine_with_revisions()
+    monkeypatch.setattr(service, "_ENGINE", engine)
+    monkeypatch.setattr(service, "_requirements", lambda: (True, []))
+    monkeypatch.setitem(
+        sys.modules, "torch",
+        types.SimpleNamespace(
+            __version__="2.15.0",
+            cuda=types.SimpleNamespace(is_available=lambda: False),
+        ),
+    )
+    status = service.engine_status()
+    assert status["model_revision"] == "c" * 40
+    assert status["tokenizer_revision"] == "d" * 40
+
+    monkeypatch.setattr(service, "cn_today", lambda: date(2026, 12, 15))
+    monkeypatch.setattr(service, "_local_trading_days", lambda: set())
+    repo = _MetaRepo(end_date=date(2026, 12, 15), latest_daily=date(2026, 12, 15))
+
+    def fake_inference(bars, timestamps, pred_len, temperature, top_p, sample_count):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_inference)
+    payload = service.predict(repo, "600000.SH", timeframe="1d", lookback=64, pred_len=2)
+    assert payload["model"]["model_revision"] == "c" * 40
+    assert payload["model"]["tokenizer_revision"] == "d" * 40
+
+    def fake_backtest_inference(
+        bars, timestamps, pred_len, temperature, top_p, sample_count, seed=None,
+    ):
+        return _forecast_rows_for(timestamps, float(bars[-1]["close"]))
+
+    monkeypatch.setattr(service, "_run_inference", fake_backtest_inference)
+    backtest_payload = service.backtest(
+        _backtest_repo(), "600000.SH", date(2026, 2, 1), date(2026, 2, 20),
+        lookback=32, pred_len=2, step=5, max_windows=5,
+    )
+    assert backtest_payload["model"]["model_revision"] == "c" * 40
+    assert backtest_payload["model"]["tokenizer_revision"] == "d" * 40
