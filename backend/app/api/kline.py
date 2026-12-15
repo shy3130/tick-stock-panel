@@ -1112,6 +1112,13 @@ def get_minute_batch(request: Request, body: dict):
         if sym not in result:
             result[sym] = live
 
+    # 只在历史图表响应上补充均价口径。在合并补拉后、裁剪增量前取当天收盘。
+    if result and trade_date < cn_today():
+        for asset, syms in (("stock", stock_syms), ("etf", etf_syms)):
+            parts = {sym: result[sym] for sym in syms if sym in result}
+            if parts:
+                result.update(minute_adjust.chart_vwap_frames(parts, repo.store.data_dir, trade_date, asset))
+
     # since 增量过滤: 只回 >= since 的K (含动态最后一根), 无新增的 symbol 不回
     if since_dt is not None:
         result = {
@@ -1133,6 +1140,13 @@ def get_minute_batch(request: Request, body: dict):
         _batch_frames_json(result, "datetime", "%Y-%m-%dT%H:%M:%S", extra),
         pref_key="minute_batch_compress",
     )
+
+
+def _chart_minute_rows(repo, symbol: str, trade_date: date, asset_type: str, frame):
+    if trade_date < cn_today() and not frame.is_empty():
+        frames = minute_adjust.chart_vwap_frames({symbol: frame}, repo.store.data_dir, trade_date, asset_type)
+        frame = frames[symbol]
+    return frame.to_dicts()
 
 
 @router.get("/minute-range")
@@ -1201,7 +1215,7 @@ def get_minute_range(
         sessions.append({
             "date": trade_date.isoformat(),
             "prev_close": previous_closes.get(trade_date),
-            "rows": day.select(row_columns).to_dicts(),
+            "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, day.select(row_columns)),
             "partial": partial,
         })
 
@@ -1347,7 +1361,8 @@ def get_minute(
             request,
             {
                 "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-                "date": str(trade_date), "rows": df.to_dicts(), "source": "local",
+                "date": str(trade_date), "source": "local",
+                "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, df),
                 "asset_type": asset_type,
                 "price_limit": price_limit,
                 "prev_close": prev_close,
@@ -1365,7 +1380,8 @@ def get_minute(
             request,
             {
                 "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-                "date": str(trade_date), "rows": df.to_dicts(),
+                "date": str(trade_date),
+                "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, df),
                 "source": "local_partial",
                 "expected": expected, "actual": len(df),
                 "asset_type": asset_type,
@@ -1409,7 +1425,8 @@ def get_minute(
         request,
         {
             "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-            "date": str(trade_date), "rows": live_df.to_dicts() if has_live else [],
+            "date": str(trade_date),
+            "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, live_df) if has_live else [],
             "source": "live" if has_live else "none",
             "asset_type": asset_type,
             "price_limit": price_limit,

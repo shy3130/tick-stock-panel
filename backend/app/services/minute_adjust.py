@@ -10,7 +10,8 @@
 
 基准标记 data/kline_minute/.raw_basis:
 - 存在 → 分区已是原始口径: 读取应用复权投影, TickFlow 拉取 adjust='none'。
-- 不存在 → 旧基准 (拉取时前复权, 混合口径): 读取原样返回, 拉取维持 adjust='forward'。
+- 不存在 → 旧基准 (拉取时前复权, 混合口径): 仓库原样返回, 拉取维持 adjust='forward'。
+  历史图表接口单独附上均价换算比例，不改成交额或回测输入。
 - 迁移任务把全部分区换算为原始口径后创建标记; 失败不标记, 幂等可续跑。
 
 性能 (2026-09 本机实测, 133 万行/日真实分区):
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from datetime import date
+from datetime import date, datetime
 from datetime import time as wall_time
 from pathlib import Path
 
@@ -185,6 +186,42 @@ def _daily_close_lookup(daily_dir: Path, trade_day: date) -> dict[str, float] | 
     if df.is_empty():
         return None
     return dict(zip(df["symbol"].to_list(), df["close"].to_list(), strict=True))
+
+
+def chart_vwap_frames(
+    frames: dict[str, pl.DataFrame], data_dir: Path | str, trade_day: date, asset_type: str,
+) -> dict[str, pl.DataFrame]:
+    """给同一历史交易日的图表附上成交均价到分钟价格的换算比例。
+
+    旧库的成交额是原值，价格可能已按下载时的因子前复权。按每只证券实际
+    存下的收盘价与原始日收盘价求比，不能直接套用最新因子。每批只读一次
+    日线。缺失收盘依据时显式返回 null，避免把盘中最后一笔误当收盘价。
+    已迁移库的价和额在读取时已同步复权，直接使用。
+    """
+    if not frames or asset_type == "index" or minute_basis_is_raw(data_dir):
+        return frames
+    daily_dir = Path(data_dir) / ("kline_etf_daily" if asset_type == "etf" else "kline_daily")
+    closes = _daily_close_lookup(daily_dir, trade_day) or {}
+    session_end = datetime.combine(trade_day, wall_time(15))
+    result = frames.copy()
+    for symbol, bars in frames.items():
+        if bars.is_empty() or "amount" not in bars.columns:
+            continue
+        raw = closes.get(symbol)
+        factor = None
+        if raw and raw > 0:
+            # 正常分区已按时间排序。若有盘后记录，也只认当天 15:00 的收盘价。
+            if bars["datetime"][-1] == session_end:
+                close = bars["close"][-1]
+            else:
+                end = bars.filter(pl.col("datetime") == session_end)
+                close = end["close"][-1] if end.height else None
+            if close and MIN_ANCHOR_RATIO < close / raw < MAX_ANCHOR_RATIO:
+                factor = close / raw
+                if abs(factor - 1.0) <= 1e-12:
+                    continue
+        result[symbol] = bars.with_columns(pl.lit(factor, dtype=pl.Float64).alias("vwap_factor"))
+    return result
 
 
 def _partition_anchor_ratio(minute_df: pl.DataFrame, daily_close: dict[str, float]) -> pl.DataFrame:

@@ -50,6 +50,19 @@ it('与详情图一样按累计成交额和成交股数画均价，早盘放量�
   expect(price.getAttribute('points')).toBe('0.0,3.0 50.0,103.0 100.0,43.0')
 })
 
+it('历史小图只换算均价，等价成交时黄线与价格线重合', () => {
+  const rows = mkRows(3, 8, 0).map(row => ({ ...row, amount: 100000, vwap_factor: 0.8 }))
+  const host = renderChart({ rows, prevClose: 7, width: 100, height: 106 })
+  const [average, price] = host.querySelectorAll('polyline')
+  expect(average.getAttribute('points')).toBe(price.getAttribute('points'))
+})
+
+it('历史行情缺少收盘依据时保留价格，不显示未经换算的均价', () => {
+  const rows = mkRows(3, 8, 0).map(row => ({ ...row, amount: 100000, vwap_factor: null }))
+  const host = renderChart({ rows, prevClose: 7, width: 100, height: 106 })
+  expect(host.querySelectorAll('polyline')).toHaveLength(1)
+})
+
 it('开头无成交时保留原分钟位置，成交额缺失后停止画均价，价格线继续', () => {
   const rows = mkRows(5, 10, 0).map((row, i) => ({
     ...row, volume: i === 0 ? 0 : 1, amount: i === 0 ? 0 : i === 3 ? null : 1000,

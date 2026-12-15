@@ -2,6 +2,28 @@ import { expect, it } from 'vitest'
 import { buildIntradayModel, intradayTimeLabel, minuteTime, timeKey, validDailyRows } from './lightweight-model'
 import { FULL_DAY_TIMES } from './intraday-chart'
 
+it('交易回放按分时价格口径显示累计均价，保留原成交额并在除权日重置', () => {
+  const date = '2026-08-03'
+  const close = 8.722487333367807
+  const vwap_factor = close / 8.94
+  const open = 8.70 * vwap_factor
+  const rows = [
+    { datetime: date + ' 09:30:00', open, high: open, low: open, close: open, volume: 165, amount: 143550, vwap_factor },
+    // 将余下的成交合并为一条记录，保留全天的量、额和收盘价。
+    { datetime: date + ' 15:00:00', open, high: 8.75, low: open, close, volume: 56526 - 165, amount: 50221103 - 143550, vwap_factor },
+  ]
+  const model = buildIntradayModel([
+    { date, prev_close: 8.58589, rows },
+    { date: '2026-09-09', prev_close: 8.02, rows: [
+      { datetime: '2026-09-09 09:30:00', open: 8.03, high: 8.03, low: 8.03, close: 8.03, volume: 320, amount: 256960 },
+    ] },
+  ])
+  expect(model.points.get(date + ' 09:30')?.average).toBeCloseTo(8.4883266, 6)
+  expect(model.points.get(date + ' 15:00')?.average).toBeCloseTo(8.66843748, 6)
+  expect(model.points.get(date + ' 15:00')?.row.amount).toBe(50221103 - 143550)
+  expect(model.latest?.average).toBeCloseTo(8.03)
+})
+
 it('never turns aggregate index turnover into a fictitious index-point average', () => {
   const rows = [{ datetime: '2026-11-06 09:30:00', open: 5059.65, high: 5160.75, low: 5059.65,
     close: 5128.90, volume: 567329187, amount: 906563120224 }]

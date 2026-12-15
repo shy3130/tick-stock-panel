@@ -108,6 +108,43 @@ def _client(repo, capset: CapabilitySet | None = None) -> TestClient:
     return TestClient(app)
 
 
+def test_historical_vwap_uses_same_basis_in_replay_range_and_list(tmp_path, monkeypatch):
+    day = _TRADE_DATE
+    monkeypatch.setattr(kline, "cn_today", lambda: day + timedelta(days=1))
+    raw_close, chart_close = 8.94, 8.722487333367807
+    times = [datetime.combine(day, datetime.min.time()) + timedelta(
+        minutes=9 * 60 + 31 + i + (90 if i >= 120 else 0)
+    ) for i in range(240)]
+    bars = _minute_rows().with_columns(
+        pl.Series("datetime", times),
+        *(pl.lit(chart_close).alias(col) for col in ("open", "high", "low", "close")),
+        pl.lit(raw_close * 100_000).alias("amount"),
+    )
+    part = tmp_path / "kline_daily" / f"date={day}"
+    part.mkdir(parents=True)
+    pl.DataFrame({"symbol": [_SYMBOL], "close": [raw_close]}).write_parquet(part / "part.parquet")
+    repo = _DetailRepo(bars)
+    repo.store.data_dir = tmp_path
+    repo.get_etf_symbol_set = set
+    repo.get_minute_batch = MagicMock(return_value=bars)
+    caps = CapabilitySet()
+    caps.grant(Cap.INTRADAY_UNIVERSE)
+    client = _client(repo, caps)
+    detail = client.get(f"/api/kline/minute?symbol={_SYMBOL}&date={day}").json()["rows"]
+    history = client.get(f"/api/kline/minute-range?symbol={_SYMBOL}&as_of={day}&days=5").json()
+    batch = client.post("/api/kline/minute-batch", json={"symbols": [_SYMBOL], "date": str(day)}).json()
+    for rows in (detail, history["sessions"][0]["rows"], batch["data"][_SYMBOL]):
+        assert len(rows) == 240
+        for r in (rows[0], rows[-1]):
+            assert r["close"] == chart_close
+            assert r["amount"] == raw_close * 100_000
+            assert r["vwap_factor"] == pytest.approx(chart_close / raw_close)
+
+    monkeypatch.setattr(kline, "cn_today", lambda: day)
+    today = client.get(f"/api/kline/minute?symbol={_SYMBOL}&date={day}").json()["rows"]
+    assert "vwap_factor" not in today[0]
+
+
 @pytest.mark.parametrize(
     ("path", "daily_compress", "minute_compress"),
     [

@@ -124,6 +124,42 @@ def test_apply_adjustment_etf_routing(tmp_path):
     assert abs(out["close"][0] - 10.0 * RATIO_BEFORE) < 1e-9
 
 
+def test_legacy_chart_vwap_matches_minute_price_without_rewriting_turnover(tmp_path):
+    """旧库价格按下载当时的因子复权。不能再用今天的因子复权一次。"""
+    day = date(2026, 6, 30)
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR), (AA, date(2026, 9, 1), 2.0)])
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 6.0})
+    adjusted = _completed_minutes(AA, day, 10.0).with_columns(
+        pl.col(c) * RATIO_BEFORE for c in minute_adjust.PRICE_COLS
+    )
+    original = _completed_minutes(BB, day, 6.0)
+    frames = {AA: adjusted, BB: original}
+    chart = minute_adjust.chart_vwap_frames(frames, tmp_path, day, "stock")
+    assert chart[AA]["vwap_factor"].to_list() == pytest.approx([0.8] * 3)
+    assert chart[AA].drop("vwap_factor").equals(adjusted)
+    assert chart[BB] is original
+    assert "vwap_factor" not in frames[AA].columns
+
+    # 已迁移的库在仓库层对价和额一起投影，不能重复折算。
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    assert minute_adjust.chart_vwap_frames(frames, tmp_path, day, "stock") is frames
+
+
+def test_legacy_chart_vwap_requires_a_reliable_close_and_uses_etf_daily(tmp_path):
+    day = date(2026, 6, 30)
+    _write_daily_partition(tmp_path, day, {AA: 5.0})
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 0.0}, etf=True)
+    bars = _completed_minutes(AA, day, 8.0)
+    frames = {AA: bars, BB: _completed_minutes(BB, day, 7.0)}
+    chart = minute_adjust.chart_vwap_frames(frames, tmp_path, day, "etf")
+    assert chart[AA]["vwap_factor"][0] == pytest.approx(0.8)
+    assert chart[BB]["vwap_factor"].null_count() == 3
+    # 缺 15:00 的部分行情，不能把 14:59 的价格当作收盘价。
+    partial = minute_adjust.chart_vwap_frames({AA: bars.head(2)}, tmp_path, day, "etf")[AA]
+    assert partial["vwap_factor"].null_count() == 2
+    assert minute_adjust.chart_vwap_frames(frames, tmp_path, day, "index") is frames
+
+
 # ================================================================
 # 基准标记与读取门控
 # ================================================================

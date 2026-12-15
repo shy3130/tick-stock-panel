@@ -283,6 +283,8 @@ export interface MinuteKlineRow {
   close: number
   volume: number
   amount: number | null
+  /** 历史成交均价转为分钟价格的比例。省略表示同口径，null 表示无法确认。 */
+  vwap_factor?: number | null
 }
 
 export interface MinuteKlineSession {
