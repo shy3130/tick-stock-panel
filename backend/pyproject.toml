@@ -116,5 +116,9 @@ ignore = [
     "RUF003",  # Comment contains ambiguous unicode character
 ]
 
+[tool.ruff.lint.per-file-ignores]
+# Vendored upstream Kronos model code (MIT); keep it byte-close to upstream.
+"app/kronos/model/*.py" = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF", "BLE"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

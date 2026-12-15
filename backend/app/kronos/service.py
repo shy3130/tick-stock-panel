@@ -1,0 +1,1196 @@
+"""Kronos 量价预测服务。
+
+职责:
+  1. 从仓库读取指定标的最近 N 根 K 线 (股票/ETF/指数, 日线/月线/1/5/15/30/60 分钟)。
+  2. 在仓库边界外做周期聚合 (分钟线合成、日线合成月线), 不在页面或 API 层直接读文件。
+  3. 懒加载 Kronos 模型, 首次使用下载权重 (约 115MB) 并缓存到 data/kronos/hub。
+  4. 生成未来 K 线, 并计算可复核的量价指标与中文解读。
+
+不知道: HTTP 路由、前端状态、模型训练。Kronos 权重来自 NeoQuasar (MIT);
+本目录 model/ 是上游 shiyu-coder/Kronos 的只读副本, 仅调整了相对导入。
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import logging
+import math
+import os
+import threading
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from datetime import time as dt_time
+from pathlib import Path
+from typing import Any
+
+import polars as pl
+
+from app.config import settings
+from app.market_time import cn_today
+from app.price_limits import board_limit_pct
+
+logger = logging.getLogger(__name__)
+
+MIN_CONTEXT = 32
+MAX_CONTEXT = 512
+MAX_PRED_LEN = 60
+DEFAULT_MODEL = "NeoQuasar/Kronos-small"
+DEFAULT_TOKENIZER = "NeoQuasar/Kronos-Tokenizer-base"
+DEFAULT_PRED_LEN = 10
+
+_MORNING_OPEN = 9 * 3600 + 30 * 60
+_MORNING_CLOSE = 11 * 3600 + 30 * 60
+_AFTERNOON_OPEN = 13 * 3600
+_AFTERNOON_CLOSE = 15 * 3600
+_MORNING_MINUTES = 120
+_AFTERNOON_MINUTES = 120
+
+
+@dataclass(frozen=True)
+class TimeframeSpec:
+    label: str
+    minutes: int | None
+    intraday: bool
+    default_lookback: int
+
+    @property
+    def bars_per_day(self) -> int:
+        if not self.minutes:
+            return 1
+        return 240 // self.minutes
+
+
+TIMEFRAMES: dict[str, TimeframeSpec] = {
+    "1m": TimeframeSpec("1 分钟", 1, True, 240),
+    "5m": TimeframeSpec("5 分钟", 5, True, 240),
+    "15m": TimeframeSpec("15 分钟", 15, True, 240),
+    "30m": TimeframeSpec("30 分钟", 30, True, 240),
+    "60m": TimeframeSpec("60 分钟", 60, True, 240),
+    "1d": TimeframeSpec("日线", None, False, 250),
+    "1M": TimeframeSpec("月线", None, False, 120),
+}
+
+
+class KronosUnavailableError(RuntimeError):
+    """运行依赖或模型权重不可用。"""
+
+
+class KronosDataError(ValueError):
+    """标的数据不足或数据口径无法用于预测。"""
+
+
+# ================================================================
+# 周期聚合
+# ================================================================
+
+
+def _with_amount(df: pl.DataFrame) -> pl.DataFrame:
+    if "amount" not in df.columns:
+        return df.with_columns((pl.col("close") * pl.col("volume")).alias("amount"))
+    return df
+
+
+def resample_intraday(df: pl.DataFrame, minutes: int) -> pl.DataFrame:
+    """把分钟 K 聚合成 5/15/30/60 分钟 K。
+
+    A 股上午 09:30-11:30、下午 13:00-15:00 分开成桶, 不跨午休。
+    分钟 K 的 datetime 按北京时间墙钟保存; 桶时间取桶结束时刻 (09:35/11:30/...)。
+    """
+    if df.is_empty():
+        return df
+    if minutes <= 1:
+        return df
+
+    required = {"datetime", "open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise KronosDataError(f"分钟 K 缺少字段: {', '.join(sorted(missing))}")
+    df = _with_amount(df.select(
+        "datetime", "open", "high", "low", "close", "volume", "amount"
+    ).sort("datetime"))
+
+    seconds = (
+        pl.col("datetime").dt.hour().cast(pl.Int64) * 3600
+        + pl.col("datetime").dt.minute().cast(pl.Int64) * 60
+        + pl.col("datetime").dt.second().cast(pl.Int64)
+    )
+    morning = (seconds >= _MORNING_OPEN) & (seconds <= _MORNING_CLOSE)
+    afternoon = (seconds >= _AFTERNOON_OPEN) & (seconds <= _AFTERNOON_CLOSE)
+    elapsed = (
+        pl.when(morning).then(seconds - _MORNING_OPEN)
+        .otherwise(seconds - _AFTERNOON_OPEN)
+    )
+    bucket_index = (
+        (elapsed.cast(pl.Float64) / float(minutes * 60))
+        .ceil()
+        .clip(lower_bound=1)
+        .cast(pl.Int64)
+    )
+    bucket_seconds = (
+        pl.when(morning).then(_MORNING_OPEN + bucket_index * minutes * 60)
+        .otherwise(_AFTERNOON_OPEN + bucket_index * minutes * 60)
+    )
+    bucket = pl.datetime(
+        year=pl.col("datetime").dt.year(),
+        month=pl.col("datetime").dt.month(),
+        day=pl.col("datetime").dt.day(),
+        hour=(bucket_seconds // 3600).cast(pl.Int64),
+        minute=((bucket_seconds % 3600) // 60).cast(pl.Int64),
+        second=pl.lit(0).cast(pl.Int64),
+    )
+
+    return (
+        df.filter(morning | afternoon)
+        .with_columns(bucket.alias("_bucket"))
+        .group_by("_bucket")
+        .agg(
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("volume").sum().alias("volume"),
+            pl.col("amount").sum().alias("amount"),
+        )
+        .sort("_bucket")
+        .rename({"_bucket": "datetime"})
+    )
+
+
+def resample_daily_to_monthly(df: pl.DataFrame) -> pl.DataFrame:
+    """日 K 聚合成月 K; 月线日期取该月最后一个交易日。"""
+    if df.is_empty():
+        return df
+    required = {"date", "open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns)
+    if missing:
+        raise KronosDataError(f"日 K 缺少字段: {', '.join(sorted(missing))}")
+    df = _with_amount(df.select(
+        "date", "open", "high", "low", "close", "volume", "amount"
+    ).sort("date"))
+    return (
+        df.with_columns(pl.col("date").dt.truncate("1mo").alias("_month"))
+        .group_by("_month")
+        .agg(
+            pl.col("open").first().alias("open"),
+            pl.col("high").max().alias("high"),
+            pl.col("low").min().alias("low"),
+            pl.col("close").last().alias("close"),
+            pl.col("volume").sum().alias("volume"),
+            pl.col("amount").sum().alias("amount"),
+            pl.col("date").max().alias("date"),
+        )
+        .sort("_month")
+        .drop("_month")
+    )
+
+
+# ================================================================
+# 数据加载
+# ================================================================
+
+
+def _daily_bounds(timeframe: str, lookback: int) -> tuple[date, date]:
+    end = cn_today()
+    if timeframe == "1M":
+        return end - timedelta(days=lookback * 32 + 120), end
+    return end - timedelta(days=lookback * 2 + 60), end
+
+
+def _intraday_dates(repo, asset_type: str, symbol: str, lookback: int, spec: TimeframeSpec) -> list[date]:
+    """用日线日期确定需要读取的分钟分区; 日线缺失时退化为自然日扫描。"""
+    days_needed = math.ceil(lookback / max(spec.bars_per_day, 1)) + 5
+    end = cn_today()
+    start = end - timedelta(days=days_needed * 2 + 20)
+    try:
+        daily = repo.get_daily_asset(asset_type, symbol, start, end, columns=["date"])
+        if not daily.is_empty():
+            values = sorted({v for v in daily["date"].to_list() if isinstance(v, date)})
+            # 日线若明显落后于分钟数据, 用自然日范围兜底, 避免漏掉最新分钟分区。
+            if values and (end - values[-1]).days <= 14:
+                return values[-days_needed:]
+    except Exception as exc:  # noqa: BLE001 - 日线只是索引, 失败时回退分钟范围扫描
+        logger.info("Kronos 读取分钟分区日期失败, 回退范围扫描: %s", exc)
+    return [start + timedelta(days=i) for i in range((end - start).days + 1)]
+
+
+def _select_minute_columns(df: pl.DataFrame) -> pl.DataFrame:
+    keep = ("datetime", "open", "high", "low", "close", "volume", "amount")
+    if "amount" not in df.columns and {"close", "volume"} <= set(df.columns):
+        df = df.with_columns((pl.col("close") * pl.col("volume")).alias("amount"))
+    return df.select([column for column in keep if column in df.columns])
+
+
+def load_history(repo, symbol: str, timeframe: str, lookback: int) -> tuple[list[dict[str, Any]], str]:
+    """返回 (最近 N 根 K 线, 资产类型)。数据不足由调用方判断。"""
+    spec = TIMEFRAMES[timeframe]
+    asset_type = repo.resolve_asset_type(symbol)
+    start, end = _daily_bounds(timeframe, lookback)
+    if spec.intraday:
+        days_needed = math.ceil(lookback / max(spec.bars_per_day, 1)) + 5
+        start = end - timedelta(days=days_needed * 2 + 20)
+
+    if spec.intraday:
+        dates = _intraday_dates(repo, asset_type, symbol, lookback, spec)
+        df = pl.DataFrame()
+        if dates and hasattr(repo, "get_minute_by_dates"):
+            try:
+                df = repo.get_minute_by_dates([symbol], dates, asset_type)
+            except Exception as exc:  # noqa: BLE001 - 分区路径不可用时回退范围扫描
+                logger.info("Kronos 按日期读取分钟 K 失败, 回退范围扫描: %s", exc)
+        if df.is_empty():
+            df = repo.get_minute_range([symbol], start, end, asset_type)
+        if df.is_empty():
+            raise KronosDataError(
+                f"{symbol} 没有 {spec.label} K 线数据; 请先在数据页同步分钟 K 后重试"
+            )
+        if "symbol" in df.columns:
+            df = df.filter(pl.col("symbol") == symbol)
+        df = _select_minute_columns(df)
+        if spec.minutes and spec.minutes > 1:
+            df = resample_intraday(df, spec.minutes)
+        source = df
+    else:
+        df = repo.get_daily_asset(asset_type, symbol, start, end)
+        if df.is_empty():
+            raise KronosDataError(f"{symbol} 没有日 K 数据; 请先同步日 K 后重试")
+        keep = [c for c in ("date", "open", "high", "low", "close", "volume", "amount") if c in df.columns]
+        df = df.select(keep).sort("date")
+        if timeframe == "1M":
+            df = resample_daily_to_monthly(df)
+        source = df
+
+    if source.is_empty():
+        raise KronosDataError(f"{symbol} 的 {spec.label} K 线为空")
+    return _clean_rows(source.tail(lookback)), asset_type
+
+
+def _clean_rows(df: pl.DataFrame) -> list[dict[str, Any]]:
+    """清洗 OHLCV 并转成 JSON 安全的行; 时间列统一为 t。"""
+    time_col = "datetime" if "datetime" in df.columns else "date"
+    df = _with_amount(df)
+    df = df.with_columns([
+        pl.col("open").cast(pl.Float64),
+        pl.col("high").cast(pl.Float64),
+        pl.col("low").cast(pl.Float64),
+        pl.col("close").cast(pl.Float64),
+        pl.col("volume").cast(pl.Float64).fill_null(0.0).fill_nan(0.0).clip(lower_bound=0.0),
+        pl.col("amount").cast(pl.Float64).fill_null(0.0).fill_nan(0.0).clip(lower_bound=0.0),
+    ]).filter(pl.col("close").is_finite() & (pl.col("close") > 0))
+    # 部分历史分钟 K 没有真实 open; 用当日收盘兜底, 避免整段被当成无数据。
+    df = df.with_columns(
+        pl.when(pl.col("open").is_finite() & (pl.col("open") > 0))
+        .then(pl.col("open")).otherwise(pl.col("close")).alias("open")
+    ).with_columns([
+        pl.when(pl.col("high").is_finite()).then(pl.col("high"))
+        .otherwise(pl.max_horizontal("open", "close")).alias("high"),
+        pl.when(pl.col("low").is_finite() & (pl.col("low") > 0))
+        .then(pl.col("low")).otherwise(pl.min_horizontal("open", "close")).alias("low"),
+    ]).drop_nulls(["open", "high", "low", "close"])
+    df = df.with_columns([
+        pl.max_horizontal("open", "high", "low", "close").alias("high"),
+        pl.min_horizontal("open", "high", "low", "close").alias("low"),
+    ])
+
+    out: list[dict[str, Any]] = []
+    for row in df.select(
+        time_col, "open", "high", "low", "close", "volume", "amount"
+    ).to_dicts():
+        raw_t = row.pop(time_col)
+        t = raw_t.isoformat() if hasattr(raw_t, "isoformat") else str(raw_t)
+        out.append({"t": t, **row})
+    return out
+
+
+# ================================================================
+# 未来时间轴
+# ================================================================
+
+
+def _is_weekday(value: date) -> bool:
+    return value.weekday() < 5
+
+
+def future_timestamps(timeframe: str, last_t: str, count: int) -> list[str]:
+    """生成未来时间轴。
+
+    日线/分钟线按工作日近似 (节假日未在本地日历覆盖时不会误判为交易日, 仅用于
+    预测坐标; 模型输出不参与成交/回测)。月线取未来自然月的月末。
+    """
+    spec = TIMEFRAMES[timeframe]
+    if count <= 0:
+        return []
+
+    if timeframe == "1M":
+        cursor = datetime.fromisoformat(last_t).date().replace(day=1)
+        out: list[str] = []
+        while len(out) < count:
+            cursor = (cursor + timedelta(days=32)).replace(day=1)
+            month_end = cursor + timedelta(days=31)
+            month_end = month_end.replace(day=1) - timedelta(days=1)
+            out.append(month_end.isoformat())
+        return out
+
+    if timeframe == "1d":
+        cursor = datetime.fromisoformat(last_t).date()
+        out = []
+        while len(out) < count:
+            cursor += timedelta(days=1)
+            if _is_weekday(cursor):
+                out.append(cursor.isoformat())
+        return out
+
+    # 分钟线: 上午 09:30-11:30 / 下午 13:00-15:00 分别成桶
+    last = datetime.fromisoformat(last_t)
+    minutes = spec.minutes or 1
+    morning_ends = [
+        _MORNING_OPEN + i * minutes * 60 for i in range(1, _MORNING_MINUTES // minutes + 1)
+    ]
+    afternoon_ends = [
+        _AFTERNOON_OPEN + i * minutes * 60 for i in range(1, _AFTERNOON_MINUTES // minutes + 1)
+    ]
+    out = []
+    cursor = last.date()
+    while len(out) < count:
+        if not _is_weekday(cursor):
+            cursor += timedelta(days=1)
+            continue
+        for seconds in morning_ends + afternoon_ends:
+            moment = datetime.combine(cursor, dt_time()) + timedelta(seconds=seconds)
+            if moment <= last:
+                continue
+            out.append(moment.isoformat(timespec="seconds"))
+            if len(out) >= count:
+                break
+        cursor += timedelta(days=1)
+    return out
+
+
+# ================================================================
+# 模型与推理
+# ================================================================
+
+
+@dataclass
+class _Engine:
+    predictor: Any
+    model_id: str
+    tokenizer_id: str
+    device: str
+
+
+_ENGINE_LOCK = threading.Lock()
+_INFER_LOCK = threading.Lock()
+_ENGINE: _Engine | None = None
+
+
+def _requirements() -> tuple[bool, list[str]]:
+    missing = [
+        package for package in ("torch", "pandas", "einops", "huggingface_hub", "safetensors")
+        if importlib.util.find_spec(package) is None
+    ]
+    return not missing, missing
+
+
+def model_cache_dir() -> Path:
+    path = settings.data_dir / "kronos" / "hub"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _model_id() -> str:
+    return os.environ.get("TSP_KRONOS_MODEL", DEFAULT_MODEL)
+
+
+def _tokenizer_id() -> str:
+    return os.environ.get("TSP_KRONOS_TOKENIZER", DEFAULT_TOKENIZER)
+
+
+def _device() -> str:
+    explicit = os.environ.get("TSP_KRONOS_DEVICE", "").strip()
+    if explicit:
+        return explicit
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda:0"
+        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            return "mps"
+    except Exception:  # noqa: BLE001 - 仅设备探测, 导入失败由依赖检查负责
+        pass
+    return "cpu"
+
+
+def _load_pretrained(cls, model_id: str, cache_dir: Path):
+    """兼容 HF 仓库 ID 与本地目录 (config.json + model.safetensors)。"""
+    local = Path(model_id).expanduser()
+    if local.is_dir():
+        from safetensors.torch import load_file
+
+        config = json.loads((local / "config.json").read_text(encoding="utf-8"))
+        model = cls(**config)
+        model.load_state_dict(load_file(str(local / "model.safetensors")))
+        return model
+    # 先用本地缓存: 离线/内网部署时 HF 不可达, 不能让 HEAD 重试把请求拖到超时。
+    try:
+        return cls.from_pretrained(model_id, cache_dir=str(cache_dir), local_files_only=True)
+    except Exception as exc:  # noqa: BLE001 - 缓存未命中才需要联网下载
+        logger.info("Kronos 本地缓存未命中, 尝试下载 %s: %s", model_id, exc)
+    return cls.from_pretrained(model_id, cache_dir=str(cache_dir))
+
+
+def _get_engine() -> _Engine:
+    global _ENGINE
+    if _ENGINE is not None:
+        return _ENGINE
+    # 首次加载可能持续数十秒到数分钟; 不阻塞其他请求线程, 让后来者明确重试。
+    if not _ENGINE_LOCK.acquire(blocking=False):
+        raise KronosUnavailableError("Kronos 模型正在首次加载, 请稍后重试")
+    try:
+        if _ENGINE is not None:
+            return _ENGINE
+        available, missing = _requirements()
+        if not available:
+            raise KronosUnavailableError(
+                "Kronos 运行依赖未安装: "
+                + ", ".join(missing)
+                + "; 在 backend 目录执行 `uv pip install -r requirements-kronos.txt` 后重启"
+            )
+        try:
+            import torch  # noqa: F401 - 显式确认 torch 可导入
+
+            from app.kronos.model import Kronos, KronosPredictor, KronosTokenizer
+
+            cache_dir = model_cache_dir()
+            model_id = _model_id()
+            tokenizer_id = _tokenizer_id()
+            tokenizer = _load_pretrained(KronosTokenizer, tokenizer_id, cache_dir)
+            model = _load_pretrained(Kronos, model_id, cache_dir)
+            model.eval()
+            device = _device()
+            predictor = KronosPredictor(model, tokenizer, device=device, max_context=MAX_CONTEXT)
+            _ENGINE = _Engine(predictor, model_id, tokenizer_id, device)
+            logger.info("Kronos 模型已加载: model=%s tokenizer=%s device=%s", model_id, tokenizer_id, device)
+            return _ENGINE
+        except KronosUnavailableError:
+            raise
+        except Exception as exc:
+            logger.exception("Kronos 模型加载失败")
+            raise KronosUnavailableError(f"Kronos 模型加载失败: {exc}") from exc
+    finally:
+        _ENGINE_LOCK.release()
+
+
+def engine_status() -> dict[str, Any]:
+    available, missing = _requirements()
+    engine = _ENGINE
+    status: dict[str, Any] = {
+        "available": available,
+        "reason": None if available else "未安装: " + ", ".join(missing),
+        "model": _model_id(),
+        "tokenizer": _tokenizer_id(),
+        "cache_dir": str(model_cache_dir()),
+        "loaded": engine is not None,
+        "device": engine.device if engine else None,
+    }
+    if available:
+        try:
+            import torch
+
+            status["torch"] = torch.__version__
+            status["cuda"] = bool(torch.cuda.is_available())
+        except Exception as exc:  # noqa: BLE001 - 状态接口不因探测失败而不可用
+            status["torch_error"] = str(exc)
+    return status
+
+
+def _repair_forecast(values: list[float]) -> list[float]:
+    """只做非负与 OHLC 一致性修正, 不做涨跌停裁剪 (避免伪装成交易所约束)。"""
+    out: list[float] = []
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = 0.0
+        out.append(number if math.isfinite(number) else 0.0)
+    return out
+
+
+def _forecast_rows(pred_df, timestamps: list[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    values = pred_df[["open", "high", "low", "close", "volume", "amount"]].to_numpy().tolist()
+    for timestamp, item in zip(timestamps, values, strict=False):
+        open_, high, low, close, volume, amount = _repair_forecast(item)
+        # 模型输出可能破坏 OHLC 关系; 只修正到可绘制的合法 K 线, 不做涨跌停裁剪。
+        open_ = max(open_, 1e-6)
+        close = max(close, 1e-6)
+        high = max(high, open_, close, 1e-6)
+        low = min(max(low, 1e-6), open_, close, high)
+        high = max(high, low)
+        rows.append({
+            "t": timestamp,
+            "open": round(open_, 4),
+            "high": round(high, 4),
+            "low": round(low, 4),
+            "close": round(close, 4),
+            "volume": round(max(volume, 0.0), 2),
+            "amount": round(max(amount, 0.0), 2),
+        })
+    return rows
+
+
+def _clip_daily_forecast(
+    forecast: list[dict[str, Any]], previous_close: float, symbol: str, asset_type: str,
+) -> tuple[list[dict[str, Any]], float | None, bool]:
+    """日线预测按板块涨跌停上限做近似修正。
+
+    Kronos 是零样本生成模型, 单根日 K 可能给出超过交易所限制的跳空。这里只约束
+    日线预测的单根价格区间; 分钟线需要按交易日累计约束, 月线不适用单日涨跌停。
+    使用前复权价格计算名义涨跌幅, 除权日附近是近似值。
+    """
+    if asset_type not in ("stock", "etf"):
+        return forecast, None, False
+    limit = board_limit_pct(symbol)
+    prev = previous_close
+    clipped = False
+    out: list[dict[str, Any]] = []
+    for row in forecast:
+        upper = prev * (1.0 + limit)
+        lower = prev * (1.0 - limit)
+        open_, high, low, close = (float(row[key]) for key in ("open", "high", "low", "close"))
+        if any(value > upper or value < lower for value in (open_, high, low, close)):
+            clipped = True
+        open_ = min(max(open_, lower), upper)
+        close = min(max(close, lower), upper)
+        high = min(max(high, open_, close), upper)
+        low = max(min(low, open_, close), lower)
+        high = max(high, low)
+        prev = close
+        out.append({
+            **row,
+            "open": round(open_, 4),
+            "high": round(high, 4),
+            "low": round(low, 4),
+            "close": round(close, 4),
+        })
+    return out, limit, clipped
+
+
+def _run_inference(bars: list[dict[str, Any]], timestamps: list[str], pred_len: int,
+                   temperature: float, top_p: float, sample_count: int,
+                   seed: int | None = None) -> list[dict[str, Any]]:
+    import pandas as pd
+
+    engine = _get_engine()
+    frame = pd.DataFrame({
+        "open": [b["open"] for b in bars],
+        "high": [b["high"] for b in bars],
+        "low": [b["low"] for b in bars],
+        "close": [b["close"] for b in bars],
+        "volume": [b["volume"] for b in bars],
+        "amount": [b["amount"] for b in bars],
+    })
+    x_timestamp = pd.Series(pd.to_datetime([b["t"] for b in bars]))
+    y_timestamp = pd.Series(pd.to_datetime(timestamps))
+    with _INFER_LOCK:
+        if seed is not None:
+            import torch
+
+            torch.manual_seed(seed)
+        pred_df = engine.predictor.predict(
+            df=frame,
+            x_timestamp=x_timestamp,
+            y_timestamp=y_timestamp,
+            pred_len=pred_len,
+            T=temperature,
+            top_p=top_p,
+            sample_count=sample_count,
+            verbose=False,
+        )
+    return _forecast_rows(pred_df, timestamps)
+
+
+# ================================================================
+# 量价指标与解读
+# ================================================================
+
+
+def _mean(values: list[float]) -> float | None:
+    return sum(values) / len(values) if values else None
+
+
+def _std_pct(values: list[float]) -> float | None:
+    if len(values) < 2:
+        return None
+    mean = sum(values) / len(values)
+    variance = sum((v - mean) ** 2 for v in values) / len(values)
+    return math.sqrt(variance) * 100.0
+
+
+def _returns(closes: list[float]) -> list[float]:
+    return [
+        closes[i] / closes[i - 1] - 1.0
+        for i in range(1, len(closes))
+        if closes[i - 1] > 0
+    ]
+
+
+def _slope_pct(closes: list[float], base: float) -> float | None:
+    if len(closes) < 2 or base <= 0:
+        return None
+    n = len(closes)
+    x_mean = (n - 1) / 2.0
+    y_mean = sum(closes) / n
+    denominator = sum((i - x_mean) ** 2 for i in range(n))
+    if denominator == 0:
+        return None
+    slope = sum((i - x_mean) * (value - y_mean) for i, value in enumerate(closes)) / denominator
+    return slope / base * 100.0
+
+
+def _max_drawdown_pct(closes: list[float]) -> float | None:
+    if not closes:
+        return None
+    peak = closes[0]
+    worst = 0.0
+    for close in closes:
+        peak = max(peak, close)
+        if peak > 0:
+            worst = min(worst, close / peak - 1.0)
+    return worst * 100.0
+
+
+def _volume_state(ratio: float | None) -> str:
+    if ratio is None:
+        return "量能未知"
+    if ratio >= 1.2:
+        return "放量"
+    if ratio <= 0.8:
+        return "缩量"
+    return "平量"
+
+
+def compute_metrics(history: list[dict[str, Any]], forecast: list[dict[str, Any]]) -> dict[str, Any]:
+    if not history or not forecast:
+        return {}
+    hist_close = [float(b["close"]) for b in history]
+    fore_close = [float(b["close"]) for b in forecast]
+    last_close = hist_close[-1]
+    forecast_close = fore_close[-1]
+    change = forecast_close / last_close - 1.0 if last_close > 0 else None
+    direction = "上涨" if change is not None and change > 0.01 else (
+        "下跌" if change is not None and change < -0.01 else "震荡"
+    )
+    recent_volume = [float(b["volume"]) for b in history[-min(5, len(history)):]]
+    forecast_volume = [float(b["volume"]) for b in forecast[:min(5, len(forecast))]]
+    hist_avg_volume = _mean(recent_volume)
+    fore_avg_volume = _mean(forecast_volume)
+    volume_ratio = (
+        fore_avg_volume / hist_avg_volume
+        if hist_avg_volume and hist_avg_volume > 0 and fore_avg_volume is not None
+        else None
+    )
+    hist_returns = _returns(hist_close[-min(20, len(hist_close)):])
+    fore_returns = _returns(fore_close)
+    highs = [float(b["high"]) for b in forecast]
+    lows = [float(b["low"]) for b in forecast]
+    up_bars = sum(1 for b in forecast if float(b["close"]) >= float(b["open"]))
+    return {
+        "last_close": round(last_close, 4),
+        "forecast_close": round(forecast_close, 4),
+        "change_abs": round(forecast_close - last_close, 4),
+        "change_pct": round(change * 100.0, 2) if change is not None else None,
+        "forecast_high": round(max(highs), 4),
+        "forecast_low": round(min(lows), 4),
+        "forecast_high_pct": round((max(highs) / last_close - 1.0) * 100.0, 2) if last_close > 0 else None,
+        "forecast_low_pct": round((min(lows) / last_close - 1.0) * 100.0, 2) if last_close > 0 else None,
+        "max_drawdown_pct": round(_max_drawdown_pct(fore_close), 2) if _max_drawdown_pct(fore_close) is not None else None,
+        "hist_vol_pct": round(_std_pct(hist_returns), 2) if _std_pct(hist_returns) is not None else None,
+        "forecast_vol_pct": round(_std_pct(fore_returns), 2) if _std_pct(fore_returns) is not None else None,
+        "volume_ratio": round(volume_ratio, 2) if volume_ratio is not None else None,
+        "volume_state": _volume_state(volume_ratio),
+        "direction": direction,
+        "up_bars": up_bars,
+        "down_bars": len(forecast) - up_bars,
+        "slope_pct": round(_slope_pct(fore_close, last_close), 3) if _slope_pct(fore_close, last_close) is not None else None,
+    }
+
+
+def build_analysis(metrics: dict[str, Any], timeframe: str, count: int) -> list[str]:
+    label = TIMEFRAMES[timeframe].label
+    if not metrics:
+        return []
+    lines: list[str] = []
+    change_pct = metrics.get("change_pct")
+    if change_pct is not None:
+        lines.append(
+            f"未来 {count} 根{label}的预测收盘为 {metrics['forecast_close']:.2f}, "
+            f"相对最新收盘 {metrics['last_close']:.2f} 变化 {change_pct:+.2f}%。"
+        )
+    high_pct = metrics.get("forecast_high_pct")
+    low_pct = metrics.get("forecast_low_pct")
+    if high_pct is not None and low_pct is not None:
+        lines.append(
+            f"预测区间最高 {metrics['forecast_high']:.2f} ({high_pct:+.2f}%), "
+            f"最低 {metrics['forecast_low']:.2f} ({low_pct:+.2f}%)。"
+        )
+    volume_ratio = metrics.get("volume_ratio")
+    if volume_ratio is not None:
+        if abs(volume_ratio - 1.0) < 0.005:
+            volume_text = "与最近 5 根均量基本持平"
+        else:
+            volume_text = (
+                f"较最近 5 根{label}均量{'放大' if volume_ratio > 1 else '缩减'} "
+                f"{abs(volume_ratio - 1) * 100:.1f}%"
+            )
+        lines.append(
+            f"预测量能{volume_text}, 量价组合为「{metrics['volume_state']}{metrics['direction']}」。"
+        )
+    hist_vol = metrics.get("hist_vol_pct")
+    fore_vol = metrics.get("forecast_vol_pct")
+    if hist_vol is not None and fore_vol is not None:
+        if abs(fore_vol - hist_vol) < 0.005:
+            vol_text = "与最近 20 根历史波动率基本持平"
+        else:
+            vol_text = (
+                f"{'高于' if fore_vol > hist_vol else '低于'}最近 20 根历史波动率 {hist_vol:.2f}%"
+            )
+        lines.append(f"预测逐根波动率 {fore_vol:.2f}%, {vol_text}。")
+    drawdown = metrics.get("max_drawdown_pct")
+    if drawdown is not None:
+        lines.append(f"预测路径内部最大回撤 {drawdown:.2f}%, 可作为路径风险的参考。")
+    limit_pct = metrics.get("price_limit_pct")
+    if limit_pct is not None and metrics.get("limit_clipped"):
+        lines.append(
+            f"模型原始输出存在超出单日涨跌停的价格, 已按板块 ±{limit_pct:.2f}% 近似修正; "
+            "修正后的方向与幅度可能已偏离原始采样。"
+        )
+    elif limit_pct is not None:
+        lines.append(f"日线预测已按板块 ±{limit_pct:.2f}% 的单日涨跌停上限校验。")
+    lines.append(
+        f"预测 K 线中 {metrics['up_bars']} 根收阳、{metrics['down_bars']} 根收阴; "
+        "Kronos 为生成式模型, 多路径采样后再平均, 本结果不是概率保证。"
+    )
+    return lines
+
+
+# ================================================================
+# 历史区间准确率回测
+# ================================================================
+
+MAX_BACKTEST_WINDOWS = 120
+MAX_BACKTEST_STEPS = 20
+DEFAULT_BACKTEST_WINDOWS = 40
+
+
+def _load_backtest_bars(
+    repo, symbol: str, start_date: date, end_date: date, lookback: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """读取回测用的原始日 K。
+
+    不能用 enriched 前复权序列: 前复权因子包含评估区间之后的除权事件, 会让历史
+    回测产生未来函数。原始 OHLC 来自回测专用仓库入口, 量额沿用 enriched 原始单位。
+    """
+    asset_type = repo.resolve_asset_type(symbol)
+    if asset_type != "stock":
+        raise KronosDataError("历史准确率回测暂支持 A 股正股; ETF/指数请使用单次预测")
+    context_start = start_date - timedelta(days=lookback * 2 + 90)
+    try:
+        raw = repo.get_backtest_raw_daily([symbol], context_start, end_date)
+    except Exception as exc:
+        raise KronosDataError(f"{symbol} 原始日 K 读取失败: {exc}") from exc
+    if raw.is_empty():
+        raise KronosDataError(
+            f"{symbol} 在 {context_start} ~ {end_date} 没有原始日 K; 请先同步行情"
+        )
+    raw = raw.filter(pl.col("symbol") == symbol)
+    if raw.is_empty():
+        raise KronosDataError(f"{symbol} 没有原始日 K")
+
+    volume = pl.DataFrame()
+    try:
+        volume = repo.get_daily_asset(
+            "stock", symbol, context_start, end_date, columns=["date", "volume", "amount"],
+        )
+    except Exception as exc:  # noqa: BLE001 - 量额缺失时仍可用 OHLC 回测, 量能指标降级
+        logger.info("Kronos 回测量额读取失败, 量能指标降级: %s", exc)
+    if not volume.is_empty():
+        raw = raw.join(volume, on="date", how="left")
+    else:
+        raw = raw.with_columns([
+            pl.lit(0.0).alias("volume"),
+            pl.lit(0.0).alias("amount"),
+        ])
+
+    frame = raw.select([
+        pl.col("date"),
+        pl.col("raw_open").alias("open"),
+        pl.col("raw_high").alias("high"),
+        pl.col("raw_low").alias("low"),
+        pl.col("raw_close").alias("close"),
+        pl.col("volume").fill_null(0.0).cast(pl.Float64),
+        pl.col("amount").fill_null(pl.col("raw_close") * pl.col("volume")).cast(pl.Float64),
+    ]).sort("date")
+
+    bars = _clean_rows(frame)
+    if not bars:
+        raise KronosDataError(f"{symbol} 原始日 K 清洗后为空")
+    return bars, asset_type
+
+
+def _candidate_origins(
+    bars: list[dict[str, Any]], start_date: date, end_date: date,
+    lookback: int, pred_len: int, step: int, max_windows: int,
+) -> tuple[list[int], int, bool]:
+    dates = [date.fromisoformat(bar["t"][:10]) for bar in bars]
+    candidates = [
+        index for index in range(lookback - 1, len(bars) - pred_len)
+        if dates[index] >= start_date and dates[index + pred_len] <= end_date
+    ]
+    if not candidates:
+        raise KronosDataError(
+            "评估区间内没有可用的预测窗口; 请检查区间长度、上下文根数和预测根数"
+        )
+    selected = candidates[::max(step, 1)]
+    sampled = False
+    if len(selected) > max_windows:
+        sampled = True
+        if max_windows == 1:
+            selected = [selected[len(selected) // 2]]
+        else:
+            positions = [
+                round(i * (len(selected) - 1) / (max_windows - 1))
+                for i in range(max_windows)
+            ]
+            selected = [selected[i] for i in sorted(set(positions))]
+    return selected, len(candidates), sampled
+
+
+def _pearson(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) < 2 or len(xs) != len(ys):
+        return None
+    mean_x = sum(xs) / len(xs)
+    mean_y = sum(ys) / len(ys)
+    covariance = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=False))
+    var_x = sum((x - mean_x) ** 2 for x in xs)
+    var_y = sum((y - mean_y) ** 2 for y in ys)
+    if var_x <= 0 or var_y <= 0:
+        return None
+    return covariance / math.sqrt(var_x * var_y)
+
+
+def _window_metrics(
+    forecast: list[dict[str, Any]], actual: list[dict[str, Any]], origin_close: float,
+) -> dict[str, Any]:
+    pred_close = [float(bar["close"]) for bar in forecast]
+    actual_close = [float(bar["close"]) for bar in actual]
+    errors = [abs(pred - real) for pred, real in zip(pred_close, actual_close, strict=False)]
+    baseline_errors = [abs(origin_close - real) for real in actual_close]
+    ape = [
+        abs(pred / real - 1.0) * 100.0
+        for pred, real in zip(pred_close, actual_close, strict=False)
+        if real > 0
+    ]
+    baseline_ape = [
+        abs(origin_close / real - 1.0) * 100.0
+        for real in actual_close
+        if real > 0
+    ]
+    volume_ape = [
+        abs(float(pred["volume"]) / float(real["volume"]) - 1.0) * 100.0
+        for pred, real in zip(forecast, actual, strict=False)
+        if float(real["volume"]) > 0
+    ]
+
+    predicted_return = pred_close[-1] / origin_close - 1.0 if origin_close > 0 else None
+    actual_return = actual_close[-1] / origin_close - 1.0 if origin_close > 0 else None
+    direction_hit = None
+    if predicted_return is not None and actual_return is not None:
+        direction_hit = (predicted_return >= 0) == (actual_return >= 0)
+
+    bar_hits = 0
+    for index in range(len(pred_close)):
+        pred_prev = origin_close if index == 0 else pred_close[index - 1]
+        real_prev = origin_close if index == 0 else actual_close[index - 1]
+        if (pred_close[index] >= pred_prev) == (actual_close[index] >= real_prev):
+            bar_hits += 1
+
+    return {
+        "origin_date": forecast[0]["t"] if forecast else None,
+        "target_end_date": actual[-1]["t"],
+        "predicted_return_pct": round(predicted_return * 100.0, 2) if predicted_return is not None else None,
+        "actual_return_pct": round(actual_return * 100.0, 2) if actual_return is not None else None,
+        "direction_hit": direction_hit,
+        "bar_direction_hits": bar_hits,
+        "bars": len(forecast),
+        "mae": round(sum(errors) / len(errors), 4) if errors else None,
+        "rmse": round(math.sqrt(sum(error * error for error in errors) / len(errors)), 4) if errors else None,
+        "mape_pct": round(sum(ape) / len(ape), 3) if ape else None,
+        "baseline_mae": round(sum(baseline_errors) / len(baseline_errors), 4) if baseline_errors else None,
+        "baseline_rmse": round(
+            math.sqrt(sum(error * error for error in baseline_errors) / len(baseline_errors)), 4
+        ) if baseline_errors else None,
+        "baseline_mape_pct": round(sum(baseline_ape) / len(baseline_ape), 3) if baseline_ape else None,
+        "volume_mape_pct": round(sum(volume_ape) / len(volume_ape), 3) if volume_ape else None,
+        "forecast": forecast,
+        "actual": actual,
+    }
+
+
+def _aggregate_windows(windows: list[dict[str, Any]], pred_len: int) -> dict[str, Any]:
+    errors: list[float] = []
+    squared: list[float] = []
+    ape: list[float] = []
+    baseline_errors: list[float] = []
+    baseline_squared: list[float] = []
+    baseline_ape: list[float] = []
+    volume_ape: list[float] = []
+    direction_hits = 0
+    bar_hits = 0
+    bar_total = 0
+    pred_returns: list[float] = []
+    actual_returns: list[float] = []
+    step_ape: list[list[float]] = [[] for _ in range(pred_len)]
+    step_baseline_ape: list[list[float]] = [[] for _ in range(pred_len)]
+
+    for window in windows:
+        pred_close = [float(bar["close"]) for bar in window["forecast"]]
+        actual_close = [float(bar["close"]) for bar in window["actual"]]
+        # 生产路径由 backtest() 写入窗口起点收盘; 直接调用单窗口时退化为首个实际收盘。
+        origin = window.get("origin_close")
+        if origin is None:
+            origin = actual_close[0]
+        for index, (pred, real) in enumerate(zip(pred_close, actual_close, strict=False)):
+            errors.append(abs(pred - real))
+            squared.append((pred - real) ** 2)
+            baseline_errors.append(abs(origin - real))
+            baseline_squared.append((origin - real) ** 2)
+            if real > 0:
+                ape.append(abs(pred / real - 1.0) * 100.0)
+                baseline_ape.append(abs(origin / real - 1.0) * 100.0)
+                step_ape[index].append(abs(pred / real - 1.0) * 100.0)
+                step_baseline_ape[index].append(abs(origin / real - 1.0) * 100.0)
+            if float(real) > 0 and index < len(window["forecast"]):
+                actual_volume = float(window["actual"][index]["volume"])
+                if actual_volume > 0:
+                    volume_ape.append(
+                        abs(float(window["forecast"][index]["volume"]) / actual_volume - 1.0) * 100.0
+                    )
+        if window.get("direction_hit"):
+            direction_hits += 1
+        bar_hits += int(window.get("bar_direction_hits") or 0)
+        bar_total += int(window.get("bars") or 0)
+        if window.get("predicted_return_pct") is not None and window.get("actual_return_pct") is not None:
+            pred_returns.append(float(window["predicted_return_pct"]))
+            actual_returns.append(float(window["actual_return_pct"]))
+
+    mape = sum(ape) / len(ape) if ape else None
+    baseline_mape = sum(baseline_ape) / len(baseline_ape) if baseline_ape else None
+    skill = (
+        (baseline_mape - mape) / baseline_mape * 100.0
+        if mape is not None and baseline_mape not in (None, 0)
+        else None
+    )
+    step_mape = [
+        {
+            "step": index + 1,
+            "mape_pct": round(sum(values) / len(values), 3) if values else None,
+            "baseline_mape_pct": (
+                round(sum(step_baseline_ape[index]) / len(step_baseline_ape[index]), 3)
+                if step_baseline_ape[index] else None
+            ),
+        }
+        for index, values in enumerate(step_ape)
+    ]
+    return {
+        "windows": len(windows),
+        "bars": len(errors),
+        "mae": round(sum(errors) / len(errors), 4) if errors else None,
+        "rmse": round(math.sqrt(sum(squared) / len(squared)), 4) if squared else None,
+        "mape_pct": round(mape, 3) if mape is not None else None,
+        "baseline_mae": round(sum(baseline_errors) / len(baseline_errors), 4) if baseline_errors else None,
+        "baseline_rmse": round(
+            math.sqrt(sum(baseline_squared) / len(baseline_squared)), 4
+        ) if baseline_squared else None,
+        "baseline_mape_pct": round(baseline_mape, 3) if baseline_mape is not None else None,
+        "skill_pct": round(skill, 2) if skill is not None else None,
+        "direction_accuracy_pct": round(direction_hits / len(windows) * 100.0, 2) if windows else None,
+        "bar_direction_accuracy_pct": round(bar_hits / bar_total * 100.0, 2) if bar_total else None,
+        "volume_mape_pct": round(sum(volume_ape) / len(volume_ape), 3) if volume_ape else None,
+        "return_pearson": round(_pearson(pred_returns, actual_returns), 4) if _pearson(pred_returns, actual_returns) is not None else None,
+        "step_mape": step_mape,
+    }
+
+
+def backtest(
+    repo,
+    symbol: str,
+    start_date: date,
+    end_date: date,
+    timeframe: str = "1d",
+    lookback: int = 120,
+    pred_len: int = 5,
+    step: int = 5,
+    temperature: float = 1.0,
+    top_p: float = 0.9,
+    sample_count: int = 1,
+    max_windows: int = DEFAULT_BACKTEST_WINDOWS,
+    seed: int | None = 42,
+) -> dict[str, Any]:
+    """滚动起点评估 Kronos 的历史准确率, 不使用评估点之后的数据。"""
+    if timeframe != "1d":
+        raise KronosDataError("历史准确率回测暂支持日线; 分钟线请使用单次预测")
+    if start_date > end_date:
+        raise KronosDataError("评估开始日期不能晚于结束日期")
+    if (end_date - start_date).days > 3 * 365:
+        raise KronosDataError("评估区间最长 3 年; 请缩短区间后重试")
+    lookback = max(MIN_CONTEXT, min(MAX_CONTEXT, int(lookback)))
+    pred_len = max(1, min(MAX_BACKTEST_STEPS, int(pred_len)))
+    step = max(1, min(60, int(step)))
+    max_windows = max(1, min(MAX_BACKTEST_WINDOWS, int(max_windows)))
+    sample_count = max(1, min(10, int(sample_count)))
+
+    bars, asset_type = _load_backtest_bars(repo, symbol, start_date, end_date, lookback)
+    origins, candidate_count, sampled = _candidate_origins(
+        bars, start_date, end_date, lookback, pred_len, step, max_windows,
+    )
+
+    windows: list[dict[str, Any]] = []
+    clipped_windows = 0
+    limit_pct: float | None = None
+    for offset, index in enumerate(origins):
+        context = bars[index - lookback + 1:index + 1]
+        actual = bars[index + 1:index + 1 + pred_len]
+        if len(actual) < pred_len:
+            continue
+        timestamps = [bar["t"] for bar in actual]
+        forecast = _run_inference(
+            context, timestamps, pred_len, temperature, top_p, sample_count,
+            seed=(seed + offset if seed is not None else None),
+        )
+        forecast, window_limit, clipped = _clip_daily_forecast(
+            forecast, float(context[-1]["close"]), symbol, asset_type,
+        )
+        if window_limit is not None:
+            limit_pct = window_limit
+        if clipped:
+            clipped_windows += 1
+        window = _window_metrics(forecast, actual, float(context[-1]["close"]))
+        window["origin_date"] = context[-1]["t"]
+        window["origin_close"] = float(context[-1]["close"])
+        window["price_limit_pct"] = round(window_limit * 100.0, 2) if window_limit is not None else None
+        window["limit_clipped"] = clipped
+        windows.append(window)
+
+    if not windows:
+        raise KronosDataError("评估区间没有产生有效预测窗口, 请放宽区间或上下文限制")
+
+    aggregate = _aggregate_windows(windows, pred_len)
+    name_map = {}
+    try:
+        name_map = repo.get_name_map([symbol])
+    except Exception as exc:  # noqa: BLE001 - 名称只是展示, 失败不阻断回测
+        logger.info("Kronos 回测读取标的名称失败: %s", exc)
+    warnings: list[str] = []
+    if sampled:
+        warnings.append(
+            f"候选窗口 {candidate_count} 个, 超过单次上限 {max_windows} 个; "
+            f"已均匀抽样 {len(windows)} 个窗口。"
+        )
+    if sample_count == 1:
+        warnings.append("当前只采样 1 条路径, 结果会随随机种子波动; 建议用 3/5 条采样对比。")
+    if clipped_windows:
+        warnings.append(
+            f"{clipped_windows} 个窗口的原始输出超出单日涨跌停, 已按板块 ±"
+            f"{(limit_pct or 0) * 100:.2f}% 近似修正。"
+        )
+    engine = _ENGINE
+    return {
+        "symbol": symbol,
+        "name": name_map.get(symbol),
+        "asset_type": asset_type,
+        "timeframe": timeframe,
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "data_start": bars[0]["t"],
+        "data_end": bars[-1]["t"],
+        "lookback": lookback,
+        "pred_len": pred_len,
+        "step": step,
+        "candidate_windows": candidate_count,
+        "sampled": sampled,
+        "model": {
+            "id": engine.model_id if engine else _model_id(),
+            "device": engine.device if engine else _device(),
+        },
+        "windows": windows,
+        "aggregate": aggregate,
+        "warnings": warnings,
+        "disclaimer": "历史回测只使用预测点之前的数据和原始未复权价格; 结果不代表未来表现, 不构成投资建议。",
+    }
+
+
+# ================================================================
+# 入口
+# ================================================================
+
+
+def predict(
+    repo,
+    symbol: str,
+    timeframe: str = "1d",
+    lookback: int = 250,
+    pred_len: int = DEFAULT_PRED_LEN,
+    temperature: float = 1.0,
+    top_p: float = 0.9,
+    sample_count: int = 1,
+) -> dict[str, Any]:
+    if timeframe not in TIMEFRAMES:
+        raise KronosDataError(f"不支持的周期: {timeframe}")
+    lookback = max(MIN_CONTEXT, min(MAX_CONTEXT, int(lookback)))
+    pred_len = max(1, min(MAX_PRED_LEN, int(pred_len)))
+    sample_count = max(1, min(10, int(sample_count)))
+
+    history, asset_type = load_history(repo, symbol, timeframe, lookback)
+    if len(history) < MIN_CONTEXT:
+        raise KronosDataError(
+            f"{symbol} 的 {TIMEFRAMES[timeframe].label} K 线只有 {len(history)} 根, "
+            f"至少需要 {MIN_CONTEXT} 根; 请同步更多历史数据后重试"
+        )
+    timestamps = future_timestamps(timeframe, history[-1]["t"], pred_len)
+    forecast = _run_inference(history, timestamps, pred_len, temperature, top_p, sample_count)
+    limit_pct = None
+    limit_clipped = False
+    if timeframe == "1d":
+        forecast, limit_pct, limit_clipped = _clip_daily_forecast(
+            forecast, float(history[-1]["close"]), symbol, asset_type,
+        )
+    metrics = compute_metrics(history, forecast)
+    metrics["price_limit_pct"] = round(limit_pct * 100.0, 2) if limit_pct is not None else None
+    metrics["limit_clipped"] = limit_clipped
+    name_map = {}
+    try:
+        name_map = repo.get_name_map([symbol])
+    except Exception as exc:  # noqa: BLE001 - 名称只是展示, 失败不阻断预测
+        logger.info("Kronos 读取标的名称失败: %s", exc)
+    engine = _ENGINE
+    return {
+        "symbol": symbol,
+        "name": name_map.get(symbol),
+        "asset_type": asset_type,
+        "timeframe": timeframe,
+        "timeframe_label": TIMEFRAMES[timeframe].label,
+        "lookback": len(history),
+        "pred_len": pred_len,
+        "as_of": history[-1]["t"],
+        "model": {
+            "id": engine.model_id if engine else _model_id(),
+            "tokenizer": engine.tokenizer_id if engine else _tokenizer_id(),
+            "device": engine.device if engine else _device(),
+        },
+        "history": history,
+        "forecast": forecast,
+        "metrics": metrics,
+        "analysis": build_analysis(metrics, timeframe, pred_len),
+        "disclaimer": "Kronos 预测基于历史量价与生成式采样, 不代表未来真实走势, 不构成投资建议。",
+    }

@@ -1,0 +1,16 @@
+# Kronos 量价预测可选运行依赖
+#
+# 后端默认依赖不包含 PyTorch (体积大, 且 CPU/GPU 轮子不同)。首次使用
+# 「Kronos 预测」页前, 在 backend 目录执行:
+#
+#   uv pip install -r requirements-kronos.txt
+#
+# 如需 GPU 加速, 先按 https://pytorch.org/get-started/locally/ 安装匹配
+# CUDA 的 torch, 再执行本文件。模型权重首次预测时自动下载到
+# data/kronos/hub (约 115MB), 之后离线可用。
+torch>=2.2
+einops>=0.8.1
+huggingface_hub>=0.33,<1
+safetensors>=0.4
+pandas>=2.2
+tqdm>=4.67
