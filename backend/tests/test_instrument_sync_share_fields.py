@@ -207,3 +207,30 @@ def test_failed_exchange_preserves_old_market_rows(tmp_path, monkeypatch):
     assert by_symbol["000001.SZ"]["limit_up"] is None
     assert by_symbol["000001.SZ"]["limit_down"] is None
     assert by_symbol["430047.BJ"]["name"] == "诺思兰德"
+
+
+def test_failed_exchange_merge_keeps_new_table_columns(tmp_path) -> None:
+    """新表新增字段而旧表没有时，本次正常抓取的新行不能丢列。"""
+    path = tmp_path / "instruments" / "instruments.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": ["000001.SZ"],
+        "name": ["平安银行"],
+        "exchange": ["SZ"],
+        "old_only": ["legacy"],
+    }).write_parquet(path)
+    new_df = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "name": ["浦发银行"],
+        "exchange": ["SH"],
+        "new_field": ["provider-v2"],
+    })
+
+    merged = isync._preserve_failed_exchanges(new_df, path, ["SZ"])
+
+    assert merged.columns == new_df.columns
+    assert "old_only" not in merged.columns
+    by_symbol = {row["symbol"]: row for row in merged.to_dicts()}
+    assert by_symbol["600000.SH"]["new_field"] == "provider-v2"
+    assert by_symbol["000001.SZ"]["name"] == "平安银行"
+    assert by_symbol["000001.SZ"]["new_field"] is None

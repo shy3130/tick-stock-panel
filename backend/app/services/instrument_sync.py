@@ -212,8 +212,17 @@ def _preserve_failed_exchanges(
     ])
     if "as_of" in df.columns and "as_of" not in preserve.columns:
         preserve = preserve.with_columns(pl.lit(cn_today()).alias("as_of"))
-    common = [column for column in df.columns if column in preserve.columns]
-    merged = pl.concat([df.select(common), preserve.select(common)], how="vertical_relaxed")
+    # 以本次新表的列集合为准合并: 旧表缺少的新列由保留行填 null, 不能丢掉
+    # 新表独有的列; 旧表独有的列明确丢弃, 避免 provider 删列后 schema 漂移。
+    target_columns = df.columns
+    missing_columns = [column for column in target_columns if column not in preserve.columns]
+    if missing_columns:
+        preserve = preserve.with_columns([
+            pl.lit(None, dtype=df.schema[column]).alias(column)
+            for column in missing_columns
+        ])
+    merged = pl.concat([df, preserve.select(target_columns)], how="vertical_relaxed")
+    assert merged.columns == target_columns
     merged = merged.unique(subset=["symbol"], keep="first").sort("symbol")
     logger.warning(
         "instruments 部分交易所同步失败 (%s), 已保留历史标的 %d 条",
