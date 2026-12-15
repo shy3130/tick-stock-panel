@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
-  Activity, AlertTriangle, BrainCircuit, Cpu, History, Info, LineChart, Loader2, Play, TrendingUp,
+  Activity, AlertTriangle, BrainCircuit, Cpu, History, Info, LineChart, Loader2, Play, TrendingUp, X,
 } from 'lucide-react'
 import { PageHeader } from '@/components/PageHeader'
 import { EmptyState } from '@/components/EmptyState'
+import { ErrorState } from '@/components/ErrorState'
 import { LastStockChip } from '@/components/LastStockChip'
 import { StockFinancialSearch } from '@/components/financials/StockFinancialSearch'
 import { ApiError, api, type KronosBacktest, type KronosPrediction, type KronosTimeframe } from '@/lib/api'
@@ -20,25 +21,190 @@ const DEFAULT_LOOKBACK: Record<KronosTimeframe, number> = {
 const LOOKBACK_MIN = 32
 const LOOKBACK_MAX = 512
 const BACKTEST_MAX_STEPS = 20
+const SESSION_KEY = 'tsp.kronos.session.v1'
+const PREDICT_ASSET_TYPES = 'stock,etf,index'
 
 type Mode = 'predict' | 'backtest'
 
+interface PredictParams {
+  timeframe: KronosTimeframe
+  lookback: number
+  predLen: number
+  sampleCount: number
+}
+
+interface BacktestParams {
+  start: string
+  end: string
+  lookback: number
+  predLen: number
+  step: number
+  maxWindows: number
+  sampleCount: number
+}
+
+interface StoredResult<T> {
+  key: string
+  data: T
+}
+
+interface KronosSession {
+  version: 1
+  mode: Mode
+  symbol: string
+  name: string
+  predict: PredictParams
+  backtest: BacktestParams
+  predictResult: StoredResult<KronosPrediction> | null
+  backtestResult: StoredResult<KronosBacktest> | null
+}
+
+function defaultPredictParams(): PredictParams {
+  return { timeframe: '1d', lookback: DEFAULT_LOOKBACK['1d'], predLen: 10, sampleCount: 1 }
+}
+
+function defaultBacktestParams(): BacktestParams {
+  return {
+    start: isoDaysAgo(180),
+    end: isoToday(),
+    lookback: 120,
+    predLen: 5,
+    step: 5,
+    maxWindows: 40,
+    sampleCount: 1,
+  }
+}
+
+function defaultKronosSession(): KronosSession {
+  return {
+    version: 1,
+    mode: 'predict',
+    symbol: '',
+    name: '',
+    predict: defaultPredictParams(),
+    backtest: defaultBacktestParams(),
+    predictResult: null,
+    backtestResult: null,
+  }
+}
+
+function validTimeframe(value: unknown, fallback: KronosTimeframe): KronosTimeframe {
+  return typeof value === 'string' && value in DEFAULT_LOOKBACK
+    ? value as KronosTimeframe
+    : fallback
+}
+
+function positiveNumber(value: unknown, fallback: number): number {
+  const number = Number(value)
+  return Number.isFinite(number) && number > 0 ? number : fallback
+}
+
+function isStoredResult<T>(value: unknown): value is StoredResult<T> {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return typeof record.key === 'string' && record.data != null && typeof record.data === 'object'
+}
+
+function loadKronosSession(): KronosSession {
+  const base = defaultKronosSession()
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY)
+    if (!raw) return base
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (!parsed || parsed.version !== 1) return base
+    const predict = (parsed.predict && typeof parsed.predict === 'object'
+      ? parsed.predict
+      : {}) as Record<string, unknown>
+    const backtest = (parsed.backtest && typeof parsed.backtest === 'object'
+      ? parsed.backtest
+      : {}) as Record<string, unknown>
+    return {
+      version: 1,
+      mode: parsed.mode === 'backtest' ? 'backtest' : 'predict',
+      symbol: typeof parsed.symbol === 'string' ? parsed.symbol : '',
+      name: typeof parsed.name === 'string' ? parsed.name : '',
+      predict: {
+        timeframe: validTimeframe(predict.timeframe, base.predict.timeframe),
+        lookback: positiveNumber(predict.lookback, base.predict.lookback),
+        predLen: positiveNumber(predict.predLen, base.predict.predLen),
+        sampleCount: positiveNumber(predict.sampleCount, base.predict.sampleCount),
+      },
+      backtest: {
+        start: typeof backtest.start === 'string' ? backtest.start : base.backtest.start,
+        end: typeof backtest.end === 'string' ? backtest.end : base.backtest.end,
+        lookback: positiveNumber(backtest.lookback, base.backtest.lookback),
+        predLen: positiveNumber(backtest.predLen, base.backtest.predLen),
+        step: positiveNumber(backtest.step, base.backtest.step),
+        maxWindows: positiveNumber(backtest.maxWindows, base.backtest.maxWindows),
+        sampleCount: positiveNumber(backtest.sampleCount, base.backtest.sampleCount),
+      },
+      predictResult: isStoredResult<KronosPrediction>(parsed.predictResult)
+        ? parsed.predictResult
+        : null,
+      backtestResult: isStoredResult<KronosBacktest>(parsed.backtestResult)
+        ? parsed.backtestResult
+        : null,
+    }
+  } catch {
+    return base
+  }
+}
+
+function saveKronosSession(state: KronosSession) {
+  try {
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(state))
+  } catch {
+    // sessionStorage 不可用或超额时仍保持当前页面内存状态。
+  }
+}
+
+function predictFingerprint(symbol: string, params: PredictParams): string {
+  return JSON.stringify({
+    symbol,
+    timeframe: params.timeframe,
+    lookback: params.lookback,
+    pred_len: params.predLen,
+    sample_count: params.sampleCount,
+  })
+}
+
+function backtestFingerprint(symbol: string, params: BacktestParams): string {
+  return JSON.stringify({
+    symbol,
+    start_date: params.start,
+    end_date: params.end,
+    lookback: params.lookback,
+    pred_len: params.predLen,
+    step: params.step,
+    sample_count: params.sampleCount,
+    max_windows: params.maxWindows,
+  })
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && error.name === 'AbortError'
+}
+
 export function KronosPage() {
-  const [mode, setMode] = useState<Mode>('predict')
-  const [symbol, setSymbol] = useState('')
-  const [name, setName] = useState('')
-  const [timeframe, setTimeframe] = useState<KronosTimeframe>('1d')
-  const [lookback, setLookback] = useState(DEFAULT_LOOKBACK['1d'])
-  const [predLen, setPredLen] = useState(10)
-  const [sampleCount, setSampleCount] = useState(1)
-  const [result, setResult] = useState<KronosPrediction | null>(null)
-  const [backtestResult, setBacktestResult] = useState<KronosBacktest | null>(null)
-  const [btStart, setBtStart] = useState(() => isoDaysAgo(180))
-  const [btEnd, setBtEnd] = useState(() => isoToday())
-  const [btStep, setBtStep] = useState(5)
-  const [btMaxWindows, setBtMaxWindows] = useState(40)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [initialSession] = useState(loadKronosSession)
+  const [mode, setMode] = useState<Mode>(initialSession.mode)
+  const [symbol, setSymbol] = useState(initialSession.symbol)
+  const [name, setName] = useState(initialSession.name)
+  const [predictParams, setPredictParams] = useState<PredictParams>(initialSession.predict)
+  const [backtestParams, setBacktestParams] = useState<BacktestParams>(initialSession.backtest)
+  const [predictEntry, setPredictEntry] = useState<StoredResult<KronosPrediction> | null>(
+    initialSession.predictResult,
+  )
+  const [backtestEntry, setBacktestEntry] = useState<StoredResult<KronosBacktest> | null>(
+    initialSession.backtestResult,
+  )
+  const [runningTask, setRunningTask] = useState<{ mode: Mode; message: string } | null>(null)
+  const [errors, setErrors] = useState<Record<Mode, string | null>>({
+    predict: null,
+    backtest: null,
+  })
+  const abortRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
   const { last, remember } = useLastStock('kronos')
   const queryClient = useQueryClient()
 
@@ -56,77 +222,184 @@ export function KronosPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const onSelect = (sym: string, nm: string) => {
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      abortRef.current?.abort()
+      abortRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    saveKronosSession({
+      version: 1,
+      mode,
+      symbol,
+      name,
+      predict: predictParams,
+      backtest: backtestParams,
+      predictResult: predictEntry,
+      backtestResult: backtestEntry,
+    })
+  }, [mode, symbol, name, predictParams, backtestParams, predictEntry, backtestEntry])
+
+  const activeTimeframe: KronosTimeframe = mode === 'backtest' ? '1d' : predictParams.timeframe
+  const activeLookback = mode === 'backtest' ? backtestParams.lookback : predictParams.lookback
+  const activePredLen = mode === 'backtest' ? backtestParams.predLen : predictParams.predLen
+  const activeSampleCount = mode === 'backtest'
+    ? backtestParams.sampleCount
+    : predictParams.sampleCount
+
+  const currentPredictKey = useMemo(
+    () => predictFingerprint(symbol, predictParams),
+    [symbol, predictParams],
+  )
+  const currentBacktestKey = useMemo(
+    () => backtestFingerprint(symbol, backtestParams),
+    [symbol, backtestParams],
+  )
+  const visiblePrediction = predictEntry?.key === currentPredictKey ? predictEntry.data : null
+  const visibleBacktest = backtestEntry?.key === currentBacktestKey ? backtestEntry.data : null
+
+  const clearError = (target: Mode) => {
+    setErrors(prev => (prev[target] == null ? prev : { ...prev, [target]: null }))
+  }
+
+  const updatePredictParams = (patch: Partial<PredictParams>) => {
+    setPredictParams(prev => ({ ...prev, ...patch }))
+    clearError('predict')
+  }
+
+  const updateBacktestParams = (patch: Partial<BacktestParams>) => {
+    setBacktestParams(prev => ({ ...prev, ...patch }))
+    clearError('backtest')
+  }
+
+  const onSelect = (sym: string, stockName: string) => {
+    if (!sym) return
+    if (sym === symbol) {
+      if (stockName !== name) {
+        setName(stockName)
+        remember(sym, stockName)
+      }
+      return
+    }
     setSymbol(sym)
-    setName(nm)
-    remember(sym, nm)
-    setResult(null)
-    setBacktestResult(null)
-    setError(null)
+    setName(stockName)
+    remember(sym, stockName)
+    setErrors({ predict: null, backtest: null })
   }
 
   const onTimeframe = (value: KronosTimeframe) => {
-    setTimeframe(value)
+    if (value === activeTimeframe) return
     const spec = statusQ.data?.timeframes.find(item => item.value === value)
-    setLookback(spec?.default_lookback ?? DEFAULT_LOOKBACK[value])
-    setResult(null)
-    setBacktestResult(null)
-    setError(null)
+    updatePredictParams({
+      timeframe: value,
+      lookback: spec?.default_lookback ?? DEFAULT_LOOKBACK[value],
+    })
   }
 
   const onMode = (next: Mode) => {
+    if (next === mode) return
     setMode(next)
-    setResult(null)
-    setBacktestResult(null)
-    setError(null)
-    if (next === 'backtest') {
-      setTimeframe('1d')
-      setLookback(120)
-      setPredLen(5)
-      setBtStep(5)
-    }
+    clearError(next)
   }
 
   const status = statusQ.data
-  const canRun = !!symbol && !loading && status?.available !== false && !status?.load_error
+  const runningMode = runningTask?.mode ?? null
+  const error = errors[mode]
+  const canRun = !!symbol && runningTask === null && status?.available === true && !status.load_error
 
   const run = async () => {
-    if (!symbol || loading) return
-    setLoading(true)
-    setError(null)
-    setResult(null)
-    setBacktestResult(null)
+    if (!symbol || runningTask || !canRun) return
+    const controller = new AbortController()
+    abortRef.current = controller
+    const runMode = mode
+    const runSymbol = symbol
+    const runPredict = predictParams
+    const runBacktest = backtestParams
+    const message = runMode === 'backtest'
+      ? `Kronos 正在回测 ${runBacktest.start} ~ ${runBacktest.end}，最多 ${runBacktest.maxWindows} 个窗口…`
+      : `Kronos 正在生成未来 ${runPredict.predLen} 根 ${timeframeLabel(runPredict.timeframe)} K 线…`
+    setRunningTask({ mode: runMode, message })
+    clearError(runMode)
     try {
-      if (mode === 'backtest') {
+      if (runMode === 'backtest') {
         const data = await api.kronosBacktest({
-          symbol,
-          start_date: btStart,
-          end_date: btEnd,
-          lookback,
-          pred_len: predLen,
-          step: btStep,
-          sample_count: sampleCount,
-          max_windows: btMaxWindows,
+          symbol: runSymbol,
+          start_date: runBacktest.start,
+          end_date: runBacktest.end,
+          lookback: runBacktest.lookback,
+          pred_len: runBacktest.predLen,
+          step: runBacktest.step,
+          sample_count: runBacktest.sampleCount,
+          max_windows: runBacktest.maxWindows,
+        }, controller.signal)
+        if (controller.signal.aborted || !mountedRef.current) return
+        setBacktestEntry({
+          key: backtestFingerprint(runSymbol, runBacktest),
+          data,
         })
-        setBacktestResult(data)
       } else {
         const data = await api.kronosPredict({
-          symbol,
-          timeframe,
-          lookback,
-          pred_len: predLen,
-          sample_count: sampleCount,
+          symbol: runSymbol,
+          timeframe: runPredict.timeframe,
+          lookback: runPredict.lookback,
+          pred_len: runPredict.predLen,
+          sample_count: runPredict.sampleCount,
+        }, controller.signal)
+        if (controller.signal.aborted || !mountedRef.current) return
+        setPredictEntry({
+          key: predictFingerprint(runSymbol, runPredict),
+          data,
         })
-        setResult(data)
       }
       // 首次成功调用后模型已常驻进程, 刷新状态避免仍显示「未加载」。
       void queryClient.invalidateQueries({ queryKey: QK.kronosStatus })
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Kronos 模型推理失败，请稍后重试'
-      setError(err instanceof ApiError && err.status === 503 ? `模型暂不可用：${message}` : message)
+      if (controller.signal.aborted || !mountedRef.current || isAbortError(err)) return
+      const detail = err instanceof Error ? err.message : 'Kronos 模型推理失败，请稍后重试'
+      const text = err instanceof ApiError && err.status === 503
+        ? `模型暂不可用：${detail}`
+        : detail
+      setErrors(prev => ({ ...prev, [runMode]: text }))
     } finally {
-      setLoading(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        if (mountedRef.current) setRunningTask(null)
+      }
     }
+  }
+
+  const cancelRun = () => {
+    const controller = abortRef.current
+    if (!controller) return
+    abortRef.current = null
+    controller.abort()
+    setRunningTask(null)
+  }
+
+  if (statusQ.isError) {
+    return (
+      <>
+        <PageHeader
+          title="Kronos 预测"
+          subtitle="多周期量价预测 · 历史区间准确率回测"
+          right={<LastStockChip stock={last} onSelect={onSelect} />}
+        />
+        <div className="w-full px-8 py-6">
+          <ErrorState
+            title="Kronos 状态加载失败"
+            hint={statusQ.error instanceof Error
+              ? statusQ.error.message
+              : '无法读取 Kronos 服务状态，请确认后端已更新并重启。'}
+            retrying={statusQ.isFetching}
+            onRetry={() => void statusQ.refetch()}
+          />
+        </div>
+      </>
+    )
   }
 
   return (
@@ -140,7 +413,11 @@ export function KronosPage() {
       <div className="w-full px-8 py-6 space-y-5">
         {/* 标的选择 + 参数 */}
         <section className="rounded-card border border-border/60 bg-surface/40 p-4 space-y-4">
-          <div className="inline-flex rounded-lg border border-border/60 bg-elevated/30 p-0.5">
+          <div
+            role="group"
+            aria-label="预测模式"
+            className="inline-flex rounded-lg border border-border/60 bg-elevated/30 p-0.5"
+          >
             {([
               { value: 'predict', label: '单次预测', icon: BrainCircuit },
               { value: 'backtest', label: '历史准确率回测', icon: History },
@@ -149,6 +426,8 @@ export function KronosPage() {
               return (
                 <button
                   key={item.value}
+                  type="button"
+                  aria-pressed={mode === item.value}
                   onClick={() => onMode(item.value)}
                   className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-[11px] transition-colors ${
                     mode === item.value
@@ -165,21 +444,32 @@ export function KronosPage() {
 
           <div className="flex flex-wrap items-end gap-4">
             <div className="w-72">
-              <label className="block text-[11px] text-muted mb-1.5">标的</label>
-              <StockFinancialSearch onSelect={onSelect} assetTypes="stock" />
+              <label htmlFor="kronos-symbol-search" className="block text-[11px] text-muted mb-1.5">
+                标的
+                <span className="ml-1 text-[10px] opacity-70">
+                  {mode === 'backtest' ? '（仅 A 股正股）' : '（股票 / ETF / 指数）'}
+                </span>
+              </label>
+              <StockFinancialSearch
+                inputId="kronos-symbol-search"
+                onSelect={onSelect}
+                assetTypes={mode === 'backtest' ? 'stock' : PREDICT_ASSET_TYPES}
+              />
             </div>
 
             <div>
-              <label className="block text-[11px] text-muted mb-1.5">周期</label>
-              <div className="flex flex-wrap gap-1">
+              <span id="kronos-timeframe-label" className="block text-[11px] text-muted mb-1.5">周期</span>
+              <div role="group" aria-labelledby="kronos-timeframe-label" className="flex flex-wrap gap-1">
                 {(status?.timeframes ?? defaultTimeframes()).map(item => (
                   <button
                     key={item.value}
+                    type="button"
+                    aria-pressed={activeTimeframe === item.value}
                     onClick={() => onTimeframe(item.value)}
                     disabled={mode === 'backtest' && item.value !== '1d'}
                     title={mode === 'backtest' && item.value !== '1d' ? '历史回测暂支持日线' : undefined}
                     className={`px-2.5 h-8 rounded-lg text-xs border transition-colors disabled:opacity-30 disabled:cursor-not-allowed ${
-                      timeframe === item.value
+                      activeTimeframe === item.value
                         ? 'border-sky-400/40 bg-sky-400/10 text-sky-300'
                         : 'border-border/60 bg-elevated/30 text-secondary hover:border-border hover:text-foreground'
                     }`}
@@ -191,34 +481,39 @@ export function KronosPage() {
             </div>
 
             <div>
-              <label className="block text-[11px] text-muted mb-1.5">
-                上下文 <span className="font-mono text-foreground">{lookback}</span> 根
+              <label htmlFor="kronos-lookback" className="block text-[11px] text-muted mb-1.5">
+                上下文 <span className="font-mono text-foreground">{activeLookback}</span> 根
               </label>
               <input
+                id="kronos-lookback"
                 type="range"
                 min={LOOKBACK_MIN}
                 max={LOOKBACK_MAX}
                 step={8}
-                value={lookback}
-                onChange={event => { setLookback(Number(event.target.value)); setResult(null); setBacktestResult(null); setError(null) }}
+                value={activeLookback}
+                onChange={event => {
+                  const value = Number(event.target.value)
+                  if (mode === 'backtest') updateBacktestParams({ lookback: value })
+                  else updatePredictParams({ lookback: value })
+                }}
                 className="w-44 accent-sky-400"
               />
             </div>
 
             <div>
-              <label className="block text-[11px] text-muted mb-1.5">预测</label>
+              <label htmlFor="kronos-pred-len" className="block text-[11px] text-muted mb-1.5">预测根数</label>
               <div className="flex items-center gap-1.5">
                 <input
+                  id="kronos-pred-len"
                   type="number"
                   min={1}
                   max={mode === 'backtest' ? BACKTEST_MAX_STEPS : 60}
-                  value={predLen}
+                  value={activePredLen}
                   onChange={event => {
                     const max = mode === 'backtest' ? BACKTEST_MAX_STEPS : 60
-                    setPredLen(clamp(Number(event.target.value) || 1, 1, max))
-                    setResult(null)
-                    setBacktestResult(null)
-                    setError(null)
+                    const value = clamp(Number(event.target.value) || 1, 1, max)
+                    if (mode === 'backtest') updateBacktestParams({ predLen: value })
+                    else updatePredictParams({ predLen: value })
                   }}
                   className="w-16 h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground font-mono"
                 />
@@ -227,68 +522,98 @@ export function KronosPage() {
             </div>
 
             <div>
-              <label className="block text-[11px] text-muted mb-1.5">采样路径</label>
+              <label htmlFor="kronos-sample-count" className="block text-[11px] text-muted mb-1.5">采样路径</label>
               <select
-                value={sampleCount}
-                onChange={event => { setSampleCount(Number(event.target.value)); setResult(null); setBacktestResult(null); setError(null) }}
+                id="kronos-sample-count"
+                value={activeSampleCount}
+                onChange={event => {
+                  const value = Number(event.target.value)
+                  if (mode === 'backtest') updateBacktestParams({ sampleCount: value })
+                  else updatePredictParams({ sampleCount: value })
+                }}
                 className="h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground"
               >
                 {[1, 2, 3, 5, 8].map(value => <option key={value} value={value}>{value}</option>)}
               </select>
             </div>
 
-            <button
-              onClick={run}
-              disabled={!canRun}
-              className="ml-auto inline-flex items-center gap-1.5 h-9 px-4 rounded-btn bg-gradient-to-r from-sky-500/25 to-blue-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:from-sky-500/35 hover:to-blue-500/25 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
-              {loading ? (mode === 'backtest' ? '回测中…' : '预测中…') : (mode === 'backtest' ? '开始回测' : '开始预测')}
-            </button>
+            <div className="ml-auto flex items-center gap-2">
+              {runningTask && (
+                <button
+                  type="button"
+                  onClick={cancelRun}
+                  className="inline-flex items-center gap-1.5 h-9 px-3 rounded-btn border border-border bg-elevated/40 text-xs text-secondary hover:text-foreground hover:border-border transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  取消
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={run}
+                disabled={!canRun}
+                className="inline-flex items-center gap-1.5 h-9 px-4 rounded-btn bg-gradient-to-r from-sky-500/25 to-blue-500/15 border border-sky-400/30 text-sky-300 text-xs font-medium hover:from-sky-500/35 hover:to-blue-500/25 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {runningMode === mode
+                  ? <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  : <Play className="h-3.5 w-3.5" />}
+                {runningMode === mode
+                  ? (mode === 'backtest' ? '回测中…' : '预测中…')
+                  : (mode === 'backtest' ? '开始回测' : '开始预测')}
+              </button>
+            </div>
           </div>
 
           {mode === 'backtest' && (
             <div className="flex flex-wrap items-end gap-4 border-t border-border/40 pt-4">
               <div>
-                <label className="block text-[11px] text-muted mb-1.5">评估开始</label>
+                <label htmlFor="kronos-bt-start" className="block text-[11px] text-muted mb-1.5">评估开始</label>
                 <input
+                  id="kronos-bt-start"
                   type="date"
-                  value={btStart}
-                  onChange={event => { setBtStart(event.target.value); setBacktestResult(null); setError(null) }}
+                  value={backtestParams.start}
+                  onChange={event => updateBacktestParams({ start: event.target.value })}
                   className="h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground font-mono"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-muted mb-1.5">评估结束</label>
+                <label htmlFor="kronos-bt-end" className="block text-[11px] text-muted mb-1.5">评估结束</label>
                 <input
+                  id="kronos-bt-end"
                   type="date"
-                  value={btEnd}
-                  onChange={event => { setBtEnd(event.target.value); setBacktestResult(null); setError(null) }}
+                  value={backtestParams.end}
+                  onChange={event => updateBacktestParams({ end: event.target.value })}
                   className="h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground font-mono"
                 />
               </div>
               <div>
-                <label className="block text-[11px] text-muted mb-1.5">起点步长</label>
+                <label htmlFor="kronos-bt-step" className="block text-[11px] text-muted mb-1.5">起点步长</label>
                 <div className="flex items-center gap-1.5">
                   <input
+                    id="kronos-bt-step"
                     type="number"
                     min={1}
                     max={60}
-                    value={btStep}
-                    onChange={event => { setBtStep(clamp(Number(event.target.value) || 1, 1, 60)); setBacktestResult(null); setError(null) }}
+                    value={backtestParams.step}
+                    onChange={event => updateBacktestParams({
+                      step: clamp(Number(event.target.value) || 1, 1, 60),
+                    })}
                     className="w-16 h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground font-mono"
                   />
                   <span className="text-[11px] text-muted">根</span>
                 </div>
               </div>
               <div>
-                <label className="block text-[11px] text-muted mb-1.5">最大窗口</label>
+                <label htmlFor="kronos-bt-max-windows" className="block text-[11px] text-muted mb-1.5">最大窗口</label>
                 <input
+                  id="kronos-bt-max-windows"
                   type="number"
                   min={1}
                   max={120}
-                  value={btMaxWindows}
-                  onChange={event => { setBtMaxWindows(clamp(Number(event.target.value) || 1, 1, 120)); setBacktestResult(null); setError(null) }}
+                  value={backtestParams.maxWindows}
+                  onChange={event => updateBacktestParams({
+                    maxWindows: clamp(Number(event.target.value) || 1, 1, 120),
+                  })}
                   className="w-16 h-8 px-2 rounded-lg bg-elevated border border-border text-xs text-foreground font-mono"
                 />
               </div>
@@ -300,15 +625,26 @@ export function KronosPage() {
           )}
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-muted">
-            <span className="inline-flex items-center gap-1"><Cpu className="h-3 w-3" />模型 {status?.model ?? 'NeoQuasar/Kronos-small'}</span>
-            <span>上下文 {status?.min_context ?? LOOKBACK_MIN}-{status?.max_context ?? LOOKBACK_MAX} 根</span>
-            <span>首次预测会下载约 115MB 权重并加载模型，可能需要 1-3 分钟</span>
-            {status?.loaded && <span className="text-emerald-400">已加载 · {status.device}</span>}
-            {status?.load_error && !status.loaded && <span className="text-danger">加载失败</span>}
-            {status?.available && !status.loaded && <span>未加载 · 首次调用时加载</span>}
+            {status ? (
+              <>
+                <span className="inline-flex items-center gap-1"><Cpu className="h-3 w-3" />模型 {status.model}</span>
+                <span>上下文 {status.min_context}-{status.max_context} 根</span>
+                <span>首次预测会下载约 115MB 权重并加载模型，可能需要 1-3 分钟</span>
+                {status.loaded && <span className="text-emerald-400">已加载 · {status.device}</span>}
+                {status.load_error && !status.loaded && <span className="text-danger">加载失败</span>}
+                {status.available && !status.loaded && !status.load_error && (
+                  <span>未加载 · 首次调用时加载</span>
+                )}
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                正在读取 Kronos 运行状态…
+              </span>
+            )}
           </div>
 
-          {status?.available === false && (
+          {status && (status.available === false || !!status.load_error) && (
             <div className="rounded-lg border border-amber-400/25 bg-amber-400/[0.06] px-3 py-2.5 text-[11px] text-amber-200/90 leading-relaxed">
               <div className="flex items-center gap-1.5 font-medium mb-1">
                 <AlertTriangle className="h-3.5 w-3.5" />
@@ -331,14 +667,10 @@ export function KronosPage() {
         </section>
 
         {/* 结果区 */}
-        {loading ? (
+        {runningTask ? (
           <section className="rounded-card border border-border/60 bg-surface/40 py-24 flex flex-col items-center justify-center gap-3">
             <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
-            <div className="text-sm text-secondary">
-              {mode === 'backtest'
-                ? `Kronos 正在回测 ${btStart} ~ ${btEnd}，最多 ${btMaxWindows} 个窗口…`
-                : `Kronos 正在生成未来 ${predLen} 根 ${timeframeLabel(timeframe)} K 线…`}
-            </div>
+            <div className="text-sm text-secondary">{runningTask.message}</div>
             <div className="text-[11px] text-muted">首次运行需要加载模型；回测窗口越多耗时越长，请保持页面打开</div>
           </section>
         ) : error ? (
@@ -348,10 +680,10 @@ export function KronosPage() {
             </div>
             <p className="mt-2 text-xs text-secondary leading-relaxed">{error}</p>
           </section>
-        ) : mode === 'backtest' && backtestResult ? (
-          <BacktestResult result={backtestResult} />
-        ) : mode === 'predict' && result ? (
-          <PredictionResult result={result} />
+        ) : mode === 'backtest' && visibleBacktest ? (
+          <BacktestResult result={visibleBacktest} />
+        ) : mode === 'predict' && visiblePrediction ? (
+          <PredictionResult result={visiblePrediction} />
         ) : (
           <EmptyState
             icon={mode === 'backtest' ? History : BrainCircuit}

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef } from 'react'
-import * as echarts from 'echarts'
+import { useMemo } from 'react'
 import type { EChartsOption } from 'echarts'
 import { useChartTheme } from '@/lib/theme'
+import { useECharts } from '@/pages/backtest/charts/useECharts'
 import type { KronosBacktestWindow } from '@/lib/api'
 
 const ACTUAL = '#38BDF8'
@@ -11,11 +11,12 @@ export function BacktestWindowChart({ window, height = 280 }: {
   window: KronosBacktestWindow
   height?: number
 }) {
-  const containerRef = useRef<HTMLDivElement>(null)
   const theme = useChartTheme()
+  const lengthMismatch = window.actual.length !== window.forecast.length
 
-  const option = useMemo<EChartsOption>(() => {
-    const labels = window.actual.map(bar => bar.t.slice(0, 10))
+  const option = useMemo<EChartsOption | null>(() => {
+    if (lengthMismatch) return null
+    const labels = window.forecast.map(bar => bar.t.slice(0, 10))
     return {
       animation: false,
       backgroundColor: 'transparent',
@@ -69,20 +70,24 @@ export function BacktestWindowChart({ window, height = 280 }: {
         },
       ],
     }
-  }, [window, theme])
+  }, [window, theme, lengthMismatch])
 
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-    const chart = echarts.init(el, undefined, { renderer: 'canvas' })
-    chart.setOption(option, true)
-    const observer = new ResizeObserver(() => chart.resize())
-    observer.observe(el)
-    return () => {
-      observer.disconnect()
-      chart.dispose()
-    }
-  }, [option])
+  const chartRef = useECharts(option)
 
-  return <div ref={containerRef} style={{ height, width: '100%' }} />
+  return (
+    <div className="space-y-2">
+      {lengthMismatch && (
+        <div
+          role="alert"
+          className="rounded-lg border border-danger/25 bg-danger/5 px-3 py-2 text-[11px] leading-relaxed text-danger"
+        >
+          实际 K 线 {window.actual.length} 根与预测 K 线 {window.forecast.length} 根长度不一致，无法绘制回测对比图。
+        </div>
+      )}
+      <div
+        ref={chartRef}
+        style={{ height, width: '100%', display: lengthMismatch ? 'none' : undefined }}
+      />
+    </div>
+  )
 }

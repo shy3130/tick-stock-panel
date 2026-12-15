@@ -78,7 +78,7 @@ export function BacktestResult({ result }: { result: KronosBacktest }) {
           <div className="px-4 py-2.5 border-b border-border/40 flex items-center gap-2">
             <Table2 className="h-3.5 w-3.5 text-sky-400" />
             <span className="text-xs font-medium text-foreground">逐窗口误差</span>
-            <span className="ml-auto text-[10px] text-muted">点击查看预测 vs 实际</span>
+            <span className="ml-auto text-[10px] text-muted">点击或按 Enter / Space 查看预测 vs 实际</span>
           </div>
           <div className="max-h-[430px] overflow-auto">
             <table className="w-full text-[11px]">
@@ -99,9 +99,20 @@ export function BacktestResult({ result }: { result: KronosBacktest }) {
                   return (
                     <tr
                       key={`${item.origin_date}-${index}`}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={active}
                       onClick={() => setSelected(index)}
-                      className={`cursor-pointer border-b border-border/20 transition-colors ${
-                        active ? 'bg-sky-400/[0.08]' : 'hover:bg-elevated/30'
+                      onKeyDown={event => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault()
+                          setSelected(index)
+                        }
+                      }}
+                      className={`cursor-pointer border-b border-border/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sky-400/60 ${
+                        active
+                          ? 'bg-sky-400/[0.12] ring-1 ring-inset ring-sky-400/30'
+                          : 'hover:bg-elevated/30'
                       }`}
                     >
                       <td className="px-3 py-1.5 font-mono text-secondary">{item.origin_date}</td>

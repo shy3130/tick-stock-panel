@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef } from 'react'
-import * as echarts from 'echarts'
-import type { ECharts, EChartsOption } from 'echarts'
+import { useMemo } from 'react'
+import type { CandlestickSeriesOption, EChartsOption } from 'echarts'
 import { useChartTheme } from '@/lib/theme'
+import { useECharts } from '@/pages/backtest/charts/useECharts'
 import type { KronosBar, KronosTimeframe } from '@/lib/api'
 
 /**
@@ -38,9 +38,10 @@ function fmtAmount(value: number | null | undefined): string {
   return value.toFixed(0)
 }
 
+type CandleSeriesDatum = NonNullable<CandlestickSeriesOption['data']>[number]
+const MISSING_CANDLE = '-' as unknown as CandleSeriesDatum
+
 export function KronosChart({ history, forecast, timeframe, height = 500, className }: Props) {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<ECharts | null>(null)
   const theme = useChartTheme()
 
   const model = useMemo(() => {
@@ -50,7 +51,9 @@ export function KronosChart({ history, forecast, timeframe, height = 500, classN
     const boundary = visibleHistory.length - 1
     const histLabels = visibleHistory.map(bar => timeLabel(bar.t, timeframe))
 
-    const candleData = bars.map(bar => [bar.open, bar.close, bar.low, bar.high])
+    const candleData: [number, number, number, number][] = bars.map(
+      bar => [bar.open, bar.close, bar.low, bar.high],
+    )
     const volumeData = bars.map((bar, index) => ({
       value: bar.volume,
       itemStyle: {
@@ -165,7 +168,9 @@ export function KronosChart({ history, forecast, timeframe, height = 500, classN
         {
           name: '历史 K',
           type: 'candlestick',
-          data: model.candleData.map((item, index) => (index <= model.boundary ? item : '-')) as any,
+          data: model.candleData.map(
+            (item, index): CandleSeriesDatum => (index <= model.boundary ? item : MISSING_CANDLE),
+          ),
           itemStyle: { color: BULL, color0: BEAR, borderColor: BULL, borderColor0: BEAR },
           markLine: model.boundary >= 0 ? {
             symbol: 'none',
@@ -178,7 +183,9 @@ export function KronosChart({ history, forecast, timeframe, height = 500, classN
         {
           name: '预测 K',
           type: 'candlestick',
-          data: model.candleData.map((item, index) => (index > model.boundary ? item : '-')) as any,
+          data: model.candleData.map(
+            (item, index): CandleSeriesDatum => (index > model.boundary ? item : MISSING_CANDLE),
+          ),
           itemStyle: {
             color: PRED_BULL, color0: PRED_BEAR,
             borderColor: PRED_BULL, borderColor0: PRED_BEAR,
@@ -208,20 +215,6 @@ export function KronosChart({ history, forecast, timeframe, height = 500, classN
     }
   }, [model, theme])
 
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el) return
-    const chart = echarts.init(el, undefined, { renderer: 'canvas' })
-    chartRef.current = chart
-    chart.setOption(option, true)
-    const observer = new ResizeObserver(() => chart.resize())
-    observer.observe(el)
-    return () => {
-      observer.disconnect()
-      chart.dispose()
-      chartRef.current = null
-    }
-  }, [option])
-
-  return <div ref={containerRef} className={className} style={{ height, width: '100%' }} />
+  const chartRef = useECharts(option)
+  return <div ref={chartRef} className={className} style={{ height, width: '100%' }} />
 }

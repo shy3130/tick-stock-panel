@@ -4999,12 +4999,13 @@ export const api = {
     temperature?: number
     top_p?: number
     sample_count?: number
-  }) =>
+  }, signal?: AbortSignal) =>
     request<KronosPrediction>('/api/kronos/predict', {
       method: 'POST',
       body: JSON.stringify(body),
       quiet: true,
       timeoutMs: 600_000,
+      signal,
     }),
 
   kronosBacktest: (body: {
@@ -5017,12 +5018,13 @@ export const api = {
     sample_count?: number
     max_windows?: number
     seed?: number | null
-  }) =>
+  }, signal?: AbortSignal) =>
     request<KronosBacktest>('/api/kronos/backtest', {
       method: 'POST',
       body: JSON.stringify({ ...body, timeframe: '1d' }),
       quiet: true,
       timeoutMs: 600_000,
+      signal,
     }),
 
   // ===== 大盘复盘 =====
