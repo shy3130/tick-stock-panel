@@ -70,7 +70,7 @@ def _log_cap_unavailable(cap_id: str, action: str) -> None:
         label = cap_id
     logger.info("%s 跳过: %s 不可用", action, label)
 
-def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
+def _atomic_write_parquet(df: pl.DataFrame, out, *, metadata: dict[str, str] | None = None) -> None:
     """先写临时文件再原子替换, 避免进程中断留下损坏的 parquet。
 
     与 repository._atomic_write_parquet 同语义。adj_factor 的 all.parquet 是全市场
@@ -83,7 +83,7 @@ def _atomic_write_parquet(df: pl.DataFrame, out) -> None:
     # 唯一后缀: 两个写入者共用固定名 tmp 并发写同一文件会交错损坏 (被 rename
     # 定版后分区报废)。崩溃残留的孤儿 tmp 不匹配 *.parquet glob, 读侧无影响。
     tmp = out.with_name(f"{out.name}.{uuid.uuid4().hex[:8]}.tmp")
-    df.write_parquet(tmp)
+    df.write_parquet(tmp, metadata=metadata)
     replace_with_retry(tmp, out)
 
 
@@ -653,7 +653,9 @@ def _align_adj_factor_frame(df: pl.DataFrame) -> pl.DataFrame:
     return df.select(["symbol", "trade_date", "ex_factor", *ADJ_DETAIL_COLS])
 
 
-def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, list[str]]:
+def _merge_adj_factor_store(
+    out: Path, new_data: pl.DataFrame, *, metadata: dict[str, str] | None = None,
+) -> tuple[int, list[str]]:
     """合并写入 adj_factor 的 all.parquet, 返回 (新增行数, 因子发生变化的 symbol 列表)。
 
     how="diagonal" 兼容存量三列 schema (旧行明细自动为 null);
@@ -667,7 +669,7 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     out.parent.mkdir(parents=True, exist_ok=True)
     new_data = _align_adj_factor_frame(new_data)
     if not out.exists():
-        _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out)
+        _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out, metadata=metadata)
         return new_data.height, sorted(new_data["symbol"].unique().to_list())
     existing = pl.read_parquet(out, glob=False)
     before = existing.height
@@ -684,7 +686,7 @@ def _merge_adj_factor_store(out: Path, new_data: pl.DataFrame) -> tuple[int, lis
     merged = pl.concat([existing, new_data], how="diagonal").unique(
         subset=["symbol", "trade_date"], keep="last",
     ).sort(["symbol", "trade_date"])
-    _atomic_write_parquet(merged, out)
+    _atomic_write_parquet(merged, out, metadata=metadata)
     return merged.height - before, changed_symbols
 
 
@@ -693,7 +695,8 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                     start_time: datetime | None = None,
                     end_time: datetime | None = None,
                     on_chunk_done: Callable[[int, int], None] | None = None,
-                    asset_type: str = "stock") -> tuple[int, list[str]]:
+                    asset_type: str = "stock",
+                    *, metadata: dict[str, str] | None = None) -> tuple[int, list[str]]:
     """同步除权因子(Starter+)。SDK 接口:`tf.klines.ex_factors(symbols=...)`。
 
     支持增量: 传 start_time/end_time 只拉取该时间范围内的新除权事件。
@@ -729,7 +732,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
             else:
                 factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
                 added, affected = _merge_adj_factor_store(
-                    repo.store.data_dir / factor_dir / "all.parquet", new_data
+                    repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,
                 )
                 return added, affected
         # 自定义源未配置 adj_factor → 回退 TickFlow
@@ -761,7 +764,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     for i, chunk in enumerate(chunks):
         sleep_between_batches(i, limit.rpm)
         try:
-            raw = _sdk_call_with_deadline(lambda: tf.klines.ex_factors(chunk, **sdk_kwargs))
+            raw = _sdk_call_with_deadline(lambda chunk=chunk: tf.klines.ex_factors(chunk, **sdk_kwargs))
             normalized = _normalize_adj_factor(raw)
             if not normalized.is_empty():
                 all_dfs.append(normalized)
@@ -782,6 +785,9 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     if failed_syms:
         logger.warning("adj_factor 同步部分失败: %d/%d 标的未获取复权因子, 将保持旧复权价 (样例: %s)",
                        len(failed_syms), len(symbols), failed_syms[:10])
+        # ETF 按整个请求记录覆盖范围。部分失败不能发布新进度，否则漏掉的批次将不再补查。
+        if asset_type == "etf":
+            raise ProviderRequestError(f"ETF 复权因子获取失败，涉及 {len(failed_syms)} 只标的")
 
     if not all_dfs:
         return 0, []
@@ -789,7 +795,9 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
     new_data = pl.concat(all_dfs, how="diagonal_relaxed") if len(all_dfs) > 1 else all_dfs[0]
 
     factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
-    added, affected = _merge_adj_factor_store(repo.store.data_dir / factor_dir / "all.parquet", new_data)
+    added, affected = _merge_adj_factor_store(
+        repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,
+    )
     logger.info("adj_factor merged: +%d new rows, %d changed symbols, %d fetched / %d symbols",
                 added, len(affected), new_data.height, len(symbols))
     return added, affected

@@ -7,15 +7,18 @@ quotes.get_by_universes 作为补充来源。日K统一走 klines.batch。
 from __future__ import annotations
 
 import gc
+import hashlib
 import logging
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.data_providers.rate_limits import chunked, min_batch, resolve_limit, sleep_between_batches
 from app.indicators.pipeline import compute_enriched
+from app.market_time import CN_TZ, cn_now
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.repository import KlineRepository
 from app.services import kline_sync, preferences
@@ -338,36 +341,29 @@ def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
     factor_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
     if not factor_path.exists():
         return pl.DataFrame()
-    try:
-        return pl.read_parquet(factor_path, glob=False)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("ETF 复权因子读取失败: %s", e)
-        return pl.DataFrame()
+    # 文件损坏不能当作无除权事件，否则会把已复权的历史覆盖为原价。
+    return pl.read_parquet(factor_path, glob=False)
 
 
-def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
-    """ETF 除权拉取窗口起点。
-
-    本地还没有因子文件时与日K历史对齐 (调用方传入 today-365 或最早分区日),
-    不要只拉最近 30 天: 拆分落在窗口外则全年日K都不复权。已有文件则从最新
-    事件日续拉。
-    """
+def etf_adj_factor_window_start(
+    adj_path: Path, history_start: datetime, *, scope: str = "",
+) -> datetime:
+    """事件日期稀疏，不能由首末事件推断查询范围。旧文件按本地日K补查一次。"""
     if not adj_path.exists():
         return history_start
+    meta = pl.read_parquet_metadata(adj_path)
+    if meta.get("etf_scope") != scope:
+        return history_start
     try:
-        max_date = pl.scan_parquet(adj_path, glob=False).select(pl.col("trade_date").max()).collect().item()
-    except Exception as e:
-        logger.warning("读取 ETF 除权因子最新日期失败, 回退日K历史起点: %s", e)
+        first = date.fromisoformat(meta["etf_from"])
+        last = date.fromisoformat(meta["etf_through"])
+    except (KeyError, ValueError):
         return history_start
-    if max_date is None:
+    if not first <= history_start.date() <= last:
         return history_start
-    if isinstance(max_date, str):
-        stored = datetime.combine(datetime.fromisoformat(max_date).date(), datetime.min.time())
-    elif isinstance(max_date, datetime):
-        stored = datetime.combine(max_date.date(), datetime.min.time())
-    else:
-        stored = datetime.combine(max_date, datetime.min.time())
-    return stored
+    # 保留与个股相同的 15 天重叠区间，容纳延迟发布的事件。
+    overlap = max(history_start.date(), last - timedelta(days=15))
+    return datetime.combine(overlap, datetime.min.time(), history_start.tzinfo)
 
 
 def _load_local_etf_daily(repo: KlineRepository, symbols: list[str]) -> pl.DataFrame:
@@ -375,15 +371,11 @@ def _load_local_etf_daily(repo: KlineRepository, symbols: list[str]) -> pl.DataF
     daily_dir = repo.store.data_dir / "kline_etf_daily"
     if not daily_dir.exists() or not any(daily_dir.glob("date=*")):
         return pl.DataFrame()
-    try:
-        return (
-            scan_daily_parquet(parquet_glob(daily_dir))
-            .filter(pl.col("symbol").is_in(symbols))
-            .collect()
-        )
-    except Exception as e:
-        logger.warning("读取本地 ETF 日K失败: %s", e)
-        return pl.DataFrame()
+    return (
+        scan_daily_parquet(parquet_glob(daily_dir))
+        .filter(pl.col("symbol").is_in(symbols))
+        .collect()
+    )
 
 
 def sync_etf_adj_factor(
@@ -394,16 +386,73 @@ def sync_etf_adj_factor(
     end_time: datetime | None = None,
     on_chunk_done=None,
 ) -> tuple[int, list[str]]:
-    """同步 ETF 复权因子；失败由调用方降级为 warning。"""
+    """日K与本地历史共同决定因子范围；单独同步不传起点，重查完整本地历史。"""
+    root = repo.store.data_dir
+    end_time = end_time or cn_now()
+    earliest = start_time.date() if start_time else end_time.date()
+    for table in ("kline_etf_daily", "kline_etf_enriched"):
+        for part in (root / table).glob("date=*"):
+            try:
+                day = date.fromisoformat(part.name[5:])
+            except ValueError:
+                continue
+            if day < earliest and part.is_dir():
+                earliest = day
+    # 范围与因子同文件原子发布。切换数据源或标的池后不能沿用旧范围。
+    provider = preferences.get_adj_factor_provider()
+    scope = hashlib.sha256("\n".join([provider, *sorted(symbols)]).encode()).hexdigest()
+    history_start = datetime.combine(earliest, datetime.min.time(), CN_TZ)
+    start = history_start
+    if start_time:
+        window = etf_adj_factor_window_start(
+            root / "adj_factor_etf" / "all.parquet", history_start, scope=scope,
+        )
+        start = min(window, datetime.combine(start_time.date(), datetime.min.time(), CN_TZ))
     return kline_sync.sync_adj_factor(
         symbols,
         repo,
         capset,
-        start_time=start_time,
+        start_time=start,
         end_time=end_time,
         on_chunk_done=on_chunk_done,
         asset_type="etf",
+        metadata={
+            "etf_scope": scope,
+            "etf_from": earliest.isoformat(),
+            "etf_through": end_time.date().isoformat(),
+        },
     )
+
+
+def _publish_etf_history(
+    repo: KlineRepository, symbols: list[str], factors: pl.DataFrame, raw: pl.DataFrame | None = None,
+) -> None:
+    # 前复权会改写事件发生前的全部历史，不能只算本次日K窗口。
+    hist = _load_local_etf_daily(repo, symbols)
+    if hist.is_empty():
+        if raw is None:
+            return
+        hist = raw
+    if not factors.is_empty():
+        factors = factors.filter(pl.col("symbol").is_in(symbols))
+    # ETF 不套用个股涨跌停、连板和股本规则。
+    repo.append_etf_enriched(compute_enriched(hist, factors=factors, instruments=None))
+
+
+def recompute_etf_history(
+    repo: KlineRepository, symbols: list[str], on_chunk_done: Callable[[int, int], None] | None = None,
+) -> None:
+    """仅因子变化、没有新行情时，用本地原始日K分批重算。"""
+    if not symbols:
+        return
+    factors = _load_etf_factors(repo)
+    chunks = chunked(symbols, preferences.get_index_daily_batch_size())
+    for i, chunk in enumerate(chunks, 1):
+        _publish_etf_history(repo, chunk, factors)
+        if on_chunk_done:
+            on_chunk_done(i, len(chunks))
+    repo.invalidate_enriched_asset("etf")
+    repo.refresh_index_views()
 
 
 def sync_and_persist_etf_daily(
@@ -414,6 +463,7 @@ def sync_and_persist_etf_daily(
     end_date: datetime | None = None,
     symbols_override: list[str] | None = None,
     on_chunk_done: Callable[[int, int], None] | None = None,
+    affected_symbols: list[str] | None = None,
 ) -> int:
     """同步 ETF 日K到独立 kline_etf_* parquet,并计算 ETF enriched。
     on_chunk_done(current, total) 每个批次完成后回调。
@@ -435,23 +485,22 @@ def sync_and_persist_etf_daily(
     start_time = start_date or (end_time - timedelta(days=365))
 
     factors = _load_etf_factors(repo)
+    pending = set(affected_symbols or ()).intersection(symbols)
 
     def _persist_etf_frame(raw: pl.DataFrame) -> int:
         frame_symbols = raw["symbol"].unique().to_list()
         repo.append_etf_daily(raw)
-        batch_factors = (
-            factors.filter(pl.col("symbol").is_in(frame_symbols))
-            if not factors.is_empty() else factors
-        )
-        # 前复权 ratio = cum/total, 新除权事件会改写全部历史价。只用本次拉取
-        # 窗口算 enriched 时, 拆分日前的分区停在未复权价, 日K 留下跳空。
-        local = _load_local_etf_daily(repo, frame_symbols)
-        hist = local if not local.is_empty() else raw
-        # ETF 使用复权和通用技术指标; 不传 instruments, 避免套用 A股涨跌停/连板逻辑。
-        enriched = compute_enriched(hist, factors=batch_factors, instruments=None)
-        repo.append_etf_enriched(enriched)
-        del enriched, local, hist
+        _publish_etf_history(repo, frame_symbols, factors, raw)
+        pending.difference_update(frame_symbols)
         return raw.height
+
+    def _finish(rows: int) -> int:
+        # 停牌或当日无新K线的 ETF 也要用补到的因子重算，避免重复处理已写入的批次。
+        if pending:
+            recompute_etf_history(repo, sorted(pending), on_chunk_done)
+        elif affected_symbols:
+            repo.invalidate_enriched_asset("etf")
+        return rows
 
     # 自定义日K源优先接管 ETF 日K (#502), 语义与上方指数分支一致
     custom_rows = _sync_custom_daily(
@@ -462,11 +511,11 @@ def sync_and_persist_etf_daily(
         persist_frame=_persist_etf_frame,
     )
     if custom_rows >= 0:
-        return custom_rows
+        return _finish(custom_rows)
 
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         kline_sync._log_cap_unavailable("daily", "ETF 日K同步")
-        return 0
+        return _finish(0)
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH)
     batch_size = min_batch(preferences.get_index_daily_batch_size(), limit)
 
@@ -490,5 +539,7 @@ def sync_and_persist_etf_daily(
             on_chunk_done(i + 1, len(chunks))
         del raw
         gc.collect()
-    repo.refresh_index_views()
-    return total_rows
+
+    if not pending:
+        repo.refresh_index_views()
+    return _finish(total_rows)

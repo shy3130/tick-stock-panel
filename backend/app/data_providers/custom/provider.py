@@ -221,7 +221,7 @@ class GenericHTTPProvider(CheckedDailyClient):
         symbols: list[str],
         start_time: datetime | None,
         end_time: datetime | None,
-        asset_type: str = "stock",  # noqa: ARG002
+        asset_type: str = "stock",
         on_chunk_done=None,
     ) -> pl.DataFrame:
         cfg = self._dataset("adj_factor")
@@ -254,6 +254,8 @@ class GenericHTTPProvider(CheckedDailyClient):
                 "custom adj_factor: %d/%d symbols missing due to batch failures: %s",
                 len(failed), len(symbols), ", ".join(failed[:20]),
             )
+            if asset_type == "etf":
+                raise ProviderRequestError(f"ETF 复权因子获取失败，涉及 {len(failed)} 只标的")
         return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
 
     def get_realtime(self) -> list[dict]:

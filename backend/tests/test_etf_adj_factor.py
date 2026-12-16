@@ -11,8 +11,17 @@ from types import SimpleNamespace
 
 import polars as pl
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
-from app.services import index_sync, kline_sync
+from app.api import kline
+from app.data_providers import custom
+from app.data_providers.base import ProviderRequestError
+from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
+from app.data_providers.custom.provider import GenericHTTPProvider
+from app.jobs import daily_pipeline
+from app.market_time import CN_TZ
+from app.services import data_integrity, index_sync, kline_sync, minute_adjust, preferences
 from app.tickflow.capabilities import Cap, CapabilityLimits, CapabilitySet
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -108,7 +117,7 @@ def test_etf_adj_window_without_file_uses_history_start(tmp_path):
     assert got == start
 
 
-def test_etf_adj_window_with_file_continues_from_last_event(tmp_path):
+def test_legacy_file_does_not_prove_earlier_events_were_fetched(tmp_path):
     path = tmp_path / "all.parquet"
     pl.DataFrame(
         {
@@ -118,7 +127,211 @@ def test_etf_adj_window_with_file_continues_from_last_event(tmp_path):
         }
     ).write_parquet(path)
     got = index_sync.etf_adj_factor_window_start(path, datetime(2025, 3, 4))
-    assert got == datetime(2026, 1, 15, 0, 0)
+    assert got == datetime(2025, 3, 4)
+
+
+BANK = "512800.SH"
+BEFORE_SPLIT = date(2025, 7, 4)
+SPLIT = date(2025, 7, 7)
+LATEST = date(2026, 12, 15)
+
+
+@pytest.fixture
+def etf_pipeline(tmp_path, monkeypatch):
+    """盘后管道使用真实 ETF 仓库与复权计算，仅隔离网络和无关阶段。"""
+    monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(daily_pipeline, "cn_today", lambda: LATEST)
+    monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 15, 16, tzinfo=CN_TZ))
+    monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_: 0)
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_: [])
+    monkeypatch.setattr(daily_pipeline, "run_pipeline", lambda **_: 0)
+    monkeypatch.setattr(daily_pipeline, "_invalidate", lambda *_: None)
+    monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_, **__: [])
+    monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", lambda *_, **__: 0)
+    monkeypatch.setattr(index_sync, "sync_etf_instruments", lambda *_: 1)
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "pipeline_pull_a_share": False, "pipeline_pull_index": False, "pipeline_pull_etf": True,
+        "daily_data_provider": "tickflow", "adj_factor_provider": "tickflow",
+        "minute_sync_enabled": False, "pipeline_regime_enabled": False,
+    })
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [BANK], "name": ["银行ETF华宝"]}))
+    bars = pl.concat([_bar(BEFORE_SPLIT, 1.777), _bar(LATEST, 0.892)]).with_columns(
+        pl.lit(BANK).alias("symbol"),
+    )
+    calls = []
+
+    def ex_factors(symbols, *, start_time, end_time, **kwargs):
+        assert symbols == [BANK]
+        calls.append(datetime.fromtimestamp(start_time / 1000, CN_TZ))
+        stamp = int(datetime(2025, 7, 7, tzinfo=CN_TZ).timestamp() * 1000)
+        return {BANK: [{"timestamp": stamp, "ex_factor": 2.0}]} if start_time <= stamp <= end_time else {}
+
+    client = SimpleNamespace(klines=SimpleNamespace(ex_factors=ex_factors))
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *_, **__: bars.tail(1))
+    try:
+        yield repo, bars, calls
+    finally:
+        repo.store.close()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("new_bar", [False, True])
+def test_pipeline_repairs_old_split_then_resumes_incremental(
+    etf_pipeline, tmp_path, monkeypatch, legacy, new_bar,
+):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars.with_columns(pl.col("close").alias("raw_close")))
+    if legacy:
+        # 另一只 ETF 的更新事件不代表银行 ETF 的旧拆分已同步。
+        _write_factor(tmp_path, NEW, EX_FACTOR)
+    if not new_bar:
+        monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *_, **__: pl.DataFrame())
+    result = daily_pipeline.run_now(repo, _capset())
+    assert calls == [datetime(2025, 7, 4, tzinfo=CN_TZ)]
+    assert result["etf_adj_factor_symbols"] == 1
+    assert result["etf_daily_rows"] == int(new_bar)
+    rows = repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)
+    assert rows["raw_close"].to_list() == pytest.approx([1.777, 0.892])
+    assert rows["close"].to_list() == pytest.approx([0.8885, 0.892])
+    assert rows["open"][0] == pytest.approx(0.8885)
+    again = daily_pipeline.run_now(repo, _capset())
+    assert SPLIT < calls[-1].date() <= LATEST
+    assert again["etf_adj_factor_symbols"] == 0
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+
+
+def test_explicit_etf_history_extension_includes_earlier_factors(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *_, **__: bars)
+    start = date(2023, 12, 15)
+    daily_pipeline.run_now(repo, _capset(), override_start_date=start)
+    assert calls[0].date() == start
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+    daily_pipeline.run_now(repo, _capset(), override_start_date=BEFORE_SPLIT)
+    assert calls[-1].date() <= BEFORE_SPLIT
+
+
+def test_standalone_factor_sync_repairs_etf_without_fetching_daily(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars.with_columns(pl.col("close").alias("raw_close")))
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **k: pytest.fail("重拉了日K"))
+    result = daily_pipeline.run_adj_factor_sync(repo, _capset())
+    assert calls[0].date() == BEFORE_SPLIT
+    assert result["adj_factor_symbols"] == result["adj_written"] == 1
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])
+    again = daily_pipeline.run_adj_factor_sync(repo, _capset())
+    assert calls[-1].date() == BEFORE_SPLIT
+    assert again["adj_factor_symbols"] == again["adj_written"] == 0
+
+
+def test_bank_etf_api_and_warm_caches_follow_split(etf_pipeline, tmp_path):
+    repo, bars, _ = etf_pipeline
+    # 详情页“至今”由悬停日的前一日收盘价算起。
+    previous = _bar(date(2025, 7, 3), 1.746).with_columns(pl.lit(BANK).alias("symbol"))
+    bars = pl.concat([previous, bars])
+    repo.append_etf_daily(bars)
+    stored = bars.with_columns(pl.col("close").alias("raw_close"))
+    repo.append_etf_enriched(stored)
+    repo.remember_prepared_daily("etf", stored)
+    _write_factor(tmp_path, NEW, EX_FACTOR)
+    minute = pl.DataFrame({"symbol": [BANK], "datetime": [datetime(2025, 7, 4, 15)]})
+    assert minute_adjust.compute_ratio_pairs(minute, tmp_path, "etf")["_ratio"].item() == 1
+    app = FastAPI()
+    app.state.repo = repo
+    app.include_router(kline.router)
+    params = {"symbol": BANK, "start_date": "2025-07-03", "end_date": str(LATEST), "compact": True}
+    with TestClient(app) as client:
+        def read_prices():
+            response = client.get("/api/kline/daily", params=params)
+            assert response.status_code == 200
+            data = response.json()
+            assert data["asset_type"] == "etf" and data["source"] == "enriched"
+            assert data["rows"][1]["raw_close"] == pytest.approx(1.777)
+            prices = [row["close"] for row in data["rows"]]
+            return prices[1], round((prices[-1] / prices[0] - 1) * 100, 2)
+
+        assert read_prices() == pytest.approx((1.777, -48.91))
+        daily_pipeline.run_adj_factor_sync(repo, _capset())
+        assert read_prices() == pytest.approx((0.8885, 2.18))
+    assert repo.get_prepared_daily("etf", [BANK]).is_empty()
+    assert minute_adjust.compute_ratio_pairs(minute, tmp_path, "etf")["_ratio"].item() == 0.5
+
+
+def test_failed_factor_batch_preserves_old_store_and_retries_history(etf_pipeline, monkeypatch, tmp_path):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars.with_columns(pl.col("close").alias("raw_close")))
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [ETF, BANK], "name": ["test", "银行ETF华宝"]}))
+    _write_factor(tmp_path, NEW, EX_FACTOR)
+    path = tmp_path / "adj_factor_etf" / "all.parquet"
+    original = path.read_bytes()
+    caps = CapabilitySet({Cap.KLINE_DAILY_BATCH: CapabilityLimits(), Cap.ADJ_FACTOR: CapabilityLimits(batch=1)})
+    client = kline_sync.get_client()
+    get_bank = client.klines.ex_factors
+
+    def ex_factors(symbols, **kwargs):
+        if symbols == [BANK]:
+            return get_bank(symbols, **kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("network error")
+        return {}
+
+    monkeypatch.setattr(client.klines, "ex_factors", ex_factors)
+    with pytest.raises(daily_pipeline.PipelineStageError, match="ETF 复权因子"):
+        daily_pipeline.run_now(repo, caps)
+    assert path.read_bytes() == original
+    daily_pipeline.run_now(repo, caps)
+    assert [stamp.date() for stamp in calls] == [BEFORE_SPLIT, BEFORE_SPLIT]
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+
+
+def test_custom_etf_source_partial_failure_and_recovery(etf_pipeline, tmp_path, monkeypatch):
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars)
+    provider = GenericHTTPProvider(CustomSourceConfig(
+        name="test_source", display_name="Test", datasets={"adj_factor": DatasetConfig(
+            url="https://example.test/factors", batch=1,
+            field_map={k: k for k in ("symbol", "trade_date", "ex_factor")},
+        )},
+    ))
+    monkeypatch.setattr(preferences, "get_adj_factor_provider", lambda: "test_source")
+    monkeypatch.setattr(custom, "get_provider", lambda name: provider)
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda name, ds: ds == "adj_factor")
+    monkeypatch.setattr(kline_sync, "get_client", lambda: pytest.fail("无权限时不可回退"))
+    calls = []
+
+    def request(cfg, symbols, **kwargs):
+        calls.append(kwargs["start_time"].date())
+        if symbols == [ETF]:
+            raise RuntimeError("network error")
+        return [{"symbol": BANK, "trade_date": SPLIT.isoformat(), "ex_factor": 2.0}]
+
+    monkeypatch.setattr(provider, "_request_rows_retry", request)
+    now = daily_pipeline.cn_now()
+    with pytest.raises(ProviderRequestError, match="ETF 复权因子"):
+        index_sync.sync_etf_adj_factor([BANK, ETF], repo, CapabilitySet(), now, now)
+    assert not (tmp_path / "adj_factor_etf" / "all.parquet").exists()
+    caps = CapabilitySet({Cap.KLINE_DAILY_BATCH: CapabilityLimits()})
+    result = daily_pipeline.run_now(repo, caps)
+    assert calls == [BEFORE_SPLIT] * 3
+    assert result["etf_adj_factor_symbols"] == 1
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+
+
+def test_empty_response_does_not_advance_legacy_coverage(etf_pipeline, monkeypatch, tmp_path):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    _write_factor(tmp_path, NEW, EX_FACTOR)
+    with monkeypatch.context() as patch:
+        patch.setattr(kline_sync.get_client().klines, "ex_factors", lambda *a, **kw: {})
+        daily_pipeline.run_now(repo, _capset())
+    daily_pipeline.run_now(repo, _capset())
+    assert calls[0].date() == BEFORE_SPLIT
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
 
 
 def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monkeypatch):
