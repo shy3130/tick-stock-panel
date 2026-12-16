@@ -55,6 +55,15 @@ dev.sh
 dev.ps1
 scripts/*
 !scripts/generate_manifest.py
+!scripts/check_distribution.py
+**/protection.json
+**/strategy-privacy.json
+**/local_research
+**/backtest_runs
+**/backtest_filter_data
+**/strategies/custom
+**/strategies/support
+**/strategy_overrides
 
 # ===== 密钥(防止误打进公开镜像) =====
 .env

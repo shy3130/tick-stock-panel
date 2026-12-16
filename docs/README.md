@@ -1,12 +1,12 @@
 # TSP 文档导航
 
-这些入口以 `tsp-0.4.3` 候选工作区为准。安装器与公开镜像以 [Releases](https://github.com/shy3130/tick-stock-panel/releases) 中对应制品为准，本文提供当前源码的使用与扩展说明。
+本页对应 `v0.5.2`，收录这一版本的使用与扩展说明。桌面安装包见 [GitHub Releases](https://github.com/shy3130/tick-stock-panel/releases)。
 
 ## 使用工作台
 
 | 要完成的任务 | 文档 |
 | :--- | :--- |
-| 首次部署、升级、保留原数据 | [0.4.3 版本说明](./release-v0.4.3.md) · [部署指南](./deployment.md) · [访问密码](./deploy-password.md) · [环境和数据配置](./configuration.md) |
+| 首次部署、升级、保留原数据 | [0.5.2 版本说明](./release-v0.5.2.md) · [部署指南](./deployment.md) · [访问密码](./deploy-password.md) · [环境和数据配置](./configuration.md) |
 | 使用自选、看板、监控、模拟盘等页面 | [操作说明书](../操作说明书.md) · [功能手册](./features.md) · [自定义列规则](./features.md#自定义列显示规则与合成列) · [截图索引](../screenshots/README.md) |
 | 在个股详情配置字段、日 K 显示范围和指标 | [个股详情与自定义图表指标](./custom-chart-indicators.md) |
 | 对指定个股做多周期 Kronos 量价预测 | [Kronos 量价预测](./kronos.md) |
@@ -22,6 +22,7 @@
 | 连接外部 AI 客户端、脚本或工具 | [MCP 客户端配置](../mcp-server/README.md) · [Open API 可运行示例](../examples/open-api/README.md) |
 | 让 AI 生成和迭代策略 | [策略写法](./strategy.md) · [迭代、台账与验证](./strategy-iteration.md) |
 | 让 AI 改源码、接入插槽或注册后端能力 | [AI 开发入口](../AGENTS.md) · [二次开发与任务模板](./secondary-development.md) · [贡献指南](../CONTRIBUTING.md) |
+| 评估依赖更新、Python 新版本和回测结果变化 | [依赖升级与回测验收](./dependency-upgrades.md) |
 
 ## 扩展契约与示例
 
@@ -30,10 +31,11 @@
 | 自定义 HTTP 数据源 | [YAML 格式](./custom-data-source.md) · [示例与 mock 联调](./examples/custom-data-source/README.md) |
 | Python 数据源插件 | [Provider 契约](./plugin-development.md) · [ZIP 模板](../examples/data-source-plugin/README.md) · [外部 ZIP 安装](./external-data-source-packages.md) · [双端数据源示例](../examples/dual-host-data-source/README.md) |
 | 自定义数据表、页面与菜单 | [单表配置分享](./extension-packages.md#单个扩展数据配置分享) · [Page Pack SDK](./page-sdk.md) · [页面模板](../frontend/page-pack-template/README.md) · [源码页面目录](../frontend/src/custom/README.md) |
+| 给个股详情添加顶部标签、副面板或底部内容 | [个股详情扩展契约](./secondary-development.md#个股详情扩展契约) · [可直接导入的页面包示例](./page-sdk.md#给个股详情添加运行时插槽) |
 | 后端能力、通知、仓位和模拟盘 | [后端注册入口](../backend/app/custom/README.md) · [外部扩展包](./extension-packages.md#后端--前后端完整包) · [模拟盘执行契约](../backend/app/custom/paper_execution/README.md) |
 | 指标公式与图表宿主 | [指标公式与适用范围](./custom-chart-indicators.md) · [模块边界与接入记录](./custom-chart-indicators-integration.md) |
 | 引擎数据、规则、扩展和更新 | [数据与市场契约](./engine-platform/data-and-market-contracts.md) · [发行、授权及回退](./engine-platform/extensions-and-releases.md) |
-| 独立组件接口 | [Tivelo Data](../packages/tivelo-data/README.md) · [Tivelo Backtest](../packages/tivelo-backtest/README.md) · [Contracts](../packages/tivelo-contracts/README.md) · [Extensions](../packages/tivelo-extensions/README.md) · [A 股规则](../packages/tivelo-market-cn/README.md) |
+| 独立组件接口 | [Tivelo Data](../packages/tivelo-data/README.md) · [Tivelo Backtest](https://github.com/Tivelo/tivelo-backtest/blob/v0.1.0a8/README.md) · [Contracts](../packages/tivelo-contracts/README.md) · [Extensions](../packages/tivelo-extensions/README.md) · [A 股规则](../packages/tivelo-market-cn/README.md) |
 | 维护品牌资源与应用图标 | [品牌资产](../brand/README.md) |
 
 ## 设计和历史记录

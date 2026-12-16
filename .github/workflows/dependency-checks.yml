@@ -1,0 +1,170 @@
+name: Dependency checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - backend/pyproject.toml
+      - backend/uv.lock
+      - mcp-server/pyproject.toml
+      - mcp-server/uv.lock
+      - frontend/package.json
+      - frontend/pnpm-lock.yaml
+      - packages/*/pyproject.toml
+      - backend/tests/backtest/test_dependency_replay.py
+      - docs/engine-platform/evidence/legacy-numeric-baseline.json
+      - scripts/check_python_wheels.py
+      - scripts/audit_dependencies.py
+      - scripts/dependency_updates.py
+      - .github/dependabot.yml
+      - .github/workflows/dependency-checks.yml
+  schedule:
+    - cron: '17 22 * * *' # Daily engine check, 06:17 Taipei time
+    - cron: '47 22 * * 6' # Next Python, Sunday 06:47 Taipei time
+  workflow_dispatch:
+
+# Dependabot creates the PRs. Neither the scheduled probe nor code from a PR
+# needs credentials to push a branch, merge changes or publish anything.
+permissions:
+  contents: read
+
+concurrency:
+  group: dependencies-${{ github.event.pull_request.number || github.event.schedule || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  TSP_STRATEGY_LIBRARY: ''
+  PYTHONUTF8: '1'
+
+jobs:
+  schedule-policy:
+    name: Check whether automatic dependency updates are enabled
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      state: ${{ steps.policy.outputs.state }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /.github/dependabot.yml
+            /scripts/dependency_updates.py
+      - id: policy
+        run: |
+          state=$(python3 -I scripts/dependency_updates.py status)
+          echo "state=$state" >> "$GITHUB_OUTPUT"
+          echo "自动依赖更新 — $state" >> "$GITHUB_STEP_SUMMARY"
+
+  # The policy job is skipped for PRs and manual runs. Explicit status checks
+  # keep those runs independent of the scheduled switch.
+  audit:
+    name: Dependency advisories
+    needs: schedule-policy
+    if: >-
+      !cancelled() && (github.event_name != 'schedule' ||
+      (github.event.schedule == '17 22 * * *' && needs.schedule-policy.outputs.state == 'on'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: previous
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          # uv audit's JSON schema is still in preview.
+          version: '0.13.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '9.10.0'
+      - run: python3 -I scripts/audit_dependencies.py ${{ github.event_name == 'pull_request' && '--compare' || '' }}
+
+  replay:
+    name: Locked dependencies and backtest replay
+    needs: schedule-policy
+    if: >-
+      !cancelled() && (github.event_name != 'schedule' ||
+      (github.event.schedule == '17 22 * * *' && needs.schedule-policy.outputs.state == 'on'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Check the latest compatible engine in the disposable runner
+        id: engine
+        if: github.event_name != 'pull_request'
+        working-directory: backend
+        run: |
+          uv lock --check --python 3.12
+          uv lock --upgrade-package tivelo-backtest --python 3.12
+          if git diff --quiet -- uv.lock; then
+            echo 'unchanged=true' >> "$GITHUB_OUTPUT"
+            echo '当前约束内没有待验证的回测引擎更新。' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Check the supported Python and platform combinations
+        if: steps.engine.outputs.unchanged != 'true'
+        run: uv run --no-project --python 3.12 python -I scripts/check_python_wheels.py
+      - uses: actions/checkout@v4
+        if: steps.engine.outputs.unchanged != 'true'
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          path: previous
+          persist-credentials: false
+      - name: Compare both environments on identical inputs
+        if: steps.engine.outputs.unchanged != 'true'
+        shell: bash
+        run: |
+          probe="$GITHUB_WORKSPACE/backend/tests/backtest/test_dependency_replay.py"
+          for tree in previous .; do
+            (
+              cd "$tree/backend"
+              uv sync --locked --extra dev --python 3.12
+              uv pip check
+              .venv/bin/python -I -c 'from importlib.metadata import version; print("Tivelo Backtest", version("tivelo-backtest"))' >> "$GITHUB_STEP_SUMMARY"
+              DATA_DIR="$RUNNER_TEMP/data-$tree" .venv/bin/python -I "$probe" > replay.json
+            )
+          done
+          if ! diff -u previous/backend/replay.json backend/replay.json > "$RUNNER_TEMP/diff"; then
+            echo '::error::回测结果不一致，请检查成交、费用、仓位和净值变化。'
+            cat "$RUNNER_TEMP/diff"
+            {
+              echo '回测结果不一致，请人工复核。'
+              echo '```diff'
+              head -n 100 "$RUNNER_TEMP/diff"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo '正常成交和跌停延迟卖出两组回测结果一致。' >> "$GITHUB_STEP_SUMMARY"
+      - name: Test the candidate against fixed expectations
+        if: steps.engine.outputs.unchanged != 'true'
+        working-directory: backend
+        run: >-
+          uv run --no-sync pytest -q tests/test_tivelo_backtest_bridge.py
+          tests/backtest/test_dependency_replay.py tests/backtest/test_cost_model.py
+          tests/backtest/test_engine_portfolio.py tests/backtest/test_minute_backtest.py
+
+  next-python:
+    name: Next CPython compatibility
+    needs: schedule-policy
+    if: >-
+      !cancelled() && (github.event_name == 'workflow_dispatch' ||
+      (github.event.schedule == '47 22 * * 6' && needs.schedule-policy.outputs.state == 'on'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run --no-project --python 3.12 python -I scripts/check_python_wheels.py --preview

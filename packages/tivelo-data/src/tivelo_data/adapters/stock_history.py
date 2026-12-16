@@ -49,24 +49,13 @@ def _supplier_artifacts(transport):
     return sorted(artifacts)
 
 
-def _release_digest(vendor, transport, *, factors=False):
+def _release_digest(transport, *, factors=False):
     # Credentials, private INIs and v1 plugin installations are outside the software identity.
-    sources = {
-        "fuyao": ("fuyao_daily.py", "legacy/fuyao_history.py"),
-        "tdxquant": (
-            "tdx_daily.py",
-            "tdx_connection.py",
-            "legacy/tdx_runtime.py",
-            "_source_process.py",
-        ),
-    }
-    adapter_paths = sources[vendor]
+    adapter_paths = ("fuyao_daily.py", "legacy/fuyao_history.py")
     if factors:
-        vendor_factors = (
-            ("fuyao_factors.py", "_http_request.py") if vendor == "fuyao" else ("tdx_factors.py",)
-        )
         adapter_paths += (
-            *vendor_factors,
+            "fuyao_factors.py",
+            "_http_request.py",
             "adapters/cn_ex_rights.py",
             "adapters/cn_factor_observation.py",
             "adapters/cn_factors.py",
@@ -143,7 +132,7 @@ class StockHistoryObservation(CNDailyObservation):
         )
         declaration = {
             "source": self.descriptor.model_dump(),
-            "release": _release_digest(name, "httpx" if name == "fuyao" else "tdxaidata"),
+            "release": _release_digest("httpx"),
             "settings": config.model_dump(),
             "calendar": self.preset.version_id,
             "bindings": [s.model_dump() for s in source.symbols],

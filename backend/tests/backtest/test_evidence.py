@@ -459,6 +459,83 @@ def test_minute_replay_checks_intraday_future_and_tracks_minute_inputs(tmp_path,
     assert len([key for key in result.evidence["data"]["datasets"] if key.startswith("minute_replay/")]) == 4
 
 
+def test_minute_backtest_with_fund_flow_preserves_daily_filter(service_factory, tmp_path):
+    from dataclasses import replace
+    from datetime import datetime, time
+
+    from app.services.ext_data import ExtConfig, ExtConfigStore, ExtField, write_ext_parquet
+    from tests.backtest.test_minute_backtest import TEST_STRATEGY_SOURCE
+
+    service = service_factory("polars_expr")
+    strategies = tmp_path / "strategies" / "custom"
+    (strategies / "test_minute_ping.py").write_text(TEST_STRATEGY_SOURCE, encoding="utf-8")
+    (strategies / "test_daily_fund_flow.py").write_text(
+        '''import polars as pl
+META = {
+    "id": "test_daily_fund_flow",
+    "name": "资金流过滤测试",
+    "order_by": "close",
+    "params": [{"id": "fund_flow_sum_min", "type": "float", "default": 1.0}],
+}
+EXECUTION_BACKEND = "polars_expr"
+
+def filter(df, params):
+    threshold = params["fund_flow_sum_min"]
+    if threshold == 0:
+        return pl.lit(True)
+    return pl.col("ext_eastmoney_fund_flow_main_net_inflow") >= threshold
+''',
+        encoding="utf-8",
+    )
+    service.strategy_engine.reload()
+
+    flow_day, minute_day, end = date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)
+    symbols = ["600000.SH", "000001.SZ"]
+    minute_path = tmp_path / "kline_minute" / f"date={minute_day}" / "part.parquet"
+    minute_path.parent.mkdir()
+    pl.DataFrame({
+        "symbol": [symbols[0]],
+        "datetime": [datetime.combine(minute_day, time(9, 35))],
+        "open": [12.8],
+        "high": [12.8],
+        "low": [12.8],
+        "close": [12.8],
+        "volume": [1000.0],
+        "amount": [12800.0],
+    }).write_parquet(minute_path)
+    table = ExtConfig(
+        "eastmoney_fund_flow", "东财每日资金流", "timeseries", [ExtField("main_net_inflow", "float")],
+    )
+    ExtConfigStore(tmp_path).create(table)
+    write_ext_parquet(
+        pl.DataFrame({"symbol": symbols, "main_net_inflow": [20.0, -20.0]}), table, tmp_path, flow_day,
+    )
+
+    daily = replace(
+        _config(holding_days=1), strategy_id="test_daily_fund_flow", symbols=symbols, start=flow_day, end=end,
+    )
+    minute = replace(daily, strategy_id="test_minute_ping", start=minute_day)
+    minute_result = service.run_with_evidence(minute)
+    assert minute_result.error is None, minute_result.error
+    assert [trade["symbol"] for trade in minute_result.trades] == [symbols[0]]
+    assert minute_result.trades[0]["entry_date"].startswith(f"{minute_day} 09:35")
+    # 资金流分区只在正式区间之前，证据中有该列才能确认加载范围覆盖预热数据。
+    fields = minute_result.evidence["data"]["datasets"]["minute_daily_features"]["fields"]
+    assert "ext_eastmoney_fund_flow_main_net_inflow" in fields
+
+    filtered = service.run_with_evidence(daily)
+    assert filtered.error is None, filtered.error
+    assert [trade["symbol"] for trade in filtered.trades] == [symbols[0]]
+    unfiltered = service.run_with_evidence(replace(daily, params={"fund_flow_sum_min": 0}))
+    assert unfiltered.error is None, unfiltered.error
+    assert {trade["symbol"] for trade in unfiltered.trades} == set(symbols)
+
+    fixed_version = minute_result.config["filter_data_version"]
+    replay = service.run_with_evidence(replace(minute, filter_data_version=fixed_version))
+    assert replay.error is None, replay.error
+    assert replay.trades == minute_result.trades
+
+
 @pytest.mark.parametrize("backend", ["matrix_native", "polars_expr"])
 def test_backward_adjusted_run_preserves_exchange_fills_across_split(service_factory, tmp_path, backend):
     service = service_factory(backend)
@@ -511,3 +588,107 @@ def test_dynamic_replay_requires_an_admitted_extension(service_factory, backend)
     service = service_factory(backend)
     result = service.run(_config(price_basis="dynamic"))
     assert result.error == "动态复权需要独立回测工作进程"
+
+
+@pytest.mark.parametrize("backend", ["polars_expr", "matrix_native"])
+def test_audit_future_leak_false_skips_recomputation_and_preserves_trades(service_factory, backend, monkeypatch):
+    import app.backtest.evidence as bt_evidence
+
+    service = service_factory(backend)
+    baseline = service.run_with_evidence(_config(price_basis="hfq"))
+    assert baseline.error is None, baseline.error
+    assert baseline.evidence["lookahead"]["status"] == "passed"
+
+    def _forbid(*_args, **_kwargs):
+        raise AssertionError("audit_future_leak=False 时不得执行抽样截断重算")
+
+    monkeypatch.setattr(bt_evidence, "audit_matrix", _forbid)
+    monkeypatch.setattr(bt_evidence, "audit_frame", _forbid)
+
+    fast = service.run_with_evidence(_config(price_basis="hfq", audit_future_leak=False))
+    assert fast.error is None, fast.error
+    assert fast.config["audit_future_leak"] is False
+    assert fast.trades == baseline.trades
+    assert fast.equity_curve == baseline.equity_curve
+    assert fast.evidence["lookahead"]["status"] == "skipped"
+    assert fast.evidence["lookahead"]["sampled"] is False
+    assert fast.evidence["lookahead"]["checks"] == []
+    assert fast.evidence["persistence"]["status"] == "saved"
+
+
+@pytest.mark.parametrize("backend", ["polars_expr", "matrix_native"])
+def test_dynamic_retries_when_generation_bumps_mid_read(service_factory, tmp_path, backend, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from types import MappingProxyType, SimpleNamespace
+
+    import app.backtest.dynamic_daily as dynamic_daily
+    import numpy as np
+    from app.backtest.engine import BacktestEngine
+    from app.enriched_generation import EnrichedGenerationUnavailableError, bump_enriched_generation
+
+    class _StubReplay:
+        extension_reference = SimpleNamespace(model_dump=lambda mode="json": {"extension_id": "stub"})
+
+        def check(self):
+            return None
+
+        def continuous_market(self, market, _data_dir, _asset_type):
+            scale = np.ones(market.shape, dtype=np.float32)
+            scale.flags.writeable = False
+            return replace(market, fields=MappingProxyType({**market.fields, dynamic_daily.REPLAY_SCALE: scale}))
+
+        def continuous_panel(self, panel, _data_dir, _asset_type):
+            return panel
+
+        def execution_panel(self, panel, scale_col):
+            return panel.with_columns(pl.lit(1.0).alias(scale_col))
+
+        def dynamic_signals(self, strategy, market, params):
+            return strategy.compute_signals(market, params)
+
+    @contextmanager
+    def fake_open_dynamic_replay(_dir):
+        replay = _StubReplay()
+        token = dynamic_daily._REPLAY.set(replay)
+        try:
+            yield replay
+        finally:
+            dynamic_daily._REPLAY.reset(token)
+
+    monkeypatch.setattr(dynamic_daily, "open_dynamic_replay", fake_open_dynamic_replay)
+
+    service = service_factory(backend)
+    raw_quotes = _panel().select(
+        "symbol",
+        "date",
+        pl.col("open").alias("raw_open"),
+        pl.col("high").alias("raw_high"),
+        pl.col("low").alias("raw_low"),
+        pl.col("close").alias("raw_close"),
+    )
+    monkeypatch.setattr(
+        service.engine.repo,
+        "get_backtest_raw_daily",
+        lambda symbols, start, end: raw_quotes.filter(
+            (pl.col("date") >= start) & (pl.col("date") <= end)
+        ),
+    )
+    state = {"drifts": 0, "checks": 0}
+    original_assert = BacktestEngine.assert_data_generation
+
+    def flaky_assert(self_engine, asset_type, expected):
+        if expected is not None and state["drifts"] == 0:
+            state["drifts"] += 1
+            bump_enriched_generation(tmp_path, asset_type)
+            raise EnrichedGenerationUnavailableError("simulated intraday publish")
+        state["checks"] += 1
+        return original_assert(self_engine, asset_type, expected)
+
+    monkeypatch.setattr(BacktestEngine, "assert_data_generation", flaky_assert)
+
+    result = service.run(_config(price_basis="dynamic", audit_future_leak=False))
+    assert result.error is None, result.error
+    assert result.stats.get("execution_price_basis") == "raw_daily"
+    assert state["drifts"] == 1
+    assert state["checks"] >= 2

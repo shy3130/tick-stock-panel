@@ -162,8 +162,8 @@ export function AbnormalMoves() {
 // 竞价异动 tab
 // ================================================================
 
-/** 追高风险阈值: 60日回测高开≥5%子集当日开盘买 -1.97% (温和高开才是名单 alpha 来源) */
-const _BENCH_CHASE_RISK_PCT = 5
+/** 高开波动标注阈值: 历史样本中高开 ≥5% 子集当日开收波动显著放大 */
+const _BENCH_HIGH_OPEN_PCT = 5
 
 function AuctionView({ onOpenStock }: {
   onOpenStock: (symbol: string, name?: string, navList?: NavItem[]) => void
@@ -183,8 +183,8 @@ function AuctionView({ onOpenStock }: {
 
       {q.data?.state !== 'source_unavailable' && (
         <p className="px-1 text-[10px] leading-relaxed text-muted/70">
-          风向标为同花顺盘前竞价筛选名单 (每日约 5~6 只)。60 日回测: 名单当日开盘买入均值 +0.54%
-          (超额 +0.44%), 但高开 ≥5% 子集当日 -1.97% — 追高是陷阱, 次日无显著优势, 仅作当日观察。
+          风向标为同花顺盘前竞价数据接口返回的每日样本名单 (每日约 5~6 只)，仅作客观行情统计展示。
+          历史样本统计显示高开 ≥5% 标的当日开盘至收盘波动幅度较大；历史统计不代表未来表现，不构成投资建议。
         </p>
       )}
     </div>
@@ -278,14 +278,14 @@ function BenchmarkCard({ q, onOpenStock }: {
             )}
           </span>
           <span className="mt-0.5 block text-[10px] text-muted">
-            {d.trade_date} · {items.length} 只 · 同花顺竞价筛选
+            {d.trade_date} · {items.length} 只 · 同花顺竞价名单
             {avgOc != null && (
-              <> · 当日开盘买均值 <span className={priceColorClass(avgOc)}>{fmtPct(avgOc)}</span></>
+              <> · 当日开收均值 <span className={priceColorClass(avgOc)}>{fmtPct(avgOc)}</span></>
             )}
           </span>
         </span>
         <span className="ml-auto text-right text-[9px] leading-tight text-muted/70">
-          次日无优势<br />仅当日观察
+          客观行情统计<br />不构成投资建议
         </span>
       </div>
 
@@ -297,12 +297,12 @@ function BenchmarkCard({ q, onOpenStock }: {
           <div className="flex items-center gap-2 border-t border-border/60 bg-elevated/50 px-4 py-1.5 text-[9px] font-medium uppercase tracking-wider text-muted/70">
             <span className="w-14 shrink-0">竞价</span>
             <span className="min-w-0 flex-1">股票</span>
-            <span className="w-16 shrink-0 text-right">当日</span>
+            <span className="w-16 shrink-0 text-right">当日开收</span>
             <span className="w-16 shrink-0 text-right">次日</span>
           </div>
           {items.map((i: AuctionBenchmarkItem) => {
             const gap = i.auction_pct ?? null
-            const chase = (gap ?? 0) >= _BENCH_CHASE_RISK_PCT
+            const highOpen = (gap ?? 0) >= _BENCH_HIGH_OPEN_PCT
             return (
               <button
                 key={i.thscode}
@@ -322,12 +322,12 @@ function BenchmarkCard({ q, onOpenStock }: {
                       {b.label}
                     </span>
                   ) })()}
-                  {chase && (
+                  {highOpen && (
                     <span
-                      className="shrink-0 rounded border border-danger/30 bg-danger/10 px-1 text-[8px] font-medium leading-tight text-danger"
-                      title="60日回测: 高开≥5%子集当日开盘买入平均 -1.97% (次日 +1.79%) — 追高陷阱"
+                      className="shrink-0 rounded border border-warning/30 bg-warning/10 px-1 text-[8px] font-medium leading-tight text-warning"
+                      title="竞价高开幅度 ≥5%，日内波动幅度通常较大"
                     >
-                      追高风险
+                      高开 ≥5%
                     </span>
                   )}
                   {(i.tags ?? []).slice(0, 2).map(t => (

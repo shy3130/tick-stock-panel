@@ -59,8 +59,13 @@ describe('resolveIntradayConfig: volume/auctionWidth 归一', () => {
 describe('resolveCandleConfig: 默认值与 link 归一', () => {
   it('默认 (无 cfg 无 link) 返回 100/80/40/40/12/false (老配置自然回退)', () => {
     expect(resolveCandleConfig(undefined)).toEqual({
-      enabledWidth: 100, enabledHeight: 80, disabledWidth: 40, disabledHeight: 40, days: 12, volume: false,
+      enabledWidth: 100, enabledHeight: 80, disabledWidth: 40, disabledHeight: 40, days: 12, volume: false, eventColors: false,
     })
+  })
+
+  it('异动着色只接受显式开启的列配置', () => {
+    expect(resolveCandleConfig({ eventColors: true }).eventColors).toBe(true)
+    expect(resolveCandleConfig({ eventColors: 'false' as never }).eventColors).toBe(false)
   })
 
   it('无 link: volume 走本列字段严格布尔归一; enabledHeight 透传', () => {

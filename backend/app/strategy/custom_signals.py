@@ -20,8 +20,26 @@ import re
 from pathlib import Path
 
 import polars as pl
+from tivelo_backtest.research.signals import (  # noqa: F401
+    _col,
+    _expr_root_columns,
+    _parse_days,
+    _parse_right_intraday,
+    _validate_intraday,
+    apply_intraday_edges,
+    build_intraday_expressions,
+    column_name,
+    expression_dependencies,
+    inject,
+    intraday_column_name,
+    overlay_max_days,
+    overlay_missing_columns,
+    prev_day_fields,
+    resolve_column,
+)
 
 from app.definitions import DefinitionKind, JsonDefinitionStore, register_kind
+from app.strategy.intraday_features import INTRADAY_FEATURES as INTRADAY_FEATURES
 
 logger = logging.getLogger(__name__)
 
@@ -165,18 +183,6 @@ def delete_one(data_dir: Path, signal_id: str) -> bool:
 MAX_DAYS = 60  # 偏移天数上限 (前N日的 N)
 
 
-def _parse_days(c: dict, key: str, i: int) -> int:
-    """解析并校验条件的天数偏移 (leftDays / rightDays)。返回 0..MAX_DAYS。"""
-    raw = c.get(key, 0)
-    try:
-        n = int(raw)
-    except (TypeError, ValueError):
-        raise ValueError(f"第 {i+1} 个条件: {key} 必须是整数: {raw!r}")
-    if n < 0 or n > MAX_DAYS:
-        raise ValueError(f"第 {i+1} 个条件: {key} 必须在 0..{MAX_DAYS} 之间: {n}")
-    return n
-
-
 def _parse_right(right: str, *, string_mode: bool = False) -> tuple[str, object]:
     """解析右值。返回 ('field', colname) / ('const', float) / ('const_str', str)。
 
@@ -268,35 +274,9 @@ def validate(sig: dict) -> None:
 
 
 # ── 编译为 Polars 表达式 ─────────────────────────────────
-def column_name(signal_id: str) -> str:
-    """信号 id → DataFrame 列名（加前缀）。"""
-    return f"{PREFIX}{signal_id}"
 
 
 COLUMN_RE = re.compile(r"^[a-z0-9_]{1,48}$")
-
-
-def resolve_column(sig: dict) -> str:
-    """信号定义 → 输出列名。
-
-    默认 ``csg_{id}``; 定义可携带显式 ``column`` 字段改写列名 (如迁移自
-    内置信号的定义沿用 ``signal_*`` 原名, 下游消费方零改动)。显式列名
-    仅允许小写字母数字下划线, 防止任意列名注入。
-    """
-    explicit = sig.get("column")
-    if explicit:
-        if not isinstance(explicit, str) or not COLUMN_RE.match(explicit):
-            raise ValueError(f"信号 column 非法（仅小写字母数字下划线，1-48字符）: {explicit!r}")
-        return explicit
-    return column_name(sig["id"])
-
-
-def _col(name: str, days: int = 0) -> pl.Expr:
-    """构造列表达式; days>0 时取 N 个交易日前的值 (按 symbol 分组 shift)。"""
-    expr = pl.col(name)
-    if days > 0:
-        expr = expr.shift(days).over("symbol")
-    return expr
 
 
 # ── 叠加条件 (策略 overlay_filter) ──────────────────────
@@ -341,24 +321,6 @@ def validate_overlay_conditions(conditions: object) -> None:
         _parse_days(c, "rightDays", i)  # 右字段偏移
 
 
-def overlay_max_days(conditions: object) -> int:
-    """叠加条件里最大的日期偏移 (0 = 无偏移)。调用方据此评估所需历史窗口。"""
-    if not isinstance(conditions, list):
-        return 0
-    max_days = 0
-    for c in conditions:
-        if not isinstance(c, dict):
-            continue
-        for key in ("leftDays", "rightDays"):
-            try:
-                days = int(c.get(key, 0) or 0)
-            except (TypeError, ValueError):
-                continue
-            if days > max_days:
-                max_days = days
-    return max_days
-
-
 def build_overlay_expr(conditions: list[dict]) -> pl.Expr | None:
     """把叠加条件编译成一条 AND 组合的布尔表达式 (无 csg_ 前缀, 不落盘)。
 
@@ -386,25 +348,6 @@ def build_overlay_expr(conditions: list[dict]) -> pl.Expr | None:
     for p in parts[1:]:
         combined = combined & p
     return combined
-
-
-def overlay_missing_columns(conditions: list[dict], columns) -> list[str]:
-    """叠加条件引用、且不在 columns 里的根字段 (供 fail-closed 检查)。"""
-    if not conditions:
-        return []
-    missing: list[str] = []
-    have = set(columns)
-    for c in conditions:
-        left = str(c.get("left", ""))
-        if left and left not in have and left not in missing:
-            missing.append(left)
-        right = c.get("right")
-        if isinstance(right, str) and right.startswith("field:"):
-            col = right[len("field:"):]
-            if col and col not in have and col not in missing:
-                missing.append(col)
-    return missing
-
 
 
 def build_expressions(signals: list[dict], allow_shift: bool = True) -> dict[str, pl.Expr]:
@@ -448,30 +391,6 @@ def build_expressions(signals: list[dict], allow_shift: bool = True) -> dict[str
         except Exception as e:
             logger.warning("custom signal compile failed %s: %s", sig.get("id"), e)
     return out
-
-
-def prev_day_fields(signals: list[dict]) -> set[str]:
-    """全部定义里以 leftDays/rightDays=1 引用的根字段集合。
-
-    供当日(实时)路径预 join 昨日值: compute_enriched_today 据此 select
-    ``_prev_{field}`` 列, build_expressions_prev 再把它们映射进表达式。
-    偏移 >1 的字段当日路径无解 (需多日历史), 不在此列。
-    """
-    fields: set[str] = set()
-    for sig in signals:
-        for c in sig.get("conditions") or []:
-            if not isinstance(c, dict):
-                continue
-            if int(c.get("leftDays", 0) or 0) == 1 and isinstance(c.get("left"), str):
-                fields.add(c["left"])
-            right = c.get("right")
-            if (
-                int(c.get("rightDays", 0) or 0) == 1
-                and isinstance(right, str)
-                and right.startswith("field:")
-            ):
-                fields.add(right[len("field:"):])
-    return fields
 
 
 def build_expressions_prev(
@@ -525,54 +444,6 @@ def build_expressions_prev(
     return out
 
 
-def expression_dependencies(exprs: dict[str, pl.Expr] | None = None) -> dict[str, frozenset[str]]:
-    """返回自定义信号列到根字段的依赖映射。"""
-    source = exprs if exprs is not None else {}
-    return {name: frozenset(_expr_root_columns(expr)) for name, expr in source.items()}
-
-
-def inject(
-    df: pl.DataFrame,
-    exprs: dict[str, pl.Expr],
-    needed: set[str] | None = None,
-) -> pl.DataFrame:
-    """把编译好的信号表达式作为列加入 df。
-
-    ``needed=None`` 保持历史全量语义；传入集合时只注入被请求的自定义信号。
-    缺失依赖会明确告警，避免回测静默丢失信号。
-    """
-    if df.is_empty() or not exprs:
-        return df
-    cols = set(df.columns)
-    add: dict[str, pl.Expr] = {}
-    for name, expr in exprs.items():
-        if needed is not None and name not in needed:
-            continue
-        # 提取该表达式引用的所有字段列，缺失则跳过（避免运行时报错）
-        required = _expr_root_columns(expr)
-        if required.issubset(cols):
-            add[name] = expr
-        else:
-            logger.warning(
-                "custom signal %s missing dependencies: %s",
-                name,
-                sorted(required - cols),
-            )
-    if add:
-        df = df.with_columns([e.alias(n) for n, e in add.items()])
-    return df
-
-
-def _expr_root_columns(expr: pl.Expr) -> set[str]:
-    """尽力提取表达式里出现的列名。失败则返回空集（保守跳过）。"""
-    try:
-        # Polars 的 meta.root_names() 返回表达式引用的根列名
-        names = expr.meta.root_names()
-        return set(names)
-    except Exception:
-        return set()
-
-
 # ══ 盘中信号(timeframe="intraday")═════════════════════════
 # 与日线自定义信号同一套 left/op/right 条件结构, 但:
 #   - 字段白名单换成分钟特征(intraday_features.INTRADAY_FEATURES);
@@ -581,127 +452,11 @@ def _expr_root_columns(expr: pl.Expr) -> set[str]:
 #   - 信号列名前缀 csgi_, 注入对象是分钟特征帧而非日线 enriched。
 # 语义: 信号输出 = 当日条件组合的上升沿(false→true), 首根 bar 不触发。
 
-from app.strategy.intraday_features import INTRADAY_FEATURES  # noqa: E402
-
 TIMEFRAME_DAILY = "daily"
 TIMEFRAME_INTRADAY = "intraday"
 INTRADAY_PREFIX = "csgi_"
 INTRADAY_OPS = OPS | {"cross_up", "cross_down"}
 _EDGE_GROUP = ["symbol", "date"]
-
-
-def intraday_column_name(signal_id: str) -> str:
-    """盘中信号 id → 分钟帧列名(加 csgi_ 前缀)。"""
-    return f"{INTRADAY_PREFIX}{signal_id}"
-
-
-def _parse_right_intraday(right: object) -> tuple[str, object]:
-    """盘中条件的右值: ('const', float) 或 ('field', 特征名)。"""
-    if isinstance(right, (int, float)):
-        return ("const", float(right))
-    if not isinstance(right, str):
-        raise ValueError(f"非法右值: {right!r}")
-    if right.startswith("field:"):
-        col = right[len("field:"):]
-        if col not in INTRADAY_FEATURES:
-            raise ValueError(f"盘中右值字段不在白名单: {col}")
-        return ("field", col)
-    try:
-        return ("const", float(right))
-    except ValueError:
-        pass
-    if right in INTRADAY_FEATURES:
-        return ("field", right)
-    raise ValueError(f"非法盘中右值(应为 field:特征 或数字): {right!r}")
-
-
-def _validate_intraday(sig: dict) -> None:
-    """校验盘中信号定义, 非法抛 ValueError。"""
-    conds = sig.get("conditions")
-    for i, c in enumerate(conds):
-        if not isinstance(c, dict):
-            raise ValueError(f"第 {i+1} 个条件格式错误")
-        left = c.get("left", "")
-        if left not in INTRADAY_FEATURES:
-            raise ValueError(f"第 {i+1} 个条件: 盘中字段 {left!r} 不在白名单")
-        if c.get("op") not in INTRADAY_OPS:
-            raise ValueError(f"第 {i+1} 个条件: 运算符 {c.get('op')!r} 非法(盘中额外支持 cross_up/cross_down)")
-        _parse_right_intraday(c.get("right"))
-        if int(c.get("leftDays", 0) or 0) or int(c.get("rightDays", 0) or 0):
-            raise ValueError(f"第 {i+1} 个条件: 盘中信号不支持日期偏移(leftDays/rightDays)")
-    min_bars = sig.get("min_bars", 0)
-    try:
-        n = int(min_bars)
-    except (TypeError, ValueError):
-        raise ValueError(f"min_bars 必须是整数: {min_bars!r}")  # noqa: B904
-    if n < 0 or n > 240:
-        raise ValueError(f"min_bars 必须在 0..240 之间: {n}")
-
-
-def build_intraday_expressions(signals: list[dict]) -> dict[str, pl.Expr]:
-    """把盘中信号编译为特征帧上的「条件」表达式(AND 组合, 未做上升沿)。
-
-    表达式在 intraday_features.build_feature_frame 产出的帧上求值;
-    上升沿须通过 apply_intraday_edges 在 DataFrame 层两步计算 —
-    对已含 .over() 窗口的组合表达式直接 shift().over() 是窗口嵌套,
-    Polars 会返回全 null。编译失败的信号跳过并告警。
-    """
-    out: dict[str, pl.Expr] = {}
-    for sig in signals:
-        if sig.get("enabled") is False or sig.get("timeframe") != TIMEFRAME_INTRADAY:
-            continue
-        try:
-            parts: list[pl.Expr] = []
-            for c in sig["conditions"]:
-                left = pl.col(c["left"])
-                kind, val = _parse_right_intraday(c["right"])
-                op = c["op"]
-                if op == "cross_up":
-                    # 前一根 bar 未满足 且 当前 bar 满足; 右值为常量时不 shift 字面量
-                    if kind == "field":
-                        prev_ok = left.shift(1).over(_EDGE_GROUP) <= pl.col(val).shift(1).over(_EDGE_GROUP)
-                        cur_ok = left > pl.col(val)
-                    else:
-                        prev_ok = left.shift(1).over(_EDGE_GROUP) <= val
-                        cur_ok = left > val
-                    parts.append(prev_ok & cur_ok)
-                elif op == "cross_down":
-                    if kind == "field":
-                        prev_ok = left.shift(1).over(_EDGE_GROUP) >= pl.col(val).shift(1).over(_EDGE_GROUP)
-                        cur_ok = left < pl.col(val)
-                    else:
-                        prev_ok = left.shift(1).over(_EDGE_GROUP) >= val
-                        cur_ok = left < val
-                    parts.append(prev_ok & cur_ok)
-                else:
-                    right = pl.col(val) if kind == "field" else val
-                    parts.append(_OP_BUILDERS[op](left, right))
-            combined = parts[0]
-            for p in parts[1:]:
-                combined = combined & p
-            out[intraday_column_name(sig["id"])] = combined
-        except Exception as e:
-            logger.warning("intraday signal compile failed %s: %s", sig.get("id"), e)
-    return out
-
-
-def apply_intraday_edges(frame: pl.DataFrame, exprs: dict[str, pl.Expr]) -> pl.DataFrame:
-    """对特征帧求值盘中信号: 先算条件列, 再取「当日条件上升沿」为布尔列。
-
-    上升沿: 条件 false→true 的那根 bar 为 true; 首根 bar(前值为 null)不触发;
-    条件含 null(特征不足)视为 false。四条消费路径(监控/实盘/回测/回放)
-    必须共用本函数, 保证口径一致。
-    """
-    if frame.is_empty() or not exprs:
-        return frame
-    df = frame.with_columns([e.fill_null(False).alias(n) for n, e in exprs.items()])
-    return df.with_columns([
-        (
-            pl.col(n)
-            & ~pl.col(n).shift(1).over(_EDGE_GROUP).fill_null(True)
-        ).cast(pl.Boolean).alias(n)
-        for n in exprs
-    ])
 
 
 # ── 盘中信号定义加载(带指纹缓存: 引擎/监控高频路径用) ──────────

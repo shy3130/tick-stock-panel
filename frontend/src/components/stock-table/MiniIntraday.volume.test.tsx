@@ -13,7 +13,7 @@ const BG = '#7A7A85'
 function mkRows(closes: number[], volume = 100): MinuteKlineRow[] {
   return closes.map((c, i) => ({
     datetime: `2026-10-19 09:${String(30 + i).padStart(2, '0')}:00`,
-    open: c, high: c, low: c, close: c, volume, amount: 1000,
+    open: c, high: c, low: c, close: c, volume, amount: c * volume * 100,
   }))
 }
 
@@ -118,6 +118,7 @@ it('volume 开+竞价只配价格: 窄栏底色存在 + 分钟柱存在, 金柱 
 
 it('volume 开+rows 全部 volume=0: 不画空带 (无分隔线无量柱), 价格线可达 H-3', () => {
   const host = render({ rows: mkRows([10.1, 10.0], 0), prevClose: 10, volume: true, width: 100, height: 80 })
+  expect(host.querySelectorAll('polyline')).toHaveLength(1)
   expect(host.querySelectorAll('rect')).toHaveLength(0)
   expect(bandSeparator(host)).toHaveLength(0)
   expect(Math.max(...priceYs(host))).toBeCloseTo(77, 5)

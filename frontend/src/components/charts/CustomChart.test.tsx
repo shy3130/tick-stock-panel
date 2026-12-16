@@ -274,3 +274,31 @@ it('preserves subplot height during symbol switch evaluation and reuses cached s
   expect(props().reservedBottomSpace).toBe(0)
   expect(calls.evaluate).toHaveBeenCalledTimes(2)
 })
+
+it('分钟 K 模式下从 ResampledMinuteBar 的 date 提取时间并以 timeframe=minute 与 period_code 重算指标', async () => {
+  const macd = newChartIndicator('macd')
+  library.definitions = [macd]
+  library.views.daily = [{ id: macd.id, parameters: {} }]
+  const resampledMinuteRows = [
+    { date: '2026-12-09 09:35:00', open: 10.0, high: 10.2, low: 9.9, close: 10.1, volume: 100, bar_start_time: '2026-12-09 09:30:00', bar_end_time: '2026-12-09 09:35:00', bar_count: 5 },
+    { date: '2026-12-09 09:40:00', open: 10.1, high: 10.4, low: 10.0, close: 10.3, volume: 200, bar_start_time: '2026-12-09 09:36:00', bar_end_time: '2026-12-09 09:40:00', bar_count: 5 },
+  ]
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <CustomDaily
+      symbol="600519.SH"
+      timeMode="minute"
+      periodCode={1}
+      data={resampledMinuteRows}
+      indicatorRows={resampledMinuteRows}
+      height={420}
+    />
+  </QueryClientProvider>))
+
+  await settle(() => expect(calls.evaluate).toHaveBeenCalledOnce())
+  const req = calls.evaluate.mock.calls[0][0] as IndicatorEvaluationRequest
+  expect(req.symbol).toBe('600519.SH')
+  expect(req.timeframe).toBe('minute')
+  expect(req.period_code).toBe(1)
+  expect(req.rows.map(r => r.time)).toEqual(['2026-12-09 09:35:00', '2026-12-09 09:40:00'])
+  await settle(() => expect(props().customIndicatorValues?.results).toHaveLength(1))
+})

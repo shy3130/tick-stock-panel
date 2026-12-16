@@ -15,6 +15,7 @@ from app.api.chart_indicators import router
 from app.indicators.chart import ChartIndicator, evaluate_frame
 from app.indicators.chart_presets import BUILTIN_CHART_INDICATORS
 from app.services import chart_indicators, preferences
+from tests.legacy_chart_indicators import presets
 
 
 def definition(formula="MA(C,N)", **changes):
@@ -447,6 +448,73 @@ def test_division_by_zero_is_a_gap_not_a_fake_zero_or_infinity(client):
     ]["values"] == [None, 10]
 
 
+def test_intraday_kdj_marks_flat_minutes_without_changing_values_or_recurrence(client):
+    current = next(d for d in BUILTIN_CHART_INDICATORS if d.id == "builtin_kdj")
+    legacy = next(d for d in presets() if d.id == "preset_kdj")
+    start = datetime(2026, 1, 6, 9, 50)
+    rows = [
+        {"time": str(start + timedelta(minutes=i)), "high": p, "low": p, "close": p}
+        for i, p in enumerate([10, 12, 10, *([11] * 11), 10])
+    ]
+    body = {
+        "symbol": "x",
+        "timeframe": "minute",
+        "rows": rows,
+        "definitions": [d.model_dump() for d in (current, legacy)],
+    }
+    response = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not response["errors"]
+    assert len(response["results"]) == 2
+    for result in response["results"]:
+        rsv, k, d, j = [o["values"] for o in result["outputs"]]
+        assert rsv[8:] == [50, 50, 100, None, None, None, 0]
+        assert result.get("held_from") == {"11": 10, "12": 10, "13": 10}
+        assert all(line[11:14] == [None] * 3 for line in (k, d, j))
+        assert [k[10], d[10], j[10]] == pytest.approx([200 / 3, 500 / 9, 800 / 9])
+        assert [k[14], d[14], j[14]] == pytest.approx([400 / 9, 1400 / 27, 800 / 27])
+
+    # 同一份数据只给分时图的原版公式提供显示标记。
+    resampled = client.post(
+        "/api/chart-indicators/evaluate", json={**body, "period_code": 1}
+    ).json()
+    assert not resampled["errors"]
+    assert all("held_from" not in r for r in resampled["results"])
+    body["definitions"][0]["outputs"][-1]["formula"] = "K-D"
+    body["definitions"][1]["id"] = "my_kdj"
+    custom = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not custom["errors"]
+    assert all("held_from" not in r for r in custom["results"])
+
+
+@pytest.mark.parametrize(
+    "time, high, expected",
+    [
+        ("2026-01-06 13:00:00", 11, {"4": 3}),
+        ("2026-01-06 13:01:00", 11, {"4": 3}),
+        ("2026-01-06 13:01:00", None, {}),
+        ("2026-01-06 13:02:00", 11, {}),
+        ("2026-01-07 09:30:00", 11, {}),
+    ],
+)
+def test_intraday_kdj_allows_lunch_but_not_missing_data_or_overnight(client, time, high, expected):
+    legacy = next(d for d in presets() if d.id == "preset_kdj")
+    legacy.parameters[0].value = 3
+    rows = [
+        {"time": f"2026-01-06 11:{m}:00", "high": p, "low": p, "close": p}
+        for m, p in enumerate([10, 12, 11, 11], start=27)
+    ]
+    rows.append({"time": time, "high": high, "low": 11, "close": 11})
+    body = {
+        "symbol": "x",
+        "timeframe": "minute",
+        "rows": rows,
+        "definitions": [legacy.model_dump()],
+    }
+    response = client.post("/api/chart-indicators/evaluate", json=body).json()
+    assert not response["errors"]
+    assert response["results"][0].get("held_from", {}) == expected
+
+
 @pytest.mark.parametrize(
     "raw", [[], False, {"version": 2}, {"definitions": [{"id": "incomplete"}]}]
 )
@@ -559,3 +627,100 @@ def test_source_compiles_without_quotes_and_rejects_line_errors_before_save(clie
     )
     assert response.status_code == 400
     assert client.get("/api/chart-indicators/library").json() == original
+
+
+def test_tdx_period_code_maps_period_skips_warmup_and_isolates_cache(client, monkeypatch):
+    chart_indicators.clear_cache()
+    period_def = definition().model_dump()
+    period_def.update(
+        id="tdx_period_check",
+        syntax="tdx",
+        source="P:PERIOD;",
+        parameters=[],
+        outputs=[],
+    )
+    warmup_calls = []
+    monkeypatch.setattr(
+        chart_indicators, "_warmup", lambda *args, **kwargs: warmup_calls.append(args) or []
+    )
+    rows = [{"time": r["time"], "close": r["close"]} for r in frame().to_dicts()]
+    weekly = client.post(
+        "/api/chart-indicators/evaluate",
+        json={
+            "symbol": "000001.SZ",
+            "timeframe": "daily",
+            "period_code": 6,
+            "definitions": [period_def],
+            "rows": rows,
+        },
+    )
+    assert weekly.status_code == 200
+    assert weekly.json()["results"][0]["outputs"][0]["values"] == [6.0] * len(rows)
+
+    daily = client.post(
+        "/api/chart-indicators/evaluate",
+        json={
+            "symbol": "000001.SZ",
+            "timeframe": "daily",
+            "period_code": 5,
+            "definitions": [period_def],
+            "rows": rows,
+        },
+    )
+    assert daily.status_code == 200
+    assert not daily.json()["cache_hit"]
+    assert daily.json()["results"][0]["outputs"][0]["values"] == [5.0] * len(rows)
+    assert warmup_calls == [[], []] or len(warmup_calls) == 2
+
+    # Verify real _warmup skips repo queries when period_code is a resampled period (e.g. weekly=6)
+    from types import SimpleNamespace
+
+    monkeypatch.undo()
+    chart_indicators.clear_cache()
+    repo = SimpleNamespace(
+        resolve_asset_type=lambda _s: "stock",
+        get_daily_asset=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should skip warmup")),
+    )
+    direct = chart_indicators.evaluate(
+        chart_indicators.EvaluateRequest(
+            symbol="000001.SZ",
+            timeframe="daily",
+            period_code=6,
+            definitions=[chart_indicators.ChartIndicator.model_validate(period_def)],
+            rows=[chart_indicators.ChartBar.model_validate(r) for r in rows],
+        ),
+        repo=repo,
+    )
+    assert direct["results"][0]["outputs"][0]["values"] == [6.0] * len(rows)
+
+
+def test_candle_color_mode_marks_flat_limit_down_green_and_flat_limit_up_red():
+    vol_def = definition(
+        id="vol_candle_color",
+        pane="sub",
+        format="volume",
+        parameters=[],
+        outputs=[
+            {
+                "key": "VOLUME_BAR",
+                "label": "成交量",
+                "formula": "V",
+                "style": "volume",
+                "color": "#C74040",
+                "down_color": "#2D9B65",
+                "color_mode": "candle",
+            }
+        ],
+    )
+    df = pl.DataFrame(
+        {
+            "symbol": ["002036.SZ"] * 5,
+            "time": [f"2026-12-0{i}" for i in range(1, 6)],
+            "date": [f"2026-12-0{i}" for i in range(1, 6)],
+            "open": [10.0, 10.0, 9.9, 9.9, 10.89],
+            "close": [10.0, 11.0, 9.9, 9.9, 10.89],
+            "volume": [100.0, 200.0, 50.0, 40.0, 120.0],
+        }
+    )
+    colors = evaluate_frame(vol_def, df, "daily")["outputs"][0]["colors"]
+    assert colors == ["#C74040", "#C74040", "#2D9B65", "#C74040", "#C74040"]

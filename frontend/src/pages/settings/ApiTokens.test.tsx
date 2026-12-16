@@ -66,6 +66,30 @@ async function open(index = 0) {
   return dialog!
 }
 
+it('marks a local MCP token explicitly and keeps the next token ordinary by default', async () => {
+  const create = vi.spyOn(api, 'apiTokenCreate').mockImplementation(async (name, scopes, local_mcp) => {
+    const token = { ...tokens[0], id: 'tok_local', name, scopes, local_mcp }
+    tokens = [...tokens, token]
+    return { token, plaintext: 'tspmcp_example' }
+  })
+  await act(async () => root.render(<QueryClientProvider client={client}><SettingsApiTokensPanel /></QueryClientProvider>))
+  await tick()
+  await click(button('新建 Token'))
+  const toggle = () => host.querySelector<HTMLInputElement>('input[name="local_mcp"]')!
+  expect(toggle().checked).toBe(false)
+  await click(toggle())
+  const name = host.querySelector<HTMLInputElement>('input[placeholder]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, '本地助手')
+    name.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await click(button('创建'))
+  expect(create).toHaveBeenCalledExactlyOnceWith('本地助手', ['read:market'], true)
+  expect(host.textContent).toContain('MCP 仅本机')
+  await click(button('新建 Token'))
+  expect(toggle().checked).toBe(false)
+})
+
 it('opens confirmation for the selected Token without sending a revocation request', async () => {
   const dialog = await open(1)
   expect(dialog.textContent).toContain('另一个服务')

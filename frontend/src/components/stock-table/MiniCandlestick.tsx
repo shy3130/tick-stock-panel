@@ -5,8 +5,16 @@
  * 调用方传 rows 时必须用共享空数组常量 (EMPTY_ROWS), 不要 `?? []` 新建引用。 */
 import { memo } from 'react'
 import type { KlineRow } from '@/lib/api'
+import { dailyCandleEvent, eventBodyColor, EVENT_LABELS } from '@/lib/daily-candle-events'
+import type { Theme } from '@/lib/theme'
 
-export const MiniCandlestick = memo(function MiniCandlestick({ rows, width = 100, height = 80, volume = false }: { rows: KlineRow[]; width?: number; height?: number; volume?: boolean }) {
+export const MiniCandlestick = memo(function MiniCandlestick({ rows, width = 100, height = 80, volume = false, eventTheme }: {
+  rows: KlineRow[]
+  width?: number
+  height?: number
+  volume?: boolean
+  eventTheme?: Theme
+}) {
   // 空数据：返回等尺寸占位（不画内容），保证 kline 加载前后单元格尺寸一致、不闪烁
   if (!rows || rows.length === 0) {
     return <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block" aria-label="加载中" />
@@ -88,18 +96,20 @@ export const MiniCandlestick = memo(function MiniCandlestick({ rows, width = 100
     const top = yScale(Math.max(r.open, r.close))
     const bot = yScale(Math.min(r.open, r.close))
     const bodyH = Math.max(bot - top, 1)
+    const event = eventTheme && dailyCandleEvent(r)
 
     rects.push(
       <rect
         key={`c${i}`}
         x={x - bodyW / 2} y={top}
         width={bodyW} height={bodyH}
-        fill={color}
-      />
+        fill={event && eventTheme ? eventBodyColor(event, r, eventTheme) : color}
+      >
+        {event && <title>{r.date} {EVENT_LABELS[event]}</title>}
+      </rect>
     )
 
-    // 量柱: 宽与蜡烛实体同款 bodyW (防亚像素发丝), 颜色随该蜡烛实体色 (含一字板
-    // 前收规则), 按窗口最大量归一; 无量数据的 K 不画柱
+    // 量柱与实体等宽，始终按普通涨跌方向着色（含一字板前收规则）。
     if (volActive && (r.volume ?? 0) > 0) {
       const vh = ((r.volume ?? 0) / vmax) * volBandH
       volRects.push(

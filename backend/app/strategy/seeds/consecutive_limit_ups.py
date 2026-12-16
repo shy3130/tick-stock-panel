@@ -7,7 +7,7 @@ from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matr
 META = {
     "id": "consecutive_limit_ups",
     "name": "连板股",
-    "description": "当日涨停且连续涨停≥2天, 强势追涨",
+    "description": "当日涨停且连续涨停≥2天的连续涨停形态",
     "tags": ["涨停", "连板"],
     "asset_types": ["stock"],
     "timeframes": ["1d"],

@@ -25,6 +25,9 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 import numpy as np
+from tivelo_backtest.research.composite import (
+    _hold_masks_from_entries as _hold_masks_from_entries,
+)
 
 if TYPE_CHECKING:
     from app.strategy.engine import StrategyResult
@@ -132,31 +135,6 @@ def merge_results(
         elapsed_ms=elapsed_ms,
         scores=scores,
     )
-
-
-def _hold_masks_from_entries(entries: list[np.ndarray], max_hold: int) -> list[np.ndarray]:
-    """计算每个子策略的持仓窗口掩码。
-
-    hold_mask_i[t, a] = True 当且仅当存在 t' <= t 使 entry_i[t', a] 触发,
-    且 t - t' < max_hold(即仍在最长持仓期内, 未被 max_hold 强制平仓)。
-    实现用前向填充: 从每个 entry 起向前扩展 max_hold-1 个 bar 为 True。
-    """
-    if max_hold <= 0:
-        max_hold = 1
-    masks: list[np.ndarray] = []
-    for entry in entries:
-        raw = entry.astype(bool, copy=False)
-        # 对每个 asset 列, 把 True 向前传播 max_hold 个 bar。
-        # 用按行位移 OR 实现: mask[t] |= raw[t-k] for k in [0, max_hold-1]
-        mask = np.zeros_like(raw)
-        window = raw.copy()
-        mask |= window
-        for _k in range(1, max_hold):
-            window = np.roll(window, 1, axis=0)
-            window[0, :] = False  # roll 会在顶部环绕, 置零防未来泄漏
-            mask |= window
-        masks.append(mask)
-    return masks
 
 
 def merge_signal_matrices(

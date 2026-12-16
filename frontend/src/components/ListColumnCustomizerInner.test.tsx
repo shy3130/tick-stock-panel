@@ -81,6 +81,18 @@ async function select(label: string, value: string) {
   })
 }
 
+it('日 K 配色即时预览，保存后可恢复常规涨跌', async () => {
+  await render({ initial: [{ id: 'builtin:candle', label: '日k', visible: true, source: { type: 'builtin', key: 'candle' } }] })
+  const colors = () => [...host.querySelectorAll('rect:not([opacity])')].map(r => r.getAttribute('fill'))
+  expect(colors()).not.toContain('#FACC15')
+  await select('日 K 配色', 'events')
+  expect(colors()).toEqual(expect.arrayContaining(['#FACC15', '#22D3EE', '#8B5CF6', '#2DD4BF']))
+  expect(serializeColumns(columns)[0].candleConfig?.eventColors).toBe(true)
+  await select('日 K 配色', 'direction')
+  expect(colors()).not.toContain('#FACC15')
+  expect(serializeColumns(columns)[0].candleConfig?.eventColors).toBe(false)
+})
+
 it('多盘列可按日展示并保存, 切回日内保留原取盘时刻与图形设置', async () => {
   await render()
   await select('显示周期', 'daily')
@@ -145,8 +157,9 @@ it('扩展数值列可配显示规则: 原值 −16 经 -x 变 +16 并按正负�
   expect(host.textContent).toContain('显示规则')
   await type('input[aria-label="显示表达式"]', '-x')
   await select('着色', 'sign')
-  await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label="正数显示加号"]')!.click() })
-  expect(columns[0].displayRule).toEqual({ expression: '-x', color: 'sign', plusSign: true })
+  // 符号模板: 正数写 "+{n}" → 显示 +16
+  await type('input[aria-label="符号模板 正"]', '+{n}')
+  expect(columns[0].displayRule).toEqual({ expression: '-x', color: 'sign', format: { positive: '+{n}' } })
   // 示例原始值默认 −16 → 预览 +16 (涨色)
   const preview = host.querySelector('span.font-mono.tabular-nums')!
   expect(preview.textContent).toBe('+16')

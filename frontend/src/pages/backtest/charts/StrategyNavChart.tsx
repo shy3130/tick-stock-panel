@@ -134,9 +134,15 @@ export function StrategyNavChart({ result }: Props) {
     if (rows.length === 0) return
 
     // 仓位与净值共用主图区, 各自保留资金与百分比刻度; 回撤紧接其下。
+    // 全量模式净值从 1.0 起算 (无资金上限单位净值), 保留小数避免坐标/读数全四舍五入成整数 "1"。
+    const isUnitNav = result.stats?.mode === 'full'
     const nav = chart.addSeries(AreaSeries, {
       lineColor: NAV_COLOR, lineWidth: 1, topColor: 'rgba(59,130,246,0.14)', bottomColor: 'rgba(59,130,246,0.01)',
-      priceFormat: { type: 'custom', formatter: axisMoneyFmt, minMove: 0.01 },
+      priceFormat: {
+        type: 'custom',
+        formatter: isUnitNav ? (v: number) => v.toFixed(2) : axisMoneyFmt,
+        minMove: isUnitNav ? 0.001 : 0.01,
+      },
     }, 0)
     nav.setData(rows.map(r => ({ time: r.date as Time, value: r.nav })))
     seriesRef.current.push(nav)
@@ -212,6 +218,7 @@ export function StrategyNavChart({ result }: Props) {
   }, [rows, showPosition, showBenchmark, result.run_id])
 
   const hoverRow = hover != null && rows[hover] ? rows[hover] : null
+  const isUnitNav = result.stats?.mode === 'full'
 
   if (rows.length === 0) {
     return <div className="flex h-[340px] items-center justify-center text-xs text-muted">净值数据不足，无法绘制曲线</div>
@@ -246,7 +253,9 @@ export function StrategyNavChart({ result }: Props) {
         <span className="ml-auto flex items-center gap-3 font-mono text-[10px] text-muted">
           {hoverRow ? <>
             <span>{hoverRow.date}</span>
-            <span className="text-[#3b82f6]">{moneyFmt.format(hoverRow.nav)}</span>
+            <span className="text-[#3b82f6]">
+              {isUnitNav ? hoverRow.nav.toFixed(3) : moneyFmt.format(hoverRow.nav)}
+            </span>
             {showBenchmark && hoverRow.benchmark != null && <span className="text-[#94a3b8]">{hoverRow.benchmark.toFixed(2)}点</span>}
             {showPosition && hoverRow.position != null && <span className="text-[#f59e0b]">{hoverRow.position.toFixed(0)}%</span>}
             {hoverRow.drawdown != null && <span className="text-[#f04438]">{hoverRow.drawdown.toFixed(1)}%</span>}

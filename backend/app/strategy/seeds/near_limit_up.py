@@ -15,8 +15,8 @@ from app.backtest.matrix import (
 META = {
     "id": "near_limit_up",
     "name": "逼近涨停",
-    "description": "涨幅 > 7% 且距涨停 < 3%, 追涨信号",
-    "tags": ["涨停", "追涨"],
+    "description": "涨幅 > 7% 且距涨停 < 3%, 高位强势形态",
+    "tags": ["涨停", "强势"],
     "asset_types": ["stock"],
     "timeframes": ["1d"],
     "params": [

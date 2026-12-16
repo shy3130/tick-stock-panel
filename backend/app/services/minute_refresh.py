@@ -6,7 +6,8 @@
 - 稳态增量轮: 传标的池/universe 单请求返回全市场每只最新 3 根, 靠
   _write_minute_partition 的 unique(symbol,datetime) 幂等合并滚出全天。
 
-单轮合并写入当日 kline_minute 分区, 供分钟策略 (minute_filter) 读到新鲜数据。
+增量先更新仓库中的内存快照，分钟策略和页面可直接读到新数据。
+每 60 秒及离开连续竞价、修复轮、手动刷新、退出时合并写入 kline_minute。
 
 数据源路由 (像其他能力一样可接入):
 - 生效源由偏好 full_minute_data_provider 决定 (设置 → 数据源 → 全量分钟):
@@ -45,11 +46,14 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime
+from pathlib import Path
 from typing import Any
 
 import polars as pl
 
-from app.market_time import cn_now, cn_today, in_continuous_session
+from app.market_time import CN_TZ, cn_now, cn_today, in_continuous_session
+from app.repository.minute_mixin import MINUTE_KEYS
 from app.services import minute_adjust, preferences
 
 logger = logging.getLogger(__name__)
@@ -68,6 +72,7 @@ _EMPTY_ROUNDS_TO_REPAIR = 2
 # 仅修复轮的自定义源 (无 get_intraday_latest 廉价增量): 全天批量节奏下限,
 # 6s 一轮全市场拉取会把绝大多数源打爆。
 _REPAIR_ONLY_MIN_INTERVAL_S = 60
+_DISK_FLUSH_INTERVAL_S = 60.0
 
 
 def _in_continuous_session(now=None) -> bool:
@@ -99,11 +104,15 @@ class MinuteRefreshService:
     def __init__(self, repo) -> None:
         self._repo = repo
         self._app_state: Any | None = None
+        self._observer: Any | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._state = _RefreshState()
         self._round_lock = threading.Lock()  # 同时只允许一轮 (手动触发与定时轮互斥)
         self._empty_rounds = 0               # 连续空轮计数 (escalate 到全天修复)
+        self._last_disk_flush_at: float | None = None
+        self._last_increment: tuple[date, bool, tuple[int, int, int, int] | None, pl.DataFrame] | None = None
+        self._disk_minute_coverage: tuple[date, tuple[int, int, int, int], datetime | None] | None = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -111,23 +120,53 @@ class MinuteRefreshService:
 
     def set_repo(self, repo) -> None:
         self._repo = repo
+        self._disk_minute_coverage = None
 
     def set_app_state(self, app_state: Any) -> None:
         self._app_state = app_state
 
     def start(self) -> bool:
         """启动后台线程 (幂等)。开关/时段/能力判断都在循环内每轮做, 热生效。"""
-        if self._thread is not None and self._thread.is_alive():
+        if self._thread is not None and self._thread.is_alive() and not self._stop.is_set():
             return True
-        self._stop.clear()
+        self._stop = threading.Event()
+        try:
+            from app.strategy_library import provider
+
+            attach = getattr(provider(), "start_minute_observer", None)
+            if attach is not None:
+                self._observer = attach(self._repo.store.data_dir)
+        except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+            logger.warning("本机分钟观察扩展未启动 (%s)", type(exc).__name__)
         self._thread = threading.Thread(
-            target=self._loop, name="minute-refresh", daemon=True,
+            target=self._loop, args=(self._stop,), name="minute-refresh", daemon=True,
         )
         self._thread.start()
         return True
 
+    def _detach_observer(self) -> None:
+        observer, self._observer = self._observer, None
+        if observer is not None:
+            try:
+                observer.close()
+            except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+                logger.warning("本机分钟观察扩展停止失败 (%s)", type(exc).__name__)
+
     def stop(self) -> None:
         self._stop.set()
+        self._detach_observer()
+        try:
+            self._flush_pending(force=True)
+        except Exception as exc:
+            self._state.last_error = f"minute flush failed: {exc}"
+            logger.exception("全量分钟退出落盘失败")
+
+    @contextlib.contextmanager
+    def paused(self):
+        """分钟价格基准迁移期间停用写入，先落盘待处理分钟。"""
+        with self._round_lock:
+            self._flush_pending(force=True)
+            yield
 
     # ------------------------------------------------------------------
     # 门控
@@ -223,32 +262,37 @@ class MinuteRefreshService:
     # 主循环
     # ------------------------------------------------------------------
 
-    def _loop(self) -> None:
-        while not self._stop.is_set():
+    def _loop(self, stop: threading.Event) -> None:
+        drain_on_gate_close = False
+        while not stop.is_set():
             try:
                 reason = self._gate_reason()
                 if reason is None:
+                    drain_on_gate_close = True
                     interval = self._effective_interval()
                     started = time.time()
-                    self._run_round()
+                    self._run_round(stop=stop)
                     # 固定节奏: 下一轮 = max(本轮起点+间隔, 本轮完成), 不补跑
                     finish = time.time()
                     self._state.next_round_at = max(started + interval, finish)
                     # 等到下一轮 (小步睡眠保持可停/偏好热切换)
-                    while not self._stop.is_set():
+                    while not stop.is_set():
                         now = time.time()
                         gate = self._gate_reason()
                         if gate is not None:
                             self._state.next_round_at = None
                             break  # 门控关闭 → 回外层等待重评估
+                        self._flush_pending()
                         if now >= self._state.next_round_at:
                             break
-                        self._stop.wait(min(_LOOP_STEP_S, max(0.0, self._state.next_round_at - now)))
+                        stop.wait(min(_LOOP_STEP_S, max(0.0, self._state.next_round_at - now)))
                     continue
+                force, drain_on_gate_close = drain_on_gate_close, False
+                self._flush_pending(force=force)
             except Exception as e:
                 self._state.last_error = f"round failed: {e}"
                 logger.warning("全量分钟轮次异常: %s", e)
-            self._stop.wait(_LOOP_STEP_S)
+            stop.wait(_LOOP_STEP_S)
 
     # ------------------------------------------------------------------
     # 单轮
@@ -257,17 +301,27 @@ class MinuteRefreshService:
     def _today_coverage_lag_minutes(self) -> float | None:
         """当日分区最新K距现在的分钟数; None = 当日无数据。
 
-        覆盖度探测只读当日分区文件 (毫秒级); 任何异常按无数据处理 →
+        优先使用刚收到的分钟，分区未变时复用已读的最晚时间；异常按无数据处理 →
         本轮走全天修复, 不会因探测失败而丢增量。
         """
         with contextlib.suppress(Exception):
-            part = (
-                self._repo.store.data_dir / "kline_minute"
-                / f"date={cn_today().isoformat()}" / "part.parquet"
-            )
-            if not part.exists():
-                return None
-            mx = pl.read_parquet(part, glob=False, columns=["datetime"])["datetime"].max()
+            day = cn_today()
+            pending = self._repo.get_pending_stock_minutes(day)
+            if pending.is_empty():
+                minute_dir = self._repo.store.data_dir / "kline_minute"
+                fingerprint = self._today_part_stat(minute_dir, day)
+                if fingerprint is None:
+                    return None
+                cached = self._disk_minute_coverage
+                if cached is not None and cached[:2] == (day, fingerprint):
+                    mx = cached[2]
+                else:
+                    part = minute_dir / f"date={day}" / "part.parquet"
+                    mx = pl.read_parquet(part, glob=False, columns=["datetime"])["datetime"].max()
+                    if self._today_part_stat(minute_dir, day) == fingerprint:
+                        self._disk_minute_coverage = (day, fingerprint, mx)
+            else:
+                mx = pending["datetime"].max()
             if mx is None:
                 return None
             # 分区 datetime 为北京墙钟 naive, cn_now 带时区 → 剥齐再比
@@ -287,9 +341,10 @@ class MinuteRefreshService:
             return "full"
         return "increment"
 
-    def _run_round(self) -> None:
+    def _run_round(self, *, force_flush: bool = False, stop: threading.Event | None = None) -> None:
         from app.services import kline_sync
 
+        stop = stop if stop is not None else self._stop
         t0 = time.perf_counter()
         custom, provider_name = self._resolve_custom()
         if provider_name.startswith("unavailable:"):
@@ -297,12 +352,17 @@ class MinuteRefreshService:
             self._state.last_requests = 0
             self._state.last_symbols = 0
             return
-        mode = self._select_mode()
-        if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
-            # 无廉价增量端点的源: 增量轮退化为修复轮 (全天批量幂等覆盖, 数据不丢)
-            mode = "full"
-        mode_label = "增量" if mode == "increment" else "全天修复"
         with self._round_lock:
+            if stop.is_set():
+                return
+            mode = self._select_mode()
+            if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
+                mode = "full"
+            mode_label = "增量" if mode == "increment" else "全天修复"
+            repo = self._repo
+            reset_version = repo._minute_reset_version
+            started_ns = time.time_ns()
+            basis_raw = minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)
             if mode == "increment":
                 # fetch 计时只覆盖网络取数; full 分支的 universe 维表读取不计入
                 fetch_started = time.perf_counter()
@@ -343,7 +403,6 @@ class MinuteRefreshService:
             # 基准可见性: intraday 端点的价格基准未签约 (SDK 无 adjust 参数),
             # 本地库未迁移 raw (.raw_basis 缺失) 时服务写入与端点补拉 (forward)
             # 可能混基准 —— 只暴露状态与一次性警告, 不阻断 (阻断属功能变更, 另行决策)。
-            basis_raw = minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)
             if not basis_raw and not self._state.basis_warned:
                 logger.warning(
                     "全量分钟: 本地分钟库未迁移 raw 基准 (.raw_basis 缺失), intraday "
@@ -351,15 +410,56 @@ class MinuteRefreshService:
                 )
                 self._state.basis_warned = True
             self._state.minute_basis_raw = basis_raw
+            minute_dir = self._repo.store.data_dir / "kline_minute"
+            today_day = cn_today()
+            if mode == "increment":
+                df = self._filter_increment_df(df, minute_dir, today_day)
             write_started = time.perf_counter()
-            # 读-改-写必须持仓库写锁 (与 minute-batch 补拉 / 盘后同步同一纪律):
-            # 无互斥的两个写者并发替换同一分区时, 后写者以过期基底覆盖丢整批行,
-            # 且会共用同一 tmp 文件交错损坏。实测增量轮落盘 ~10ms, 锁占用可忽略。
+            df = df.drop_nulls(MINUTE_KEYS)
+            observed = df  # 保留合并前的来源，避免把上轮临时行情当作本轮确认。
             with self._repo._write_lock:
-                written = kline_sync._write_minute_partition(
-                    df, self._repo.store.data_dir / "kline_minute",
-                )
+                if (stop.is_set() or repo is not self._repo or reset_version != self._repo._minute_reset_version
+                        or basis_raw != minute_adjust.minute_basis_is_raw(self._repo.store.data_dir)):
+                    return  # 停服、清空、价格基准切换后，不再接收旧请求。
+                if mode == "full":
+                    pending = self._repo._pending_stock_minutes
+                    if pending is not None and pending.raw_basis == basis_raw:
+                        df = pl.concat([pending.bars, df], how="diagonal_relaxed")
+                    written = kline_sync._write_minute_partition(df, minute_dir)
+                    self._repo._pending_stock_minutes = None
+                    self._last_increment = None
+                    self._last_disk_flush_at = time.monotonic()
+                else:
+                    written = self._apply_increment(df, today_day, minute_dir, basis_raw, force_flush)
+                observer = self._observer
+                if observer is not None:
+                    pending = repo._pending_stock_minutes
+                    partition = self._today_part_stat(minute_dir, today_day)
             write_ms = (time.perf_counter() - write_started) * 1000
+
+        # 扩展在锁外接收只读快照，须自行异步处理。修复轮只传本轮取数
+        # 开始时已结束的这一分钟，避免保留全天大表或传入未收线的报价。
+        if observer is not None and observer is self._observer and not stop.is_set():
+            try:
+                if mode == "full":
+                    cut = datetime.fromtimestamp(started_ns // 1_000_000_000, CN_TZ).replace(
+                        tzinfo=None, second=0, microsecond=0,
+                    )
+                    observed = observed.filter(pl.col("datetime") == cut)
+                observer.publish(
+                    day=today_day, started_ns=started_ns, received_ns=time.time_ns(),
+                    raw_basis=basis_raw, partition=partition,
+                    increment=observed.clone(), mode=mode,
+                    pending=pending.bars.clone() if pending is not None and pending.day == today_day else None,
+                    valid=lambda: (
+                        not stop.is_set() and repo is self._repo
+                        and reset_version == repo._minute_reset_version
+                    ),
+                )
+            except Exception as exc:  # noqa: BLE001 - 隔离可选扩展
+                logger.warning("本机分钟观察扩展已停用 (%s)", type(exc).__name__)
+                if observer is self._observer:
+                    self._detach_observer()
 
         self._state.rounds += 1
         self._state.last_round_at = time.time()
@@ -369,10 +469,89 @@ class MinuteRefreshService:
         self._state.last_error = None
         logger.info(
             "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
-            "落盘 %.0fms (%d 行), 总计 %.0fms",
+            "处理 %d 行 / %.0fms，落盘 %d 行，总计 %.0fms",
             mode_label, self._state.rounds, fetch_ms, self._state.last_requests,
-            self._state.last_symbols, write_ms, written, self._state.last_round_ms,
+            self._state.last_symbols, len(df), write_ms, written, self._state.last_round_ms,
         )
+
+    def _apply_increment(self, df: pl.DataFrame, day: date, minute_dir: Path, raw_basis: bool, force: bool) -> int:
+        from app.services import kline_sync
+
+        written = 0
+        pending = self._repo._pending_stock_minutes
+        if pending is not None and (pending.day != day or pending.raw_basis != raw_basis):
+            written += self._flush_pending_locked(force=True)
+        if not df.is_empty():
+            is_today = pl.col("datetime").dt.date() == day
+            incoming = df.filter(is_today).sort(MINUTE_KEYS, maintain_order=True)
+            if not incoming.is_empty():
+                context = (day, raw_basis, self._today_part_stat(minute_dir, day))
+                previous = self._last_increment
+                same = (
+                    previous is not None and previous[:3] == context and previous[3].equals(incoming)
+                    and (context[2] is not None or self._repo._pending_stock_minutes is not None)
+                )
+                if not same:
+                    self._repo.stage_stock_minutes(day, incoming, raw_basis)
+                    self._last_increment = (*context, incoming)
+            older = df.filter(~is_today)
+            if not older.is_empty():
+                written += kline_sync._write_minute_partition(older, minute_dir)
+        return written + self._flush_pending_locked(force=force)
+
+    def _flush_pending(self, *, force: bool = False) -> int:
+        if not force and self._repo._pending_stock_minutes is None:
+            return 0
+        with self._repo._write_lock:
+            return self._flush_pending_locked(force=force)
+
+    def _flush_pending_locked(self, *, force: bool) -> int:
+        from app.services import kline_sync
+
+        pending = self._repo._pending_stock_minutes
+        if pending is None:
+            return 0
+        root = self._repo.store.data_dir
+        if pending.raw_basis != minute_adjust.minute_basis_is_raw(root):
+            logger.warning("分钟价格基准已切换，丢弃待落盘的旧基准分钟")
+            self._repo.invalidate_live_minute_cache()
+            return 0
+        now = time.monotonic()
+        if not force and self._last_disk_flush_at is not None and now - self._last_disk_flush_at < _DISK_FLUSH_INTERVAL_S:
+            return 0
+        minute_dir = root / "kline_minute"
+        self._last_disk_flush_at = now
+        written = kline_sync._write_minute_partition(pending.bars, minute_dir)
+        self._repo._pending_stock_minutes = None
+        if self._last_increment is not None and self._last_increment[0] == pending.day:
+            self._last_increment = (
+                pending.day, pending.raw_basis, self._today_part_stat(minute_dir, pending.day),
+                self._last_increment[3],
+            )
+        return written
+
+    @staticmethod
+    def _filter_increment_df(df: pl.DataFrame, minute_dir: Path, today_day: date) -> pl.DataFrame:
+        """增量拉取会因停牌股带回前几日旧 K 线；已落盘的往日分区直接跳过，避免反复重写历史百万行。"""
+        if df.is_empty() or "datetime" not in df.columns:
+            return df
+        dates = df["datetime"].dt.date().unique().drop_nulls().to_list()
+        skip_days = [
+            day for day in dates
+            if day < today_day and (minute_dir / f"date={day.isoformat()}" / "part.parquet").exists()
+        ]
+        if not skip_days:
+            return df
+        return df.filter(~pl.col("datetime").dt.date().is_in(skip_days))
+
+    @staticmethod
+    def _today_part_stat(minute_dir: Path, today_day: date) -> tuple[int, int, int, int] | None:
+        part = minute_dir / f"date={today_day.isoformat()}" / "part.parquet"
+        try:
+            st = part.stat()
+            return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
 
     def _universe(self) -> list[str]:
         """全市场 A 股标的 (instruments 维表, 与盘后分钟同步同一来源)。"""
@@ -447,5 +626,5 @@ class MinuteRefreshService:
         """手动触发一轮 (无视时段门控, 但仍受能力门控); 供状态页「立即刷新」。"""
         if not self.capability_ok():
             return {"ok": False, "reason": self._gate_reason() or "capability"}
-        threading.Thread(target=self._run_round, daemon=True, name="minute-refresh-manual").start()
+        threading.Thread(target=self._run_round, kwargs={"force_flush": True}, daemon=True, name="minute-refresh-manual").start()
         return {"ok": True}

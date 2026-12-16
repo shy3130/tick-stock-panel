@@ -940,7 +940,7 @@ export function CreateExtDialog({ onClose }: { onClose: () => void }) {
             <input
               ref={detectFileRef}
               type="file"
-              accept=".csv,.xlsx,.xls"
+              accept=".csv,.xlsx,.xls,.parquet"
               className="hidden"
               onChange={handleDetectFile}
             />

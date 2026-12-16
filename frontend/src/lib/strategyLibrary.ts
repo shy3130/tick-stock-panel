@@ -9,6 +9,18 @@ export interface StrategyChoice {
   library?: StrategyLibraryInfo | null
 }
 
+export const STRATEGY_SOURCE_LABELS: Record<string, string> = {
+  custom: '自定义',
+  ai: 'AI',
+  composite: '叠加',
+}
+
+export const STRATEGY_SOURCE_BADGE_CLASSES: Record<string, string> = {
+  ai: 'bg-purple-500/10 text-purple-400 border-purple-500/30',
+  custom: 'bg-amber-400/10 text-amber-400 border-amber-400/30',
+  composite: 'bg-teal-500/10 text-teal-400 border-teal-500/30',
+}
+
 /** 新选择隐藏归档; 已保存的选择保留, 不改动运行配置或历史结果。 */
 export function selectableStrategies<T extends StrategyChoice>(items: readonly T[], selected: readonly string[] = []): T[] {
   const keep = new Set(selected)

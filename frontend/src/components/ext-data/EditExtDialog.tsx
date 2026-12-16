@@ -151,7 +151,7 @@ export function EditExtDialog({ config, onClose }: { config: ExtDataConfig; onCl
                 <input
                   ref={detectFileRef}
                   type="file"
-                  accept=".csv,.xlsx,.xls"
+                  accept=".csv,.xlsx,.xls,.parquet"
                   className="hidden"
                   onChange={handleDetectFile}
                 />

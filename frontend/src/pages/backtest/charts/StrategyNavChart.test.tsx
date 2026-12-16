@@ -264,3 +264,23 @@ it('hover readout shows per-series values at the crosshair date', async () => {
   expect(readout).toContain('49%')
   expect(readout).toContain('-5.0%')
 })
+
+it('formats unit NAV decimals for full-mode curves instead of rounding to integer money', async () => {
+  await render(mkResult({
+    stats: { mode: 'full', full_kind: 'candidate_execution' },
+    equity_curve: [
+      { date: '2026-01-02', value: 1.0, positions: 2 },
+      { date: '2026-01-05', value: 1.1234, positions: 3 },
+      { date: '2026-01-06', value: 1.2346, positions: 3 },
+    ],
+    drawdown_curve: [
+      { date: '2026-01-02', value: 0 },
+      { date: '2026-01-05', value: 0 },
+      { date: '2026-01-06', value: 0 },
+    ],
+  }))
+  await act(async () => {
+    for (const handler of fake.handlers.crosshair) handler({ time: '2026-01-06' })
+  })
+  expect(host.textContent).toContain('1.235')
+})

@@ -21,7 +21,6 @@ extensions = ["tivelo-extensions>=0.1.0a1,<0.2"]
 cn-repository = ["tivelo-market-cn>=0.1.0a1,<0.2"]
 cn-http = ["httpx>=0.27,<1", "PyYAML>=6,<7", "tivelo-market-cn>=0.1.0a1,<0.2"]
 cn-fuyao = ["httpx>=0.27,<1", "tivelo-market-cn>=0.1.0a1,<0.2"]
-cn-tdxquant = ["tdxaidata==1.2.2", "tivelo-market-cn>=0.1.0a1,<0.2"]
 cn-tickflow = ["tickflow==0.1.25", "httpx>=0.27,<1", "tivelo-market-cn>=0.1.0a1,<0.2"]
 test = ["pytest>=8,<10"]
 

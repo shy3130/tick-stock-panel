@@ -152,7 +152,7 @@ def test_custom_index_daily_via_get_daily_only_provider(harness):
 
 
 def test_custom_provider_stock_only_falls_back_to_tickflow(harness):
-    """源对 asset_type=index 空手而归 (fuyao/tdxquant/amber 均如此) → 回退 TickFlow。"""
+    """源对 asset_type=index 空手而归 (fuyao/amber 均如此) → 回退 TickFlow。"""
     provider = _FakeProvider(frames=[])
     _route(harness, provider)
     repo = _FakeRepo(harness.tmp_path)

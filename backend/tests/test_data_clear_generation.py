@@ -21,7 +21,11 @@ from app.services.data_status_cache import DataStatusCache
 class _RepoStub:
     def __init__(self, data_dir: Path) -> None:
         self.store = SimpleNamespace(data_dir=data_dir)
+        self._write_lock = threading.Lock()
         self.calls: list[str] = []
+
+    def invalidate_live_minute_cache(self) -> None:
+        pass
 
     def clear_cache(self) -> None:
         self.calls.append("clear_cache")

@@ -1,13 +1,10 @@
 """Public CLI tests for two original TSP suppliers with no live vendor accounts."""
 
 import json
-import os
 import threading
-from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -266,138 +263,6 @@ def test_missing_credentials_and_no_session_never_fetch(fuyao, capsys, monkeypat
     f.scope["request"].update(start="2025-07-04T16:00:00Z", end="2025-07-06T16:00:00Z")
     assert run(f.root, "import-fuyao", f.config, f.scope) == 0
     assert not f.calls
-
-
-COLUMNS = {
-    "Date": [20250701],
-    "Open": [10],
-    "High": [11],
-    "Low": [9],
-    "Close": [10.5],
-    "Volume": [1207],
-    "Amount": [1.26735001],
-}
-
-
-@pytest.fixture
-def tdx(tmp_path, monkeypatch):
-    pytest.importorskip("tdxaidata")
-    from stock_history_fixture import install_tdx_transport
-
-    request_log, data = install_tdx_transport(tmp_path, monkeypatch, COLUMNS)
-    monkeypatch.setenv("UNRELATED_VENDOR_TEST_SECRET", "out-of-scope")
-    monkeypatch.setenv("TDX_AI_DATA_LIB", "ambient-path-must-stay")
-    monkeypatch.setenv("FIXTURE_TDX", "local-tdx-a")
-    return SimpleNamespace(
-        root=tmp_path / "data",
-        log=request_log,
-        data=data,
-        scope=capture("tdxquant"),
-        config={"credential_ref": "FIXTURE_TDX", "rpm": 60000, "timeout_seconds": 15},
-    )
-
-
-def test_tdx_real_sdk_arguments_isolated_and_exact_replay(tdx, tmp_path, capsys):
-    t = tdx
-    assert run(t.root, "plan-tdxquant", t.config, t.scope) == 0
-    lock = tmp_path / "plan.json"
-    lock.write_text(capsys.readouterr().out)
-    assert not t.log.exists() and not t.root.exists() and "local-tdx-a" not in lock.read_text()
-    assert run(t.root, "import-tdxquant", t.config, t.scope, "--locked-plan", str(lock)) == 0
-    snapshot = json.loads(capsys.readouterr().out)
-    coverage, bar = read(t.root, snapshot)
-    assert (bar.source_id, bar.volume, bar.turnover) == (
-        "tdxquant",
-        1207,
-        Decimal("12673.50010000"),
-    )
-    assert (coverage.status, coverage.requested_units, coverage.completed_units) == (
-        "partial",
-        2,
-        1,
-    )
-    pid, library_root, args = json.loads(t.log.read_text())
-    assert pid != os.getpid() and not Path(library_root).exists()
-    assert args == [SYMBOL, "", "2025-07-02 00:00:00", "1d", "none", 2]
-    assert os.environ["TDX_AI_DATA_LIB"] == "ambient-path-must-stay"
-    assert (
-        run(t.root, "sync-tdxquant", {**t.config, "rpm": 1}, t.scope, "--locked-plan", str(lock))
-        == 1
-    )
-    assert json.loads(capsys.readouterr().err)["code"] == "DATA_CONFLICT"
-    assert len(t.log.read_text().splitlines()) == 1 and read(t.root, snapshot)[1] == bar
-
-
-@pytest.mark.parametrize(
-    ("response", "code"),
-    [
-        ({"ErrorId": 7, "Error": "tokenKey invalid local-tdx-a"}, "AUTHENTICATION_FAILED"),
-        ({"ErrorId": 9, "Error": "service unavailable"}, "SOURCE_UNAVAILABLE"),
-        ({"ErrorId": 3, "Error": "Too many requests"}, "RATE_LIMITED"),
-        ({"ErrorId": 0, "Value": {}}, "CONTRACT_INVALID"),
-        ({"ErrorId": 0, "Value": {**COLUMNS, "Amount": []}}, "CONTRACT_INVALID"),
-        ({"ErrorId": 0, "Value": {**COLUMNS, "Date": [20250703]}}, "DATA_CONFLICT"),
-    ],
-)
-def test_tdx_errors_never_appear_as_empty(tdx, capsys, response, code):
-    t = tdx
-    t.data.write_text(json.dumps(response))
-    assert run(t.root, "import-tdxquant", t.config, t.scope) == 1
-    report = capsys.readouterr().err
-    assert json.loads(report)["code"] == code and "local-tdx-a" not in report
-    assert not Path(json.loads(t.log.read_text())[1]).exists()
-
-
-def test_tdx_concurrent_credentials_have_separate_native_singletons(tdx, tmp_path):
-    from tivelo_data.adapters.cn_daily import CNRawDailyRequest
-    from tivelo_data.providers import local_context
-    from tivelo_data.tdx_daily import TdxQuantDailyConfig, TdxQuantDailyProvider
-
-    def observe(key):
-        source = CNRawDailyRequest.model_validate(tdx.scope)
-        provider = TdxQuantDailyProvider(
-            source, TdxQuantDailyConfig(**tdx.config), resolve_token=lambda _: key
-        )
-        try:
-            provider.check_ready(local_context())
-            return provider.fetch(source.request, None, local_context()).records[0].volume
-        finally:
-            provider.close()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert list(pool.map(observe, ("local-tdx-a", "local-tdx-b"))) == [1207, 1319]
-    log = [json.loads(line) for line in tdx.log.read_text().splitlines()]
-    assert len({pid for pid, _, _ in log}) == len({path for _, path, _ in log}) == 2
-    assert all(not Path(path).exists() for _, path, _ in log)
-
-
-def test_tdx_cancels_active_native_request(tdx):
-    from tivelo_data.adapters.cn_daily import CNRawDailyRequest
-    from tivelo_data.providers import SyncContext, local_context
-    from tivelo_data.tdx_daily import TdxQuantDailyConfig, TdxQuantDailyProvider
-
-    tdx.data.write_text('{"block": true}')
-    source = CNRawDailyRequest.model_validate(tdx.scope)
-    provider = TdxQuantDailyProvider(
-        source, TdxQuantDailyConfig(**tdx.config), resolve_token=lambda _: "local-tdx-a"
-    )
-    context = SyncContext(lambda _: {}, tdx.log.exists, lambda *_: None)
-    try:
-        provider.check_ready(local_context())
-        with pytest.raises(TiveloError) as caught:
-            provider.fetch(source.request, None, context)
-        assert caught.value.code == ErrorCode.CANCELLED
-    finally:
-        provider.close()
-    assert not Path(json.loads(tdx.log.read_text())[1]).exists()
-
-
-def test_tdx_count_mode_discards_older_trades_and_accepts_explicit_empty():
-    from tivelo_data.tdx_daily import _daily_rows
-
-    days = [SimpleNamespace(trading_date=date(2025, 7, 1))]
-    assert _daily_rows(json.dumps({**COLUMNS, "Date": [20250630]}), SYMBOL, days) == []
-    assert _daily_rows(json.dumps({k: [] for k in COLUMNS}), SYMBOL, days) == []
 
 
 def test_supplier_wheel_identity_includes_modules_inside_frozen_python_archive(monkeypatch):

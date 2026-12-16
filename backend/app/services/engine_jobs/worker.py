@@ -96,7 +96,7 @@ def worker_entry(task, events, cancel):
 
                 check_workspace(store)
                 custom_sources.load_all(include_plugins=False)
-                if source.kind != "tsp_minute" and source.expected_provider in ("fuyao", "tdxquant"):
+                if source.kind != "tsp_minute" and source.expected_provider == "fuyao":
                     from app.data_providers.custom.loader import load_bundled_manifest
 
                     load_bundled_manifest(source.expected_provider)

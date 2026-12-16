@@ -34,6 +34,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { getPageScale } from '@/lib/pageZoom'
 import { usePreferences } from '@/lib/useSharedQueries'
 import {
   fetchAssistantStatus,
@@ -55,8 +56,7 @@ import { AssistantMessageView } from './messages'
 
 const EASE_SMOOTH: [number, number, number, number] = [0.16, 1, 0.3, 1]
 
-const WIDTH_STORAGE_KEY = 'assistant.width.v1'
-const DEFAULT_WIDTH = 720
+const WIDTH_STORAGE_KEY = 'assistant.width.v2'
 const MIN_WIDTH = 480
 
 const MODELFLARE_PROMO_URL = 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC'
@@ -64,13 +64,30 @@ const MODELFLARE_PROMO_URL = 'https://modelflare.dev/sign-up?partner=CFYSN0AM2AP
 const PROMO_DISMISS_KEY = 'assistant.rh_promo.dismissed_at.v1'
 const PROMO_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
 
-function loadWidth(): number {
+/** 读取桌面端常驻侧栏当前占用宽度（折算 #root 缩放后的布局像素）；移动端抽屉不扣除。 */
+function getSidebarWidth(): number {
+  const el = document.getElementById('tsp-sidebar')
+  if (!el) return 0
+  if (window.getComputedStyle(el).position === 'fixed') return 0
+  const rect = el.getBoundingClientRect()
+  if (rect.right <= 0 || rect.width <= 0) return 0
+  return Math.max(0, Math.round(rect.right / getPageScale()))
+}
+
+/** 默认铺满侧栏右侧全部可用宽度（不覆盖侧边栏）。 */
+function getAvailableWidth(): number {
+  const rootWidth = document.getElementById('root')?.clientWidth
+  const viewportWidth = rootWidth && rootWidth > 0 ? rootWidth : Math.round(window.innerWidth / getPageScale())
+  return Math.max(320, viewportWidth - getSidebarWidth())
+}
+
+function loadSavedWidth(): number | null {
   try {
     const raw = localStorage.getItem(WIDTH_STORAGE_KEY)
     const value = raw ? Number.parseInt(raw, 10) : Number.NaN
-    return Number.isFinite(value) && value >= MIN_WIDTH ? value : DEFAULT_WIDTH
+    return Number.isFinite(value) && value >= MIN_WIDTH ? value : null
   } catch {
-    return DEFAULT_WIDTH
+    return null
   }
 }
 
@@ -81,9 +98,9 @@ function saveWidth(width: number) {
 }
 
 function clampWidth(width: number): number {
-  // 右缘贴齐, 至少给页面主体留 64px 上下文。
-  const maxWidth = Math.max(MIN_WIDTH, window.innerWidth - 64)
-  return Math.min(Math.max(width, MIN_WIDTH), maxWidth)
+  const maxWidth = getAvailableWidth()
+  const minWidth = Math.min(MIN_WIDTH, maxWidth)
+  return Math.min(Math.max(width, minWidth), maxWidth)
 }
 
 export function AssistantDrawer() {
@@ -134,9 +151,17 @@ function DrawerPanel({
   const { sessions, activeId } = useAssistantStore()
   const [status, setStatus] = useState<AssistantStatus | null>(null)
   const [suggests, setSuggests] = useState<QuickSuggest[]>([])
-  const [width, setWidth] = useState(() => clampWidth(loadWidth()))
+  const customWidthRef = useRef(loadSavedWidth() !== null)
+  const [width, setWidth] = useState(() => {
+    const saved = loadSavedWidth()
+    return clampWidth(saved ?? getAvailableWidth())
+  })
   const panelRef = useRef<HTMLElement>(null)
-  const draggingRef = useRef(false)
+  const dragRef = useRef<{ active: boolean; startX: number; startWidth: number }>({
+    active: false,
+    startX: 0,
+    startWidth: 0,
+  })
 
   useEffect(() => {
     let cancelled = false
@@ -145,28 +170,43 @@ function DrawerPanel({
     return () => { cancelled = true }
   }, [])
 
-  // 窗口缩放后重新夹取宽度, 保证面板不越出视口。
+  // 窗口缩放或侧栏展开/收起时同步宽度: 未手动拖拽过则始终铺满侧栏右侧, 否则按新上限夹取。
   useEffect(() => {
-    const onResize = () => setWidth(prev => clampWidth(prev))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    const syncWidth = () => {
+      setWidth(prev => (customWidthRef.current ? clampWidth(prev) : getAvailableWidth()))
+    }
+    window.addEventListener('resize', syncWidth)
+    const sidebar = document.getElementById('tsp-sidebar')
+    const observer = sidebar && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncWidth) : null
+    if (sidebar && observer) observer.observe(sidebar)
+    return () => {
+      window.removeEventListener('resize', syncWidth)
+      observer?.disconnect()
+    }
   }, [])
 
-  // 拖拽期间直接改 DOM(60fps), 松手才提交 state + 持久化。
+  // 拖拽期间用相对位移 Δx ÷ getPageScale() 直接改 DOM(60fps), 松手才提交 state + 持久化。
+  // 相比直接用 window.innerWidth - clientX, 能同时避免页面缩放偏移、滚动条误差和抓取点跳变。
+  const calcDragWidth = (clientX: number) => {
+    const delta = (dragRef.current.startX - clientX) / getPageScale()
+    return clampWidth(Math.round(dragRef.current.startWidth + delta))
+  }
   const onHandlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault()
     event.currentTarget.setPointerCapture(event.pointerId)
-    draggingRef.current = true
+    const currentWidth = panelRef.current?.offsetWidth ?? width
+    dragRef.current = { active: true, startX: event.clientX, startWidth: currentWidth }
   }
   const onHandlePointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return
+    if (!dragRef.current.active) return
     const el = panelRef.current
-    if (el) el.style.width = `${clampWidth(window.innerWidth - event.clientX)}px`
+    if (el) el.style.width = `${calcDragWidth(event.clientX)}px`
   }
   const onHandlePointerEnd = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return
-    draggingRef.current = false
-    const finalWidth = clampWidth(window.innerWidth - event.clientX)
+    if (!dragRef.current.active) return
+    dragRef.current.active = false
+    const finalWidth = calcDragWidth(event.clientX)
+    customWidthRef.current = true
     setWidth(finalWidth)
     saveWidth(finalWidth)
   }
@@ -190,7 +230,7 @@ function DrawerPanel({
       <MessageList messages={messages} sending={sending} status={status} suggests={suggests} />
       <InputArea sending={sending} blocked={status ? !status.supports_tools : false} />
 
-      {/* 左缘拖拽调宽 */}
+      {/* 左缘拖拽调宽: 12px 命中区居中跨在 1px 左边框两侧, 避免仅靠内侧导致触发点偏右 */}
       <div
         role="separator"
         aria-orientation="vertical"
@@ -199,7 +239,7 @@ function DrawerPanel({
         onPointerMove={onHandlePointerMove}
         onPointerUp={onHandlePointerEnd}
         onLostPointerCapture={onHandlePointerEnd}
-        className="group/handle absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize touch-none"
+        className="group/handle absolute inset-y-0 -left-1.5 z-10 w-3 cursor-col-resize touch-none"
         title="拖拽调整宽度"
       >
         <span className="absolute left-1/2 top-1/2 h-10 w-[3px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent/50 opacity-0 transition-opacity duration-150 ease-smooth group-hover/handle:opacity-100" />

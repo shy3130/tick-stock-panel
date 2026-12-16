@@ -122,7 +122,10 @@ class DesktopStore:
                             register_original(db, self.baseline_id)
                             db.execute("PRAGMA user_version=1")
                     db.commit()
-                db.execute("PRAGMA busy_timeout=0")
+                # Maintenance must fail promptly when a running instance owns a read lock.
+                # Readers keep the connection timeout so a concurrent upgrade can commit.
+                if maintenance:
+                    db.execute("PRAGMA busy_timeout=0")
                 db.execute("BEGIN EXCLUSIVE" if maintenance else "BEGIN")
                 supported = (3,) if managed else ((1, 2) if coordinator else (1,))
                 if db.execute("PRAGMA user_version").fetchone()[0] not in supported:

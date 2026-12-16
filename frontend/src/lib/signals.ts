@@ -19,7 +19,9 @@ export const MONITOR_INTRADAY_SIGNAL_LABELS: Record<string, string> = {
 export const MONITOR_INTRADAY_SIGNAL_OPTIONS = Object.keys(MONITOR_INTRADAY_SIGNAL_LABELS)
 
 /** 盘中信号 → 中文标签 (日线信号标签由用户定义提供, 不在此表) */
-export const SIGNAL_LABELS: Record<string, string> = { ...MONITOR_INTRADAY_SIGNAL_LABELS }
+export const SIGNAL_LABELS: Record<string, string> = {
+  ...MONITOR_INTRADAY_SIGNAL_LABELS,
+}
 
 /** 常用技术指标/字段 → 中文 (阈值条件展示用, 与后端 ENRICHED_COLUMNS 对齐) */
 const FIELD_LABELS: Record<string, string> = {

@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import io
 import json
@@ -21,6 +22,8 @@ import numpy as np
 import polars as pl
 
 from app.backtest.matrix import MarketDataMatrix, SignalMatrix, slice_market_data_matrix
+from app.backtest.native_minute import partition_engine
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 
 _SAMPLES = 3
 _EXAMPLES = 5
@@ -65,10 +68,44 @@ def fingerprint_matrix(market: MarketDataMatrix) -> dict:
     }
 
 
+def _frame_summary(frame: pl.DataFrame) -> dict:
+    time_col = next((col for col in ("datetime", "date") if col in frame.columns), None)
+    return {
+        "sha256": "skipped",
+        "fields": {},
+        "rows": frame.height,
+        "symbols": frame["symbol"].n_unique() if "symbol" in frame.columns else None,
+        "start": str(frame[time_col].min()) if time_col and frame.height else None,
+        "end": str(frame[time_col].max()) if time_col and frame.height else None,
+    }
+
+
+def _matrix_summary(market: MarketDataMatrix) -> dict:
+    return {
+        "sha256": "skipped",
+        "fields": {},
+        "rows": market.shape[0] * market.shape[1],
+        "symbols": len(market.symbols),
+        "start": market.timestamp_labels[0] if market.timestamp_labels else None,
+        "end": market.timestamp_labels[-1] if market.timestamp_labels else None,
+    }
+
+
 def fingerprint_frame(frame: pl.DataFrame) -> dict:
     keys = [name for name in ("symbol", "date", "datetime") if name in frame.columns]
     # 公告/股本表同一标的有多行；补齐排序键，避免物理行序变化被误判为内容变化。
-    frame = frame.sort(keys + sorted(set(frame.columns) - set(keys)))
+    symbol_count = None
+    # A unique (symbol, datetime) key already determines the complete sort.
+    # Canonicalize the UTF-8 buffers before slicing, as the old sort did.
+    if (
+        keys == ["symbol", "datetime"] and partition_engine is not None
+        and set(frame.columns) == {"symbol", "datetime", "open", "high", "low", "close", "volume", "amount"}
+        and not any(frame.null_count().row(0))
+        and (symbol_count := partition_engine.ordered_symbol_count(frame)) is not None
+    ):
+        frame = frame.with_columns(frame["symbol"].rechunk())
+    else:
+        frame = frame.sort(keys + sorted(set(frame.columns) - set(keys)))
     fields = {}
     for name in sorted(frame.columns):
         digest = hashlib.sha256(str(frame.schema[name]).encode())
@@ -82,217 +119,247 @@ def fingerprint_frame(frame: pl.DataFrame) -> dict:
         "sha256": json_digest({"rows": frame.height, "fields": fields}),
         "fields": fields,
         "rows": frame.height,
-        "symbols": frame["symbol"].n_unique() if "symbol" in frame.columns else None,
+        "symbols": symbol_count if symbol_count is not None else (frame["symbol"].n_unique() if "symbol" in frame.columns else None),
         "start": str(frame[time_col].min()) if time_col and frame.height else None,
         "end": str(frame[time_col].max()) if time_col and frame.height else None,
     }
 
 
-def _cutoffs(values: list) -> list:
-    if not values:
-        return []
-    indices = np.linspace(0, len(values) - 1, min(_SAMPLES, len(values)), dtype=int)
-    return [values[int(i)] for i in indices]
-
-
-def _scalar(value):
-    if isinstance(value, np.generic):
-        value = value.item()
-    if isinstance(value, float) and not np.isfinite(value):
-        return None
-    return value
-
-
-def _different(left: np.ndarray, right: np.ndarray) -> np.ndarray:
-    if left.shape != right.shape:
-        raise ValueError("重算输出形状与基线不一致")
-    if left.dtype.kind in "iufb" and right.dtype.kind in "iufb":
-        return ~np.isclose(left, right, rtol=1e-6, atol=1e-7, equal_nan=True)
-    return ~((left == right) | ((left == None) & (right == None)))  # noqa: E711
-
-
-def _report(checks: list[dict]) -> dict:
-    differences = sum(c.get("differences", 0) for c in checks)
-    status = (
-        "error" if any(c["kind"] == "repeat" and c["status"] == "error" for c in checks)
-        else "failed" if differences else "error" if any(c["status"] == "error" for c in checks)
-        else "passed" if any(c.get("compared_values", 0) > 0 for c in checks) else "insufficient"
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.causality import (
+        _check,
+        _compare_frames,
+        _cutoffs,
+        _different,
+        _perturb_frame,
+        _perturb_matrix,
+        _report,
+        _scalar,
+        audit_frame,
+        audit_matrix,
     )
-    return {"status": status, "checks": checks, "differences": differences}
+else:
+    def _cutoffs(values: list) -> list:
+        if not values:
+            return []
+        indices = np.linspace(0, len(values) - 1, min(_SAMPLES, len(values)), dtype=int)
+        return [values[int(i)] for i in indices]
 
 
-def _check(kind: str, cutoff, compare: Callable[[], dict]) -> dict:
-    try:
-        return {"kind": kind, "cutoff": str(cutoff), "status": "completed", **compare()}
-    except Exception as exc:  # noqa: BLE001 — 用户策略异常必须转为可见的检查失败。
-        return {
-            "kind": kind, "cutoff": str(cutoff), "status": "error",
-            "error": f"重算未完成（{type(exc).__name__}）",
-            "differences": 0, "compared_values": 0, "examples": [],
-        }
+    def _scalar(value):
+        if isinstance(value, np.generic):
+            value = value.item()
+        if isinstance(value, float) and not np.isfinite(value):
+            return None
+        return value
 
 
-def _perturb_matrix(market: MarketDataMatrix, cutoff: int) -> MarketDataMatrix:
-    def change(array):
-        if array.ndim != 2 or array.dtype.kind not in "fiu":
-            return array
-        values = array.copy()
-        scale = 1.5 + np.arange(len(values) - cutoff - 1)[:, None] * 0.03
-        future = values[cutoff + 1:]
-        values[cutoff + 1:] = (future * scale + (future == 0)).astype(array.dtype)
-        values.flags.writeable = False
-        return values
-
-    return replace(
-        market,
-        **{name: change(getattr(market, name)) for name in ("open", "high", "low", "close", "volume")},
-        fields={name: change(value) for name, value in market.fields.items()},
-        _valid_bars=None,
-    )
+    def _different(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+        if left.shape != right.shape:
+            raise ValueError("重算输出形状与基线不一致")
+        if left.dtype.kind in "iufb" and right.dtype.kind in "iufb":
+            return ~np.isclose(left, right, rtol=1e-6, atol=1e-7, equal_nan=True)
+        return ~((left == right) | (np.equal(left, None) & np.equal(right, None)))
 
 
-def audit_matrix(
-    market: MarketDataMatrix,
-    baseline: SignalMatrix,
-    evaluate: Callable[[MarketDataMatrix], SignalMatrix],
-    *, start: str, end: str, cancel_event=None,
-) -> dict:
-    candidates = [
-        i for i, label in enumerate(market.timestamp_labels[:-1])
-        if start <= label[:10] <= end
-    ]
-    checks = []
+    def _report(checks: list[dict]) -> dict:
+        differences = sum(c.get("differences", 0) for c in checks)
+        status = (
+            "error" if any(c["kind"] == "repeat" and c["status"] == "error" for c in checks)
+            else "failed" if differences else "error" if any(c["status"] == "error" for c in checks)
+            else "passed" if any(c.get("compared_values", 0) > 0 for c in checks) else "insufficient"
+        )
+        return {"status": status, "checks": checks, "differences": differences}
 
-    def compare(kind, cutoff):
-        label = market.timestamp_labels[cutoff]
-        if kind == "repeat":
-            data = market
-        elif kind == "truncate":
-            data = slice_market_data_matrix(market, 0, cutoff + 1)
-        else:
-            data = _perturb_matrix(market, cutoff)
-        actual = evaluate(data)
-        if actual.shape != data.shape:
-            raise ValueError("重算信号形状不匹配")
-        rows = np.array([start <= t[:10] <= label[:10] for t in market.timestamp_labels[:cutoff + 1]])
-        count, compared, examples = 0, 0, []
-        for name in ("entry", "exit", "score", "entry_signal_code", "exit_signal_code"):
-            expected = getattr(baseline, name)[:cutoff + 1]
-            observed = getattr(actual, name)[:cutoff + 1]
-            diff = _different(expected, observed) & rows[:, None]
+
+    def _check(kind: str, cutoff, compare: Callable[[], dict]) -> dict:
+        try:
+            return {"kind": kind, "cutoff": str(cutoff), "status": "completed", **compare()}
+        except Exception as exc:  # noqa: BLE001 — 单次审计失败记入报告，不中断其他抽样
+            return {
+                "kind": kind, "cutoff": str(cutoff), "status": "error",
+                "error": f"重算未完成（{type(exc).__name__}）",
+                "differences": 0, "compared_values": 0, "examples": [],
+            }
+
+
+    def _perturb_matrix(market: MarketDataMatrix, cutoff: int) -> MarketDataMatrix:
+        def change(array):
+            if array.ndim != 2 or array.dtype.kind not in "fiu":
+                return array
+            values = array.copy()
+            future_rows = len(values) - cutoff - 1
+            future = values[cutoff + 1:]
+            if array.dtype.kind == "f":
+                # 浮点矩阵原地按原精度缩放，避免临时升级成 float64 再转回造成双倍峰值内存。
+                scale_dtype = array.dtype.type
+                scale = scale_dtype(1.5) + np.arange(future_rows, dtype=array.dtype)[:, None] * scale_dtype(0.03)
+                zero_mask = future == 0
+                future *= scale
+                future[zero_mask] = scale_dtype(1.0)
+            else:
+                scale = 1.5 + np.arange(future_rows)[:, None] * 0.03
+                values[cutoff + 1:] = (future * scale + (future == 0)).astype(array.dtype)
+            values.flags.writeable = False
+            return values
+
+        return replace(
+            market,
+            **{name: change(getattr(market, name)) for name in ("open", "high", "low", "close", "volume")},
+            fields={name: change(value) for name, value in market.fields.items()},
+            _valid_bars=None,
+        )
+
+
+    def audit_matrix(
+        market: MarketDataMatrix,
+        baseline: SignalMatrix,
+        evaluate: Callable[[MarketDataMatrix], SignalMatrix],
+        *, start: str, end: str, cancel_event=None,
+    ) -> dict:
+        candidates = [
+            i for i, label in enumerate(market.timestamp_labels[:-1])
+            if start <= label[:10] <= end
+        ]
+        checks = []
+
+        def compare(kind, cutoff):
+            label = market.timestamp_labels[cutoff]
+            if kind == "repeat":
+                data = market
+            elif kind == "truncate":
+                data = slice_market_data_matrix(market, 0, cutoff + 1)
+            else:
+                data = _perturb_matrix(market, cutoff)
+            actual = evaluate(data)
+            if actual.shape != data.shape:
+                raise ValueError("重算信号形状不匹配")
+            rows = np.array([start <= t[:10] <= label[:10] for t in market.timestamp_labels[:cutoff + 1]])
+            count, compared, examples = 0, 0, []
+            for name in ("entry", "exit", "score", "entry_signal_code", "exit_signal_code"):
+                expected = getattr(baseline, name)[:cutoff + 1]
+                observed = getattr(actual, name)[:cutoff + 1]
+                diff = _different(expected, observed) & rows[:, None]
+                count += int(diff.sum())
+                compared += int(rows.sum()) * market.shape[1]
+                for t, a in np.argwhere(diff)[:max(0, _EXAMPLES - len(examples))]:
+                    examples.append({
+                        "date": market.timestamp_labels[t], "symbol": market.symbols[a],
+                        "field": name, "baseline": _scalar(expected[t, a]),
+                        "recomputed": _scalar(observed[t, a]), "cutoff": label,
+                    })
+            del data, actual
+            return {"differences": count, "compared_values": compared, "examples": examples}
+
+        large_matrix = market.shape[0] * market.shape[1] >= 1_000_000
+        for cutoff in _cutoffs(candidates):
+            label = market.timestamp_labels[cutoff]
+            for kind in ("truncate", "perturb"):
+                if cancel_event is not None and cancel_event.is_set():
+                    return {**_report(checks), "status": "cancelled"}
+
+                checks.append(_check(kind, label, lambda kind=kind, cutoff=cutoff: compare(kind, cutoff)))
+                if large_matrix:
+                    gc.collect()
+        if any(check["differences"] for check in checks):
+            # 先排除非确定性/带状态策略，避免把随机变化直接解释为未来数据依赖。
+            kind = "repeat"
+            cutoff = max(i for i, label in enumerate(market.timestamp_labels) if start <= label[:10] <= end)
+            label = market.timestamp_labels[cutoff]
+            control = _check(kind, label, lambda: compare("repeat", cutoff))
+            if control["differences"]:
+                control.update(status="error", error="相同输入重算结果不一致，无法归因于未来数据")
+            checks.append(control)
+        return _report(checks)
+
+
+    def _perturb_frame(frame: pl.DataFrame, time_col: str, cutoff) -> pl.DataFrame:
+        future, scale = frame.select(
+            (pl.col(time_col) > cutoff).alias("future"),
+            (1.5 + pl.col(time_col).rank("dense") * 0.03).alias("scale"),
+        ).get_columns()
+        return frame.with_columns([
+            pl.when(future).then(pl.col(name) * scale + (pl.col(name) == 0))
+            .otherwise(pl.col(name)).cast(dtype).alias(name)
+            for name, dtype in frame.schema.items()
+            if dtype.is_numeric() and name != time_col
+        ])
+
+
+    def _compare_frames(baseline, actual, time_col, start, cutoff):
+        keys = ["symbol", time_col]
+        bounds = (pl.col(time_col) >= start) & (pl.col(time_col) <= cutoff)
+        left, right = baseline.filter(bounds), actual.filter(bounds)
+        left_keys, right_keys = left.select(keys), right.select(keys)
+        aligned = left_keys.schema == right_keys.schema and left_keys.equals(right_keys)
+        if left_keys.is_duplicated().any() or (not aligned and right_keys.is_duplicated().any()):
+            raise ValueError("检查输出包含重复时间和标的")
+        names = [name for name, dtype in left.schema.items() if name not in keys and (dtype.is_numeric() or dtype == pl.Boolean)]
+        if any(name not in right.columns for name in names):
+            raise ValueError("重算输出缺少字段")
+        if aligned and all(not left_keys[name].has_nulls() for name in keys) and all(
+            left[name].equals(right[name], check_dtypes=True) for name in names
+        ):
+            return {"differences": 0, "compared_values": left.height * (len(names) + 1), "examples": []}
+        # full join 能发现消失或新增的历史信号，而不只检查两边都存在的行。
+        joined = (
+            left.select(*keys, *names).with_columns(pl.lit(True).alias("_present"))
+            .join(
+                right.select(*keys, *names).with_columns(pl.lit(True).alias("_present")),
+                on=keys, how="full", coalesce=True, suffix="__audit",
+            ).sort(keys)
+        )
+        count, examples = 0, []
+        for name in ["_present", *names]:
+            expected, observed = joined[name].to_numpy(), joined[f"{name}__audit"].to_numpy()
+            diff = _different(expected, observed)
             count += int(diff.sum())
-            compared += int(rows.sum()) * market.shape[1]
-            for t, a in np.argwhere(diff)[:max(0, _EXAMPLES - len(examples))]:
+            for row in np.flatnonzero(diff)[:max(0, _EXAMPLES - len(examples))]:
                 examples.append({
-                    "date": market.timestamp_labels[t], "symbol": market.symbols[a],
-                    "field": name, "baseline": _scalar(expected[t, a]),
-                    "recomputed": _scalar(observed[t, a]), "cutoff": label,
+                    "date": str(joined[time_col][int(row)]), "symbol": joined["symbol"][int(row)],
+                    "field": "signal_presence" if name == "_present" else name,
+                    "baseline": _scalar(expected[row]), "recomputed": _scalar(observed[row]),
+                    "cutoff": str(cutoff),
                 })
-        return {"differences": count, "compared_values": compared, "examples": examples}
-
-    for cutoff in _cutoffs(candidates):
-        label = market.timestamp_labels[cutoff]
-        for kind in ("truncate", "perturb"):
-            if cancel_event is not None and cancel_event.is_set():
-                return {**_report(checks), "status": "cancelled"}
-
-            checks.append(_check(kind, label, lambda kind=kind, cutoff=cutoff: compare(kind, cutoff)))
-    if any(check["differences"] for check in checks):
-        # 先排除非确定性/带状态策略，避免把随机变化直接解释为未来数据依赖。
-        kind = "repeat"
-        cutoff = max(i for i, label in enumerate(market.timestamp_labels) if start <= label[:10] <= end)
-        label = market.timestamp_labels[cutoff]
-        control = _check(kind, label, lambda: compare("repeat", cutoff))
-        if control["differences"]:
-            control.update(status="error", error="相同输入重算结果不一致，无法归因于未来数据")
-        checks.append(control)
-    return _report(checks)
+        return {"differences": count, "compared_values": joined.height * (len(names) + 1), "examples": examples}
 
 
-def _perturb_frame(frame: pl.DataFrame, time_col: str, cutoff) -> pl.DataFrame:
-    future, scale = frame.select(
-        (pl.col(time_col) > cutoff).alias("future"),
-        (1.5 + pl.col(time_col).rank("dense") * 0.03).alias("scale"),
-    ).get_columns()
-    return frame.with_columns([
-        pl.when(future).then(pl.col(name) * scale + (pl.col(name) == 0))
-        .otherwise(pl.col(name)).cast(dtype).alias(name)
-        for name, dtype in frame.schema.items()
-        if dtype.is_numeric() and name != time_col
-    ])
+    def audit_frame(
+        raw: pl.DataFrame, baseline: pl.DataFrame, evaluate: Callable[[pl.DataFrame], pl.DataFrame],
+        *, start, end, time_col: str = "date", cancel_event=None,
+    ) -> dict:
+        times = raw[time_col].unique().sort().to_list()
+        if times and isinstance(start, str) and not isinstance(times[0], str):
+            start = type(times[0]).fromisoformat(start)
+            end = type(times[0]).fromisoformat(end)
+        candidates = [t for t in times[:-1] if start <= t <= end]
+        checks = []
 
+        def compare(kind, cutoff):
+            if kind == "repeat":
+                variant = raw
+            elif kind == "truncate":
+                variant = raw.filter(pl.col(time_col) <= cutoff)
+            else:
+                variant = _perturb_frame(raw, time_col, cutoff)
+            return _compare_frames(baseline, evaluate(variant), time_col, start, cutoff)
 
-def _compare_frames(baseline, actual, time_col, start, cutoff):
-    keys = ["symbol", time_col]
-    bounds = (pl.col(time_col) >= start) & (pl.col(time_col) <= cutoff)
-    left, right = baseline.filter(bounds), actual.filter(bounds)
-    left_keys, right_keys = left.select(keys), right.select(keys)
-    aligned = left_keys.schema == right_keys.schema and left_keys.equals(right_keys)
-    if left_keys.is_duplicated().any() or (not aligned and right_keys.is_duplicated().any()):
-        raise ValueError("检查输出包含重复时间和标的")
-    names = [name for name, dtype in left.schema.items() if name not in keys and (dtype.is_numeric() or dtype == pl.Boolean)]
-    if any(name not in right.columns for name in names):
-        raise ValueError("重算输出缺少字段")
-    if aligned and all(not left_keys[name].has_nulls() for name in keys) and all(
-        left[name].equals(right[name], check_dtypes=True) for name in names
-    ):
-        return {"differences": 0, "compared_values": left.height * (len(names) + 1), "examples": []}
-    # full join 能发现消失或新增的历史信号，而不只检查两边都存在的行。
-    joined = (
-        left.select(*keys, *names).with_columns(pl.lit(True).alias("_present"))
-        .join(
-            right.select(*keys, *names).with_columns(pl.lit(True).alias("_present")),
-            on=keys, how="full", coalesce=True, suffix="__audit",
-        ).sort(keys)
-    )
-    count, examples = 0, []
-    for name in ["_present", *names]:
-        expected, observed = joined[name].to_numpy(), joined[f"{name}__audit"].to_numpy()
-        diff = _different(expected, observed)
-        count += int(diff.sum())
-        for row in np.flatnonzero(diff)[:max(0, _EXAMPLES - len(examples))]:
-            examples.append({
-                "date": str(joined[time_col][int(row)]), "symbol": joined["symbol"][int(row)],
-                "field": "signal_presence" if name == "_present" else name,
-                "baseline": _scalar(expected[row]), "recomputed": _scalar(observed[row]),
-                "cutoff": str(cutoff),
-            })
-    return {"differences": count, "compared_values": joined.height * (len(names) + 1), "examples": examples}
+        large_panel = raw.height >= 100_000
+        for cutoff in _cutoffs(candidates):
+            for kind in ("truncate", "perturb"):
+                if cancel_event is not None and cancel_event.is_set():
+                    return {**_report(checks), "status": "cancelled"}
 
-
-def audit_frame(
-    raw: pl.DataFrame, baseline: pl.DataFrame, evaluate: Callable[[pl.DataFrame], pl.DataFrame],
-    *, start, end, time_col: str = "date", cancel_event=None,
-) -> dict:
-    times = raw[time_col].unique().sort().to_list()
-    if times and isinstance(start, str) and not isinstance(times[0], str):
-        start = type(times[0]).fromisoformat(start)
-        end = type(times[0]).fromisoformat(end)
-    candidates = [t for t in times[:-1] if start <= t <= end]
-    checks = []
-
-    def compare(kind, cutoff):
-        if kind == "repeat":
-            variant = raw
-        elif kind == "truncate":
-            variant = raw.filter(pl.col(time_col) <= cutoff)
-        else:
-            variant = _perturb_frame(raw, time_col, cutoff)
-        return _compare_frames(baseline, evaluate(variant), time_col, start, cutoff)
-
-    for cutoff in _cutoffs(candidates):
-        for kind in ("truncate", "perturb"):
-            if cancel_event is not None and cancel_event.is_set():
-                return {**_report(checks), "status": "cancelled"}
-
-            checks.append(_check(kind, cutoff, lambda kind=kind, cutoff=cutoff: compare(kind, cutoff)))
-    if any(check["differences"] for check in checks):
-        kind, cutoff = "repeat", end
-        control = _check(kind, cutoff, lambda: compare("repeat", cutoff))
-        if control["differences"]:
-            control.update(status="error", error="相同输入重算结果不一致，无法归因于未来数据")
-        checks.append(control)
-    return _report(checks)
+                checks.append(_check(kind, cutoff, lambda kind=kind, cutoff=cutoff: compare(kind, cutoff)))
+                if large_panel:
+                    gc.collect()
+        if any(check["differences"] for check in checks):
+            kind, cutoff = "repeat", end
+            control = _check(kind, cutoff, lambda: compare("repeat", cutoff))
+            if control["differences"]:
+                control.update(status="error", error="相同输入重算结果不一致，无法归因于未来数据")
+            checks.append(control)
+        return _report(checks)
 
 
 def _manifest_path(data_dir: Path, run_id: str) -> Path:
@@ -338,11 +405,16 @@ def load_evidence(data_dir: Path, run_id: str) -> dict:
 def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
     """检查已记录的信号日与成交日，不把期末估值记录当成次日信号成交。"""
     differences, compared, examples = 0, 0, []
+    post_auction = config.get("entry_execution") == "post_auction"
     for trade in trades:
         for side in ("entry", "exit"):
             signal = trade.get(f"{side}_signal_date")
             fill = trade.get(f"{side}_date")
+            timed_exit = backend == "minute_filter" and bool(config.get("minute_exit"))
             if not signal or not fill:
+                if timed_exit:
+                    differences += 1
+                    compared += 1
                 continue
             signal, fill = str(signal)[:10], str(fill)[:10]
             next_open = config.get(f"{side}_fill") == "open_t+1"
@@ -351,7 +423,29 @@ def audit_trade_timing(trades: list[dict], config: dict, backend: str) -> dict:
             if side == "exit" and trade.get("exit_reason") != "signal":
                 next_open = False
             compared += 1
-            if signal > fill or (next_open and signal == fill):
+            wrong_clock = post_auction and side == "entry" and (
+                signal != fill or trade.get("entry_signal_time") != "09:26" or trade.get("entry_fill_time") != "09:30"
+            )
+            same_day_sale = post_auction and side == "exit" and fill <= str(trade.get("entry_date"))[:10]
+            if timed_exit:
+                next_open = False
+                actual = str(trade[f"{side}_date"])[11:16]
+                stamp = trade.get(f"{side}_signal_time")
+                wrong_clock = (
+                    not stamp or not actual or trade.get(f"{side}_fill_time") != actual
+                    or (signal == fill and stamp >= actual)
+                )
+                if side == "entry":
+                    order = trade.get("entry_order_time")
+                    wrong_clock = wrong_clock or signal != fill or not order or not stamp <= order < actual
+                else:
+                    same_day_sale = signal <= str(trade.get("entry_date") or "")[:10]
+                    legs = [(x.get("date", ""), x.get("time", "")) for x in trade.get("exit_fills") or []]
+                    wrong_clock = (
+                        wrong_clock or not legs or legs[-1] != (fill, actual)
+                        or legs[0] <= (signal, stamp) or legs != sorted(set(legs))
+                    )
+            if wrong_clock or same_day_sale or signal > fill or (next_open and signal == fill):
                 differences += 1
                 if len(examples) < _EXAMPLES:
                     examples.append({
@@ -385,21 +479,36 @@ def _file_digest(path: Path) -> str | None:
 
 
 def runtime_version() -> dict:
+    import tivelo_backtest
+
     from app import __version__
 
     root = Path(__file__).resolve().parents[1]
     paths = [
         "backtest/evidence.py", "backtest/engine.py", "backtest/strategy.py",
-        "backtest/dynamic_daily.py",
+        "backtest/dynamic_daily.py", "backtest/native_minute.py", "backtest/minute_limit.py",
         "backtest/matrix.py", "backtest/fundamentals.py", "backtest/minute_replay.py",
+        "strategy_library.py", "strategy/market_data.py",
         "strategy/engine.py", "strategy/scoring.py", "indicators/pipeline.py",
     ]
     files = {
         name: _file_digest(root / name)  # 冻结发行版可能只携带字节码。
         for name in paths
     }
+    from app.strategy_library import library_root
+
+    library = library_root()
+    if library:
+        # A single digest covers helper code and model inputs without exporting paths.
+        resources = [library / "backend/app/custom", library / "data/strategies/support"]
+        files["local_library"] = json_digest({
+            str(path.relative_to(library)): _file_digest(path)
+            for folder in resources for path in sorted(folder.rglob("*"))
+            if path.is_file() and "__pycache__" not in path.parts and not path.is_symlink()
+        })
     return {
         "application": __version__, "python": sys.version.split()[0],
+        "tivelo_backtest": tivelo_backtest.__version__,
         "polars": pl.__version__, "numpy": np.__version__,
         "code_sha256": json_digest(files), "code_files": files,
     }
@@ -408,11 +517,21 @@ def runtime_version() -> dict:
 class EvidenceRecorder:
     """一次回测专属的观察器，不进入共享缓存，也不保存全量行情副本。"""
 
-    def __init__(self, data_dir: Path, config, strategy, strategy_engine, cancel_event=None):
+    def __init__(
+        self,
+        data_dir: Path,
+        config,
+        strategy,
+        strategy_engine,
+        cancel_event=None,
+        *,
+        audit_future_leak: bool = True,
+    ):
         self.data_dir = data_dir
         self.config = config
         self.strategy = strategy
         self.cancel_event = cancel_event
+        self.audit_future_leak = bool(audit_future_leak)
         self.datasets: dict[str, dict] = {}
         self.outputs: dict[str, dict] = {}
         self.reports: list[dict] = []
@@ -430,16 +549,25 @@ class EvidenceRecorder:
                 })
 
     def record_frame(self, name: str, frame: pl.DataFrame) -> None:
+        if not self.audit_future_leak and frame.height > 50_000:
+            self.datasets[name] = _frame_summary(frame)
+            return
         self.datasets[name] = fingerprint_frame(frame)
 
     def capture_panel(self, raw, prepare, auxiliaries) -> None:
-        self.raw_panel, self.prepare_panel = raw, prepare
+        if self.audit_future_leak:
+            self.raw_panel, self.prepare_panel = raw, prepare
+        else:
+            self.raw_panel, self.prepare_panel = None, None
         self.record_frame("daily_base", raw)
         for name, frame in auxiliaries.items():
             if frame is not None:
                 self.record_frame(name, frame)
 
     def check_matrix(self, market, signals, evaluate) -> None:
+        if not self.audit_future_leak:
+            self.datasets["daily_matrix"] = _matrix_summary(market)
+            return
         self.datasets["daily_matrix"] = fingerprint_matrix(market)
         self.reports.append({
             "scope": "daily_signals",
@@ -450,6 +578,10 @@ class EvidenceRecorder:
         })
 
     def check_panel(self, baseline, evaluate) -> None:
+        if not self.audit_future_leak:
+            self.outputs["daily_features_and_signals"] = _frame_summary(baseline)
+            self.raw_panel, self.prepare_panel = None, None
+            return
         self.outputs["daily_features_and_signals"] = fingerprint_frame(baseline)
         if self.raw_panel is None or self.prepare_panel is None:
             self.reports.append({"scope": "daily_signals", "status": "error", "checks": [], "differences": 0})
@@ -465,6 +597,8 @@ class EvidenceRecorder:
         self.raw_panel, self.prepare_panel = None, None
 
     def check_minute(self, history, result, evaluate) -> None:
+        if not self.audit_future_leak:
+            return
         dtype = history.schema["datetime"]
 
         def decisions(value):
@@ -498,14 +632,29 @@ class EvidenceRecorder:
         return set(_cutoffs(days))
 
     def finish(self, result, effective_config: dict) -> dict:
-        checks = [check for report in self.reports for check in report["checks"]]
-        summary = _report(checks)
-        if any(r["status"] == "cancelled" for r in self.reports):
-            summary["status"] = "cancelled"
-        elif any(r["status"] == "error" for r in self.reports) and summary["status"] != "failed":
-            summary["status"] = "error"
-        elif any(r["status"] == "insufficient" for r in self.reports) and summary["status"] == "passed":
-            summary["status"] = "partial"
+        if not self.audit_future_leak:
+            summary = {"status": "skipped", "checks": [], "differences": 0}
+            sampled = False
+            limitations = [
+                "本次回测已关闭未来数据抽样检查，未执行截断与扰动重算。",
+                "供应商历史修订、历史股票池及静态维表的时点正确性需另行核实。",
+                "记录内容指纹和有效参数，不归档全量行情；原始数据被覆盖后不能仅凭指纹还原。",
+            ]
+        else:
+            checks = [check for report in self.reports for check in report["checks"]]
+            summary = _report(checks)
+            if any(r["status"] == "cancelled" for r in self.reports):
+                summary["status"] = "cancelled"
+            elif any(r["status"] == "error" for r in self.reports) and summary["status"] != "failed":
+                summary["status"] = "error"
+            elif any(r["status"] == "insufficient" for r in self.reports) and summary["status"] == "passed":
+                summary["status"] = "partial"
+            sampled = True
+            limitations = [
+                "按交易时间抽样检查本次加载的输入、特征和信号，不是全时点无未来数据证明。",
+                "供应商历史修订、历史股票池及静态维表的时点正确性需另行核实。",
+                "记录内容指纹和有效参数，不归档全量行情；原始数据被覆盖后不能仅凭指纹还原。",
+            ]
         definitions_after = definition_versions(self.data_dir, self.strategy)
         data_digest = json_digest({key: value["sha256"] for key, value in sorted(self.datasets.items())})
         config_digest = json_digest(effective_config)
@@ -531,7 +680,7 @@ class EvidenceRecorder:
             "reproducibility_sha256": json_digest({
                 "data": data_digest, "strategy": strategy["sha256"], "config": config_digest, "runtime": runtime,
             }),
-            "lookahead": {**summary, "reports": self.reports, "sampled": True},
+            "lookahead": {**summary, "reports": self.reports, "sampled": sampled},
             "execution_timing": audit_trade_timing(result.trades, effective_config, self.strategy.execution_backend),
             "outputs": self.outputs,
             "result_summary": {
@@ -539,9 +688,6 @@ class EvidenceRecorder:
                     "total_return", "annual_return", "max_drawdown", "sharpe", "win_rate", "n_trades",
                 )
             },
-            "limitations": [
-                "按交易时间抽样检查本次加载的输入、特征和信号，不是全时点无未来数据证明。",
-                "供应商历史修订、历史股票池及静态维表的时点正确性需另行核实。",
-                "记录内容指纹和有效参数，不归档全量行情；原始数据被覆盖后不能仅凭指纹还原。",
-            ],
+            **({"opening_orders": result.stats["opening_orders"]} if "opening_orders" in result.stats else {}),
+            "limitations": limitations,
         }

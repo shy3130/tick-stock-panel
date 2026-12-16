@@ -21,6 +21,7 @@ export function SettingsApiTokensPanel() {
   const tokensQ = useQuery({ queryKey: QK.apiTokens, queryFn: api.apiTokensList })
   const [creating, setCreating] = useState(false)
   const [name, setName] = useState('')
+  const [localMcp, setLocalMcp] = useState(false)
   const [scopes, setScopes] = useState<string[]>(['read:market'])
   const [plaintext, setPlaintext] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
@@ -28,11 +29,12 @@ export function SettingsApiTokensPanel() {
   const [revokeTarget, setRevokeTarget] = useState<ApiTokenRecord | null>(null)
 
   const createM = useMutation({
-    mutationFn: () => api.apiTokenCreate(name, scopes),
+    mutationFn: () => api.apiTokenCreate(name, scopes, localMcp),
     onSuccess: r => {
       setPlaintext(r.plaintext)
       setCreating(false)
       setName('')
+      setLocalMcp(false)
       setScopes(['read:market'])
       setError('')
       qc.invalidateQueries({ queryKey: QK.apiTokens })
@@ -83,6 +85,19 @@ export function SettingsApiTokensPanel() {
                 className="mt-1 w-full rounded-btn border border-border bg-base px-3 py-1.5 text-sm outline-none focus:border-accent/50"
               />
             </div>
+            <label className="flex cursor-pointer items-start gap-2 rounded-btn bg-elevated/50 px-2 py-2">
+              <input
+                type="checkbox"
+                name="local_mcp"
+                checked={localMcp}
+                onChange={e => setLocalMcp(e.target.checked)}
+                className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              />
+              <span className="min-w-0">
+                <span className="text-xs text-foreground">用于本机 MCP</span>
+                <span className="block text-[11px] text-muted">项目自带的 MCP 需要专用令牌。只允许本机直连后端，无法通过局域网或代理调用。</span>
+              </span>
+            </label>
             <div className="space-y-1.5">
               <div className="text-[11px] text-muted">权限 (scope)</div>
               {SCOPES.map(s => (
@@ -104,7 +119,10 @@ export function SettingsApiTokensPanel() {
                 </label>
               ))}
               <div className="text-[10px] text-muted">
-                扩展表的结构配置/上传/拉取、数据同步、设置等管理接口永不开放给 Token (行数据写入走 write:ext)。调用方式: <span className="font-mono">Authorization: Bearer tsp_...</span>, 默认限流 120 次/分钟, 契约文档 <span className="font-mono text-accent/80">/api/openapi.json?tier=a</span>
+                扩展表的结构配置/上传/拉取、数据同步、设置等管理接口永不开放给 Token (行数据写入走 write:ext)。
+                {localMcp
+                  ? <>将专用令牌填入 MCP 客户端的 <span className="font-mono">TSP_TOKEN</span>。</>
+                  : <>调用方式: <span className="font-mono">Authorization: Bearer tsp_...</span>, 默认限流 120 次/分钟, 契约文档 <span className="font-mono text-accent/80">/api/openapi.json?tier=a</span></>}
               </div>
             </div>
             <div className="flex gap-2">
@@ -151,6 +169,7 @@ export function SettingsApiTokensPanel() {
                   <div className="min-w-0 flex-1">
                     <div className="text-xs text-foreground">
                       {t.name}
+                      {t.local_mcp && <span className="ml-1.5 rounded bg-accent/10 px-1.5 py-px text-[10px] text-accent">MCP 仅本机</span>}
                       <span className="ml-1.5 font-mono text-[10px] text-muted">{t.id}</span>
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-1">

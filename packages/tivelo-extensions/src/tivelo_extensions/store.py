@@ -511,12 +511,12 @@ class EnginePackageStore:
             raise ValueError("请先生成本机安装身份")
         db = self._database(create=False)
         if db is None:
-            raise ValueError("请先启用商业扩展")
+            raise ValueError("请先启用需要使用凭证的扩展")
         with closing(db):
             data, release = self._verified(db, digest)
             selection = self._selection(db, release.id)
             if selection[0] != digest or release.license_kind != "commercial":
-                raise ValueError("请选择当前活动的商业扩展版本")
+                raise ValueError("请选择已启用且需要使用凭证的扩展版本")
         summary = verify_local_lease(data, release, self.root, envelope)
         with closing(self._database(create=True)) as db, db:
             if self._selection(db, release.id) != selection:

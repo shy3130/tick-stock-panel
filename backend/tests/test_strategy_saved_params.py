@@ -36,6 +36,16 @@ def _make_engine() -> tuple[StrategyEngine, StrategyDataContext]:
     )
 
 
+def test_limit_minute_holding_days_use_saved_value_or_strategy_default():
+    engine, _ = _make_engine()
+    strategy = engine.get("saved_params")
+    strategy.max_hold_days = 1
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": None})["max_hold_days"] is None
+    strategy.meta["minute_entry"] = "next_minute_limit"
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": None})["max_hold_days"] == 1
+    assert strategy_api._strategy_detail(strategy, {"max_hold_days": 3})["max_hold_days"] == 3
+
+
 def test_run_applies_saved_strategy_params():
     engine, context = _make_engine()
     result = engine.run(
@@ -128,4 +138,33 @@ def test_save_config_rejects_invalid_scoring_direction(tmp_path):
         strategy_api.save_config(strategy_api.SaveConfigRequest(
             strategy_id="saved_params",
             overrides={"scoring_directions": {"rsi_14": "sideways"}},
+        ), request)
+
+
+def test_strategy_detail_and_save_config_handle_limit_up_and_take_profit_mode(tmp_path):
+    engine, _ = _make_engine()
+    s = engine.get("saved_params")
+    s.hold_limit_up = True
+    s.take_profit_mode = "close"
+    detail = strategy_api._strategy_detail(s, None, engine)
+    assert detail["hold_limit_up"] is True
+    assert detail["take_profit_mode"] == "close"
+
+    overridden = strategy_api._strategy_detail(s, {"hold_limit_up": False, "take_profit_mode": "intraday"}, engine)
+    assert overridden["hold_limit_up"] is False
+    assert overridden["take_profit_mode"] == "intraday"
+
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        strategy_engine=engine,
+        repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)),
+    )))
+    with pytest.raises(HTTPException, match="take_profit_mode"):
+        strategy_api.save_config(strategy_api.SaveConfigRequest(
+            strategy_id="saved_params",
+            overrides={"take_profit_mode": "bad"},
+        ), request)
+    with pytest.raises(HTTPException, match="hold_limit_up"):
+        strategy_api.save_config(strategy_api.SaveConfigRequest(
+            strategy_id="saved_params",
+            overrides={"hold_limit_up": "yes"},
         ), request)

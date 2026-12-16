@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from 'framer-motion'
 import { X } from 'lucide-react'
 import { StockPanel } from '@/components/StockPanel'
 import { NavPager, NavWrapToast } from '@/components/NavPager'
-import type { ChartMarker } from '@/components/EChartsCandlestick'
+import type { ChartMarker } from '@/lib/chart-types'
 import type { StrategyBacktestResult, StrategyBacktestTrade } from '@/lib/api'
 import { navItemKey, type NavItem } from '@/lib/listNav'
 import { useListNav } from '@/lib/useListNav'
@@ -64,7 +64,7 @@ export function PicksSymbolKlineModal({ symbol, result, periodStart, periodEnd, 
 
   const markers = useMemo<ChartMarker[]>(() => {
     type Agg = { count: number; lo: number; hi: number }
-    // 同日同方向多笔合成单个箭头 (多箭头会重叠); 价格异则标签显示区间
+    // 同日同方向多笔合成单个标签，价格不同时显示区间。
     const byDate = new Map<string, { buy?: Agg; sell?: Agg }>()
     const add = (date: string, side: 'buy' | 'sell', price: number) => {
       let g = byDate.get(date)
@@ -88,8 +88,8 @@ export function PicksSymbolKlineModal({ symbol, result, periodStart, periodEnd, 
     }
     const out: ChartMarker[] = []
     for (const [date, g] of byDate) {
-      if (g.buy) out.push({ date, kind: 'buy', label: label(g.buy) })
-      if (g.sell) out.push({ date, kind: 'sell', label: label(g.sell) })
+      if (g.buy) out.push({ date, kind: 'buy', label: `买 ${label(g.buy)}`, trade: {} })
+      if (g.sell) out.push({ date, kind: 'sell', label: `卖 ${label(g.sell)}`, trade: {} })
     }
     return out.sort((a, b) => a.date.localeCompare(b.date))
   }, [trades])
@@ -139,7 +139,7 @@ export function PicksSymbolKlineModal({ symbol, result, periodStart, periodEnd, 
                     <p className="mt-1 text-xs text-secondary">图表使用当前工作区行情</p>
                   )}
                   <div className="mt-1 text-[10px] text-muted/70">
-                    ▲ 买入(红) · ▼ 卖出(绿) · 箭头旁为成交价 · 同日多笔合并显示
+                    ▲ 买入(红) · ▼ 卖出(绿) · 标签显示成交价 · 同日多笔合并显示
                   </div>
                 </div>
 
@@ -181,8 +181,8 @@ export function PicksSymbolKlineModal({ symbol, result, periodStart, periodEnd, 
                 height={520}
                 dateRange={dateRange}
                 markers={markers}
-                showLimitMarkers={false}
-                showMarkerToggle={false}
+                renderer="lightweight"
+                defaultMarkerStyle="candle"
                 showIntraday={false}
                 visibleBars="all"
               />

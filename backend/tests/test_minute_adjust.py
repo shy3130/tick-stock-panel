@@ -4,10 +4,11 @@
 标记门控 (未迁移行为逐字节不变)、迁移幂等与混合基准收敛。
 """
 
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from app.services import minute_adjust
 from app.tickflow.repository import DataStore, KlineRepository
@@ -32,6 +33,11 @@ def _minute_frame(symbol: str, day: date, price: float, rows: int = 3) -> pl.Dat
         "volume": [100.0] * rows,
         "amount": [price * 100 * 100] * rows,  # volume(手)*100*price → VWAP=price
     })
+
+
+def _completed_minutes(symbol: str, day: date, price: float) -> pl.DataFrame:
+    times = [datetime.combine(day, t) for t in (time(9, 31), time(14, 59), time(15))]
+    return _minute_frame(symbol, day, price).with_columns(pl.Series("datetime", times))
 
 
 def _write_factor_table(data_dir: Path, rows: list[tuple[str, date, float]]) -> None:
@@ -116,6 +122,42 @@ def test_apply_adjustment_etf_routing(tmp_path):
     df = _minute_frame(etf, date(2026, 6, 30), 10.0)
     out = minute_adjust.apply_minute_adjustment(df, tmp_path, "etf")
     assert abs(out["close"][0] - 10.0 * RATIO_BEFORE) < 1e-9
+
+
+def test_legacy_chart_vwap_matches_minute_price_without_rewriting_turnover(tmp_path):
+    """旧库价格按下载当时的因子复权。不能再用今天的因子复权一次。"""
+    day = date(2026, 6, 30)
+    _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR), (AA, date(2026, 9, 1), 2.0)])
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 6.0})
+    adjusted = _completed_minutes(AA, day, 10.0).with_columns(
+        pl.col(c) * RATIO_BEFORE for c in minute_adjust.PRICE_COLS
+    )
+    original = _completed_minutes(BB, day, 6.0)
+    frames = {AA: adjusted, BB: original}
+    chart = minute_adjust.chart_vwap_frames(frames, tmp_path, day, "stock")
+    assert chart[AA]["vwap_factor"].to_list() == pytest.approx([0.8] * 3)
+    assert chart[AA].drop("vwap_factor").equals(adjusted)
+    assert chart[BB] is original
+    assert "vwap_factor" not in frames[AA].columns
+
+    # 已迁移的库在仓库层对价和额一起投影，不能重复折算。
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    assert minute_adjust.chart_vwap_frames(frames, tmp_path, day, "stock") is frames
+
+
+def test_legacy_chart_vwap_requires_a_reliable_close_and_uses_etf_daily(tmp_path):
+    day = date(2026, 6, 30)
+    _write_daily_partition(tmp_path, day, {AA: 5.0})
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 0.0}, etf=True)
+    bars = _completed_minutes(AA, day, 8.0)
+    frames = {AA: bars, BB: _completed_minutes(BB, day, 7.0)}
+    chart = minute_adjust.chart_vwap_frames(frames, tmp_path, day, "etf")
+    assert chart[AA]["vwap_factor"][0] == pytest.approx(0.8)
+    assert chart[BB]["vwap_factor"].null_count() == 3
+    # 缺 15:00 的部分行情，不能把 14:59 的价格当作收盘价。
+    partial = minute_adjust.chart_vwap_frames({AA: bars.head(2)}, tmp_path, day, "etf")[AA]
+    assert partial["vwap_factor"].null_count() == 2
+    assert minute_adjust.chart_vwap_frames(frames, tmp_path, day, "index") is frames
 
 
 # ================================================================
@@ -250,13 +292,32 @@ def test_migration_anchor_out_of_sane_range_rejected(tmp_path):
     assert abs(stored["close"][0] - 10.0) < 1e-12
 
 
-def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path):
-    import pytest
+def test_ordered_minute_partition_preserves_evidence_and_exchange_prices(tmp_path):
+    """桌面兼容内核使用 64 位分段长度，单日读取、指纹和旧价还原都要可用。"""
+    from app.backtest.evidence import fingerprint_frame
 
     day = date(2026, 6, 30)
-    minute = _minute_frame(AA, day, 8.).with_columns(
-        pl.Series("datetime", [datetime(2026, 6, 30, 9, 31), datetime(2026, 6, 30, 14, 59),
-                               datetime(2026, 6, 30, 15, 0)]))
+    bars = pl.concat([_completed_minutes(AA, day, 5.0), _completed_minutes(BB, day, 20.0)])
+    _write_minute_partition(tmp_path, day, bars)
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 20.0})
+    repo = KlineRepository(DataStore(tmp_path))
+
+    saved = repo.get_persisted_minute_by_dates([BB, AA], [day])
+    assert saved.equals(bars)
+    evidence = fingerprint_frame(saved)
+    assert (evidence["symbols"], evidence["rows"]) == (2, 6)
+    assert fingerprint_frame(bars) == fingerprint_frame(bars.reverse())
+
+    decoded = repo.get_minute_for_backtest([BB, AA], [day])
+    multiplier = pl.when(pl.col("symbol") == AA).then(2.0).otherwise(1.0)
+    expected = bars.with_columns(pl.col("open", "high", "low", "close") * multiplier)
+    assert decoded.equals(expected)
+    assert fingerprint_frame(decoded)["fields"]["close"] != evidence["fields"]["close"]
+
+
+def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path):
+    day = date(2026, 6, 30)
+    minute = _completed_minutes(AA, day, 8.)
     _write_minute_partition(tmp_path, day, minute)
     _write_factor_table(tmp_path, [(AA, EX_DATE, EX_FACTOR)])
     _write_daily_partition(tmp_path, day, {AA: 10.})
@@ -271,3 +332,85 @@ def test_backtest_legacy_anchor_and_raw_partitions_use_exchange_prices(tmp_path)
     _write_minute_partition(tmp_path, day, decoded)
     assert repo.get_minute_for_backtest([AA], [day])["close"].to_list() == [10.]*3
     assert repo.get_minute_by_dates([AA], [day])["close"].to_list() == [8.]*3
+
+
+def test_replay_omits_only_prelisting_sessions_with_zero_turnover(tmp_path):
+    before, listing = date(2026, 6, 15), date(2026, 6, 29)
+    repo = KlineRepository(DataStore(tmp_path, defer_database=True))
+    pl.DataFrame({"symbol": [BB], "listing_date": [listing.isoformat()]}).write_parquet(
+        tmp_path / "instruments" / "instruments.parquet"
+    )
+    traded = _completed_minutes(AA, before, 8.0)
+    placeholder = _completed_minutes(BB, before, 15.0).with_columns(
+        pl.lit(0.0).alias("volume"), pl.lit(0.0).alias("amount")
+    )
+    debut = _completed_minutes(BB, listing, 16.0).with_columns(
+        pl.Series("volume", [0.0, 100.0, 100.0]), pl.Series("amount", [0.0, 160000.0, 160000.0])
+    )
+    _write_minute_partition(tmp_path, before, pl.concat([traded, placeholder]))
+    _write_daily_partition(tmp_path, before, {AA: 10.0})
+    _write_minute_partition(tmp_path, listing, debut)
+    _write_daily_partition(tmp_path, listing, {BB: 16.0})
+
+    decoded = repo.get_minute_for_backtest([AA, BB], [before, listing])
+    assert decoded["close"].to_list() == [10.0] * 3 + [16.0] * 3
+    assert decoded.filter(pl.col("symbol") == BB).equals(debut)
+    assert repo.get_minute_for_backtest([BB], [before]).equals(placeholder.clear())
+    expected = pl.concat([traded, debut])
+    assert repo.get_persisted_minute_by_dates([AA, BB], [before, listing]).equals(expected)
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    assert repo.get_minute_for_backtest([AA, BB], [before, listing]).equals(expected)
+    assert pl.read_parquet(tmp_path / "kline_minute" / f"date={before}" / "part.parquet").height == 6
+
+
+@pytest.mark.parametrize(("listing", "volume", "amount"), [
+    ("2026-06-15", 0.0, 0.0),
+    (None, 0.0, 0.0),
+    ("2026-06-29", 1.0, 0.0),
+    ("2026-06-29", 0.0, 15.0),
+    ("2026-06-29", None, 0.0),
+    ("2026-06-29", 0.0, None),
+])
+def test_legacy_anchor_required_unless_prelisting_and_all_bars_untraded(tmp_path, listing, volume, amount):
+    day = date(2026, 6, 15)
+    repo = KlineRepository(DataStore(tmp_path, defer_database=True))
+    pl.DataFrame({"symbol": [BB], "listing_date": [listing]}, schema_overrides={"listing_date": pl.String}).write_parquet(
+        tmp_path / "instruments" / "instruments.parquet"
+    )
+    bars = _completed_minutes(BB, day, 15.0).with_columns(
+        pl.Series("volume", [0.0, volume, 0.0]), pl.Series("amount", [0.0, amount, 0.0])
+    )
+    _write_minute_partition(tmp_path, day, bars)
+    _write_daily_partition(tmp_path, day, {AA: 10.0})
+
+    with pytest.raises(minute_adjust.MinutePriceBasisError, match="缺少可靠原始价格锚点"):
+        repo.get_minute_for_backtest([BB], [day])
+
+
+@pytest.mark.parametrize("asset_type", ["stock", "etf"])
+@pytest.mark.parametrize(("rows", "needs_sort"), [
+    pytest.param([0, 1, 2, 3, 4, 5], False, id="ordered-per-symbol"),
+    pytest.param([0, 1, 2, 5, 4, 3], True, id="one-symbol-out-of-order"),
+    pytest.param([0, 1, 2, 3, 3, 4, 5], True, id="duplicate-minute"),
+])
+def test_legacy_replay_reuses_only_strictly_ordered_closes(tmp_path, monkeypatch, asset_type, rows, needs_sort):
+    day = date(2026, 6, 30)
+    _write_daily_partition(tmp_path, day, {AA: 10.0, BB: 20.0}, etf=asset_type == "etf")
+    # 两只证券按分钟交错，收盘价相同，换算比例不同。
+    bars = pl.concat([
+        _completed_minutes(AA, day, 5.0).with_columns(pl.Series("close", [4.5, 4.75, 5.0])),
+        _completed_minutes(BB, day, 5.0).with_columns(pl.Series("close", [5.5, 5.25, 5.0])),
+    ]).sort(["datetime", "symbol"])[rows]
+    original = minute_adjust._partition_anchor_ratio
+    sorted_parts = []
+
+    def track_sort(part, daily_close):
+        sorted_parts.append(part.height)
+        return original(part, daily_close)
+
+    monkeypatch.setattr(minute_adjust, "_partition_anchor_ratio", track_sort)
+    decoded = minute_adjust.legacy_minutes_at_trade_price(bars, tmp_path, asset_type)
+    assert sorted_parts == ([bars.height] if needs_sort else [])
+    multiplier = pl.when(pl.col("symbol") == AA).then(2.0).otherwise(4.0)
+    expected = bars.with_columns((pl.col(c) * multiplier).alias(c) for c in ("open", "high", "low", "close"))
+    assert decoded.equals(expected)

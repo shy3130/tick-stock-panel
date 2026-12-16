@@ -95,7 +95,7 @@ export function useVersion() {
   })
 }
 
-/** 数据状态 — Data / Screener 共用 */
+/** 本地行情数据状态 */
 export function useDataStatus(opts?: {
   staleTime?: number
   refetchInterval?: number | false | ((query: any) => number | false | undefined)

@@ -95,6 +95,25 @@ it.each([
   expect(api.klineMinuteBatch).toHaveBeenCalledTimes(2)
 })
 
+it('reloads only the strategy day when historical minutes are missing', async () => {
+  vi.setSystemTime(new Date('2026-11-06T04:00:00Z'))
+  vi.mocked(api.klineMinute).mockResolvedValue({
+    symbol: SYMBOL, date: '2026-11-06', asset_type: 'etf', source: 'live',
+    rows: bars.map(row => ({ ...row, datetime: row.datetime.replace(DAY, '2026-11-06') })),
+  })
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <StockIntradayChart symbol={SYMBOL} date={DAY} strategyReview refetchIntervalMs={1000} />
+  </QueryClientProvider>))
+  await tick()
+  expect(host.textContent).toContain(`${DAY} 暂无分时数据`)
+  const reload = [...host.querySelectorAll('button')].find(button => button.textContent === '重新加载')!
+  await act(async () => reload.click())
+  await tick()
+  const requests = vi.mocked(api.klineMinute).mock.calls.map(([symbol, date, live]) => [symbol, date, live])
+  expect(requests).toEqual([[SYMBOL, DAY, false], [SYMBOL, DAY, false]])
+  expect(api.syncMinuteSingle).not.toHaveBeenCalled()
+})
+
 it.each(['echarts', 'lightweight'] as const)('%s: a delayed live response cannot replace newer persisted minute bars', async renderer => {
   available = true
   vi.mocked(api.klineMinute).mockResolvedValue({ symbol: SYMBOL, date: DAY, asset_type: 'etf', rows: bars.slice(0, 1), source: 'live' })

@@ -104,6 +104,19 @@ def norm_ext_snapshot_at(raw: str) -> str:
     return f"{raw}:00" if len(raw) == 5 else raw
 
 
+def _norm_hhmm(raw: str | None) -> str | None:
+    """"HH:MM" 归一; 空/非法返回 None (fail-closed, 不启用该时刻)。"""
+    text = str(raw or "").strip()
+    if len(text) != 5 or text[2] != ":":
+        return None
+    hour, minute = text[:2], text[3:]
+    if not (hour.isdigit() and minute.isdigit()):
+        return None
+    if int(hour) > 23 or int(minute) > 59:
+        return None
+    return text
+
+
 def parse_ext_columns(ext_columns: str) -> list[tuple[str, str, str | None]]:
     """解析扩展列并按输出列名保序去重，非法项沿用跳过语义。
 
@@ -183,7 +196,7 @@ class PullConfig:
         "date_format", "time_field", "auth", "timeout_seconds",
         "page_param", "page_size_param", "page_size", "page_start", "max_pages",
         "fanout", "schedule_time", "schedule_period", "schedule_day",
-        "schedule_trading_only", "since_param", "granularity",
+        "schedule_trading_only", "since_param", "full_pull_after", "granularity",
     )
 
     def __init__(
@@ -220,6 +233,7 @@ class PullConfig:
         schedule_day: int | None = None,
         schedule_trading_only: bool = False,
         since_param: str | None = None,
+        full_pull_after: str | None = None,
         granularity: str = "auto",
         collector: str | None = None,
         collector_params: dict | None = None,
@@ -273,6 +287,11 @@ class PullConfig:
         self.since_param = (
             (since_param or "").strip() or None
         ) if self.time_field and self.time_field != PLATE_TS_FIELD else None
+        # 全量兜底时刻 "HH:MM": 该时刻之后的拉取不带 since (整日全量), 用于收盘后
+        # 补齐盘中增量可能漏掉的盘次。仅在配置 since_param 时有意义; 非法值归一 None。
+        self.full_pull_after = (
+            _norm_hhmm(full_pull_after)
+        ) if self.since_param else None
         # 拉取接口鉴权方式 {"type": "none|bearer|header|query", "header": ..., "param": ...},
         # 与自定义行情源 AuthConfig 同口径; Key 本体存 secrets_store, 不落 config.json
         self.auth = auth
@@ -358,6 +377,7 @@ class PullConfig:
             "date_format": self.date_format,
             "time_field": self.time_field,
             "since_param": self.since_param,
+            "full_pull_after": self.full_pull_after,
             "granularity": self.granularity,
             "auth": self.auth,
             "timeout_seconds": self.timeout_seconds,
@@ -400,6 +420,7 @@ class PullConfig:
             date_format=d.get("date_format", "iso"),
             time_field=d.get("time_field"),
             since_param=d.get("since_param"),
+            full_pull_after=d.get("full_pull_after"),
             granularity=d.get("granularity", "auto"),
             auth=d.get("auth"),
             timeout_seconds=d.get("timeout_seconds", 30),

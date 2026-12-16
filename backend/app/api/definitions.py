@@ -124,13 +124,13 @@ async def apply_resources(request: Request, files: list[UploadFile] = _RESOURCE_
         if not all(isinstance(keys, list) and all(isinstance(k, str) for k in keys) for keys in (selected_keys, overwrite_keys)):
             raise ValueError("选择清单必须是资源 ID 数组")
         result = await run_in_threadpool(resource_bundle.apply_resources, await _uploads(files), selected=selected_keys, overwrite=overwrite_keys,
-                                        revision=revision, engine=getattr(request.app.state, "strategy_engine", None), refresh=lambda: _refresh_resources(request))
+                                        revision=revision, engine=getattr(request.app.state, "strategy_engine", None), refresh=lambda: refresh_resource_state(request))
     except (resource_bundle.ResourceBundleError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return result
 
 
-def _refresh_resources(request: Request) -> None:
+def refresh_resource_state(request: Request) -> None:
     from app.indicators.pipeline import invalidate_custom_signals
     from app.services import strategy_cache
     from app.strategy import custom_signals

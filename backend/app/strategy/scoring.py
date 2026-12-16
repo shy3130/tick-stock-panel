@@ -5,7 +5,15 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 import polars as pl
-from tivelo_backtest.research.scoring import factor_cache_formula
+from tivelo_backtest.research.scoring import (  # noqa: F401
+    _daily_change_expr,
+    _ratio,
+    _relative,
+    _rolling_corr_expr,
+    effective_scoring,
+    effective_scoring_directions,
+    factor_cache_formula,
+)
 from tivelo_backtest.research.scoring import scoring_value_expr as research_scoring_value_expr
 
 from app.factors.registry import factor_calculation_order, factor_warmup_bars
@@ -25,31 +33,6 @@ SCORING_DIRECTIONS = frozenset({SCORING_DIRECTION_HIGH, SCORING_DIRECTION_LOW})
 VIRTUAL_SCORING_DEPENDENCIES: dict[str, frozenset[str]] = dict(_registry_virtual_dependencies())
 
 _ROLLING_SCORING_WARMUP: dict[str, int] = dict(_registry_scoring_warmups())
-
-
-def effective_scoring(
-    defaults: Mapping[str, Any] | None,
-    overrides: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    """解析有效评分；新配置可完整替换，历史配置保持局部覆盖。"""
-    override_values = (overrides or {}).get("scoring")
-    if (overrides or {}).get("scoring_replace") is True:
-        return dict(override_values) if isinstance(override_values, Mapping) else {}
-    scoring = dict(defaults or {})
-    if isinstance(override_values, Mapping):
-        scoring.update(override_values)
-    return scoring
-
-
-def effective_scoring_directions(overrides: Mapping[str, Any] | None) -> dict[str, str]:
-    values = (overrides or {}).get("scoring_directions")
-    if not isinstance(values, Mapping):
-        return {}
-    return {
-        str(name): str(direction)
-        for name, direction in values.items()
-        if direction in SCORING_DIRECTIONS
-    }
 
 
 def scoring_warmup_bars(scoring: Mapping[str, Any]) -> int:
@@ -243,30 +226,6 @@ def scoring_value_expr(columns: Collection[str], name: str) -> pl.Expr | None:
     return None
 
 
-def _daily_change_expr() -> pl.Expr:
-    previous = pl.col("close").shift(1)
-    return _ratio(pl.col("close"), previous) - 1.0
-
-
-def _rolling_corr_expr(
-    left: pl.Expr, right: pl.Expr, product: pl.Expr, window: int
-) -> pl.Expr:
-    """Pearson correlation over a rolling window, matching the matrix kernel formula."""
-    mean_left = left.rolling_mean(window, min_samples=window)
-    mean_right = right.rolling_mean(window, min_samples=window)
-    mean_product = product.rolling_mean(window, min_samples=window)
-    mean_left_sq = (left * left).rolling_mean(window, min_samples=window)
-    mean_right_sq = (right * right).rolling_mean(window, min_samples=window)
-    covariance = mean_product - mean_left * mean_right
-    variance_left = mean_left_sq - mean_left * mean_left
-    variance_right = mean_right_sq - mean_right * mean_right
-    return pl.when(
-        (variance_left > 0) & (variance_right > 0)
-    ).then(
-        covariance / (variance_left * variance_right).sqrt()
-    ).otherwise(None)
-
-
 def materialize_scoring_columns(
     frame: pl.DataFrame,
     names: Collection[str],
@@ -348,13 +307,3 @@ def _materialize_scoring_layer(frame: pl.DataFrame, names: Collection[str]) -> p
         and (expression := scoring_value_expr(frame.columns, str(name))) is not None
     ]
     return frame.with_columns(expressions) if expressions else frame
-
-
-def _ratio(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:
-    return pl.when(denominator.is_not_null() & (denominator != 0)).then(
-        numerator / denominator
-    ).otherwise(None)
-
-
-def _relative(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:
-    return _ratio(numerator, denominator) - 1.0

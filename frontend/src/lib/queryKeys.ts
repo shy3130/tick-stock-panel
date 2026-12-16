@@ -9,7 +9,7 @@
 
 /** 日K修正后的直接消费查询; SSE 与数据页共用, 不扩散到分钟和财务数据。 */
 export const DAILY_DATA_QUERY_PREFIXES = new Set([
-  'screener-cached', 'screener-kline-batch', 'market-snapshot', 'overview-market',
+  'screener-cached', 'screener-kline-batch', 'screener-trading-dates', 'market-snapshot', 'overview-market',
   'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
 ])
@@ -22,11 +22,12 @@ export const MINUTE_DATA_QUERY_PREFIXES = new Set([
 /** 扩展数据写入后的结构、序列和列表消费方。日K仅刷新携带扩展列的查询。 */
 export const EXT_DATA_QUERY_PREFIXES = new Set([
   'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'ext-series',
-  'watchlist-enriched', 'screener-cached', 'dimension-members', 'dimension-intraday',
+  'watchlist-enriched', 'screener-cached', 'screener-result-ext', 'dimension-members', 'dimension-intraday',
   'table-schema', 'custom-signals-options',
 ])
 
 const screenerCachedPrefix = ['screener-cached'] as const
+const candleEventKey = (enabled: boolean) => enabled ? ['events'] as const : [] as const
 
 export const QK = {
   engineJobsRoot: ['engine-jobs'] as const,
@@ -58,6 +59,7 @@ export const QK = {
   capabilityMatrix: ['capability-matrix'] as const,
   quoteStatus:    ['quote-status'] as const,
   quoteInterval:  ['quote-interval'] as const,
+  auctionStrategyWindow: ['auction-strategy-window'] as const,
   overviewMarket: (asOf?: string) => ['overview-market', asOf ?? 'latest'] as const,
   indexQuotes:    ['index-quotes'] as const,
 
@@ -66,7 +68,7 @@ export const QK = {
   watchlistGroups:      ['watchlist-groups'] as const,
   watchlistPrepare:     (symbols: string[]) => ['watchlist-prepare', symbols] as const,
   watchlistQuotes:      ['watchlist-quotes'] as const,
-  watchlistEnriched:    (ext?: string) => ['watchlist-enriched', ext ?? ''] as const,
+  watchlistEnriched:    (ext?: string, includeEvents = false) => ['watchlist-enriched', ext ?? '', ...candleEventKey(includeEvents)] as const,
   // 异动边缘总览 (开启监控时才查询, 参数为 min_closeness/limit)
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
@@ -77,16 +79,20 @@ export const QK = {
   // 当日最后一根蜡烛由 Watchlist 用 enriched 实时 OHLC 前端修补 (零额外请求)。
   // symbols 不进 key: 千只自选时 key 内嵌全量拼串 (12-17KB), 增删 1 只即换 key
   // 整批重拉且新旧两份共存; 数据按 symbol upsert 进单 key, 仅天数变化换 key。
-  watchlistKlineBatch:  (days: number) => ['kline-batch', days] as const,
+  watchlistKlineBatch:  (days: number, includeEvents = false) => ['kline-batch', days, ...candleEventKey(includeEvents)] as const,
   // 不用 watchlist- 前缀: 避免被 SSE quotes_updated 高频失效(expert 1s/pro 2s)
   // 导致每次都拉 TickFlow 触限流。分时图用固定 refetchInterval 刷新即可。
   // 同上不嵌 symbols: 单 key + 按 symbol 增量合并, 请求集合由视口收敛
   // (见 lib/minuteBatchIncremental.ts)。
-  minuteBatch:          () => ['minute-batch'] as const,
+  minuteBatch:          (date?: string) => date ? ['minute-batch', date] as const : ['minute-batch'] as const,
   instrumentSearch:     (q: string, assetTypes?: string) => ['instrument-search', q, assetTypes ?? 'stock'] as const,
 
   // Screener
   screener:             ['screener'] as const,
+  screenerColumnProfiles: ['screener-column-profiles'] as const,
+  screenerResultExt: (asset: string, strategy: string, day: string, fields: string, symbols: string[]) =>
+    ['screener-result-ext', asset, strategy, day, fields, symbols] as const,
+  screenerTradingDates: (assetType: 'stock' | 'etf') => ['screener-trading-dates', assetType] as const,
   screenerStrategies:   (assetType: string = 'stock', timeframe: '1d' | '1m' | 'all' = '1d') => ['screener-strategies', assetType, timeframe] as const,
   /** 策略池 v2 (后端权威: 条目/分组/档案库), 排序是本地视图偏好不进 key */
   strategyPool:         ['strategy-pool'] as const,
@@ -94,12 +100,15 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? ''] as const,
-  screenerCached:       (asOf?: string, ext?: string) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? ''] as const,
-  screenerKlineBatch:   (symbols: string) => ['screener-kline-batch', symbols] as const,
+  screenerSummaryForDate: (asOf: string, taskId?: string) => [...screenerCachedPrefix, 'summary', asOf, taskId ?? ''] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
+  screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
   extSeriesAll:        ['ext-series'] as const,
   extSeries:           (colsKey: string, date?: string | null, symbolsKey?: string) => ['ext-series', colsKey, date ?? '', symbolsKey ?? ''] as const,
+  stockAuctionBindings: ['stock-auction-bindings'] as const,
   marketSnapshot:       ['market-snapshot'] as const,
   limitLadder:          (asOf?: string) => ['limit-ladder', asOf] as const,
 
@@ -148,10 +157,14 @@ export const QK = {
 
   // Kline
   chartIndicatorLibrary: ['chart-indicators'] as const,
-  chartIndicatorValues: (symbol: string, timeframe: string, program: string, source: string) =>
-    ['chart-indicator-values', symbol, timeframe, program, source] as const,
-  kline:                (symbol: string, start: string, end: string, extColumns?: string) =>
-                           ['kline', symbol, start, end, extColumns ?? ''] as const,
+  chartIndicatorValues: (symbol: string, timeframe: string, program: string, source: string, periodCode?: number) =>
+    periodCode == null
+      ? ['chart-indicator-values', symbol, timeframe, program, source] as const
+      : ['chart-indicator-values', symbol, timeframe, program, source, periodCode] as const,
+  kline:                (symbol: string, start: string, end: string, extColumns?: string, compact?: boolean) =>
+                           compact
+                             ? ['kline', symbol, start, end, extColumns ?? '', 'compact'] as const
+                             : ['kline', symbol, start, end, extColumns ?? ''] as const,
   // 批量标的名称查询键: 排序后 join — 同一集合不同来源顺序 (draft/分组成员/
   // 持仓+订单合并) 得到同一键, 复用缓存而不是各拼各的重复请求。
   instrumentNames:      (symbols: readonly string[]) =>
@@ -161,12 +174,16 @@ export const QK = {
   kronosStatus:         ['kronos', 'status'] as const,
   klineMinute:          (symbol: string, date: string) =>
                              ['kline-minute', symbol, date] as const,
-  klineMinuteRange:     (symbol: string, days: number) =>
-                             ['kline-minute-range', symbol, days] as const,
+  klineMinuteRange:     (symbol: string, days: number, asOf?: string) => asOf
+                             ? ['kline-minute-range', symbol, days, asOf] as const
+                             : ['kline-minute-range', symbol, days] as const,
   indexDaily:           (symbol: string, start: string, end: string) =>
                              ['index-daily', symbol, start, end] as const,
-  indexMinute:          (symbol: string, date: string) =>
-                             ['index-minute', symbol, date] as const,
+  indexMinutes:         ['index-minute'] as const,
+  indexMinute:          (symbol: string, date: string, equalWeight = false) =>
+                             equalWeight
+                               ? ['index-minute', symbol, date, 'equal-weight'] as const
+                               : ['index-minute', symbol, date] as const,
 
   // Schema
   extDataSchemaAll:     ['ext-data-schema-all'] as const,

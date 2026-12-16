@@ -17,7 +17,7 @@
  * 后续若升级为 import map 共享实例, 只需改 SDK 与本文件, 已发布页面插件
  * 源码不受影响。
  */
-import { useEffect, useRef, type ComponentType } from 'react'
+import { memo, useEffect, useRef, type ComponentType } from 'react'
 import type { LucideIcon } from 'lucide-react'
 import type { ClassValue } from 'clsx'
 import { loadFrontendExtensions } from './registry'
@@ -35,8 +35,10 @@ const ALLOWED_SLOT_NAMES: ReadonlySet<FrontendSlotName> = new Set<FrontendSlotNa
   'settings.data-sources.detail-actions',
   'layout.navigation.extra',
   'layout.header.quick',
+  'layout.market.extra',
   'settings.system.section',
   'stock-preview.tabs',
+  'stock-preview.side-panels',
   'stock-preview.footer',
   'watchlist.toolbar',
   'abnormal.auction.extra',
@@ -79,7 +81,7 @@ export interface PagePackSlot {
   name: FrontendSlotName
   id: string
   order?: number
-  /** stock-preview.tabs 必填 */
+  /** stock-preview.tabs / stock-preview.side-panels 必填 */
   label?: string
   /** 挂载到局部插槽容器; 接收宿主 ctx 与当前插槽 props */
   mount: (el: HTMLElement, ctx: PagePackCtx, props: Record<string, unknown>) => PagePackSlotHandle
@@ -219,17 +221,19 @@ export function packToExtension(pack: unknown): FrontendExtension {
     if (typeof s.mount !== 'function') {
       throw new Error(`插槽 ${s.id} 缺少 mount(el, ctx, props) 函数`)
     }
-    if (s.name === 'stock-preview.tabs' && (typeof s.label !== 'string' || !s.label.trim())) {
-      throw new Error(`个股详情标签插槽 ${s.id} 缺少标题 label`)
-    }
     const base = {
       name: s.name,
       id: s.id,
       ...(typeof s.order === 'number' ? { order: s.order } : {}),
       component: createSlotMountComponent(s.mount),
     }
-    if (s.name === 'stock-preview.tabs') {
-      resolvedSlots.push({ ...base, name: 'stock-preview.tabs', label: s.label! } as FrontendSlotRegistration)
+    if (s.name === 'stock-preview.tabs' || s.name === 'stock-preview.side-panels') {
+      if (typeof s.label !== 'string' || !s.label.trim()) {
+        throw new Error(`个股详情插槽 ${s.id} 缺少标题 label`)
+      }
+      // The runtime mount receives the props of this validated slot as a plain object.
+      const component = s.name === 'stock-preview.side-panels' ? memo(base.component) : base.component
+      resolvedSlots.push({ ...base, name: s.name, label: s.label, component } as unknown as FrontendSlotRegistration)
     } else {
       resolvedSlots.push(base as FrontendSlotRegistration)
     }

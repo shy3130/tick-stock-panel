@@ -88,6 +88,19 @@ def test_dimension_intraday_equal_weight_and_ffill(tmp_path: Path) -> None:
     assert points[2]["sector"] == 0.04
 
 
+def test_dimension_intraday_overlays_pending_stock_minutes(tmp_path: Path) -> None:
+    _write_ext(tmp_path, {"000001.SZ": "人工智能"})
+    _write_minute(tmp_path, "2026-08-28", [("000001.SZ", "2026-08-28T09:31:00", 10.0)])
+    pending = pl.DataFrame({
+        "symbol": ["000001.SZ"], "datetime": [datetime(2026, 8, 28, 9, 32)], "close": [11.0],
+    })
+    payload = _dimension_intraday_compute(_mk_config(), tmp_path, "所属概念", "人工智能", None, pending=pending)
+
+    assert payload["status"] == "ok"
+    assert [p["time"] for p in payload["points"]] == ["09:31", "09:32"]
+    assert payload["points"][-1]["sector"] == .10
+
+
 def test_dimension_intraday_tag_no_partial_match(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     _write_ext(data_dir, {"000001.SZ": "人工智能体"})

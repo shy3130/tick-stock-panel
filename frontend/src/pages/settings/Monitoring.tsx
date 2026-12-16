@@ -86,6 +86,8 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [intervalDraft, setIntervalDraft] = useState(interval)
   const feishuWebhookUrl = prefs?.feishu_webhook_url ?? ''
   const feishuWebhookSecret = prefs?.feishu_webhook_secret ?? ''
+  // 老后端没有这个字段时按关闭处理, 与后端默认值一致。
+  const paperWebhookEnabled = prefs?.paper_webhook_enabled ?? false
   const [feishuDraft, setFeishuDraft] = useState(feishuWebhookUrl)
   const [feishuSecretDraft, setFeishuSecretDraft] = useState(feishuWebhookSecret)
   const [feishuError, setFeishuError] = useState('')
@@ -183,6 +185,16 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
       qc.invalidateQueries({ queryKey: QK.preferences })
     },
     onError: (err: any) => setFeishuError(String(err?.message ?? '保存失败')),
+  })
+
+  // 模拟盘成交推送开关: 只影响模拟盘, 监控规则与竞价推送各走自己的渠道勾选。
+  const updatePaperWebhook = useMutation({
+    mutationFn: (enabled: boolean) => api.updatePaperWebhook(enabled),
+    onSuccess: (r) => {
+      toast(r.paper_webhook_enabled ? '模拟盘成交推送已开启' : '模拟盘成交推送已关闭', 'success')
+      qc.invalidateQueries({ queryKey: QK.preferences })
+    },
+    onError: (err: any) => toast(String(err?.message ?? '保存失败'), 'error'),
   })
   const FEISHU_PREFIX = 'https://open.feishu.cn/open-apis/bot/v2/hook/'
   const submitFeishu = useCallback(() => {
@@ -635,6 +647,24 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
                     )}
                     <TestResult test={testFeishu} />
                   </div>
+
+                  {/* 模拟盘成交推送开关 — 成交事件没有规则载体, 不受上面「按规则勾选渠道」
+                      约束; 自动跟单频繁时会刷屏, 关掉只停模拟盘, 规则与竞价推送不受影响。 */}
+                  <label className="mt-3 flex items-start gap-2 rounded-btn border border-border/50 bg-base/40 px-2.5 py-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={paperWebhookEnabled}
+                      onChange={e => updatePaperWebhook.mutate(e.target.checked)}
+                      disabled={updatePaperWebhook.isPending}
+                      className="mt-0.5 h-3 w-3 accent-accent cursor-pointer"
+                    />
+                    <span className="space-y-0.5">
+                      <span className="block text-[11px] font-medium text-foreground">推送模拟盘成交</span>
+                      <span className="block text-[10px] leading-relaxed text-muted">
+                        关闭后模拟盘调仓/跟单不再推到飞书；监控规则告警与盘前竞价策略推送<b className="text-foreground/70">照常发送</b>。
+                      </span>
+                    </span>
+                  </label>
 
                   <details className="mt-3 text-[10px] text-muted">
                     <summary className="cursor-pointer hover:text-secondary">如何获取飞书 Webhook 地址?</summary>

@@ -34,7 +34,7 @@ class CNExRightsObservation(CNFactorObservation):
             baseline_prefix=f"{name}:ex-terms",
             declaration={
                 "settings": config.model_dump(),
-                "release": _release_digest(name, transport, factors=True),
+                "release": _release_digest(transport, factors=True),
             },
         )
 

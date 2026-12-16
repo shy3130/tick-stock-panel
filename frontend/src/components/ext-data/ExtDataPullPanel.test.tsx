@@ -120,6 +120,46 @@ async function clickConfigButton(label: string) {
   await act(async () => button.click())
 }
 
+it('tests a configured collector with no URL', async () => {
+  const collector = 'example.archive'
+  const collectorConfig: ExtDataConfig = {
+    ...config,
+    pull: { ...config.pull!, url: '', collector, schedule_trading_only: true },
+  }
+  vi.mocked(api.extDataPullTest).mockResolvedValue({
+    status: 'ok', total_rows: 2, preview: [{ symbol: '600000.SH' }], has_symbol: true,
+  })
+  await act(async () => root.render(<QueryClientProvider client={client}>
+    <ExtDataPullPanel config={collectorConfig} onSaved={vi.fn()} />
+  </QueryClientProvider>))
+  await clickConfigButton('拉取设置…')
+  expect(host.textContent).toContain('采集来源')
+  expect(host.textContent).toContain(collector)
+  expect(host.querySelector('[placeholder="https://api.example.com/data"]')).toBeNull()
+  expect(host.textContent).not.toContain('响应数据路径')
+  expect(host.textContent).not.toContain('需先填日期参数名并保存')
+  expect(host.querySelector<HTMLInputElement>('input[title="跳过周末和已确认的休市日"]')?.checked).toBe(true)
+  await clickConfigButton('测试')
+
+  expect(api.extDataPullTest).toHaveBeenCalledWith(config.id, 30)
+  expect(api.extDataPullConfig).toHaveBeenCalledWith(config.id, expect.objectContaining({
+    url: '', collector, schedule_trading_only: true,
+  }))
+  expect(host.textContent).toContain('请求地址和解析规则由采集器管理')
+  expect(host.textContent).toContain('测试成功')
+  expect(host.textContent).toContain('2 行')
+})
+
+it('reports an existing archive as a skip instead of zero-row success', async () => {
+  vi.mocked(api.extDataPullRun).mockResolvedValue({
+    status: 'skipped', rows: 0, date: '2026-12-07', message: '通达信竞价归档已入库',
+  })
+  await run()
+  expect(host.textContent).toContain('本次跳过')
+  expect(host.textContent).toContain('通达信竞价归档已入库')
+  expect(host.textContent).not.toContain('拉取成功')
+})
+
 async function editSeconds(value: number) {
   const input = host.querySelector<HTMLInputElement>('input[type=number][min="10"]')!
   expect(input).toBeTruthy()

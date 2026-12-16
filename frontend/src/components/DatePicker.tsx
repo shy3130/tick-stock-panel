@@ -15,6 +15,10 @@ interface DatePickerProps {
   onChange: (v: string) => void
   min?: string
   max?: string
+  today?: string
+  getDayRestriction?: (date: string, weekday: number) => { reason: string; className?: string } | undefined
+  hint?: string
+  onOpen?: () => void
   placeholder?: string
   className?: string
   buttonClassName?: string
@@ -44,6 +48,10 @@ export function DatePicker({
   onChange,
   min,
   max,
+  today = todayStr(),
+  getDayRestriction,
+  hint,
+  onOpen,
   placeholder = '选择日期',
   className = '',
   buttonClassName = '',
@@ -72,6 +80,7 @@ export function DatePicker({
   // 打开弹层: 按钮的视口坐标计算 + 智能方向翻转 + 水平边界裁剪
   const handleOpen = () => {
     if (open) { setOpen(false); return }
+    onOpen?.()
     if (!btnRef.current) { setOpen(true); return }
     const r = btnRef.current.getBoundingClientRect()
     const spaceBelow = window.innerHeight - r.bottom
@@ -122,38 +131,14 @@ export function DatePicker({
     else setViewMonth(viewMonth + 1)
   }
 
-  // 构建日历格子: 周一为第一天
+  // 周一起始，跨月日期也用相同的限制。
   const firstDay = new Date(viewYear, viewMonth, 1).getDay()
-  const offset = firstDay === 0 ? 6 : firstDay - 1          // 周一=0
-  const daysInMonth = new Date(viewYear, viewMonth + 1, 0).getDate()
-  const prevMonthDays = new Date(viewYear, viewMonth, 0).getDate()
-
-  const cells: { day: number; cur: boolean; dateStr: string; disabled: boolean }[] = []
-
-  // 上月尾部
-  for (let i = offset - 1; i >= 0; i--) {
-    const d = prevMonthDays - i
-    const m = viewMonth === 0 ? 11 : viewMonth - 1
-    const y = viewMonth === 0 ? viewYear - 1 : viewYear
-    const ds = toDateStr(y, m, d)
-    cells.push({ day: d, cur: false, dateStr: ds, disabled: !!min && ds < min || !!max && ds > max })
-  }
-  // 当月
-  for (let d = 1; d <= daysInMonth; d++) {
-    const ds = toDateStr(viewYear, viewMonth, d)
-    cells.push({ day: d, cur: true, dateStr: ds, disabled: !!min && ds < min || !!max && ds > max })
-  }
-  // 下月头部 — 补齐到 6 行 × 7 = 42
-  const remain = 42 - cells.length
-  for (let d = 1; d <= remain; d++) {
-    const m = viewMonth === 11 ? 0 : viewMonth + 1
-    const y = viewMonth === 11 ? viewYear + 1 : viewYear
-    const ds = toDateStr(y, m, d)
-    cells.push({ day: d, cur: false, dateStr: ds, disabled: !!min && ds < min || !!max && ds > max })
-  }
+  const offset = (firstDay + 6) % 7
+  const cells = open && !showYearPicker
+    ? Array.from({ length: 42 }, (_, i) => new Date(viewYear, viewMonth, i + 1 - offset))
+    : []
 
   const displayLabel = value || placeholder
-  const today = todayStr()
 
   return (
     <div className={`relative inline-flex ${className}`}>
@@ -161,6 +146,7 @@ export function DatePicker({
       <button
         ref={btnRef}
         type="button"
+        aria-expanded={open}
         onClick={handleOpen}
         className={`inline-flex items-center gap-1.5 h-7 px-2.5 rounded-input border border-border
           bg-elevated hover:border-accent/50 text-xs text-foreground num
@@ -188,6 +174,7 @@ export function DatePicker({
             <div className="flex items-center justify-between mb-2">
               <button
                 type="button"
+                aria-label={showYearPicker ? '前十二年' : '上个月'}
                 onClick={showYearPicker ? () => setViewYear(viewYear - 12) : prevMonth}
                 className="p-1 rounded-btn hover:bg-elevated text-secondary hover:text-foreground transition-colors"
               >
@@ -205,6 +192,7 @@ export function DatePicker({
               </button>
               <button
                 type="button"
+                aria-label={showYearPicker ? '后十二年' : '下个月'}
                 onClick={showYearPicker ? () => setViewYear(viewYear + 12) : nextMonth}
                 className="p-1 rounded-btn hover:bg-elevated text-secondary hover:text-foreground transition-colors"
               >
@@ -248,34 +236,36 @@ export function DatePicker({
 
                 {/* 日期格子 */}
                 <div className="grid grid-cols-7 gap-px">
-                  {cells.map((c, i) => {
-                    const isSelected = c.dateStr === value
-                    const isToday = c.dateStr === today
+                  {cells.map(cell => {
+                    const ds = toDateStr(cell.getFullYear(), cell.getMonth(), cell.getDate())
+                    const restriction = getDayRestriction?.(ds, cell.getDay())
+                    const disabled = !!restriction || (!!min && ds < min) || (!!max && ds > max)
+                    const isSelected = ds === value
+                    const isToday = ds === today
                     return (
                       <button
-                        key={i}
-                    type="button"
-                    disabled={c.disabled}
-                    onClick={() => {
-                      if (!c.disabled) {
-                        onChange(c.dateStr)
-                        setOpen(false)
-                      }
-                    }}
-                    className={`
-                      h-7 w-full text-xs rounded-btn transition-colors duration-100
-                      ${c.cur ? 'text-foreground' : 'text-muted/40'}
-                      ${isSelected ? 'bg-accent text-white font-bold' : ''}
-                      ${isToday && !isSelected ? 'border border-accent/40' : ''}
-                      ${!isSelected && !c.disabled ? 'hover:bg-elevated' : ''}
-                      ${c.disabled ? 'opacity-20 cursor-not-allowed' : 'cursor-pointer'}
-                    `}
-                  >
-                    {c.day}
-                  </button>
-                )
-              })}
-            </div>
+                        key={ds}
+                        type="button"
+                        aria-label={getDayRestriction ? [ds, restriction?.reason].filter(Boolean).join('，') : undefined}
+                        title={restriction?.reason}
+                        disabled={disabled}
+                        onClick={() => { onChange(ds); setOpen(false) }}
+                        className={`
+                          h-7 w-full text-xs rounded-btn transition-colors duration-100
+                          ${cell.getMonth() === viewMonth ? 'text-foreground' : 'text-muted/40'}
+                          ${isSelected ? 'bg-accent text-white font-bold' : ''}
+                          ${isToday && !isSelected ? 'border border-accent/40' : ''}
+                          ${!isSelected && !disabled ? 'hover:bg-elevated' : ''}
+                          ${disabled ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer'}
+                          ${restriction?.className ?? ''}
+                        `}
+                      >
+                        {cell.getDate()}
+                      </button>
+                    )
+                  })}
+                </div>
+                {hint && <p className="mt-2 border-t border-border pt-2 text-[11px] text-muted">{hint}</p>}
               </>
             )}
           </motion.div>

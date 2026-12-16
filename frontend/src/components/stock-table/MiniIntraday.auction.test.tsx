@@ -14,7 +14,7 @@ const BG = '#7A7A85'
 function mkRows(closes: number[], open?: number): MinuteKlineRow[] {
   return closes.map((c, i) => ({
     datetime: `2026-10-19 09:${String(30 + i).padStart(2, '0')}:00`,
-    open: i === 0 ? (open ?? c) : c, high: c, low: c, close: c, volume: 100, amount: 1000,
+    open: i === 0 ? (open ?? c) : c, high: c, low: c, close: c, volume: 100, amount: c * 10_000,
   }))
 }
 

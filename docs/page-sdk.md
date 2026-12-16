@@ -1,6 +1,6 @@
 # 页面插件开发指南 (Page Pack SDK v1)
 
-页面插件是**运行时可挂载的页面产物**：把页面打包成单文件 ES 模块（`extension.js`），在「设置 → 导入与备份」上传，刷新后即成为完整页面——自动注册路由、侧栏入口，可在菜单设置里排序/隐藏。本地 dev、生产构建、桌面端三种运行形态一致生效，宿主无需重新构建。
+页面插件是运行时加载的单文件 ES 模块，例如 `extension.js`。在「设置 → 导入与备份」上传并刷新后，插件可注册完整页面，也可挂载到个股详情等受控插槽。完整页面支持在菜单设置里排序和隐藏。宿主无需重新构建。
 
 ## 快速开始
 
@@ -53,6 +53,48 @@ export default extension
 ```
 
 校验与冲突规则由宿主注册表统一执行（与源码级扩展 `frontend/src/custom/` 同一机制）；上传时即时试载校验，启动时再次校验，失败会停用该包并在面板显示原因。
+
+### 给个股详情添加运行时插槽
+
+下面的例子只注册副面板。将代码保存为 `demo_stock_panel.js`，通过「设置 → 导入与备份」上传并刷新。打开个股详情的 K 线视图，在顶栏「副面板」选择「日期对照」。点选另一根主图蜡烛时，示例会更新参考交易日。
+
+```js
+export default {
+  id: 'demo.stock-panel',
+  apiVersion: 1,
+  slots: [{
+    name: 'stock-preview.side-panels',
+    id: 'demo-stock-date',
+    label: '日期对照',
+    mount(el, _ctx, props) {
+      const readout = document.createElement('p')
+      readout.style.padding = '12px'
+      el.appendChild(readout)
+
+      function update(nextProps) {
+        const { symbol, name, selectedDate, linkedPrice } = nextProps
+        const stock = name ? `${name} ${symbol}` : symbol
+        const price = linkedPrice == null ? '' : ` · 主图价 ${linkedPrice}`
+        readout.textContent = `${stock} · ${selectedDate ?? '等待主图行情'}${price}`
+      }
+
+      update(props)
+      return {
+        update,
+        unmount() {
+          readout.remove()
+        },
+      }
+    },
+  }],
+}
+```
+
+`mount(el, ctx, props)` 接收插槽容器、宿主能力桥和当前个股参数。提供 `update(nextProps)` 可在联动日期或悬停价格变化时原地更新。省略 `update` 时，宿主调用清理函数后重新挂载。异步行情请求按 `symbol` 和 `selectedDate` 管理，悬停价格变化时只更新显示。
+
+`stock-preview.tabs` 和 `stock-preview.footer` 也支持相同的 `mount` 写法。顶部标签与副面板要求提供非空 `label`，底部插槽在内置图表视图下方显示。查看[三个插槽的入参和挂载时机](secondary-development.md#个股详情扩展契约)。
+
+纯插槽包的使用入口在个股详情，安装列表以包 ID 显示。包含 `stock-preview.side-panels` 的包需要支持该插槽的宿主。若需兼容早期宿主，可发布仅注册顶部标签的版本。导入校验或刷新后找不到入口时，可在「已安装扩展」查看错误。
 
 ## 能力桥 ctx
 

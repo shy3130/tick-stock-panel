@@ -45,7 +45,7 @@ class BacktestConfig:
     fees_pct: float = 0.0002                 # 万二佣金
     slippage_bps: float = 5                  # 5 bps
     # 撮合
-    matching: Literal["close_t", "open_t+1"] = "close_t"
+    matching: Literal["close_t", "open_t", "open_t+1"] = "close_t"
     rsi_oversold_threshold: float = 30
     rsi_overbought_threshold: float = 70
     asset_type: str = "stock"

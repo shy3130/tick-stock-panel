@@ -11,7 +11,7 @@ from app.backtest.engine import BacktestEngine, SimResult
 from app.backtest.matrix import build_market_data_matrix, make_signal_matrix, rolling_mean
 from app.backtest.strategy import StrategyBacktestConfig, StrategyBacktestService
 from app.services import regime_builder
-from app.strategy.engine import StrategyDef
+from app.strategy.engine import StrategyDef, StrategyEngine
 
 
 def _strategy(**kwargs) -> StrategyDef:
@@ -780,3 +780,48 @@ def test_row_filter_uses_each_days_candidates_after_basic_filter(eager):
         panel, strategy, {}, {}, {"price_max": 20.0}, [], [],
     )
     assert panel.filter(candidate)["symbol"].to_list() == ["B", "B"]
+
+
+def test_daily_strategy_batch_filter_preserves_candidates_and_sells_at_next_open(tmp_path):
+    (tmp_path / "test.py").write_text(
+        """import polars as pl
+
+META = {"id": "test", "name": "Batch test", "basic_filter": {"enabled": False}}
+MAX_HOLD_DAYS = 1
+
+def filter(df, params):
+    return pl.col("symbol") == "600000.SH"
+
+def filter_backtest(df, params):
+    return df.filter(pl.col("symbol") == "600000.SH")
+""",
+        encoding="utf-8",
+    )
+    friday, monday, tuesday = date(2026, 11, 20), date(2026, 11, 23), date(2026, 11, 24)
+    panel = pl.DataFrame([
+        {"symbol": symbol, "name": symbol, "date": day, "open": opening, "high": opening + .2,
+         "low": opening - .1, "close": opening + .1, "volume": 1000., "amount": 100000.,
+         "signal_limit_up": False, "signal_limit_down": False}
+        for symbol in ("600000.SH", "600001.SH")
+        for day, opening in ((friday, 10.), (monday, 11.), (tuesday, 12.))
+    ])
+    strategy_engine = StrategyEngine(strategy_dirs=[tmp_path])
+    strategy = strategy_engine.get("test")
+    assert callable(strategy.filter_backtest_fn)
+    engine = BacktestEngine(repo=None)  # type: ignore[arg-type]
+    engine.load_panel_for_backtest = lambda *args, **kwargs: panel  # type: ignore[method-assign]
+    service = StrategyBacktestService(engine, strategy_engine)
+    basic = pl.Series([True, False, True, True, True, True])
+    batch = service._build_candidate_filter_mask(panel, strategy, {}, basic)
+    one_day = _strategy(filter_fn=strategy.filter_fn)
+    assert batch.equals(service._build_candidate_filter_mask(panel, one_day, {}, basic))
+
+    result = service.run(StrategyBacktestConfig(
+        strategy_id="test", symbols=None, start=friday, end=tuesday, mode="position",
+        entry_fill="open_t", exit_fill="open_t+1", max_positions=1,
+    ))
+    assert result.error is None
+    assert [(trade["entry_date"], trade["exit_date"], trade["exit_reason"]) for trade in result.trades] == [
+        (str(friday), str(monday), "max_hold"),
+    ]
+    assert result.trades[0]["exit_price"] == pytest.approx(11.0)

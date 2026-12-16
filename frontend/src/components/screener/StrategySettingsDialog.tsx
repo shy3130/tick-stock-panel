@@ -1,7 +1,7 @@
-import { useState, useEffect, useCallback, useMemo, memo } from 'react'
+import { useState, useEffect, useCallback, useMemo, useRef, memo } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { useQuery } from '@tanstack/react-query'
-import { X, Settings2, RotateCcw, Save, Filter, Star, TrendingUp, Sparkles, Layers, Plus, Trash2, SlidersHorizontal } from 'lucide-react'
+import { X, Settings2, RotateCcw, Save, Filter, Star, TrendingUp, Sparkles, Layers, ListMinus, Plus, Trash2, SlidersHorizontal } from 'lucide-react'
 import { api, type StrategyDetail, type StrategyParamDef, type CompositeChildInfo, type ScoringDirection, type CustomSignalCondition } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
@@ -37,6 +37,7 @@ interface Props {
   strategyId: string | null
   onClose: () => void
   onSaved?: (displayLimit: number | null) => void
+  onRemoveFromPool?: () => Promise<void>
   onAiModify?: () => void
   onDeleted?: () => void
 }
@@ -64,6 +65,8 @@ interface SnapshotInput {
   sl: number | null
   mh: number | null
   tp: number | null
+  hl: boolean
+  tm: 'intraday' | 'close'
   ts: number | null
   ta: number | null
   td: number | null
@@ -85,7 +88,7 @@ function buildSnapshot(v: SnapshotInput) {
       overlay: v.overlay.map(c => ({ left: c.left, op: c.op, right: c.right, leftDays: c.leftDays ?? 0, rightDays: c.rightDays ?? 0 })),
     }),
     scoring: JSON.stringify({ s: v.scoring, d: v.dirs }),
-    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex }),
+    trading: JSON.stringify({ sl: absRisk(v.sl), mh: v.mh, tp: absRisk(v.tp), hl: v.hl, tm: v.tm, ts: absRisk(v.ts), ta: absRisk(v.ta), td: absRisk(v.td), en: v.en, ex: v.ex }),
     children: JSON.stringify(v.children),
   }
 }
@@ -200,6 +203,16 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
     )
   }
   if (def.type === 'select' && def.options) {
+    // 后端口径是字符串数组; 老策略/手写 META 可能给 {label, value} 对象, 这里归一化,
+    // 否则对象会被当作 React 子节点直接抛 "Objects are not valid as a React child"。
+    const options = def.options.map(o => {
+      if (o && typeof o === 'object') {
+        const obj = o as { label?: unknown; value?: unknown }
+        const v = String(obj.value ?? obj.label ?? '')
+        return { value: v, label: String(obj.label ?? v) }
+      }
+      return { value: String(o), label: String(o) }
+    })
     return (
       <div className="flex items-center gap-2">
         <span className={PARAM_LABEL_CLS} title={def.label}>{def.label}</span>
@@ -216,7 +229,7 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
           }}
           className={`${FIELD_INPUT_CLS} w-full max-w-[240px] px-1.5`}
         >
-          {def.options.map(o => <option key={o} value={o}>{o}</option>)}
+          {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
       </div>
     )
@@ -289,11 +302,22 @@ const BACKEND_LABEL: Record<string, string> = {
 }
 const TF_LABEL: Record<string, string> = { '1d': '日线', '1m': '分钟' }
 
-export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModify, onDeleted }: Props) {
+export function StrategySettingsDialog({ strategyId, onClose, onSaved, onRemoveFromPool, onAiModify, onDeleted }: Props) {
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
   const [detail, setDetail] = useState<StrategyDetail | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [resetting, setResetting] = useState(false)
+  const [removalStep, setRemovalStep] = useState<'idle' | 'confirming' | 'pending'>('idle')
+  const removing = removalStep === 'pending'
+  const showRemoveConfirm = removalStep === 'confirming' && !!onRemoveFromPool
+  const selectionWithdrawn = removalStep === 'confirming' && !onRemoveFromPool
+
+  useEffect(() => {
+    if (selectionWithdrawn) setRemovalStep('idle')
+    // 提交或其他窗口先移出时，原按钮已禁用或消失，焦点回到配置窗口。
+    if (removing || selectionWithdrawn) closeButtonRef.current?.focus()
+  }, [removing, selectionWithdrawn])
 
   // 编辑状态
   const [strategyName, setStrategyName] = useState('')
@@ -308,6 +332,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
   const [maxHoldDays, setMaxHoldDays] = useState<number | null>(null)
   // 风控字段 (止盈/移动止损/回撤止盈): 与回测抽屉同口径, 输入百分比、存储小数
   const [takeProfit, setTakeProfit] = useState<number | null>(null)
+  const [holdLimitUp, setHoldLimitUp] = useState(false)
+  const [takeProfitMode, setTakeProfitMode] = useState<'intraday' | 'close'>('intraday')
   const [trailingStop, setTrailingStop] = useState<number | null>(null)
   const [ttpActivate, setTtpActivate] = useState<number | null>(null)
   const [ttpDrawdown, setTtpDrawdown] = useState<number | null>(null)
@@ -376,6 +402,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
     setStopLoss(d.stop_loss)
     setMaxHoldDays(d.max_hold_days)
     setTakeProfit(d.take_profit)
+    setHoldLimitUp(Boolean(d.hold_limit_up))
+    setTakeProfitMode(d.take_profit_mode === 'close' ? 'close' : 'intraday')
     setTrailingStop(d.trailing_stop)
     setTtpActivate(d.trailing_take_profit_activate)
     setTtpDrawdown(d.trailing_take_profit_drawdown)
@@ -397,7 +425,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
       bf, enabled, params: d.params_defaults, overlay,
       scoring: d.scoring, dirs: d.scoring_directions ?? {},
       sl: d.stop_loss, mh: d.max_hold_days,
-      tp: d.take_profit, ts: d.trailing_stop,
+      tp: d.take_profit, hl: Boolean(d.hold_limit_up), tm: d.take_profit_mode === 'close' ? 'close' : 'intraday',
+      ts: d.trailing_stop,
       ta: d.trailing_take_profit_activate, td: d.trailing_take_profit_drawdown,
       en: d.entry_signals ?? [], ex: d.exit_signals ?? [],
       children: children.map(c => ({ id: c.id, w: Math.round(c.weight) })),
@@ -423,10 +452,10 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
     bf: basicFilter, enabled: basicFilterEnabled, params,
     overlay: overlayFilter, scoring, dirs: scoringDirections,
     sl: stopLoss, mh: maxHoldDays,
-    tp: takeProfit, ts: trailingStop, ta: ttpActivate, td: ttpDrawdown,
+    tp: takeProfit, hl: holdLimitUp, tm: takeProfitMode, ts: trailingStop, ta: ttpActivate, td: ttpDrawdown,
     en: entrySignals, ex: exitSignals,
     children: compositeChildren.map(c => ({ id: c.id, w: Math.round(c.weight) })),
-  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, compositeChildren])
+  }), [strategyName, strategyDesc, displayLimit, basicFilter, basicFilterEnabled, params, overlayFilter, scoring, scoringDirections, stopLoss, maxHoldDays, takeProfit, holdLimitUp, takeProfitMode, trailingStop, ttpActivate, ttpDrawdown, entrySignals, exitSignals, compositeChildren])
 
   const dirty = useMemo(() => {
     if (!baseline) return { info: false, screen: false, scoring: false, trading: false, children: false }
@@ -468,6 +497,8 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
         } : {}),
         stop_loss: stopLoss,
         take_profit: takeProfit,
+        hold_limit_up: holdLimitUp,
+        take_profit_mode: takeProfitMode,
         trailing_stop: trailingStop,
         trailing_take_profit_activate: ttpActivate,
         trailing_take_profit_drawdown: ttpDrawdown,
@@ -507,6 +538,16 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
       loadIntoState(d)
     } finally {
       setResetting(false)
+    }
+  }
+
+  const handleRemoveFromPool = async () => {
+    if (!onRemoveFromPool || removalStep !== 'confirming') return
+    setRemovalStep('pending')
+    try {
+      await onRemoveFromPool()
+    } finally {
+      setRemovalStep('idle')
     }
   }
 
@@ -553,32 +594,40 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
   return (
     <>
     <Modal
-      active={!editingChildId}
+      active={!editingChildId && !showRemoveConfirm}
       onClose={() => {
-        // 子策略编辑弹窗打开期间(Esc 会同时到达两层的 document 监听), 只关最上层的子编辑
-        if (editingChildId) return
+        if (editingChildId || showRemoveConfirm) return
         onClose()
       }}
       labelledBy="strategy-settings-title"
+      initialFocusRef={onRemoveFromPool ? closeButtonRef : undefined}
       overlayClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm"
       panelClassName="w-[1200px] max-w-[95vw] max-h-[88vh] bg-surface/95 border border-border/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
     >
           {/* 标题 */}
-          <div className="flex items-center justify-between px-5 py-3 border-b border-border/50">
-            <div className="flex items-center gap-2.5">
-              <Settings2 className="h-4 w-4 text-accent" />
-              <span id="strategy-settings-title" className="text-sm font-semibold text-foreground">{detail?.name ?? strategyId}</span>
-              {detail && <span className="text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ custom: '自定义', ai: 'AI', composite: '叠加' }[detail.source] ?? detail.source}</span>}
-              <span className="text-[10px] text-muted/40 font-mono">{strategyId}</span>
+          <header className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/50 px-3 py-3 sm:px-5">
+            <div className="flex min-w-0 max-w-full items-center gap-2.5">
+              <Settings2 className="h-4 w-4 shrink-0 text-accent" />
+              <span id="strategy-settings-title" title={detail?.name ?? strategyId} className="truncate text-sm font-semibold text-foreground">{detail?.name ?? strategyId}</span>
+              {detail && <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-elevated text-muted">{{ custom: '自定义', ai: 'AI', composite: '叠加' }[detail.source] ?? detail.source}</span>}
+              <span title={strategyId} className="max-w-[32vw] truncate text-[10px] text-muted/40 font-mono sm:max-w-60">{strategyId}</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
+              {onRemoveFromPool && (
+                <button type="button" onClick={() => setRemovalStep('confirming')} disabled={removing} aria-busy={removing} aria-haspopup="dialog"
+                  aria-label={`将「${detail?.name ?? strategyId}」移出已选策略`} title="移出后可在策略库重新勾选"
+                  className="inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded border border-border/60 bg-surface px-2 text-xs text-secondary transition-colors enabled:hover:bg-elevated enabled:hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-wait disabled:opacity-60">
+                  <ListMinus aria-hidden="true" className="h-3.5 w-3.5" />
+                  {removing ? '移出中…' : '移出已选'}
+                </button>
+              )}
               {detail && (
                 <StrategyExportButton strategyId={strategyId} disabled={dirtyAny || saving || resetting}
                   disabledHint="请先保存修改，再导出策略包" className="h-7 w-7 border border-border/60 bg-surface" />
               )}
-              <button aria-label="关闭" onClick={onClose} className="p-1.5 rounded-lg hover:bg-elevated transition-colors cursor-pointer"><X className="h-4 w-4 text-muted" /></button>
+              <button ref={closeButtonRef} aria-label="关闭" onClick={onClose} className="p-1.5 rounded-lg hover:bg-elevated transition-colors cursor-pointer"><X className="h-4 w-4 text-muted" /></button>
             </div>
-          </div>
+          </header>
 
           {loading ? (
             <div className="flex flex-1 items-center justify-center py-16"><div className="w-6 h-6 border-2 border-accent/30 border-t-accent rounded-full animate-spin" /></div>
@@ -779,6 +828,20 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
 
                   {/* 风控触发 */}
                   <div className={page === 'trading' ? PAGE_ANIM : 'hidden'}>
+                    {detail.minute_exit && detail.minute_display?.options?.length ? (
+                      <Card icon={TrendingUp} title="动态分钟卖点" accent="text-emerald-400">
+                        <label className="flex items-center gap-2">
+                          <span className={FIELD_LABEL_CLS}>最长持仓</span>
+                          <select value={maxHoldDays ?? detail.minute_display.options[0].days} onChange={e => setMaxHoldDays(Number(e.target.value))}
+                            className={FIELD_INPUT_CLS}>
+                            {detail.minute_display.options.map(option => (
+                              <option key={option.days} value={option.days}>{option.label}</option>
+                            ))}
+                          </select>
+                        </label>
+                        <p className="mt-2 text-[11px] leading-5 text-muted">{detail.minute_display.summary}</p>
+                      </Card>
+                    ) : (
                     <div className="space-y-3">
                       <p className="text-[11px] leading-5 text-muted/70">控制买卖时点：出入场触发器对回测与监控生效（任一命中即触发）；策略扫描不消费触发器，仍按策略自身规则。风控与持仓纪律作为策略默认值保存，回测 / 优化 / 走查打开时自动继承。</p>
                       <Card icon={TrendingUp} title="风控与持仓纪律" accent="text-emerald-400">
@@ -802,10 +865,33 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                               <span className={FIELD_LABEL_CLS}>最长持仓</span>
                               <input type="number" value={maxHoldDays ?? ''} onChange={e => setMaxHoldDays(e.target.value === '' ? null : Number(e.target.value))} step={1} min={1}
                                 className={`${FIELD_INPUT_CLS} w-[76px] px-2 text-center`} />
-                              <span className="text-[10px] text-muted">天{maxHoldDays == null && '（不限）'}</span>
+                              <span className="text-[10px] text-muted">天{maxHoldDays == null && (
+                                detail.minute_entry === 'next_minute_limit' ? '（使用策略默认值）' : '（不限）'
+                              )}</span>
                             </div>
+                            <label className="flex items-center gap-2 cursor-pointer">
+                              <span className={FIELD_LABEL_CLS}>涨停锁仓</span>
+                              <input
+                                type="checkbox"
+                                checked={holdLimitUp}
+                                onChange={e => setHoldLimitUp(e.target.checked)}
+                                className="h-3.5 w-3.5 rounded border-border accent-accent cursor-pointer"
+                              />
+                              <span className="text-[10px] text-muted">封板不卖止盈/到期</span>
+                            </label>
+                            <label className="flex items-center gap-2">
+                              <span className={FIELD_LABEL_CLS}>止盈时机</span>
+                              <select
+                                value={takeProfitMode}
+                                onChange={e => setTakeProfitMode(e.target.value === 'close' ? 'close' : 'intraday')}
+                                className={`${FIELD_INPUT_CLS} w-[132px] px-1.5`}
+                              >
+                                <option value="intraday">盘中触及即卖</option>
+                                <option value="close">15:00 收盘确认</option>
+                              </select>
+                            </label>
                           </div>
-                          <div className="text-[10px] leading-4 text-muted/70">回撤止盈：涨幅达到「启动」后启用，从高点回撤「回撤」个百分点即卖出；留空 = 不启用对应纪律。</div>
+                          <div className="text-[10px] leading-4 text-muted/70">回撤止盈：涨幅达到「启动」后启用，从高点回撤「回撤」个百分点即卖出；开启「涨停锁仓」后封死涨停当日跳过固定止盈与收盘到期平仓。</div>
                         </div>
                       </Card>
 
@@ -835,6 +921,7 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
                         </Card>
                       </div>
                     </div>
+                    )}
                   </div>
 
                   {/* 叠加策略: 子策略列表 + 权重 (composite 专属) */}
@@ -976,6 +1063,30 @@ export function StrategySettingsDialog({ strategyId, onClose, onSaved, onAiModif
             </div>
           </div>
     </Modal>
+
+    {showRemoveConfirm && (
+      <Modal
+        onClose={() => setRemovalStep('idle')}
+        labelledBy="strategy-remove-confirm-title"
+        overlayClassName="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+        panelClassName="w-full max-w-sm rounded-xl border border-border bg-surface p-5 shadow-xl"
+      >
+        <h2 id="strategy-remove-confirm-title" className="break-words text-base font-semibold leading-6 text-foreground">
+          将「{detail?.name ?? strategyId}」移出已选？
+        </h2>
+        <p className="mt-2 text-sm text-secondary">策略会保留在策略库，随时可以重新勾选。</p>
+        <div className="mt-5 flex justify-end gap-2">
+          <button type="button" onClick={() => setRemovalStep('idle')}
+            className="h-9 rounded-btn border border-border px-3 text-sm text-secondary hover:bg-elevated focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            取消
+          </button>
+          <button type="button" onClick={handleRemoveFromPool}
+            className="h-9 rounded-btn border border-accent/50 bg-accent/15 px-3 text-sm font-medium text-foreground hover:bg-accent/25 focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent">
+            确认移出
+          </button>
+        </div>
+      </Modal>
+    )}
 
     {/* 删除确认弹窗 — 必须放 Modal 外: Modal 面板有 backdrop-blur (为 fixed 后代建立定位上下文)
         + overflow-hidden, 放里面会导致本应全屏居中的确认框相对面板定位并被裁剪/错位。 */}

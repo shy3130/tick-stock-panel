@@ -1,10 +1,26 @@
 import type { ComponentType, ReactNode } from 'react'
 import type { LucideIcon } from 'lucide-react'
-import type { PluginDataSourceItem } from '@/lib/api'
+import type { IndexQuote, PluginDataSourceItem } from '@/lib/api'
 import type { BrandIconProps } from '@/components/BrandIcons'
 import type { NavItem } from '@/lib/listNav'
 
 export const FRONTEND_EXTENSION_API_VERSION = 1 as const
+
+export interface StockPreviewTabContext {
+  symbol: string
+  name: string | null
+  /** 从策略结果进入时的交易日。 */
+  strategyDate?: string
+}
+
+export interface StockPreviewSidePanelContext extends StockPreviewTabContext {
+  apiVersion: typeof FRONTEND_EXTENSION_API_VERSION
+  selectedDate: string | null
+  linkedPrice: number | null
+  onPriceHover: (price: number | null) => void
+  height: number
+  compact: true
+}
 
 export interface FrontendSlotContextMap {
   'settings.data-sources.toolbar': {
@@ -21,18 +37,29 @@ export interface FrontendSlotContextMap {
   }
   /** 侧栏头部快捷行 (数据源/AI 配置行下方) — 扩展注册快捷入口行, 行内自带顶部发丝线 */
   'layout.header.quick': Record<string, never>
+  /** 侧栏「实时行情」指数区 (四大指数列表与按需分时切换) */
+  'layout.market.extra': {
+    indexes: Array<{
+      symbol: string
+      name: string
+      quote: IndexQuote | null
+    }>
+    quoteMode: 'none' | 'watchlist' | 'full_market'
+    realtimeEnabled: boolean
+    isTrading: boolean
+    hasMinuteCap: boolean
+  }
   /** 设置→系统「界面」区尾部 — 扩展注册系统级开关行 (样式与核心 ToggleRow 同款) */
   'settings.system.section': Record<string, never>
   /** 个股详情顶部标签，选中时在主内容区挂载组件 */
-  'stock-preview.tabs': {
-    symbol: string
-    name: string | null
-  }
+  'stock-preview.tabs': StockPreviewTabContext
+  'stock-preview.side-panels': StockPreviewSidePanelContext
   /** 个股详情对话框底部扩展区 (日K/分时图表下方) */
   'stock-preview.footer': {
     symbol: string
     name: string | null
     view: 'daily' | 'intraday'
+    periodId?: string
   }
   /** 自选页工具栏扩展区 (按钮行末尾) */
   'watchlist.toolbar': {
@@ -56,7 +83,7 @@ export type FrontendSlotRegistration<K extends FrontendSlotName = FrontendSlotNa
   id: string
   order?: number
   component: ComponentType<FrontendSlotContextMap[K]>
-} & (K extends 'stock-preview.tabs' ? { label: string } : unknown) : never
+} & (K extends 'stock-preview.tabs' | 'stock-preview.side-panels' ? { label: string } : unknown) : never
 
 export interface FrontendExtensionRoute {
   id: string

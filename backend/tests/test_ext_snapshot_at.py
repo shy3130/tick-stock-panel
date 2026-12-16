@@ -166,3 +166,31 @@ def test_schema_all_exposes_time_field(tmp_path):
     ).to_dict()
     # schema-all 的 time_field 取自 pull 配置; 直接验证序列化链路字段存在
     assert d["pull"]["time_field"] == "ts"
+
+
+def test_schema_all_exposes_market_level(tmp_path, monkeypatch):
+    from app.api import ext_data as ext_api
+    from app.api.ext_data import ExtConfig
+
+    stock_cfg = ExtConfig(
+        id="ext_tdxrq", label="通达信人气", mode="timeseries",
+        fields=[ExtField("symbol", "string"), ExtField("rank", "int", "人气排名")],
+    )
+    market_cfg = ExtConfig(
+        id="ext_regime", label="市场择时", mode="timeseries", market_level=True,
+        fields=[ExtField("state", "string", "状态")],
+    )
+
+    class _Req:
+        app = type("App", (), {})()
+
+    monkeypatch.setattr(
+        ext_api, "_store",
+        lambda request: type("S", (), {"load_all": lambda self: [stock_cfg, market_cfg]})(),
+    )
+    monkeypatch.setattr(ext_api, "_data_dir", lambda request: tmp_path)
+
+    res = ext_api.discover_all_schemas(_Req())
+    by_id = {item["id"]: item for item in res["items"]}
+    assert by_id["ext_tdxrq"]["market_level"] is False
+    assert by_id["ext_regime"]["market_level"] is True

@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+from datetime import date
 from types import SimpleNamespace
 
 import polars as pl
+import pytest
 
 from app.api import screener
 from app.api.kline import _attach_ext, _get_stock_info
@@ -93,15 +95,18 @@ def test_attach_ext_invalid_spec_untouched():
     assert "ext" not in out["stock_info"]
 
 
-def test_attach_ext_maps_values_from_loader(monkeypatch):
+@pytest.mark.parametrize("end", [None, date(2020, 6, 5)])
+def test_attach_ext_maps_values_from_loader(monkeypatch, end):
     resp = {"symbol": "600000.SH", "stock_info": {"name": "x"}, "rows": []}
     original_info = resp["stock_info"]
     repo = _FakeRepo(_instruments_df(), None)
-    monkeypatch.setattr(
-        screener, "_load_ext_value_maps",
-        lambda r, cols: {"cfg1__score": {"600000.SH": 88.5}, "cfg1__note": {}},
-    )
-    out = _attach_ext(resp, repo, "600000.SH", "cfg1.score,cfg1.note")
+
+    def load_values(r, cols, as_of=None):
+        assert as_of == (end.isoformat() if end else None)
+        return {"cfg1__score": {"600000.SH": 88.5}, "cfg1__note": {}}
+
+    monkeypatch.setattr(screener, "_load_ext_value_maps", load_values)
+    out = _attach_ext(resp, repo, "600000.SH", "cfg1.score,cfg1.note", end=end)
     assert out["stock_info"]["ext"] == {"cfg1__score": 88.5, "cfg1__note": None}
     # 原地更新 resp 是该函数契约; 但原 stock_info 字典对象不被修改 (与旧实现一致)
     assert out is resp
@@ -113,7 +118,7 @@ def test_attach_ext_loader_failure_yields_none_values(monkeypatch):
     resp = {"symbol": "600000.SH", "stock_info": {}, "rows": []}
     repo = _FakeRepo(_instruments_df(), None)
 
-    def _boom(r, cols):
+    def _boom(r, cols, as_of=None):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(screener, "_load_ext_value_maps", _boom)

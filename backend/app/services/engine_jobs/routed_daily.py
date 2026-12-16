@@ -65,37 +65,25 @@ def _tickflow_source(source, *, factors=False):
     return Provider(source, config, resolve_token=lambda _: secrets_store.get_tickflow_key())
 
 
-def _bundled_source(source, *, factors=False):
+def _fuyao_source(source, *, factors=False):
     if not custom_sources.is_builtin(source.expected_provider):
         raise TiveloError(
             ErrorCode.SOURCE_UNAVAILABLE, "Selected bundled stock source is unavailable"
         )
     try:
-        if source.expected_provider == "fuyao":
-            from tivelo_data.fuyao_daily import FuyaoDailyConfig as Config
+        from tivelo_data.fuyao_daily import FuyaoDailyConfig as Config
 
-            from app.plugins.fuyao.provider import get_api_key
+        from app.plugins.fuyao.provider import get_api_key
 
-            if factors:
-                from tivelo_data.fuyao_factors import FuyaoFactorProvider as Provider
-            else:
-                from tivelo_data.fuyao_daily import FuyaoDailyProvider as Provider
+        if factors:
+            from tivelo_data.fuyao_factors import FuyaoFactorProvider as Provider
         else:
-            from tivelo_data.tdx_daily import TdxQuantDailyConfig as Config
-
-            from app.plugins.tdxquant.provider import get_api_key
-
-            if factors:
-                from tivelo_data.tdx_factors import TdxQuantFactorProvider as Provider
-            else:
-                from tivelo_data.tdx_daily import TdxQuantDailyProvider as Provider
+            from tivelo_data.fuyao_daily import FuyaoDailyProvider as Provider
     except ModuleNotFoundError as exc:
         if exc.name not in {
             "tivelo_data.fuyao_factors",
-            "tivelo_data.tdx_factors",
             "tivelo_market_cn",
             "httpx",
-            "tdxaidata",
         }:
             raise
         raise TiveloError(
@@ -146,8 +134,8 @@ def open_factor_source(store, source):
     selected = next(row for row in resolve_capability_sources() if row["id"] == "adj_factor")
     if selected["source"] != source.expected_provider or not selected["usable"]:
         raise TiveloError(ErrorCode.SOURCE_UNAVAILABLE, "The selected factor source is unavailable")
-    if source.expected_provider in ("fuyao", "tdxquant"):
-        return _bundled_source(source, factors=True)
+    if source.expected_provider == "fuyao":
+        return _fuyao_source(source, factors=True)
     handle = custom_sources.get_provider(source.expected_provider)
     if handle.builtin or not isinstance(handle.config, CustomSourceConfig):
         raise TiveloError(ErrorCode.UNSUPPORTED_CAPABILITY, "Source has no checked factor adapter")
@@ -165,8 +153,8 @@ def open_daily_source(store, source):
         raise TiveloError(ErrorCode.SOURCE_UNAVAILABLE, "The selected daily source is unavailable")
     if source.expected_provider == "tickflow":
         return _tickflow_source(source)
-    if source.expected_provider in ("fuyao", "tdxquant"):
-        return _bundled_source(source)
+    if source.expected_provider == "fuyao":
+        return _fuyao_source(source)
     if not custom_sources.provider_has_dataset(source.expected_provider, "daily"):
         raise TiveloError(ErrorCode.UNSUPPORTED_CAPABILITY, "Source has no checked daily adapter")
     handle = custom_sources.get_provider(source.expected_provider)

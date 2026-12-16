@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from app.db_safe import quote_ident
 from app.market_time import CN_TZ, cn_today
 from app.price_limits import (
+    daily_candle_events,
     polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
@@ -504,6 +505,7 @@ def _latest_watchlist_rows(frame: pl.DataFrame, symbols: list[str]) -> pl.DataFr
 def watchlist_enriched(
     request: Request,
     ext_columns: str | None = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
+    include_events: bool = False,
 ):
     """自选 enriched 数据 — 直接从 enriched 最新日读取, 无重计算。
 
@@ -622,7 +624,8 @@ def watchlist_enriched(
 
     # 选择内置需要的列
     keep = [c for c in _WATCHLIST_COLS + ["name", "float_shares", "asset_type", "prepared_daily"] if c in df.columns]
-    df = df.select(keep)
+    # K 线保留引擎判定价（含容差、无价格限制日），展示列的跌停价稍后按昨收现算。
+    df = df.select(*keep, daily_candle_events(df)) if include_events else df.select(keep)
 
     # 涨跌停价 (交易所整数分半进位口径, 仅股票): prev_close/名称已在行上, 对自选的
     # 几十~几百行向量化现算为亚毫秒级, 不写回 enriched 存储。ETF (跨境/债券 5% 等)

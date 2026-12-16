@@ -17,6 +17,33 @@ LEGACY_MAIN_BOARD_ST_LIMIT = 0.05
 GROWTH_BOARD_LIMIT = 0.20
 BEIJING_BOARD_LIMIT = 0.30
 
+# 日 K 异动着色使用的 enriched 字段，历史批量行情和盘中行情共用。
+DAILY_CANDLE_EVENT_COLUMNS = (
+    "raw_low", "raw_close", "limit_down_price", "signal_limit_down",
+    "signal_limit_down_recovery", "signal_limit_up", "signal_broken_limit_up",
+)
+
+
+def daily_candle_events(frame: pl.DataFrame, quote_date: str | None = None) -> pl.Expr:
+    """包在同一报价内，避免与自选的展示价或策略计算时点的信号混用。"""
+    fields = []
+    schema = frame.schema
+    for name in DAILY_CANDLE_EVENT_COLUMNS:
+        if name in schema:
+            value = pl.col(name)
+            if schema[name].is_float():
+                value = pl.when(value.is_finite()).then(value).alias(name)
+            fields.append(value)
+    if not fields:
+        return pl.lit(None).alias("candle_events")
+    if quote_date is None:
+        return pl.struct(fields).alias("candle_events")
+    events = pl.struct(*fields, pl.lit(quote_date).alias("date"))
+    if "date" in schema:
+        # 停牌标的可能仍是前一日的报价，不能改标成整个快照的最新交易日。
+        events = pl.when(pl.col("date").cast(pl.String).str.slice(0, 10) == quote_date).then(events)
+    return events.alias("candle_events")
+
 
 def is_risk_warning_name(name: str | None) -> bool:
     return "ST" in str(name or "").upper()

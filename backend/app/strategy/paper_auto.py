@@ -275,7 +275,16 @@ def on_rule_events(data_dir: Path, events: list[dict], account_id: str = paper.D
                 if err:
                     logger.info("paper auto %s: %s 下单被拒: %s", rule["name"], symbol, err)
                     continue
-                created.append(order)
+                created.append({
+                    **order,
+                    # 推送正文要用的展示字段: 名称/涨跌幅来自触发事件 (行情快照),
+                    # 规则名来自规则本身。放在 order 上而不是推送层现查, 是因为
+                    # 推送是异步投递 —— 等它跑时本轮行情快照已过期。
+                    "_event_name": ev.get("name"),
+                    "_event_change_pct": ev.get("change_pct"),
+                    "_rule_name": rule.get("name"),
+                    "_rule_strategy_id": rule.get("strategy_id"),
+                })
                 logger.info("paper auto %s: %s 触发 %s %d 股 (%s)", rule["name"], symbol, side, qty, order["id"])
     return created
 
@@ -299,6 +308,14 @@ def auto_order_events(created: list[dict], account_id: str = paper.DEFAULT_ACCOU
             "severity": "info",
             "ts": int(cn_now().timestamp() * 1000),
             "symbol": o["symbol"],
+            # 名称/涨跌幅/策略名: 与告警事件同构, 让每个输出渠道 (SSE toast /
+            # 系统通知 / webhook) 都能直接展示「哪只票、什么策略、什么价位」,
+            # 不必各渠道自己回查 (异步投递时行情快照已过期)。
+            "name": o.get("_event_name") or "",
+            "change_pct": o.get("_event_change_pct"),
+            "price": o.get("ref_price"),
+            "rule_name": o.get("_rule_name") or "",
+            "strategy_id": o.get("_rule_strategy_id"),
             "rule_id": rule_id,
             "side": o["side"],
             "qty": o["qty"],

@@ -54,6 +54,29 @@ function wicks(host: HTMLElement) {
     .filter(l => [BULL, BEAR, NEUTRAL].includes(l.getAttribute('stroke') ?? ''))
 }
 
+it.each([
+  ['dark', ['#FACC15', '#22D3EE', '#E879F9', '#8B5CF6', '#2DD4BF', '#60A5FA']],
+  ['light', ['#CA8A04', '#0891B2', '#C026D3', '#7C3AED', '#0D9488', '#2563EB']],
+] as const)('异动实体沿用个股详情 %s 配色，影线与量柱保留涨跌色', (theme, colors) => {
+  const [up, down] = TWO
+  const recovery = { raw_low: 8, raw_close: 9, limit_down_price: 8 }
+  const rows = [
+    { ...up, signal_limit_up: true },
+    { ...down, signal_limit_down: true, signal_broken_limit_up: true },
+    { ...up, signal_broken_limit_up: true, signal_limit_up: true },
+    { ...down, signal_broken_limit_up: true },
+    { ...up, ...recovery },
+    { ...down, ...recovery },
+    { ...up, ...recovery, limit_down_price: null, signal_limit_down_recovery: true },
+    down,
+  ]
+  const host = render({ rows, eventTheme: theme, volume: true })
+  expect([...host.querySelectorAll('rect:not([opacity])')].map(r => r.getAttribute('fill')))
+    .toEqual([...colors, BULL, BEAR])
+  expect(wicks(host)).toHaveLength(rows.length)
+  expect(volBars(host).map(r => r.getAttribute('fill'))).toEqual(rows.map(r => r.close > r.open ? BULL : BEAR))
+})
+
 it('volume 默认关 (回归锚): 无量柱无分隔线, 最低影线触底 y=H-2=78 (历史全高形态逐像素一致)', () => {
   const host = render({ rows: TWO, width: 100, height: 80 })
   expect(volBars(host)).toHaveLength(0)

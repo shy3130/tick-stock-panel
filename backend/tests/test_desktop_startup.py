@@ -178,7 +178,6 @@ def test_main_timeout_records_stalled_backend_stack(data_dir, reserved_listener,
         assert entered.wait(timeout=1)
         return False
 
-    monkeypatch.delenv("TDX_PROBE_WORKER", raising=False)
     monkeypatch.setattr(desktop, "_guard_streams", lambda: None)
     monkeypatch.setattr(desktop, "_setup_logging", lambda: None)
     monkeypatch.setattr(desktop, "_precheck_mining_lock", lambda: None)
@@ -265,7 +264,6 @@ def test_main_proceeds_when_mining_lock_precheck_conflicts(
 def test_main_reports_early_startup_errors(data_dir, monkeypatch, stage):
     monkeypatch.setattr(desktop, "_guard_streams", lambda: None)
     monkeypatch.setattr(desktop, "_setup_logging", lambda: None)
-    monkeypatch.delenv("TDX_PROBE_WORKER", raising=False)
     errors = []
     monkeypatch.setattr(desktop, "_show_crash", lambda *args: errors.append(args))
     target = {

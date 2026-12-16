@@ -11,6 +11,7 @@ from datetime import datetime
 
 import polars as pl
 
+from app.services import kline_sync
 from app.services.kline_sync import _write_minute_partition
 
 
@@ -122,3 +123,37 @@ def test_existing_null_datetime_rows_are_dropped_on_merge(tmp_path):
     stored = _read(out)
     assert stored["datetime"].null_count() == 0
     assert stored.height == 2
+
+
+def test_sorted_merge_keeps_last_touched_minute_and_preserves_other_rows(tmp_path, monkeypatch):
+    minute_dir = tmp_path / "kline_minute"
+    path = minute_dir / "date=2026-01-05" / "part.parquet"
+    path.parent.mkdir(parents=True)
+    _bars({
+        "000001.SZ": [("2026-01-05 09:31:00", 9.0), ("2026-01-05 09:31:00", 10.0),
+                      ("2026-01-05 09:32:00", 10.1)],
+        "600000.SH": [("2026-01-05 09:31:00", 7.9), ("2026-01-05 09:31:00", 8.0)],
+    }).write_parquet(path)
+
+    def fallback(*_):
+        raise AssertionError("sorted partition should not use a full sort")
+
+    monkeypatch.setattr(kline_sync, "merge_minute_rows", fallback)
+    incoming = _bars({"000001.SZ": [("2026-01-05 09:33:00", 12.0), ("2026-01-05 09:32:00", 11.0),
+                                   ("2026-01-05 09:32:00", 11.1)]})
+
+    assert _write_minute_partition(incoming, minute_dir) == 5
+    stored = pl.read_parquet(path)
+    assert stored["close"].to_list() == [10.0, 11.1, 12.0, 7.9, 8.0]
+    assert stored.equals(stored.sort("symbol", "datetime", maintain_order=True))
+
+
+def test_unsorted_legacy_partition_is_repaired_on_write(tmp_path):
+    minute_dir = tmp_path / "kline_minute"
+    path = minute_dir / "date=2026-01-05" / "part.parquet"
+    path.parent.mkdir(parents=True)
+    _bars({"000001.SZ": [("2026-01-05 09:32:00", 8.1), ("2026-01-05 09:31:00", 8.0)]}).write_parquet(path)
+    incoming = _bars({"000001.SZ": [("2026-01-05 09:32:00", 8.2)]})
+
+    assert _write_minute_partition(incoming, minute_dir) == 2
+    assert pl.read_parquet(path)["close"].to_list() == [8.0, 8.2]

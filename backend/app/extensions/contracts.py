@@ -78,6 +78,23 @@ class DefaultNotificationFormatter(NotificationFormatter):
 
 
 @dataclass(frozen=True)
+class FeishuCardContext:
+    api_version: int
+    data_dir: Path
+
+
+class FeishuCardFormatter(ABC):
+    """Render an optional Feishu card for a monitor event in the delivery worker."""
+
+    api_version = BACKEND_EXTENSION_API_VERSION
+
+    @abstractmethod
+    def format_card(self, event: dict[str, Any], context: FeishuCardContext) -> dict[str, Any] | None:
+        """Return a card or decline the event with None. The event must not be mutated."""
+        raise NotImplementedError
+
+
+@dataclass(frozen=True)
 class ExtCollectorContext:
     """Read-oriented execution context passed to an ExtCollector."""
 

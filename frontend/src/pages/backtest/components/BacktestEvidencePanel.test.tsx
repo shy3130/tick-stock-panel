@@ -95,3 +95,12 @@ it('检查错误与保存失败保持可见，并允许导出当前内存中的�
   expect(host.textContent).toContain('重算未完成（ValueError）')
   expect(host.querySelector('button')?.disabled).toBe(false)
 })
+
+it('关闭未来数据检查时展示跳过状态与说明，并可导出报告', async () => {
+  const value = evidence('skipped')
+  value.lookahead.sampled = false
+  await act(async () => root.render(<BacktestEvidencePanel evidence={value} />))
+  expect(host.textContent).toContain('已跳过（快速模式）')
+  expect(host.textContent).toContain('已跳过未来数据重算')
+  expect(host.querySelector('button')?.disabled).toBe(false)
+})

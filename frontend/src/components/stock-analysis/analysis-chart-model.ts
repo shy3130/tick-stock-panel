@@ -1,8 +1,7 @@
 import type { AnnotationData } from '@/components/charts/ChartAnnotations'
 import type { KlineRow, LevelSeries } from '@/lib/api'
-import type { OHLC } from '@/lib/chart-types'
-import type { PlotSeries } from '@/lib/lightweight-model'
-import { validDailyRows } from '@/lib/lightweight-model'
+import { isCandleBullish, isFlatBearishCandle, type OHLC } from '@/lib/chart-types'
+import { CHART_COLORS, validDailyRows, type PlotSeries } from '@/lib/lightweight-model'
 
 /**
  * 个股分析「关键价位」图表的纯数据模型。
@@ -212,14 +211,17 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
 
   const series: PlotSeries[] = [{
     id: 'price', type: 'Candlestick', pane: 0,
-    data: rows.map(row => ({ time: row.date, open: row.open, high: row.high, low: row.low, close: row.close })),
+    data: rows.map((row, index) => ({
+      time: row.date, open: row.open, high: row.high, low: row.low, close: row.close,
+      ...(isFlatBearishCandle(row, rows[index - 1]?.close) ? { color: CHART_COLORS.down, wickColor: CHART_COLORS.down } : {}),
+    })),
   }]
   series.push({
     id: 'volume', type: 'Volume', pane: 1, priceFormat: 'volume',
-    data: rows.map(row => ({
+    data: rows.map((row, index) => ({
       time: row.date,
       value: row.volume ?? 0,
-      color: row.close >= row.open ? VOL_UP : VOL_DOWN,
+      color: isCandleBullish(row, rows[index - 1]?.close) ? VOL_UP : VOL_DOWN,
     })),
   })
 

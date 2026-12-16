@@ -19,7 +19,8 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
   const qc = useQueryClient()
   const fileRef = useRef<HTMLInputElement>(null)
   const [uploading, setUploading] = useState(false)
-  const [uploadResult, setUploadResult] = useState<{ rows: number; date: string } | null>(null)
+  const [dateCol, setDateCol] = useState('')
+  const [uploadResult, setUploadResult] = useState<{ rows: number; date: string; partitions?: number } | null>(null)
   const [showDelete, setShowDelete] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [dragOver, setDragOver] = useState(false)
@@ -73,10 +74,11 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
   }, [config.description])
 
   const upload = useMutation({
-    mutationFn: ({ id, file }: { id: string; file: File }) => api.extDataUpload(id, file),
+    mutationFn: ({ id, file, dateCol: col }: { id: string; file: File; dateCol?: string }) =>
+      api.extDataUpload(id, file, undefined, col),
     onMutate: () => { setUploading(true); setUploadResult(null) },
     onSuccess: (data) => {
-      setUploadResult({ rows: data.rows, date: data.date })
+      setUploadResult({ rows: data.rows, date: data.date, partitions: data.partitions })
       void invalidateExtDataQueries(qc)
       qc.invalidateQueries({ queryKey: QK.dataStatus })
       setTimeout(() => setUploadResult(null), 3000)
@@ -84,7 +86,7 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
     onSettled: () => setUploading(false),
   })
 
-  const doUpload = (file: File) => upload.mutate({ id: config.id, file })
+  const doUpload = (file: File) => upload.mutate({ id: config.id, file, dateCol: dateCol.trim() || undefined })
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
@@ -98,6 +100,11 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
     const file = e.dataTransfer.files[0]
     if (file) doUpload(file)
   }
+
+  const dateRange = config.mode === 'timeseries' ? config.date_range : undefined
+  const [firstDate, lastDate] = dateRange ?? []
+  const hasDateRange = Boolean(firstDate && lastDate)
+  const noHistory = dateRange === null && !config.latest_sync_date
 
   // 模式主色: 快照=蓝 / 时序=琥珀 (延续历史语义)。展示为三处层次而非整卡平涂:
   // 染色边框 + 顶部发光边线 + 自主色到卡底的纵向渐变 — 有色而不闹
@@ -199,19 +206,40 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
       </div>
 
       <div className="mt-auto px-4 pb-4 pt-2.5 border-t border-border/60 space-y-1 text-[11px]">
+        {hasDateRange && (
+          <dl className="mb-2 flex flex-wrap justify-between gap-x-2 gap-y-1.5 border-b border-border/60 pb-2 text-secondary dark:text-muted">
+            <div>
+              <dt>{firstDate === lastDate ? '数据日期' : '起始日期'}</dt>
+              <dd className="mt-0.5 whitespace-nowrap text-xs font-medium tabular-nums text-foreground">
+                <time dateTime={firstDate}>{firstDate}</time>
+              </dd>
+            </div>
+            {firstDate !== lastDate && (
+              <div>
+                <dt>截至日期</dt>
+                <dd className="mt-0.5 whitespace-nowrap text-xs font-medium tabular-nums text-foreground">
+                  <time dateTime={lastDate}>{lastDate}</time>
+                </dd>
+              </div>
+            )}
+          </dl>
+        )}
+        {noHistory && <p className="pb-1 text-secondary dark:text-muted">暂无历史数据</p>}
         <div className="flex items-baseline justify-between gap-3">
           <span className="text-muted shrink-0">标识</span>
           <span className="font-mono text-secondary/80 truncate" title={config.id}>{config.id}</span>
         </div>
-        <div className="flex items-baseline justify-between gap-3">
-          <span className="text-muted shrink-0">最新</span>
-          <span
-            className="text-secondary/80 tabular-nums truncate"
-            title={config.latest_sync_date ?? undefined}
-          >
-            {config.latest_sync_date ?? '—'}
-          </span>
-        </div>
+        {!hasDateRange && !noHistory && (
+          <div className="flex items-baseline justify-between gap-3">
+            <span className="text-muted shrink-0">最新</span>
+            <span
+              className="text-secondary/80 tabular-nums truncate"
+              title={config.latest_sync_date ?? undefined}
+            >
+              {config.latest_sync_date ?? '—'}
+            </span>
+          </div>
+        )}
         {config.plate && (
           <div className="flex items-baseline justify-between gap-3">
             <span className="text-muted shrink-0">盘次</span>
@@ -282,10 +310,22 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
                 <ExtDataApiPanel config={config} copied={copied} setCopied={setCopied} />
               ) : (
                 <>
+                  {config.mode === 'timeseries' && (
+                    <div className="mb-2.5 flex items-center gap-2">
+                      <label className="text-[11px] text-muted shrink-0">日期列名</label>
+                      <input
+                        type="text"
+                        value={dateCol}
+                        onChange={e => setDateCol(e.target.value)}
+                        placeholder="可选：多日文件按日期列拆分区（如 date）"
+                        className="flex-1 h-8 px-2.5 rounded-lg border border-border/50 bg-elevated/40 text-xs text-foreground placeholder:text-muted/60 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/40"
+                      />
+                    </div>
+                  )}
                   <input
                     ref={fileRef}
                     type="file"
-                    accept=".csv,.xlsx,.xls"
+                    accept=".csv,.xlsx,.xls,.parquet"
                     className="hidden"
                     onChange={handleFile}
                   />
@@ -315,7 +355,9 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
                         <span className={`text-xs ${dragOver ? 'text-accent' : 'text-secondary'}`}>
                           拖拽文件到此处，或点击选择
                         </span>
-                        <span className="text-[10px] text-muted/70">支持 CSV / Excel，需包含 symbol 列</span>
+                        <span className="text-[10px] text-muted/70">
+                          支持 CSV / Excel / Parquet{config.market_level ? '' : '，需包含 symbol 列'}
+                        </span>
                       </>
                     )}
                   </div>
@@ -324,7 +366,10 @@ export function ExtDataStatCard({ config, onDelete, deleting, onEdit }: {
 
               {uploadResult && (
                 <div className="text-[11px] text-green-400 bg-green-500/10 border border-green-500/25 rounded-lg px-3 py-2.5 text-center flex items-center justify-center gap-1.5 font-medium">
-                  <CheckCircle2 className="h-3.5 w-3.5" />上传成功 · {uploadResult.rows} 行 · {uploadResult.date}
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {uploadResult.partitions && uploadResult.partitions > 1
+                    ? `上传成功 · ${uploadResult.rows} 行 · ${uploadResult.partitions} 个分区（截至 ${uploadResult.date}）`
+                    : `上传成功 · ${uploadResult.rows} 行 · ${uploadResult.date}`}
                 </div>
               )}
 

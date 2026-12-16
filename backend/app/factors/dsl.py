@@ -16,13 +16,24 @@ from __future__ import annotations
 
 import copy
 import math
-import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
 import polars as pl
+from tivelo_backtest.research.dsl import (  # noqa: F401
+    _KEYWORDS,
+    _TOKEN_RE,
+    DslError,
+    _ast_depth,
+    _collect_identifiers,
+    _const_value,
+    _Parser,
+    _safe_div,
+    _tokenize,
+)
 
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.factors.registry import factor_dependencies, factor_warmup_bars, get_factor
 
 FACTOR_COLUMN = "__dsl_factor__"
@@ -84,22 +95,6 @@ _ALL_TS_OPERATORS = TS_OPERATORS | _CHART_OPERATORS.keys()
 
 
 @dataclass
-class DslError:
-    code: str
-    message: str
-    offset: int = 0
-    detail: dict[str, Any] = field(default_factory=dict)
-
-    def to_dict(self) -> dict:
-        return {
-            "code": self.code,
-            "message": self.message,
-            "position": {"offset": self.offset, "line": 1},
-            "detail": self.detail,
-        }
-
-
-@dataclass
 class CompiledFormula:
     ok: bool
     errors: list[DslError] = field(default_factory=list)
@@ -115,202 +110,12 @@ class CompiledFormula:
 
 # ---------------------------------------------------------------- tokenizer
 
-_TOKEN_RE = re.compile(
-    r"\s*(?:(?P<num>\d+(?:\.\d+)?)|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)|(?P<op>>=|<=|==|!=|[+\-*/><(),]))"
-)
-_KEYWORDS = frozenset({"and", "or", "not"})
-
-
-def _tokenize(text: str) -> tuple[list[tuple[str, Any, int]], DslError | None]:
-    tokens: list[tuple[str, Any, int]] = []
-    pos = 0
-    while pos < len(text):
-        match = _TOKEN_RE.match(text, pos)
-        if match is None or match.end() == pos:
-            rest = text[pos:].strip()
-            if not rest:
-                break
-            return [], DslError("E014", f"语法错误: 无法识别的字符 '{rest[0]}'", offset=pos)
-        if match.group("num") is not None:
-            tokens.append(("num", float(match.group("num")), match.start("num")))
-        elif match.group("ident") is not None:
-            tokens.append(("ident", match.group("ident"), match.start("ident")))
-        else:
-            tokens.append(("op", match.group("op"), match.start("op")))
-        pos = match.end()
-    return tokens, None
-
 
 # ------------------------------------------------------------------- parser
 # AST 节点: dict(kind, value, children, offset[, _constants])
 
 
-class _Parser:
-    _CMP = frozenset({">", ">=", "<", "<=", "==", "!="})
-
-    def __init__(self, tokens: list[tuple[str, Any, int]], text: str) -> None:
-        self.tokens = tokens
-        self.text = text
-        self.index = 0
-
-    def _peek(self) -> tuple[str, Any, int] | None:
-        return self.tokens[self.index] if self.index < len(self.tokens) else None
-
-    def _next(self) -> tuple[str, Any, int]:
-        token = self.tokens[self.index]
-        self.index += 1
-        return token
-
-    def parse(self) -> tuple[dict | None, DslError | None]:
-        if not self.tokens:
-            return None, DslError("E014", "语法错误: 表达式为空", offset=0)
-        node, error = self._or_expr()
-        if error:
-            return None, error
-        if self._peek() is not None:
-            _, value, offset = self._peek()
-            return None, DslError("E014", f"语法错误: 多余的记号 '{value}'", offset=offset)
-        return node, None
-
-    def _or_expr(self):
-        left, error = self._and_expr()
-        if error:
-            return None, error
-        while (token := self._peek()) and token[0] == "ident" and token[1] == "or":
-            self._next()
-            right, error = self._and_expr()
-            if error:
-                return None, error
-            left = {"kind": "bin", "value": "or", "children": [left, right], "offset": token[2]}
-        return left, None
-
-    def _and_expr(self):
-        left, error = self._cmp_expr()
-        if error:
-            return None, error
-        while (token := self._peek()) and token[0] == "ident" and token[1] == "and":
-            self._next()
-            right, error = self._cmp_expr()
-            if error:
-                return None, error
-            left = {"kind": "bin", "value": "and", "children": [left, right], "offset": token[2]}
-        return left, None
-
-    def _cmp_expr(self):
-        left, error = self._add_expr()
-        if error:
-            return None, error
-        while (token := self._peek()) and token[0] == "op" and token[1] in self._CMP:
-            self._next()
-            right, error = self._add_expr()
-            if error:
-                return None, error
-            left = {"kind": "bin", "value": token[1], "children": [left, right], "offset": token[2]}
-        return left, None
-
-    def _add_expr(self):
-        left, error = self._mul_expr()
-        if error:
-            return None, error
-        while (token := self._peek()) and token[0] == "op" and token[1] in ("+", "-"):
-            self._next()
-            right, error = self._mul_expr()
-            if error:
-                return None, error
-            left = {"kind": "bin", "value": token[1], "children": [left, right], "offset": token[2]}
-        return left, None
-
-    def _mul_expr(self):
-        left, error = self._unary()
-        if error:
-            return None, error
-        while (token := self._peek()) and token[0] == "op" and token[1] in ("*", "/"):
-            self._next()
-            right, error = self._unary()
-            if error:
-                return None, error
-            left = {"kind": "bin", "value": token[1], "children": [left, right], "offset": token[2]}
-        return left, None
-
-    def _unary(self):
-        token = self._peek()
-        if token and token[0] == "op" and token[1] == "-":
-            self._next()
-            operand, error = self._unary()
-            if error:
-                return None, error
-            return {"kind": "unary", "value": "-", "children": [operand], "offset": token[2]}, None
-        return self._primary()
-
-    def _primary(self):
-        token = self._peek()
-        if token is None:
-            return None, DslError("E014", "语法错误: 表达式意外结束", offset=len(self.text))
-        kind, value, offset = self._next()
-        if kind == "num":
-            return {"kind": "num", "value": value, "children": [], "offset": offset}, None
-        if kind == "ident":
-            if value in _KEYWORDS:
-                return None, DslError("E014", f"语法错误: 关键字 '{value}' 不能作为操作数", offset=offset)
-            nxt = self._peek()
-            if nxt and nxt[0] == "op" and nxt[1] == "(":
-                return self._call(value, offset)
-            return {"kind": "col", "value": value, "children": [], "offset": offset}, None
-        if kind == "op" and value == "(":
-            inner, error = self._or_expr()
-            if error:
-                return None, error
-            closing = self._peek()
-            if not (closing and closing[0] == "op" and closing[1] == ")"):
-                return None, DslError("E014", "语法错误: 缺少右括号 ')'", offset=offset)
-            self._next()
-            return inner, None
-        return None, DslError("E014", f"语法错误: 意外的记号 '{value}'", offset=offset)
-
-    def _call(self, name: str, offset: int):
-        self._next()  # consume '('
-        args: list[dict] = []
-        token = self._peek()
-        if not (token and token[0] == "op" and token[1] == ")"):
-            while True:
-                arg, error = self._or_expr()
-                if error:
-                    return None, error
-                args.append(arg)
-                token = self._peek()
-                if token and token[0] == "op" and token[1] == ",":
-                    self._next()
-                    continue
-                break
-        closing = self._peek()
-        if not (closing and closing[0] == "op" and closing[1] == ")"):
-            return None, DslError("E014", f"语法错误: 函数 '{name}' 缺少右括号", offset=offset)
-        self._next()
-        return {"kind": "call", "value": name, "children": args, "offset": offset}, None
-
-
 # ---------------------------------------------------------- semantic checks
-
-
-def _ast_depth(node: dict) -> int:
-    if not node["children"]:
-        return 1
-    return 1 + max(_ast_depth(child) for child in node["children"])
-
-
-def _collect_identifiers(node: dict, found: set[str]) -> None:
-    if node["kind"] == "col":
-        found.add(node["value"])
-    for child in node["children"]:
-        _collect_identifiers(child, found)
-
-
-def _const_value(node: dict) -> float | None:
-    if node["kind"] == "num":
-        return float(node["value"])
-    if node["kind"] == "unary" and node["value"] == "-" and node["children"][0]["kind"] == "num":
-        return -float(node["children"][0]["value"])
-    return None
 
 
 def _check_call(node: dict, errors: list[DslError], *, chart: bool) -> dict[str, float]:
@@ -402,14 +207,6 @@ def _semantic_walk(
 _CMP_METHOD = {">": "gt", ">=": "ge", "<": "lt", "<=": "le", "==": "eq", "!=": "ne"}
 
 
-def _safe_div(numerator: pl.Expr, denominator: pl.Expr) -> pl.Expr:
-    return (
-        pl.when(denominator.is_not_null() & (denominator != 0))
-        .then(numerator / denominator)
-        .otherwise(None)
-    )
-
-
 def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> pl.Expr:
     """对无 over 的内层序列应用窗口逻辑; 返回值同样不挂 over。"""
     if op == "ts_mean":
@@ -453,51 +250,58 @@ def _rolling_apply(inner: pl.Expr, op: str, n: int, extra: dict[str, float]) -> 
     raise AssertionError(op)
 
 
-def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
-    """返回 (expr, needs_symbol_window, is_bool)。
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.dsl import _compile_node as _compile_shared_node
 
-    needs_symbol_window=True 表示该子树含 ts 窗口逻辑但尚未挂 over;
-    由非时序上下文的调用方挂 over("symbol"), 时序上下文继续向内传递。
-    """
-    kind = node["kind"]
-    if kind == "num":
-        return pl.lit(node["value"]), False, False
-    if kind == "col":
-        # 基准列/base 因子/虚拟因子统一以列引用; 虚拟因子由调用方物化 (运行期缺列 fail-closed)
-        return pl.col(node["value"]), False, False
-    if kind == "unary":
-        operand, needs_window, _ = _compile_node(node["children"][0])
-        if operand is None:
+    def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
+        # Chart-only operators are compiled and validated by the host.
+        return _compile_shared_node(node, compile_call=_compile_call)
+else:
+    def _compile_node(node: dict) -> tuple[pl.Expr | None, bool, bool]:
+        """返回 (expr, needs_symbol_window, is_bool)。
+
+        needs_symbol_window=True 表示该子树含 ts 窗口逻辑但尚未挂 over;
+        由非时序上下文的调用方挂 over("symbol"), 时序上下文继续向内传递。
+        """
+        kind = node["kind"]
+        if kind == "num":
+            return pl.lit(node["value"]), False, False
+        if kind == "col":
+            # 基准列/base 因子/虚拟因子统一以列引用; 虚拟因子由调用方物化 (运行期缺列 fail-closed)
+            return pl.col(node["value"]), False, False
+        if kind == "unary":
+            operand, needs_window, _ = _compile_node(node["children"][0])
+            if operand is None:
+                return None, False, False
+            return -operand, needs_window, False
+        if kind == "bin":
+            op = node["value"]
+            left, left_window, _ = _compile_node(node["children"][0])
+            right, right_window, _ = _compile_node(node["children"][1])
+            if left is None or right is None:
+                return None, False, False
+            if left_window:
+                left = left.over("symbol")
+            if right_window:
+                right = right.over("symbol")
+            if op == "+":
+                return left + right, False, False
+            if op == "-":
+                return left - right, False, False
+            if op == "*":
+                return left * right, False, False
+            if op == "/":
+                return _safe_div(left, right), False, False
+            if op in _CMP_METHOD:
+                return getattr(left, _CMP_METHOD[op])(right), False, True
+            if op == "and":
+                return left & right, False, True
+            if op == "or":
+                return left | right, False, True
             return None, False, False
-        return -operand, needs_window, False
-    if kind == "bin":
-        op = node["value"]
-        left, left_window, _ = _compile_node(node["children"][0])
-        right, right_window, _ = _compile_node(node["children"][1])
-        if left is None or right is None:
-            return None, False, False
-        if left_window:
-            left = left.over("symbol")
-        if right_window:
-            right = right.over("symbol")
-        if op == "+":
-            return left + right, False, False
-        if op == "-":
-            return left - right, False, False
-        if op == "*":
-            return left * right, False, False
-        if op == "/":
-            return _safe_div(left, right), False, False
-        if op in _CMP_METHOD:
-            return getattr(left, _CMP_METHOD[op])(right), False, True
-        if op == "and":
-            return left & right, False, True
-        if op == "or":
-            return left | right, False, True
+        if kind == "call":
+            return _compile_call(node)
         return None, False, False
-    if kind == "call":
-        return _compile_call(node)
-    return None, False, False
 
 
 def _compile_call(node: dict) -> tuple[pl.Expr | None, bool, bool]:

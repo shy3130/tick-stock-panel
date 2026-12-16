@@ -1,11 +1,11 @@
 {
   "name": "tickflow-stock-panel-frontend",
   "private": true,
-  "version": "0.4.3",
+  "version": "0.5.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "node check-distribution.mjs --sources && tsc -b && vite build && node check-distribution.mjs dist",
     "preview": "vite preview",
     "lint": "eslint .",
     "test:indices": "vitest run src/pages/Indices.test.tsx"

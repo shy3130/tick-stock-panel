@@ -6,12 +6,15 @@
 """
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import date, timedelta
 
 import polars as pl
+import pytest
 from polars.testing import assert_frame_equal
 
-from app.tickflow.repository import KlineRepository
+from app.services.heavy_job_limiter import shared_heavy_job_limiter
+from app.tickflow.repository import DataStore, KlineRepository
 
 SYM = "600001.SH"
 
@@ -91,6 +94,31 @@ def test_get_daily_cache_path_matches_scan_path():
     )
 
 
+@pytest.mark.parametrize("columns", [None, ["date", "close"]])
+def test_get_daily_reads_local_rows_in_normal_job_with_cold_cache(tmp_path, columns):
+    raw = _raw_frame(days=3)
+    with closing(DataStore(tmp_path)) as store:
+        repo = KlineRepository(store)
+        repo.append_enriched(raw)
+        with shared_heavy_job_limiter.slot("normal"):
+            result = repo.get_daily_asset("stock", SYM, raw["date"][0], raw["date"][-1], columns, refresh_latest=False)
+    assert_frame_equal(result.select("date", "close"), raw.select("date", "close"))
+
+
+def test_get_daily_cold_detail_keeps_indicators_for_single_stored_bar(tmp_path):
+    raw = _raw_frame(days=1)
+    day = raw["date"][0]
+    with closing(DataStore(tmp_path)) as store:
+        instruments = pl.DataFrame({"symbol": [SYM], "name": ["测试股"], "float_shares": [10_000_000]})
+        instruments.write_parquet(tmp_path / "instruments" / "instruments.parquet")
+        repo = KlineRepository(store)
+        repo.append_enriched(raw)
+        repo.rebuild_views()
+        detail = repo.get_daily_asset("stock", SYM, day, day)
+    assert detail["turnover_rate"].item() == 10.0
+    assert "ma5" in detail.columns
+
+
 def test_get_daily_falls_back_to_scan_when_cache_does_not_cover_start():
     raw = _raw_frame()
     dates = raw["date"].to_list()
@@ -125,6 +153,36 @@ def test_get_daily_with_columns_reuses_history_cache_and_overlays_latest():
     assert projected.columns == ["date", "close"]
     assert projected.height == hist.filter((pl.col("date") >= start) & (pl.col("date") <= end)).height
     assert projected.filter(pl.col("date") == end)["close"].item() == 99.5
+
+
+def test_daily_batch_cold_event_prices_match_detail_and_survive_sparse_live_row():
+    raw = _raw_frame()
+    repo, _ = _bare_repo(raw)
+    repo.get_instruments = lambda: pl.DataFrame({"symbol": [SYM], "name": ["测试股"]})
+    dates = raw["date"].to_list()
+    start, end = dates[-8], dates[-1]
+    columns = ["symbol", "date", "close", "raw_low", "raw_close", "limit_down_price"]
+    scans = []
+
+    def scan(symbols, since, until, projection):
+        scans.append((symbols, since))
+        rows = raw.filter(pl.col("date").is_between(since, until))
+        return rows if projection is None else rows.select(c for c in projection if c in rows.columns)
+
+    repo._scan_daily_batch = scan
+    detail = repo.get_daily(SYM, start, end).select(columns)
+    assert detail["limit_down_price"][0] is not None
+    assert_frame_equal(repo.get_daily_batch([SYM], start, end, columns), detail)
+    assert len(scans) == 1 and scans[0][1] < start
+
+    repo._enriched_history_cache = repo._compute_enriched_range(raw)
+    repo._enriched_history_start = dates[0]
+    latest = raw.tail(1).select("symbol", "date", "close", "raw_low", "raw_close")
+    repo.get_enriched_latest = lambda **kwargs: (latest, end)
+    cached = repo.get_daily_batch([SYM], start, end, columns)
+    assert_frame_equal(cached.head(7), detail.head(7))
+    assert cached["limit_down_price"][-1] is None
+    assert len(scans) == 1
 
 
 def test_date_partition_files_prunes_range_and_handles_legacy_layouts(tmp_path):

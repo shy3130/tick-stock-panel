@@ -16,39 +16,52 @@ import { LightweightIntraday, type LightweightIntradayProps } from './Lightweigh
 const IndicatorManager = lazy(() => import('./IndicatorManager').then(m => ({ default: m.IndicatorManager })))
 const EMPTY_ROWS: object[] = []
 
-function useIndicators(symbol: string, view: IndicatorView, sourceRows: readonly object[], revision?: string | number) {
+function useIndicators(
+  symbol: string,
+  libraryView: IndicatorView,
+  sourceRows: readonly object[],
+  revision?: string | number,
+  evalTimeframe: IndicatorView = libraryView,
+  periodCode?: number,
+) {
   const queryClient = useQueryClient()
   const library = useQuery({ queryKey: QK.chartIndicatorLibrary, queryFn: loadChartIndicatorLibrary, staleTime: 10_000, retry: 1 })
-  const definitions = useMemo(() => resolveChartIndicators(library.data?.library, view), [library.data?.library, view])
-  const visibleIds = useMemo(() => new Set(library.data?.library.views[view].filter(s => s.visible !== false).map(s => s.id)), [library.data?.library, view])
+  const definitions = useMemo(() => resolveChartIndicators(library.data?.library, libraryView), [library.data?.library, libraryView])
+  const visibleIds = useMemo(() => new Set(library.data?.library.views[libraryView].filter(s => s.visible !== false).map(s => s.id)), [library.data?.library, libraryView])
   const expectedSubplots = useMemo(
     () => definitions.filter(d => visibleIds.has(d.id) && d.pane === 'sub').length,
     [definitions, visibleIds],
   )
   const active = definitions.length > 0
-  const bars = useMemo(() => active ? indicatorBars(sourceRows, view) : [], [sourceRows, view, active])
+  const bars = useMemo(() => active ? indicatorBars(sourceRows, evalTimeframe) : [], [sourceRows, evalTimeframe, active])
   const program = useMemo(() => JSON.stringify(definitions), [definitions])
   const source = `${indicatorSourceIdentity(sourceRows)}:${revision ?? ''}`
-  const snapshot = useMemo(() => ({ symbol, view, program, source,
-    body: { symbol, timeframe: view, definitions, rows: bars } satisfies IndicatorEvaluationRequest,
-  }), [symbol, view, program, source, bars])
+  const snapshot = useMemo(() => ({ symbol, view: evalTimeframe, program, source, periodCode,
+    body: {
+      symbol,
+      timeframe: evalTimeframe,
+      ...(periodCode != null ? { period_code: periodCode } : {}),
+      definitions,
+      rows: bars,
+    } satisfies IndicatorEvaluationRequest,
+  }), [symbol, evalTimeframe, program, source, periodCode, definitions, bars])
   const [ready, setReady] = useState(snapshot)
   useEffect(() => {
     // 命中前端缓存时零延迟切入，避免来回切股时副图闪退；未缓存时保留短防抖合并快切。
-    if (queryClient.getQueryData(QK.chartIndicatorValues(snapshot.symbol, snapshot.view, snapshot.program, snapshot.source)) !== undefined) {
+    if (queryClient.getQueryData(QK.chartIndicatorValues(snapshot.symbol, snapshot.view, snapshot.program, snapshot.source, snapshot.periodCode)) !== undefined) {
       setReady(snapshot)
       return
     }
     const timer = setTimeout(() => setReady(snapshot), 60)
     return () => clearTimeout(timer)
   }, [queryClient, snapshot])
-  const sameContext = ready.symbol === symbol && ready.view === view && ready.program === program
+  const sameContext = ready.symbol === symbol && ready.view === evalTimeframe && ready.program === program && ready.periodCode === periodCode
   const values = useQuery({
-    queryKey: QK.chartIndicatorValues(ready.symbol, ready.view, ready.program, ready.source),
+    queryKey: QK.chartIndicatorValues(ready.symbol, ready.view, ready.program, ready.source, ready.periodCode),
     queryFn: ({ signal }) => api.evaluateChartIndicators(ready.body, signal),
     enabled: sameContext && !!symbol && ready.body.rows.length > 0 && ready.body.definitions.length > 0 && visibleIds.size > 0,
     staleTime: Infinity, gcTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
-    placeholderData: (previous, query) => query?.queryKey[1] === symbol && query.queryKey[2] === view && query.queryKey[3] === program
+    placeholderData: (previous, query) => query?.queryKey[1] === symbol && query.queryKey[2] === evalTimeframe && query.queryKey[3] === program && (query.queryKey[5] as number | undefined) === periodCode
       && previous?.times[0] === ready.body.rows[0]?.time && previous.times.length <= ready.body.rows.length ? previous : undefined,
   })
   // 绘图显隐不改变计算程序，复用相同结果即时切换，也避免其他副图随点击闪烁。
@@ -59,7 +72,7 @@ function useIndicators(symbol: string, view: IndicatorView, sourceRows: readonly
 }
 
 type State = ReturnType<typeof useIndicators>
-function IndicatorControls({ state, symbol, view, rows, notice }: { state: State; symbol: string; view: IndicatorView; rows: readonly object[]; notice?: ReactNode }) {
+function IndicatorControls({ state, symbol, view, rows, notice, evalTimeframe, periodCode }: { state: State; symbol: string; view: IndicatorView; rows: readonly object[]; notice?: ReactNode; evalTimeframe?: IndicatorView; periodCode?: number }) {
   const [editor, setEditor] = useState<{ id?: string } | null>(null)
   const queryClient = useQueryClient()
   const savingVisibility = useIsMutating({ mutationKey: QK.chartIndicatorLibrary }) > 0
@@ -114,7 +127,7 @@ function IndicatorControls({ state, symbol, view, rows, notice }: { state: State
       {notice && <div className="basis-full">{notice}</div>}
       {editor && state.library.data && <Suspense fallback={<span role="status" className="basis-full px-3 text-xs text-secondary">正在打开指标编辑器…</span>}>
       <IndicatorManager key={`${symbol}:${view}`} initial={state.library.data} initialId={editor.id} symbol={symbol} view={view}
-        sourceRows={rows} onClose={() => setEditor(null)} />
+        evalTimeframe={evalTimeframe} periodCode={periodCode} sourceRows={rows} onClose={() => setEditor(null)} />
       </Suspense>}
     </div>
   </>
@@ -122,14 +135,15 @@ function IndicatorControls({ state, symbol, view, rows, notice }: { state: State
 
 export function CustomDaily(props: DailyChartProps) {
   const source = props.indicatorRows ?? EMPTY_ROWS
-  const state = useIndicators(props.symbol ?? '', 'daily', source, props.indicatorRevision)
+  const evalTimeframe: IndicatorView = props.timeMode === 'minute' ? 'minute' : 'daily'
+  const state = useIndicators(props.symbol ?? '', 'daily', source, props.indicatorRevision, evalTimeframe, props.periodCode)
   const volumeCompare = useMemo(() => Object.fromEntries((state.library.data?.library.views.daily ?? [])
     .flatMap(selection => selection.volume_compare ? [[selection.id, selection.volume_compare]] : [])), [state.library.data?.library])
   // 画布 height 严格按已到位副图计算，保证主图蜡烛高度不拉伸；未到位副图通过底部留白占位，防止外框/滚动高度跳变。
   const subplots = state.result?.results.filter(r => r.pane === 'sub').length ?? 0
   const reservedBottomSpace = Math.max(0, state.expectedSubplots - subplots) * CHART_LAYOUT.subPaneSlot
   return <>
-    <IndicatorControls state={state} symbol={props.symbol ?? ''} view="daily" rows={source} />
+    <IndicatorControls state={state} symbol={props.symbol ?? ''} view="daily" rows={source} evalTimeframe={evalTimeframe} periodCode={props.periodCode} />
     {props.data.length > 0 && <LightweightDaily {...props} mainTimeAxis showMA={false} activeIndicators={[]}
       height={(props.height ?? 480) + subplots * CHART_LAYOUT.subPaneSlot}
       reservedBottomSpace={reservedBottomSpace}

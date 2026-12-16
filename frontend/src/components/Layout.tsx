@@ -530,7 +530,7 @@ export function Layout() {
     refreshedMinuteJob.current = latestDataJob.id
     // 复用常驻的任务轮询, 离开数据页后补拉结束也会刷新; 取消/失败可能已写入部分数据。
     // 清掉列表增量游标，让下一次查询也能读回上次末根之前补入的早盘。
-    qc.resetQueries({ queryKey: QK.minuteBatch(), exact: true })
+    qc.resetQueries({ queryKey: QK.minuteBatch() })
     qc.invalidateQueries({ predicate: q => q.queryKey[0] !== QK.minuteBatch()[0] && MINUTE_DATA_QUERY_PREFIXES.has(String(q.queryKey[0])) })
     qc.invalidateQueries({ queryKey: QK.dataStatus })
   }, [latestDataJob?.id, latestDataJob?.status, qc])
@@ -556,6 +556,15 @@ export function Layout() {
     enabled: sidebarIndexes.length > 0,
     placeholderData: (prev) => prev,
   })
+  const hasMinuteCap = Boolean(matrix?.capabilities?.find(c => c.id === 'minute')?.usable)
+  const sidebarIndexItems = useMemo(() => {
+    const bySymbol = new Map((sidebarIndexQuotes?.rows ?? []).map(q => [q.symbol, q]))
+    return sidebarIndexes.map(item => ({
+      symbol: item.symbol,
+      name: item.name,
+      quote: bySymbol.get(item.symbol) ?? null,
+    }))
+  }, [sidebarIndexes, sidebarIndexQuotes?.rows])
 
   // SSE: 行情更新时自动刷新相关 queries + 告警通知
   useQuoteStream(realtimeEnabled, prefs?.sse_refresh_pages)
@@ -972,7 +981,18 @@ export function Layout() {
                   </div>
                 )}
               {!isWatchlistMode && (!realtimeUnavailable || !!realtimeProviderName) && (
-                <SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />
+                <ExtensionSlot
+                  name="layout.market.extra"
+                  context={{
+                    indexes: sidebarIndexItems,
+                    quoteMode,
+                    realtimeEnabled,
+                    isTrading,
+                    hasMinuteCap,
+                  }}
+                  fallback={<SidebarIndexQuotes rows={sidebarIndexQuotes?.rows} items={sidebarIndexes} />}
+                  compact
+                />
               )}
             </section>
           )}

@@ -1,13 +1,11 @@
-import { useMemo, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { AnimatePresence, motion } from 'framer-motion'
-import { ArrowRight, Plus, Search, X } from 'lucide-react'
+import { useMemo } from 'react'
+import { ArrowRight, Plus, X } from 'lucide-react'
 import type { CustomSignalCondition, CustomSignalFieldGroup } from '@/lib/api'
-import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
+import { GroupedFieldPicker, type FieldPickerGroup, type FieldPickerOption } from '@/components/GroupedFieldPicker'
 
 // 多行「字段 + 运算符 + 值」条件编辑器 (受控), 从自定义信号弹窗提取共用:
 //   - 自定义信号 (CustomSignalDialog): 完整形态, 含「前N日」偏移
-//   - 策略设置·叠加条件 (StrategySettingsDialog): hideDays 隐藏偏移
+//   - 策略设置·叠加条件 (StrategySettingsDialog): 支持字段选择 + 偏移
 // 条件语义与后端 custom_signals / overlay_filter 同构: 多行 AND、字符串字段
 // 仅 contains/==/!=、数值字段六种比较运算符。
 export const OP_LABELS: Record<string, string> = { contains: '包含' }
@@ -19,7 +17,7 @@ export interface ConditionEditorOptions {
   operators?: string[]
   stringOperators?: string[]
   maxDays?: number
-  /** 隐藏「前N日」偏移控件 (叠加条件不支持偏移, 始终当日值) */
+  /** 隐藏「前N日」偏移控件 (不需要偏移时始终当日值) */
   hideDays?: boolean
 }
 
@@ -37,6 +35,130 @@ interface Props {
   allowEmpty?: boolean
 }
 
+function isExtFieldKey(key: string): boolean {
+  return key.startsWith('ext_')
+}
+
+function splitExtLabel(raw: string): { tableLabel: string; fieldLabel: string } {
+  const idx = raw.indexOf('·')
+  if (idx > 0 && idx < raw.length - 1) {
+    return { tableLabel: raw.slice(0, idx).trim(), fieldLabel: raw.slice(idx + 1).trim() }
+  }
+  return { tableLabel: '扩展数据', fieldLabel: raw }
+}
+
+function formatTriggerLabel(key: string, fields: readonly { key: string; label: string }[]): string {
+  const raw = fields.find(f => f.key === key)?.label ?? key
+  if (isExtFieldKey(key) && raw.includes('·')) {
+    const { tableLabel, fieldLabel } = splitExtLabel(raw)
+    return `${tableLabel} · ${fieldLabel}`
+  }
+  return raw
+}
+
+/**
+ * 将 /api/custom-signals/options 的分组整理为与策略页「条件过滤」一致的分组视图：
+ * - 扩展数据字段（数值 + 字符串）按表名合并分组并置顶，带数据库图标与「扩展」标签；
+ * - 内置行情/指标/因子分组紧随其后，每项显示类型标签（数值/文本）与字段 key 副标题。
+ */
+function buildConditionPickerGroups(
+  fields: readonly { key: string; label: string }[],
+  groups: readonly CustomSignalFieldGroup[] | undefined,
+  stringFields: readonly string[],
+): FieldPickerGroup[] {
+  const strSet = new Set(stringFields)
+  const labelMap = new Map(fields.map(f => [f.key, f.label]))
+
+  const normalizeEntry = (entry: string | { key: string; label: string }) =>
+    typeof entry === 'string'
+      ? { key: entry, label: labelMap.get(entry) ?? entry }
+      : entry
+
+  const extByTable = new Map<string, FieldPickerOption[]>()
+  const extSeen = new Set<string>()
+  const addExtOption = (f: { key: string; label: string }) => {
+    if (extSeen.has(f.key)) return
+    extSeen.add(f.key)
+    const { tableLabel, fieldLabel } = splitExtLabel(f.label)
+    const arr = extByTable.get(tableLabel) ?? []
+    arr.push({
+      id: f.key,
+      label: fieldLabel,
+      typeTag: strSet.has(f.key) ? '文本' : '数值',
+      kind: 'ext',
+    })
+    extByTable.set(tableLabel, arr)
+  }
+
+  const otherGroups: FieldPickerGroup[] = []
+
+  if (groups && groups.length > 0) {
+    for (let gi = 0; gi < groups.length; gi++) {
+      const g = groups[gi]
+      const gKey = g.key ?? `g_${gi}`
+      const isExtGroup = gKey === 'factor:扩展数据' || gKey === 'ext_string'
+      const regularOptions: FieldPickerOption[] = []
+
+      for (const rawEntry of g.fields as Array<string | { key: string; label: string }>) {
+        const f = normalizeEntry(rawEntry)
+        if (isExtGroup || isExtFieldKey(f.key)) {
+          addExtOption(f)
+        } else {
+          regularOptions.push({
+            id: f.key,
+            label: f.label,
+            sublabel: f.key !== f.label ? f.key : undefined,
+            typeTag: strSet.has(f.key) ? '文本' : '数值',
+            kind: 'builtin',
+          })
+        }
+      }
+
+      if (regularOptions.length > 0) {
+        otherGroups.push({
+          key: gKey,
+          label: g.label,
+          kind: 'builtin',
+          options: regularOptions,
+        })
+      }
+    }
+  } else {
+    const regularOptions: FieldPickerOption[] = []
+    for (const f of fields) {
+      if (isExtFieldKey(f.key)) {
+        addExtOption(f)
+      } else {
+        regularOptions.push({
+          id: f.key,
+          label: f.label,
+          sublabel: f.key !== f.label ? f.key : undefined,
+          typeTag: strSet.has(f.key) ? '文本' : '数值',
+          kind: 'builtin',
+        })
+      }
+    }
+    if (regularOptions.length > 0) {
+      otherGroups.push({
+        key: 'all',
+        label: extByTable.size > 0 ? '内置指标' : '',
+        kind: 'builtin',
+        options: regularOptions,
+      })
+    }
+  }
+
+  const extGroups: FieldPickerGroup[] = [...extByTable.entries()].map(([tableLabel, options]) => ({
+    key: `ext:${tableLabel}`,
+    label: tableLabel,
+    badge: '扩展',
+    kind: 'ext',
+    options,
+  }))
+
+  return [...extGroups, ...otherGroups]
+}
+
 export function ConditionEditor({ conditions, onChange, options, max = 8, title, headerExtra, allowEmpty = false }: Props) {
   const {
     fields, groups, stringFields,
@@ -44,6 +166,11 @@ export function ConditionEditor({ conditions, onChange, options, max = 8, title,
     stringOperators = ['contains', '==', '!='],
     maxDays = 60, hideDays = false,
   } = options
+
+  const pickerGroups = useMemo(
+    () => buildConditionPickerGroups(fields, groups, stringFields),
+    [fields, groups, stringFields],
+  )
 
   const updateCond = (idx: number, patch: Partial<CustomSignalCondition>) =>
     onChange(conditions.map((c, i) => i === idx ? { ...c, ...patch } : c))
@@ -92,7 +219,16 @@ export function ConditionEditor({ conditions, onChange, options, max = 8, title,
 
               {/* 左操作数: 前N日 + 字段(弹出选择) */}
               {!hideDays && <DaysInput value={c.leftDays ?? 0} max={maxDays} onChange={v => updateCond(i, { leftDays: v })} />}
-              <FieldPicker value={c.left} fields={fields} groups={groups} onChange={v => changeLeft(i, v)} />
+              <GroupedFieldPicker
+                selectedId={c.left}
+                selectedLabel={formatTriggerLabel(c.left, fields)}
+                selectedIsExt={isExtFieldKey(c.left)}
+                groups={pickerGroups}
+                onSelect={v => changeLeft(i, v)}
+                title="选择字段"
+                searchPlaceholder="搜索扩展表、指标或因子名，如 人气 / 概念 / 涨幅…"
+                triggerClassName="min-w-[120px] max-w-[220px]"
+              />
 
               {/* 运算符: 字符串字段为 包含/等于/不等于 */}
               <select value={c.op} onChange={e => updateCond(i, { op: e.target.value })} className="w-11 h-7 px-0.5 rounded bg-base border border-border text-[11px] font-mono text-foreground text-center focus:outline-none focus:border-accent/50">
@@ -105,9 +241,15 @@ export function ConditionEditor({ conditions, onChange, options, max = 8, title,
                   placeholder="概念/行业名, 如 AI" maxLength={64}
                   className="flex-1 min-w-0 h-7 px-1.5 rounded bg-base border border-border text-[11px] text-foreground focus:outline-none focus:border-accent/50" />
               ) : (
-                <RightValueInput cond={c} fields={fields} groups={groups} maxDays={maxDays} hideDays={hideDays}
+                <RightValueInput
+                  cond={c}
+                  fields={fields}
+                  pickerGroups={pickerGroups}
+                  maxDays={maxDays}
+                  hideDays={hideDays}
                   onChangeRight={v => updateCond(i, { right: v })}
-                  onChangeDays={v => updateCond(i, { rightDays: v })} />
+                  onChangeDays={v => updateCond(i, { rightDays: v })}
+                />
               )}
 
               {(conditions.length > 1 || allowEmpty) && (
@@ -120,125 +262,6 @@ export function ConditionEditor({ conditions, onChange, options, max = 8, title,
         })}
       </div>
     </div>
-  )
-}
-
-// ── 字段选择器: 搜索 + 分组居中对话框 ───────────────────
-
-function FieldPicker({ value, fields, groups, onChange }: {
-  value: string
-  fields: { key: string; label: string }[]
-  groups?: CustomSignalFieldGroup[]
-  onChange: (v: string) => void
-}) {
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const backdrop = useDialogBackdrop(() => setOpen(false))
-  const selectedLabel = fields.find(f => f.key === value)?.label ?? value
-
-  const filteredGroups = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q || !groups) return groups
-    return groups
-      .map(g => ({ ...g, fields: g.fields.filter(f => f.label.toLowerCase().includes(q) || f.key.toLowerCase().includes(q)) }))
-      .filter(g => g.fields.length > 0)
-  }, [groups, query])
-
-  const filteredFields = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q || filteredGroups) return fields
-    return fields.filter(f => f.label.toLowerCase().includes(q) || f.key.toLowerCase().includes(q))
-  }, [fields, query, filteredGroups])
-
-  return (
-    <>
-      <button
-        type="button"
-        onClick={() => { setQuery(''); setOpen(true) }}
-        className="min-w-[80px] max-w-[180px] h-7 px-1.5 rounded bg-base border border-border text-[11px] text-foreground text-left hover:border-accent/40 transition-colors cursor-pointer truncate"
-      >
-        {selectedLabel}
-      </button>
-      {createPortal(
-        <AnimatePresence>
-          {open && (
-            <motion.div
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4"
-              {...backdrop}
-            >
-              <motion.div
-                initial={{ opacity: 0, scale: 0.95, y: 10 }}
-                animate={{ opacity: 1, scale: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.95, y: 10 }}
-                transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
-                className="w-full max-w-sm bg-surface border border-border/50 rounded-2xl shadow-2xl flex flex-col overflow-hidden max-h-[70vh]"
-                onClick={e => e.stopPropagation()}
-              >
-                {/* 标题 + 搜索 */}
-                <div className="p-3 border-b border-border/50 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-foreground">选择字段</span>
-                    <button onClick={() => setOpen(false)} className="rounded p-1 text-muted hover:bg-elevated hover:text-foreground transition-colors">
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2 px-2.5 h-8 rounded-btn bg-base border border-border">
-                    <Search className="h-3.5 w-3.5 text-muted shrink-0" />
-                    <input
-                      autoFocus
-                      value={query}
-                      onChange={e => setQuery(e.target.value)}
-                      placeholder="搜索字段…"
-                      className="flex-1 bg-transparent text-xs text-foreground focus:outline-none"
-                    />
-                    {query && <button onClick={() => setQuery('')} className="text-muted hover:text-foreground"><X className="h-3 w-3" /></button>}
-                  </div>
-                </div>
-                {/* 分组列表 */}
-                <div className="flex-1 overflow-y-auto p-2">
-                  {filteredGroups ? (
-                    filteredGroups.length > 0 ? filteredGroups.map(g => (
-                      <div key={g.key} className="mb-1">
-                        <div className="px-2 py-1 text-[10px] text-muted/60 font-medium">{g.label}</div>
-                        {g.fields.map(f => (
-                          <button
-                            key={f.key}
-                            onClick={() => { onChange(f.key); setOpen(false) }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition-colors ${
-                              f.key === value ? 'bg-accent/10 text-accent' : 'text-foreground/80 hover:bg-elevated'
-                            }`}
-                          >
-                            {f.label}
-                          </button>
-                        ))}
-                      </div>
-                    )) : (
-                      <div className="px-3 py-8 text-center text-xs text-muted">无匹配字段</div>
-                    )
-                  ) : (
-                    filteredFields.map(f => (
-                      <button
-                        key={f.key}
-                        onClick={() => { onChange(f.key); setOpen(false) }}
-                        className={`w-full text-left px-2.5 py-1.5 rounded text-xs transition-colors ${
-                          f.key === value ? 'bg-accent/10 text-accent' : 'text-foreground/80 hover:bg-elevated'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    ))
-                  )}
-                </div>
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>,
-        document.body,
-      )}
-    </>
   )
 }
 
@@ -288,10 +311,10 @@ function DaysInput({ value, max, onChange }: { value: number; max: number; onCha
 
 // ── 右操作数: 字段(弹出) / 常量 切换 ─────────────────────
 
-function RightValueInput({ cond, fields, groups, maxDays, hideDays, onChangeRight, onChangeDays }: {
+function RightValueInput({ cond, fields, pickerGroups, maxDays, hideDays, onChangeRight, onChangeDays }: {
   cond: CustomSignalCondition
   fields: { key: string; label: string }[]
-  groups?: CustomSignalFieldGroup[]
+  pickerGroups: readonly FieldPickerGroup[]
   maxDays: number
   hideDays?: boolean
   onChangeRight: (v: string) => void
@@ -309,7 +332,16 @@ function RightValueInput({ cond, fields, groups, maxDays, hideDays, onChangeRigh
       {isField ? (
         <>
           {!hideDays && <DaysInput value={cond.rightDays ?? 0} max={maxDays} onChange={onChangeDays} />}
-          <FieldPicker value={fieldValue} fields={fields} groups={groups} onChange={v => onChangeRight(`field:${v}`)} />
+          <GroupedFieldPicker
+            selectedId={fieldValue}
+            selectedLabel={formatTriggerLabel(fieldValue, fields)}
+            selectedIsExt={isExtFieldKey(fieldValue)}
+            groups={pickerGroups}
+            onSelect={v => onChangeRight(`field:${v}`)}
+            title="选择字段"
+            searchPlaceholder="搜索扩展表、指标或因子名，如 人气 / 概念 / 涨幅…"
+            triggerClassName="min-w-[110px] max-w-[200px]"
+          />
           <button onClick={() => onChangeRight('0')} title="切换为数字" className="p-0.5 rounded text-muted hover:text-accent cursor-pointer shrink-0">
             <ArrowRight className="h-3 w-3 rotate-90" />
           </button>

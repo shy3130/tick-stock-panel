@@ -638,7 +638,7 @@ export function ReviewPage() {
                     <div className="mt-1.5 flex items-center justify-between">
                       <span className="text-[9px] text-muted/70">
                         {promptText.length.toLocaleString()} / 32,000 字符
-                        {promptCustomized && ' · 自定义后不再跟随版本默认模板更新'}
+                        {promptCustomized && ' · 自定义后不再跟随默认模板更新，系统仍会自动附加客观分析合规约束'}
                       </span>
                       <div className="flex items-center gap-1.5">
                         <button
@@ -1347,8 +1347,6 @@ function _DtSeatList({ seats, onOpenStock }: {
     </div>
   )
 }
-
-/** 追高风险阈值: 60日回测高开≥5%子集当日开盘买 -1.97% (温和高开才是名单 alpha 来源) */
 
 export function DragonTigerCard({ date, onOpenStock }: {
   date?: string

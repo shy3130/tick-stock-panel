@@ -45,6 +45,7 @@ from app.backtest.mining import (
     validation_config_for_profile,
 )
 from app.backtest.robust_optimizer import robust_score
+from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.backtest.strategy import (
     BacktestResultPolicy,
     ResolvedFeaturePlan,
@@ -708,54 +709,47 @@ def run_mining_runtime(
     }
 
 
-def attach_single_forward_return(
-    panel: pl.DataFrame,
-    *,
-    start: date,
-    end: date,
-    horizon: int,
-    trading_dates: Sequence[date],
-    factor_names: Sequence[str],
-    target_column: str = "_next_return",
-    assume_unique_symbol_date: bool = False,
-) -> pl.DataFrame:
-    """Materialize exactly one global-axis forward label and its endpoint date."""
-    if horizon <= 0:
-        raise ValueError("forward horizon must be positive")
-    names = tuple(str(name) for name in factor_names)
-    required = {"symbol", "date", "close", *names}
-    missing = sorted(required - set(panel.columns))
-    if missing:
-        raise ValueError(f"factor panel is missing required columns: {missing}")
-    dates = tuple(sorted(dict.fromkeys(
-        value for value in trading_dates if start <= value <= end
-    )))
-    if not dates:
-        raise ValueError("mining date range has no trading dates")
-
-    valid_rows = (
-        (pl.col("date") >= start)
-        & (pl.col("date") <= end)
-        & pl.col("close").is_not_null()
-        & (pl.col("close") > 0)
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.factor_metrics import (
+        attach_single_forward_return as attach_single_forward_return,
     )
-    if assume_unique_symbol_date:
-        invalid_count = panel.select((~valid_rows).sum()).item()
-        if invalid_count:
-            raise ValueError("prevalidated mining panel contains invalid price rows")
-        scoped = panel.select([
-            "symbol",
-            "date",
-            "close",
-            *(
-                pl.col(name).cast(pl.Float32, strict=False).alias(name)
-                for name in names
-            ),
-        ])
-    else:
-        scoped = (
-            panel.filter(valid_rows)
-            .select([
+else:
+    def attach_single_forward_return(
+        panel: pl.DataFrame,
+        *,
+        start: date,
+        end: date,
+        horizon: int,
+        trading_dates: Sequence[date],
+        factor_names: Sequence[str],
+        target_column: str = "_next_return",
+        assume_unique_symbol_date: bool = False,
+    ) -> pl.DataFrame:
+        """Materialize exactly one global-axis forward label and its endpoint date."""
+        if horizon <= 0:
+            raise ValueError("forward horizon must be positive")
+        names = tuple(str(name) for name in factor_names)
+        required = {"symbol", "date", "close", *names}
+        missing = sorted(required - set(panel.columns))
+        if missing:
+            raise ValueError(f"factor panel is missing required columns: {missing}")
+        dates = tuple(sorted(dict.fromkeys(
+            value for value in trading_dates if start <= value <= end
+        )))
+        if not dates:
+            raise ValueError("mining date range has no trading dates")
+
+        valid_rows = (
+            (pl.col("date") >= start)
+            & (pl.col("date") <= end)
+            & pl.col("close").is_not_null()
+            & (pl.col("close") > 0)
+        )
+        if assume_unique_symbol_date:
+            invalid_count = panel.select((~valid_rows).sum()).item()
+            if invalid_count:
+                raise ValueError("prevalidated mining panel contains invalid price rows")
+            scoped = panel.select([
                 "symbol",
                 "date",
                 "close",
@@ -764,58 +758,70 @@ def attach_single_forward_return(
                     for name in names
                 ),
             ])
-            .unique(subset=["symbol", "date"], keep="last")
-        )
-    date_dtype = scoped.schema["date"]
-    target_date_column = "_target_date"
-    if len(dates) > horizon:
-        date_map = pl.DataFrame({
-            "date": dates[:-horizon],
-            target_date_column: dates[horizon:],
-        }).with_columns(
-            pl.col("date").cast(date_dtype),
-            pl.col(target_date_column).cast(date_dtype),
-        )
-    else:
-        date_map = pl.DataFrame(
-            schema={"date": date_dtype, target_date_column: date_dtype}
-        )
-    prices = scoped.select("symbol", "date", "close")
-    lookup = prices.select(
-        "symbol",
-        pl.col("date").alias(target_date_column),
-        pl.col("close").alias("_target_close"),
-    )
-    labels = (
-        prices.join(date_map, on="date", how="left")
-        .join(lookup, on=["symbol", target_date_column], how="left")
-        .select(
+        else:
+            scoped = (
+                panel.filter(valid_rows)
+                .select([
+                    "symbol",
+                    "date",
+                    "close",
+                    *(
+                        pl.col(name).cast(pl.Float32, strict=False).alias(name)
+                        for name in names
+                    ),
+                ])
+                .unique(subset=["symbol", "date"], keep="last")
+            )
+        date_dtype = scoped.schema["date"]
+        target_date_column = "_target_date"
+        if len(dates) > horizon:
+            date_map = pl.DataFrame({
+                "date": dates[:-horizon],
+                target_date_column: dates[horizon:],
+            }).with_columns(
+                pl.col("date").cast(date_dtype),
+                pl.col(target_date_column).cast(date_dtype),
+            )
+        else:
+            date_map = pl.DataFrame(
+                schema={"date": date_dtype, target_date_column: date_dtype}
+            )
+        prices = scoped.select("symbol", "date", "close")
+        lookup = prices.select(
             "symbol",
-            "date",
-            pl.when(pl.col("_target_close").is_not_null())
-            .then(pl.col("_target_close") / pl.col("close") - 1.0)
-            .otherwise(None)
-            .cast(pl.Float32)
-            .alias(target_column),
-            target_date_column,
+            pl.col("date").alias(target_date_column),
+            pl.col("close").alias("_target_close"),
         )
-    )
-    if assume_unique_symbol_date:
-        labels = labels.sort(["date", "symbol"])
-        if (
-            not labels.get_column("symbol").equals(scoped.get_column("symbol"))
-            or not labels.get_column("date").equals(scoped.get_column("date"))
-        ):
-            raise ValueError("prevalidated mining panel is not sorted by date and symbol")
-        return scoped.select(["symbol", "date", *names]).hstack([
-            labels.get_column(target_column),
-            labels.get_column(target_date_column),
-        ])
-    return (
-        scoped.select(["symbol", "date", *names])
-        .join(labels, on=["symbol", "date"], how="left")
-        .sort(["date", "symbol"])
-    )
+        labels = (
+            prices.join(date_map, on="date", how="left")
+            .join(lookup, on=["symbol", target_date_column], how="left")
+            .select(
+                "symbol",
+                "date",
+                pl.when(pl.col("_target_close").is_not_null())
+                .then(pl.col("_target_close") / pl.col("close") - 1.0)
+                .otherwise(None)
+                .cast(pl.Float32)
+                .alias(target_column),
+                target_date_column,
+            )
+        )
+        if assume_unique_symbol_date:
+            labels = labels.sort(["date", "symbol"])
+            if (
+                not labels.get_column("symbol").equals(scoped.get_column("symbol"))
+                or not labels.get_column("date").equals(scoped.get_column("date"))
+            ):
+                raise ValueError("prevalidated mining panel is not sorted by date and symbol")
+            return scoped.select(["symbol", "date", *names]).hstack([
+                labels.get_column(target_column),
+                labels.get_column(target_date_column),
+            ])
+        return (
+            scoped.select(["symbol", "date", *names])
+            .join(labels, on=["symbol", "date"], how="left")
+            .sort(["date", "symbol"])
+        )
 
 
 def _decode_runtime_request(
@@ -1275,81 +1281,87 @@ def _build_artifacts(
     }, refinement_summary
 
 
-def _factor_metric(
-    train: pl.DataFrame,
-    factor_name: str,
-    target_column: str,
-) -> FactorMetric:
-    scoped = train.select("date", "symbol", factor_name, target_column)
-    finite_factor = pl.col(factor_name).is_not_null() & pl.col(factor_name).is_finite()
-    eligible = scoped.filter(
-        finite_factor
-        & pl.col(target_column).is_not_null()
-        & pl.col(target_column).is_finite()
+if HAS_SHARED_RESEARCH:
+    from tivelo_backtest.research.factor_metrics import (
+        _factor_metric,
+        _top_quintile_turnover,
     )
-    coverage = (
-        scoped.select(finite_factor.mean()).item() if scoped.height else 0.0
-    )
-    daily = (
-        eligible.group_by("date")
-        .agg(
-            pl.corr(
-                pl.col(factor_name).rank(method="average"),
-                pl.col(target_column).rank(method="average"),
-            ).alias("ic")
+else:
+    def _factor_metric(
+        train: pl.DataFrame,
+        factor_name: str,
+        target_column: str,
+    ) -> FactorMetric:
+        scoped = train.select("date", "symbol", factor_name, target_column)
+        finite_factor = pl.col(factor_name).is_not_null() & pl.col(factor_name).is_finite()
+        eligible = scoped.filter(
+            finite_factor
+            & pl.col(target_column).is_not_null()
+            & pl.col(target_column).is_finite()
         )
-        .filter(pl.col("ic").is_not_null() & pl.col("ic").is_finite())
-        .sort("date")
-    )
-    values = daily["ic"].to_numpy() if not daily.is_empty() else np.array([])
-    mean = float(np.mean(values)) if values.size else 0.0
-    std = float(np.std(values)) if values.size else 0.0
-    ir = mean / std if std > 1e-12 else 0.0
-    turnover = _top_quintile_turnover(eligible, factor_name, direction=1 if mean >= 0 else -1)
-    score = abs(ir) * float(coverage or 0.0) / (1.0 + turnover)
-    return FactorMetric(
-        factor_id=factor_name,
-        composite_score=round(score, 8),
-        ir=round(abs(ir), 8),
-        coverage=round(float(coverage or 0.0), 8),
-        turnover=round(turnover, 8),
-        rank_ic=round(mean, 8),
-    )
+        coverage = (
+            scoped.select(finite_factor.mean()).item() if scoped.height else 0.0
+        )
+        daily = (
+            eligible.group_by("date")
+            .agg(
+                pl.corr(
+                    pl.col(factor_name).rank(method="average"),
+                    pl.col(target_column).rank(method="average"),
+                ).alias("ic")
+            )
+            .filter(pl.col("ic").is_not_null() & pl.col("ic").is_finite())
+            .sort("date")
+        )
+        values = daily["ic"].to_numpy() if not daily.is_empty() else np.array([])
+        mean = float(np.mean(values)) if values.size else 0.0
+        std = float(np.std(values)) if values.size else 0.0
+        ir = mean / std if std > 1e-12 else 0.0
+        turnover = _top_quintile_turnover(eligible, factor_name, direction=1 if mean >= 0 else -1)
+        score = abs(ir) * float(coverage or 0.0) / (1.0 + turnover)
+        return FactorMetric(
+            factor_id=factor_name,
+            composite_score=round(score, 8),
+            ir=round(abs(ir), 8),
+            coverage=round(float(coverage or 0.0), 8),
+            turnover=round(turnover, 8),
+            rank_ic=round(mean, 8),
+        )
 
 
-def _top_quintile_turnover(
-    panel: pl.DataFrame,
-    factor_name: str,
-    *,
-    direction: int,
-) -> float:
-    if panel.is_empty():
-        return 1.0
-    ranked = (
-        panel.select("date", "symbol", factor_name)
-        .sort(["date", factor_name, "symbol"], descending=[False, direction < 0, False])
-        .with_columns(
-            pl.col(factor_name).rank(method="average").over("date").alias("_rank"),
-            pl.len().over("date").alias("_count"),
+    def _top_quintile_turnover(
+        panel: pl.DataFrame,
+        factor_name: str,
+        *,
+        direction: int,
+    ) -> float:
+        if panel.is_empty():
+            return 1.0
+        ranked = (
+            panel.select("date", "symbol", factor_name)
+            .sort(["date", factor_name, "symbol"], descending=[False, direction < 0, False])
+            .with_columns(
+                pl.col(factor_name).rank(method="average").over("date").alias("_rank"),
+                pl.len().over("date").alias("_count"),
+            )
+            .filter(
+                pl.col("_rank")
+                > pl.col("_count") * (0.8 if direction > 0 else 0.0)
+            )
         )
-        .filter(
-            pl.col("_rank")
-            > pl.col("_count") * (0.8 if direction > 0 else 0.0)
-        )
-    )
-    if direction < 0:
-        ranked = ranked.filter(pl.col("_rank") <= pl.col("_count") * 0.2)
-    holdings = [
-        set(str(value) for value in daily["symbol"].to_list())
-        for daily in ranked.partition_by("date", maintain_order=True)
-    ]
-    if len(holdings) < 2:
-        return 0.0
-    values = []
-    for previous, current in pairwise(holdings):
-        denominator = max(len(previous), len(current), 1)
-        values.append(1.0 - len(previous & current) / denominator)
-    return float(np.mean(values)) if values else 0.0
+        if direction < 0:
+            ranked = ranked.filter(pl.col("_rank") <= pl.col("_count") * 0.2)
+        holdings = [
+            set(str(value) for value in daily["symbol"].to_list())
+            for daily in ranked.partition_by("date", maintain_order=True)
+        ]
+        if len(holdings) < 2:
+            return 0.0
+        values = []
+        for previous, current in pairwise(holdings):
+            denominator = max(len(previous), len(current), 1)
+            values.append(1.0 - len(previous & current) / denominator)
+        return float(np.mean(values)) if values else 0.0
 
 
 def _fold_row(

@@ -4,17 +4,18 @@ import { createRoot } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { api } from '@/lib/api'
+import { api, type KlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useWatchlistDailyBatch } from '@/lib/useWatchlistDailyBatch'
 import { Watchlist } from './Watchlist'
 
 vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
+const config = vi.hoisted(() => ({ days: 12 }))
 vi.mock('@/lib/watchlist-columns', async importOriginal => {
   const mod = await importOriginal<typeof import('@/lib/watchlist-columns')>()
   return { ...mod, loadColumnConfig: async () => mod.BUILTIN_COLUMNS
     .filter(c => ['builtin:symbol', 'builtin:candle', 'builtin:intraday'].includes(c.id))
-    .map(c => ({ ...c, visible: true })) }
+    .map(c => ({ ...c, visible: true, ...(c.id === 'builtin:candle' && { candleConfig: { days: config.days } }) })) }
 })
 vi.mock('@/lib/useSharedQueries', () => ({
   usePreferences: () => ({ data: { minute_intraday_refresh: false } }),
@@ -22,7 +23,7 @@ vi.mock('@/lib/useSharedQueries', () => ({
   useQuoteStatus: () => ({ data: { running: false } }),
 }))
 vi.mock('@/components/stock-table/MiniCandlestick', () => ({
-  MiniCandlestick: ({ rows }: { rows: unknown[] }) => <output data-chart="daily">{rows.length}</output>,
+  MiniCandlestick: ({ rows }: { rows: KlineRow[] }) => <output data-chart="daily" data-bars={JSON.stringify(rows)}>{rows.length}</output>,
 }))
 vi.mock('@/components/stock-table/MiniIntraday', () => ({
   MiniIntraday: ({ rows }: { rows: unknown[] }) => <output data-chart="minute">{rows.length}</output>,
@@ -37,11 +38,33 @@ let root: ReturnType<typeof createRoot>
 let client: QueryClient
 
 beforeEach(() => {
+  config.days = 12
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.useFakeTimers()
   document.body.append(host)
   root = createRoot(host)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+})
+
+it('keeps the one-day watchlist candle and refreshes its volume when the trading day rolls over', async () => {
+  config.days = 1
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  vi.spyOn(api, 'watchlistList').mockResolvedValue({ symbols: [{ symbol: existing, added_at: daily[0].date }] })
+  vi.spyOn(api, 'watchlistGroups').mockResolvedValue({ groups: [] })
+  const history = vi.spyOn(api, 'klineDailyBatch').mockResolvedValue({ data: { [existing]: daily } })
+  vi.spyOn(api, 'klineMinuteBatch').mockResolvedValue({ data: {} })
+  const quote = (date: string, volume: number) => ({
+    as_of: date, elapsed_ms: 0, rows: [{ symbol: existing, asset_type: 'stock', ...daily[1], date, volume }],
+  })
+  vi.spyOn(api, 'watchlistEnriched').mockResolvedValue(quote(daily[1].date, 12))
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><Watchlist /></QueryClientProvider></MemoryRouter>))
+  await settle()
+  const bars = (): KlineRow[] => JSON.parse(host.querySelector<HTMLOutputElement>('[data-chart="daily"]')!.dataset.bars!)
+  expect(bars()).toEqual([{ ...daily[1], volume: 12 }])
+  await act(async () => { client.setQueryData(QK.watchlistEnriched(''), quote('2026-11-05', 43)) })
+  await settle()
+  expect(bars()).toEqual([{ ...daily[1], date: '2026-11-05', volume: 43 }])
+  expect(history).toHaveBeenCalledTimes(1)
 })
 
 async function settle() {
@@ -105,12 +128,12 @@ it('fills the latest daily scope after an older request finishes and retries emp
     .mockImplementationOnce(async () => { await blocked; return { data: { [existing]: daily } } })
     .mockResolvedValueOnce({ data: {} })
     .mockImplementation(async symbols => ({ data: Object.fromEntries(symbols.map(s => [s, daily])) }))
-  function Probe({ symbols }: { symbols: string[] }) {
-    const query = useWatchlistDailyBatch(symbols, 12, true)
+  function Probe({ symbols, events }: { symbols: string[]; events: boolean }) {
+    const query = useWatchlistDailyBatch(symbols, 12, true, events)
     return <output>{symbols.map(symbol => query.data?.data[symbol]?.length ?? '-').join(',')}</output>
   }
-  async function render(symbols: string[]) {
-    await act(async () => root.render(<QueryClientProvider client={client}><Probe symbols={symbols} /></QueryClientProvider>))
+  async function render(symbols: string[], events = false) {
+    await act(async () => root.render(<QueryClientProvider client={client}><Probe symbols={symbols} events={events} /></QueryClientProvider>))
     await settle()
   }
   await render([existing])
@@ -124,7 +147,12 @@ it('fills the latest daily scope after an older request finishes and retries emp
   await act(async () => { await client.invalidateQueries({ queryKey: QK.watchlistKlineBatch(12) }) })
   await settle()
   expect(host.textContent).toBe('2,2')
-  expect(request).toHaveBeenLastCalledWith([existing, added], 12)
+  expect(request).toHaveBeenLastCalledWith([existing, added], 12, false, undefined)
+  request.mockClear()
+  await render([existing, added], true)
+  expect(request.mock.calls).toEqual([[[existing, added], 12, true, undefined]])
+  await render([existing, added])
+  expect(request).toHaveBeenCalledTimes(1)
 })
 
 it('keeps one stock across sorting, refreshes and group cards when an older backend returns duplicates', async () => {

@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { DailyResultStaleNotice } from '@/components/data/DailyDataHealthNotice'
 import { motion, AnimatePresence } from 'framer-motion'
-import { Play, FlaskConical, Clock, Loader2, Square, Search, Plus, X, SlidersHorizontal, BarChart3, Gauge, Zap, ListPlus, HelpCircle, ChevronRight, AlertTriangle, Layers, BookmarkPlus, Download, Filter, Star, TrendingUp, CalendarRange, RefreshCw } from 'lucide-react'
+import { Play, FlaskConical, Clock, Loader2, Square, Search, Plus, X, SlidersHorizontal, BarChart3, Gauge, Zap, ListPlus, HelpCircle, ChevronRight, ChevronDown, AlertTriangle, Layers, BookmarkPlus, Download, Filter, Star, TrendingUp, CalendarRange, RefreshCw } from 'lucide-react'
 import {
   api,
   type BacktestPriceBasis,
@@ -18,8 +18,8 @@ import {
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { PRO_DYNAMIC_PRICE_PROVIDER, type DailySnapshotRef, type DailySnapshotScope } from '@/lib/engineJobTypes'
-import { selectableStrategies, strategyChoiceGroups, strategyOptionLabel } from '@/lib/strategyLibrary'
-import { setUiPref } from '@/lib/uiPrefs'
+import { STRATEGY_SOURCE_BADGE_CLASSES, STRATEGY_SOURCE_LABELS } from '@/lib/strategyLibrary'
+import { StrategyPicker } from '@/components/StrategyPicker'
 import { groupParams, visibleParams } from '@/lib/strategyParams'
 import { storage } from '@/lib/storage'
 import { fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
@@ -172,13 +172,9 @@ function FillRuleHint() {
   )
 }
 
-const SRC_MAP: Record<string, string> = { custom: '自定义', ai: 'AI', composite: '叠加' }
+const SRC_MAP = STRATEGY_SOURCE_LABELS
 const TRADE_PAGE_SIZE_OPTIONS = [10, 20, 30, 50, 100]
-const BADGE_CLS_MAP: Record<string, string> = {
-  ai: 'bg-purple-500/10 text-purple-400 border-purple-500/30',
-  custom: 'bg-amber-400/10 text-amber-400 border-amber-400/30',
-  composite: 'bg-teal-500/10 text-teal-400 border-teal-500/30',
-}
+const BADGE_CLS_MAP = STRATEGY_SOURCE_BADGE_CLASSES
 const FIELD_LABEL: Record<string, string> = {}
 for (const c of BUILTIN_COLUMNS) {
   if (c.source.type === 'builtin') FIELD_LABEL[c.source.key] = c.label
@@ -206,13 +202,6 @@ const BASIC_FILTER_RANGES = [
 // 策略条件、策略权重、风控触发、回测范围。
 // 回测抽屉编辑的是本次回测的 overrides, 策略弹窗编辑的是策略定义; 字段与口径两边一致。
 type AdvancedSettingsTab = 'conditions' | 'scoring' | 'trading' | 'range'
-type StrategyGroup = 'all' | 'custom' | 'ai' | 'composite'
-const STRATEGY_GROUPS: { id: StrategyGroup; label: string }[] = [
-  { id: 'all', label: '全部' },
-  { id: 'custom', label: '自定义' },
-  { id: 'ai', label: 'AI' },
-  { id: 'composite', label: '叠加' },
-]
 const ADVANCED_TABS: { id: AdvancedSettingsTab; label: string; icon: typeof Filter }[] = [
   { id: 'conditions', label: '策略条件', icon: Filter },
   { id: 'scoring', label: '策略权重', icon: Star },
@@ -331,6 +320,11 @@ const normalizeStrategyOverrides = (detail: StrategyDetail, values?: Record<stri
   // 叠加条件: 旧 localStorage 草稿没有该键时回填策略当前配置,
   // 保证策略页改了叠加条件后回测至少按新配置跑 (签名变化会整体重载草稿)。
   if (next.overlay_filter === undefined) next.overlay_filter = detail.overlay_filter ?? []
+  if (detail.minute_entry === 'next_minute_limit' && next.max_hold_days == null) {
+    next.max_hold_days = detail.max_hold_days
+  }
+  if (next.hold_limit_up === undefined) next.hold_limit_up = Boolean(detail.hold_limit_up)
+  if (next.take_profit_mode === undefined) next.take_profit_mode = detail.take_profit_mode === 'close' ? 'close' : 'intraday'
   return next
 }
 const buildDefaultOverrides = (detail: StrategyDetail) => normalizeStrategyOverrides(detail, {
@@ -343,6 +337,8 @@ const buildDefaultOverrides = (detail: StrategyDetail) => normalizeStrategyOverr
   overlay_filter: detail.overlay_filter ?? [],
   stop_loss: detail.stop_loss,
   take_profit: detail.take_profit,
+  hold_limit_up: Boolean(detail.hold_limit_up),
+  take_profit_mode: detail.take_profit_mode === 'close' ? 'close' : 'intraday',
   trailing_stop: detail.trailing_stop,
   trailing_take_profit_activate: detail.trailing_take_profit_activate,
   trailing_take_profit_drawdown: detail.trailing_take_profit_drawdown,
@@ -363,6 +359,8 @@ const strategyBacktestConfigSignature = (detail: StrategyDetail) => JSON.stringi
   overlay_filter: detail.overlay_filter ?? [],
   stop_loss: detail.stop_loss,
   take_profit: detail.take_profit,
+  hold_limit_up: Boolean(detail.hold_limit_up),
+  take_profit_mode: detail.take_profit_mode === 'close' ? 'close' : 'intraday',
   trailing_stop: detail.trailing_stop,
   trailing_take_profit_activate: detail.trailing_take_profit_activate,
   trailing_take_profit_drawdown: detail.trailing_take_profit_drawdown,
@@ -523,6 +521,7 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
   const amount = isBuy ? trade.entry_value : trade.exit_value
   const signalId = isBuy ? trade.entry_signal_id : trade.exit_signal_id
   const signalLabel = signalId ? cnSignal(signalId, signalNames) : null
+  const signalMinute = isBuy ? trade.entry_signal_time : trade.exit_signal_time
   const signalDateLabel = isBuy || trade.exit_reason === 'signal' ? '信号' : '触发'
 
   return (
@@ -547,8 +546,16 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
       {signalLabel && (
         <div className="mt-0.5 text-[10px] text-accent/80 truncate" title={signalLabel}>{signalLabel}</div>
       )}
+      {!isBuy && trade.exit_fills && trade.exit_fills.length > 1 && (
+        <details className="mt-1 text-[10px] text-secondary" onClick={e => e.stopPropagation()}>
+          <summary className="cursor-pointer text-accent">分 {trade.exit_fills.length} 笔卖出</summary>
+          {trade.exit_fills.map(f => <div className="num whitespace-nowrap" key={f.date + f.time}>
+            {f.date.slice(5)} {f.time} · {f.shares} 股 × {fmtPrice(f.price)}
+          </div>)}
+        </details>
+      )}
       {signalDate && (
-        <div className="mt-0.5 text-[10px] text-muted">{signalDateLabel} {signalDate}</div>
+        <div className="mt-0.5 text-[10px] text-muted">{signalDateLabel} {signalDate} {signalMinute}</div>
       )}
     </div>
   )
@@ -593,7 +600,7 @@ const METRIC_HELP = {
   totalReturn: {
     title: '总收益',
     description: '回测期末权益相对初始资金的累计收益率。',
-    note: '已反映回测中的仓位、费用、滑点和成交约束。',
+    note: '已反映成交费用、滑点和约束；全量模式按每日在持候选等权盯市净值累计。',
   },
   annualReturn: {
     title: '年化收益',
@@ -693,14 +700,22 @@ function MetricLabel({ label, metric }: { label: string; metric: MetricHelpKey }
   )
 }
 
-function Stat({ label, value, color }: { label: ReactNode; value: string; color?: string }) {
+function Stat({ label, value, color, featured = false }: { label: ReactNode; value: string; color?: string; featured?: boolean }) {
   // 长值 (如蒙卡回撤双值) 降一档字号, 保证单行不撑高卡片
   const compact = value.length > 12
   return (
-    <div className="min-w-0 rounded-btn border border-border/70 bg-elevated/70 px-3 py-2">
+    <div className={`min-w-0 rounded-btn border transition-colors ${
+      featured
+        ? 'border-border/80 bg-base/55 px-3.5 py-2.5'
+        : 'border-border/50 bg-elevated/50 px-3 py-2'
+    }`}>
       <div className="text-[11px] text-secondary">{label}</div>
       <div
-        className={`mt-1 break-words font-mono font-semibold leading-tight tracking-tight num ${compact ? 'text-xs xl:text-sm' : 'text-sm xl:text-[16px] xl:leading-6'}`}
+        className={`mt-1 break-words font-mono font-semibold leading-tight tracking-tight num ${
+          featured
+            ? (compact ? 'text-base xl:text-lg' : 'text-lg xl:text-[22px] xl:leading-7')
+            : (compact ? 'text-xs xl:text-sm' : 'text-sm xl:text-[15px] xl:leading-5')
+        }`}
         style={{ color: color ?? 'inherit' }}
         title={value}
       >
@@ -755,6 +770,14 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
     )
   }
   if (param.type === 'select') {
+    // 标准口径是字符串数组; 旧策略可能给 {label, value}, 归一化后再渲染
+    const options = (param.options ?? []).map(o => {
+      if (o && typeof o === 'object') {
+        const v = String(o.value ?? o.label ?? '')
+        return { value: v, label: String(o.label ?? v) }
+      }
+      return { value: String(o), label: String(o) }
+    })
     return (
       <label className="block">
         <span className="mb-1 block text-[11px] text-secondary">{param.label}</span>
@@ -771,7 +794,7 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
           }}
           className={INPUT_CLS}
         >
-          {(param.options ?? []).map(opt => <option key={opt} value={opt}>{opt}</option>)}
+          {options.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
         </select>
       </label>
     )
@@ -978,6 +1001,10 @@ function readPriceBasis(value: unknown): BacktestPriceBasis {
   return value === 'hfq' || value === 'dynamic' ? value : 'qfq'
 }
 
+const priceBasisLabels: Record<BacktestPriceBasis, string> = {
+  qfq: '前复权', hfq: '后复权', dynamic: '动态复权',
+}
+
 export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput }: {
   /** 候选方案「载入复测」: 回填保存的回测配置 (消费后由父组件清空) */
   loadCandidate?: ResearchCandidate | null
@@ -985,11 +1012,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   snapshotInput?: DailySnapshotScope & { ref: DailySnapshotRef }
 }) {
   const queryClient = useQueryClient()
-  const signalNames = useSignalNames()
+  const customSignalNames = useSignalNames()
   const [saved] = useState(() => storage.strategyBacktestLast.get(null))
   const [selectedStrategy, setSelectedStrategy] = useState<string | null>(saved?.selectedStrategy ?? null)
-  const [strategyGroup, setStrategyGroup] = useState<StrategyGroup>('all')
-  const [libraryGroup, setLibraryGroup] = useState('all')
   const [symbols, setSymbols] = useState(snapshotInput?.symbols.join(',') ?? saved?.symbols ?? '')
   const [assetType, setAssetType] = useState<'stock' | 'etf'>(snapshotInput ? 'stock' : saved?.assetType ?? 'stock')
   const [priceBasis, setPriceBasis] = useState<BacktestPriceBasis>(snapshotInput ? 'qfq' : readPriceBasis(saved?.priceBasis))
@@ -1006,11 +1031,13 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [start, setStart] = useState(snapshotInput?.start ?? saved?.start ?? THREE_MONTHS_AGO)
   const [end, setEnd] = useState(snapshotInput?.end ?? saved?.end ?? TODAY)
   // 成交口径: 建仓/清仓可独立配置。向后兼容老 matching (派生为 entry=exit=matching)。
-  const [matching] = useState<'close_t' | 'open_t+1'>(saved?.matching ?? 'open_t+1')
-  const [entryFill, setEntryFill] = useState<'close_t' | 'open_t+1'>(saved?.entryFill ?? saved?.matching ?? 'open_t+1')
+  const [matching] = useState<'close_t' | 'open_t' | 'open_t+1'>(saved?.matching ?? 'open_t+1')
+  const [entryFill, setEntryFill] = useState<'close_t' | 'open_t' | 'open_t+1'>(saved?.entryFill ?? saved?.matching ?? 'open_t+1')
   const [exitFill, setExitFill] = useState<'close_t' | 'open_t+1' | 'signal_next_minute'>(
     snapshotInput && saved?.exitFill === 'signal_next_minute'
-      ? 'open_t+1' : saved?.exitFill ?? saved?.matching ?? (saved ? 'close_t' : 'open_t+1'),
+      ? 'open_t+1'
+      // saved.matching 可能是 open_t（仅建仓口径）: 清仓不接受该值, 归一为 close_t
+      : saved?.exitFill ?? (saved?.matching === 'open_t' ? 'close_t' : saved?.matching) ?? (saved ? 'close_t' : 'open_t+1'),
   )
   const [fees, setFees] = useState(saved?.fees ?? '2')
   const [stampTax, setStampTax] = useState(saved?.stampTax ?? '1')
@@ -1037,6 +1064,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     saved?.marketFilterSource ?? (regimeStates.length || regimeMinScore !== '' ? 'builtin' : 'off'),
   )
   const [entryFilters, setEntryFilters] = useState<EntryFilters>(saved?.entryFilters ?? { market: [], stocks: [] })
+  const [auditFutureLeak, setAuditFutureLeak] = useState<boolean>(saved?.auditFutureLeak ?? true)
   const [entryFiltersOpen, setEntryFiltersOpen] = useState(false)
   const entryFilterPanelId = useId()
   const entryFilterTrigger = useRef<HTMLButtonElement>(null)
@@ -1044,6 +1072,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [candidateFilterVersion, setCandidateFilterVersion] = useState<string | null>()
   const candidateParameters = useRef<string | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [feeSettingsOpen, setFeeSettingsOpen] = useState(false)
   // 分钟K成交价细化: 不改变信号日或成交日, 依赖分钟K批量数据
   const { data: caps } = useCapabilities()
   const hasMinuteBatch = !!caps?.capabilities?.['kline.minute.batch']
@@ -1067,7 +1096,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [result, setResult] = useState<StrategyBacktestResult | null>(null)
 
   const resultPriceBasis = readPriceBasis(result?.config?.price_basis)
-  const resultPriceBasisLabel = resultPriceBasis === 'hfq' ? '后复权' : '前复权'
+  const resultPriceBasisLabel = priceBasisLabels[resultPriceBasis]
 
   // 候选方案「载入复测」：从保存的回测配置回填表单
   useEffect(() => {
@@ -1103,6 +1132,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     if (cfg.mode === 'position' || cfg.mode === 'full') setSimMode(cfg.mode)
     if (cfg.holding_days != null) setHoldingDays(String(cfg.holding_days))
     if (cfg.minute_fill != null) setHighGranularity(Boolean(cfg.minute_fill))
+    setAuditFutureLeak(cfg.audit_future_leak !== false)
     if (cfg.params && typeof cfg.params === 'object') setStrategyParams(cfg.params)
     if (cfg.overrides && typeof cfg.overrides === 'object') setOverrides(cfg.overrides)
     const filters: EntryFilters = {
@@ -1158,14 +1188,6 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const strategyList = useMemo(() => (strategies.data?.presets ?? []).filter(
     item => !snapshotInput || item.execution_backend !== 'minute_filter',
   ), [strategies.data, snapshotInput])
-  const libraryGroups = useMemo(() => strategyChoiceGroups(strategyList), [strategyList])
-  const effectiveLibraryGroup = libraryGroup === 'all' || libraryGroups.some(group => group.id === libraryGroup)
-    ? libraryGroup : 'all'
-  const filteredStrategyList = useMemo(() => selectableStrategies(strategyList, selectedStrategy ? [selectedStrategy] : [])
-    .filter(st => (st.id === selectedStrategy && st.library?.archived)
-      || ((strategyGroup === 'all' || st.source === strategyGroup)
-        && (effectiveLibraryGroup === 'all' || (st.library?.group ?? '') === effectiveLibraryGroup))),
-  [strategyGroup, strategyList, selectedStrategy, effectiveLibraryGroup])
   // 校验 localStorage 里保存的上次选中策略是否仍存在(本地开发残留的自定义策略
   // 拉新代码后会失效,导致 strategyGet 一直 404/加载中)。列表就绪后若失效,
   // 连带清除其专属的 params/overrides/result(这些是该策略的运行配置/产物,
@@ -1305,6 +1327,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         regimeMinScore,
         marketFilterSource,
         entryFilters,
+        auditFutureLeak,
         params: strategyParams,
         overrides,
         strategyConfigSignature: strategyDetail.data
@@ -1316,20 +1339,41 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   }, [backtestTask])
 
   const isMinuteStrategy = strategyDetail.data?.execution_backend === 'minute_filter'
+  const isMinuteLimit = isMinuteStrategy && strategyDetail.data?.minute_entry === 'next_minute_limit'
+  const maxHoldDays = overrides.max_hold_days ?? (isMinuteLimit ? strategyDetail.data?.max_hold_days : null)
+  const expiryOpen = maxHoldDays == null ? '到期日开盘' : `T+${maxHoldDays} 开盘`
+  const earlySealExit = strategyDetail.data?.exit_on_entry_seal && maxHoldDays > 1
+  const hasMinuteExit = isMinuteLimit && !!strategyDetail.data?.minute_exit
+  const minuteDisplay = strategyDetail.data?.minute_display
+  const selectedTerm = minuteDisplay?.options?.find(option => option.days === maxHoldDays)
+  const preset = minuteDisplay?.preset
+  const signalNames = { ...minuteDisplay?.signals, ...customSignalNames }
+  const minuteExit = hasMinuteExit ? minuteDisplay?.exit_label ?? '动态卖点' : earlySealExit ? `T+1 或 ${expiryOpen}` : expiryOpen
+  const minuteExitHint = hasMinuteExit
+    ? (minuteDisplay?.exit_hint ?? '') + (selectedTerm?.hint ?? '')
+    : earlySealExit
+    ? `当天封板则 T+1 开盘退出，未封板则 ${expiryOpen}退出。`
+    : `${expiryOpen}退出。`
+  const minuteEntry = isMinuteLimit ? '下一分钟限价' : '信号分钟收盘'
+  const isPostAuction = strategyDetail.data?.entry_execution === 'post_auction'
+  const requestedEntryFill = isPostAuction ? 'open_t' : entryFill
+  const requestedExitFill = isPostAuction || isMinuteLimit ? 'open_t+1' : exitFill
   const dynamicProblem = !dynamicMode ? null
     : !dynamicAvailable ? (dynamicChoice?.version && !dynamicChoice.ordinary_backtest
       ? '请在已安装扩展升级 Tivelo Pro 至 0.1.0a2 或更高版本。'
       : '请在已安装扩展检查 Tivelo Pro 授权。')
-      : assetType !== 'stock' || isMinuteStrategy ? '动态复权支持 A 股日线策略。'
-        : exitFill === 'signal_next_minute' ? '请先选一种日线清仓口径。' : null
-  const extensionFilterAvailable = assetType === 'stock' && !isMinuteStrategy
+      : assetType !== 'stock' ? '动态复权仅支持 A 股策略。'
+        : requestedExitFill === 'signal_next_minute' ? '请先选一种日线清仓口径。' : null
+  const extensionFilterAvailable = assetType === 'stock' && !isMinuteStrategy && !isPostAuction
   const useBuiltinMarketFilter = marketFilterSource === 'builtin' && (regimeStates.length > 0 || regimeMinScore !== '')
   const activeEntryFilters: EntryFilters = {
     market: marketFilterSource === 'extension' ? entryFilters.market : [],
     stocks: entryFilters.stocks,
   }
   const hasExtensionFilters = activeEntryFilters.market.length > 0 || activeEntryFilters.stocks.length > 0
-  const filterProblem = marketFilterSource === 'extension' && !activeEntryFilters.market.length
+  const filterProblem = hasMinuteExit && useBuiltinMarketFilter
+    ? '该动态卖点策略不叠加市场过滤，请关闭市场过滤。'
+    : marketFilterSource === 'extension' && !activeEntryFilters.market.length
     ? '请添加市场级条件，或关闭市场过滤。'
     : hasExtensionFilters && !extensionFilterAvailable ? '请清除扩展条件或选择 A 股日线策略。'
       : [...activeEntryFilters.market, ...activeEntryFilters.stocks].some(rule => !rule.value.trim())
@@ -1340,7 +1384,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     && lastFilterConfig?.snapshot?.snapshot_id === snapshotInput?.ref.snapshot_id
     ? lastFilterConfig?.filter_data_version as string | undefined : undefined
   const canRun = !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
-    && (!snapshotInput || (!!strategyDetail.data && strategyDetail.data.execution_backend !== 'minute_filter'))
+    && (!snapshotInput || (!!strategyDetail.data && !isMinuteStrategy && !isPostAuction))
   const handleRun = (force = false, useLatest = false) => {
     if (!canRun || !selectedStrategy) return
     const requestOverrides = detail
@@ -1355,23 +1399,23 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       start: start || null,
       end: end || undefined,
       matching,
-      entry_fill: entryFill,
-      exit_fill: exitFill,
+      entry_fill: requestedEntryFill,
+      exit_fill: requestedExitFill,
       commission_pct: Number(fees) / 10000,
       stamp_tax_pct: Number(stampTax) / 1000,
       slippage_bps: Number(slippage),
       max_positions: Number(maxPositions),
       max_exposure_pct: Number(maxExposure) / 100,
       initial_capital: Number(initialCapital),
-      position_sizing: positionSizing,
-      ...(positionSizing === 'policy' && positionPolicyId
+      position_sizing: (isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing,
+      ...(!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && positionPolicyId
         ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams }
         : {}),
       params: strategyParams,
       overrides: requestOverrides,
       mode: simMode,
       holding_days: Number(holdingDays) || 5,
-      minute_fill: !dynamicMode && !isMinuteStrategy && highGranularity,
+      minute_fill: !dynamicMode && !isMinuteStrategy && !isPostAuction && highGranularity,
       regime_filter: useBuiltinMarketFilter
         ? {
             ...(regimeStates.length > 0 ? { states: regimeStates } : {}),
@@ -1381,6 +1425,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       entry_filters: hasExtensionFilters ? activeEntryFilters : undefined,
       filter_data_version: useLatest ? undefined
         : candidateFilterVersion ?? (force ? previousFilterVersion : undefined),
+      audit_future_leak: auditFutureLeak,
       force,
     })
   }
@@ -1708,10 +1753,12 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const scoreMaxValue = overrides.score_max == null ? '' : String(overrides.score_max)
   const stopLossPct = overrides.stop_loss == null ? '' : String(round4(Math.abs(Number(overrides.stop_loss)) * 100))
   const takeProfitPct = overrides.take_profit == null ? '' : String(round4(Math.abs(Number(overrides.take_profit)) * 100))
+  const holdLimitUp = Boolean(overrides.hold_limit_up)
+  const takeProfitMode = (overrides.take_profit_mode === 'close' ? 'close' : 'intraday') as 'intraday' | 'close'
   const trailingStopPct = overrides.trailing_stop == null ? '' : String(round4(Math.abs(Number(overrides.trailing_stop)) * 100))
   const trailingTakeProfitActivatePct = overrides.trailing_take_profit_activate == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_activate)) * 100))
   const trailingTakeProfitDrawdownPct = overrides.trailing_take_profit_drawdown == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_drawdown)) * 100))
-  const maxHoldDaysValue = overrides.max_hold_days == null ? '' : String(overrides.max_hold_days)
+  const maxHoldDaysValue = maxHoldDays == null ? '' : String(maxHoldDays)
   const targetPositionPct = Number(maxPositions) > 0 ? Number(maxExposure) / Number(maxPositions) : 0
 
   const updateOverride = (key: string, value: any) => {
@@ -1727,24 +1774,43 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       : scoreMaxValue !== ''
         ? `评分 ≤${scoreMaxValue}`
         : '评分不过滤'
+  const stockPoolCount = symbols.split(',').map(s => s.trim()).filter(Boolean).length
+  const scoringCount = Object.keys(scoring).length
+  const configChips = useMemo(() => {
+    if (!detail) return [] as string[]
+    const chips: string[] = [
+      stockPoolCount > 0 ? `限定 ${stockPoolCount} 只` : '全市场',
+    ]
+    if (detail.params.length > 0) chips.push(`参数 ${detail.params.length}`)
+    chips.push(basicFilter.enabled !== false ? '基础过滤开' : '基础过滤关')
+    chips.push(hasMinuteExit ? '动态卖点' : `买 ${entrySignals.length} / 卖 ${exitSignals.length}`)
+    if (scoringCount > 0) chips.push(`评分因子 ${scoringCount}`)
+    if (scoreMinValue !== '' || scoreMaxValue !== '') chips.push(scoreFilterSummary)
+    if (stopLossPct !== '') chips.push(`止损 ${stopLossPct}%`)
+    if (takeProfitPct !== '') chips.push(`${takeProfitMode === 'close' ? '收盘止盈' : '止盈'} ${takeProfitPct}%`)
+    if (holdLimitUp) chips.push('涨停锁仓')
+    if (trailingStopPct !== '') chips.push(`移损 ${trailingStopPct}%`)
+    if (trailingTakeProfitActivatePct !== '' && trailingTakeProfitDrawdownPct !== '') {
+      chips.push(`回撤止盈 ${trailingTakeProfitActivatePct}-${trailingTakeProfitDrawdownPct}%`)
+    }
+    if (maxHoldDaysValue !== '') chips.push(`最长 ${maxHoldDaysValue} 天`)
+    return chips
+  }, [detail, hasMinuteExit, stockPoolCount, basicFilter.enabled, entrySignals.length, exitSignals.length, scoringCount, scoreMinValue, scoreMaxValue, scoreFilterSummary, stopLossPct, takeProfitPct, takeProfitMode, holdLimitUp, trailingStopPct, trailingTakeProfitActivatePct, trailingTakeProfitDrawdownPct, maxHoldDaysValue])
   const advancedSummary = detail
     ? [
         detail.params.length > 0 ? `参数 ${detail.params.length}` : '无策略参数',
         basicFilter.enabled !== false ? '过滤开' : '过滤关',
-        `买点 ${entrySignals.length}`,
-        `卖点 ${exitSignals.length}`,
+        hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : `买点 ${entrySignals.length}`,
+        hasMinuteExit ? '动态卖点' : `卖点 ${exitSignals.length}`,
         scoreFilterSummary,
-        stopLossPct !== '' ? `止损 ${stopLossPct}%` : '止损未设',
-        takeProfitPct !== '' ? `止盈 ${takeProfitPct}%` : '止盈未设',
-        trailingStopPct !== '' ? `移损 ${trailingStopPct}%` : '移损未设',
-        trailingTakeProfitActivatePct !== '' && trailingTakeProfitDrawdownPct !== '' ? `回撤 ${trailingTakeProfitActivatePct}-${trailingTakeProfitDrawdownPct}点` : '回撤未设',
-        maxHoldDaysValue !== '' ? `最长 ${maxHoldDaysValue}天` : '不限持仓',
-      ].join(' · ')
+        stopLossPct !== '' ? `止损 ${stopLossPct}%` : null,
+        takeProfitPct !== '' ? `止盈 ${takeProfitPct}%` : null,
+        trailingStopPct !== '' ? `移损 ${trailingStopPct}%` : null,
+        trailingTakeProfitActivatePct !== '' && trailingTakeProfitDrawdownPct !== '' ? `回撤 ${trailingTakeProfitActivatePct}-${trailingTakeProfitDrawdownPct}点` : null,
+        maxHoldDaysValue !== '' ? `最长 ${maxHoldDaysValue}天` : null,
+      ].filter(Boolean).join(' · ')
     : '选择策略后可调整参数 / 过滤 / 买卖触发器 / 权重 / 风控'
   const selectedStrategyName = detail?.name ?? strategyList.find(st => st.id === selectedStrategy)?.name ?? '未选择策略'
-  const selectedStrategySource = detail?.source ?? strategyList.find(st => st.id === selectedStrategy)?.source
-  const stockPoolCount = symbols.split(',').map(s => s.trim()).filter(Boolean).length
-  const stockPoolSummary = stockPoolCount > 0 ? `股票池 已限定 ${stockPoolCount} 只` : '股票池 全市场'
   const resultStartDate = result?.config?.start ?? result?.equity_curve?.[0]?.date ?? start
   const resultEndDate = result?.config?.end ?? result?.equity_curve?.[result.equity_curve.length - 1]?.date ?? end
   const resultTradeDays = result?.equity_curve?.length ?? 0
@@ -1784,6 +1850,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const executionSummary = [
     ['buy_no_slot', '满仓未买'],
     ['buy_exposure', '仓位上限'],
+    ['buy_volume', '买入量不足'],
     ['buy_score_filter', '评分过滤'],
     ['buy_limit_up', '涨停未买'],
     ['buy_suspended', '停牌未买'],
@@ -1794,32 +1861,6 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   ]
     .map(([key, label]) => ({ key, label, value: Number(executionStats[key] ?? 0) }))
     .filter(item => item.value > 0)
-
-  // 策略选择区高度: 底部手柄上下拖动调整 (80–480px), 记忆到 localStorage
-  const [strategyListMaxH, setStrategyListMaxH] = useState(() => {
-    try {
-      const v = parseInt(localStorage.getItem('bt_strategy_list_maxh') || '', 10)
-      return v >= 80 && v <= 480 ? v : 128
-    } catch { return 128 }
-  })
-  useEffect(() => {
-    try { setUiPref('bt_strategy_list_maxh', String(strategyListMaxH)) } catch { /* 私有模式等 */ }
-  }, [strategyListMaxH])
-  const listResize = useRef<{ startY: number; startH: number } | null>(null)
-  const onListResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    listResize.current = { startY: e.clientY, startH: strategyListMaxH }
-    e.currentTarget.setPointerCapture(e.pointerId)
-  }
-  const onListResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    const st = listResize.current
-    if (!st) return
-    setStrategyListMaxH(Math.min(480, Math.max(80, st.startH + (e.clientY - st.startY))))
-  }
-  const onListResizeEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!listResize.current) return
-    listResize.current = null
-    e.currentTarget.releasePointerCapture(e.pointerId)
-  }
 
   const priceSelector = snapshotInput ? null : (
     <div className="space-y-1.5">
@@ -1837,7 +1878,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         </select>
       </label>
       {dynamicMode && <p id="strategy-dynamic-price-help" className="text-xs leading-5 text-secondary">
-        按除权日计算策略信号，按原始日 K 撮合。行情与除权因子自动读取。
+        {hasMinuteExit
+          ? '历史日 K 按当日已生效的因子换算，按原始分钟价买入，按原始竞价或分钟价卖出。'
+          : isMinuteStrategy
+          ? '历史日 K 按当日已生效的因子换算，按原始分钟价买入、原始日 K 卖出。'
+          : '按除权日计算策略信号，按原始日 K 撮合。行情与除权因子自动读取。'}
       </p>}
       {dynamicProblem && <p role="status" className="text-xs leading-5 text-warning">
         {dynamicProblem}
@@ -1852,28 +1897,30 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       : progress ? `回测中 · 第 ${progress.day}/${progress.total} 天 (${progress.date})` : '正在计算回测…'
 
   return (
-    <div className="h-full min-h-0 overflow-hidden rounded-card border border-border bg-surface/80 grid grid-cols-1 xl:grid-cols-[18rem_minmax(0,1fr)]">
-      {/* 配置面板 */}
-      <section className="space-y-3 border-b xl:border-b-0 xl:border-r border-border bg-base/25 px-3 py-3 xl:overflow-y-auto">
+    <div className="min-h-0 overflow-hidden rounded-card border border-border bg-surface/80 grid grid-cols-1 xl:grid-cols-[19.5rem_minmax(0,1fr)]">
+      {/* 配置面板：按内容高度自然排列，按钮紧贴参数区末尾，随页面正常滚动 */}
+      <section className="flex min-h-0 flex-col border-b border-border bg-base/25 xl:border-b-0 xl:border-r">
+        <div className="space-y-2.5 px-3 py-3">
         {snapshotInput && (
-          <section aria-label="数据快照" className="border-b border-border pb-3">
-            <h2 className="text-sm font-semibold">固定日K与复权因子</h2>
+          <section aria-label="数据快照" className="rounded-btn border border-border bg-surface p-2.5">
+            <h2 className="text-xs font-semibold text-foreground">固定日K与复权因子</h2>
             <p className="mt-1 text-xs tabular-nums text-secondary">{snapshotInput.start} 至 {snapshotInput.end}</p>
-            <p className="mt-1 text-xs text-secondary">{snapshotInput.symbols.length} 只股票 · 前复权</p>
-            <details className="mt-1.5 text-xs text-secondary">
-              <summary className="cursor-pointer">查看标的</summary>
-              <p className="mt-1 break-words font-mono">{snapshotInput.symbols.join('、')}</p>
+            <p className="mt-0.5 text-[11px] text-secondary">{snapshotInput.symbols.length} 只股票 · 前复权</p>
+            <details className="mt-1.5 text-[11px] text-secondary">
+              <summary className="cursor-pointer hover:text-foreground">查看标的</summary>
+              <p className="mt-1 break-words font-mono text-[10px] text-muted">{snapshotInput.symbols.join('、')}</p>
             </details>
-            <p className="mt-2 text-xs leading-5 text-secondary">
-              预热和成交使用快照内的日线。启用的扩展字段和环境数据随本次回测固定。
+            <p className="mt-1.5 text-[11px] leading-4 text-muted">
+              预热和成交使用快照内日线，启用字段随本次回测固定。
             </p>
           </section>
         )}
+
         <div>
-          <div className="flex items-center justify-between mb-1.5">
+          <div className="mb-1.5 flex items-center justify-between">
             <label className="text-xs font-medium text-secondary">选择策略</label>
             {/* 分钟K成交 — 日线策略专属 (分钟策略入场天然按触发分钟成交) */}
-            {!snapshotInput && !dynamicMode && !isMinuteStrategy && (
+            {!snapshotInput && !dynamicMode && !isMinuteStrategy && !isPostAuction && (
             <div className="flex items-center gap-1">
               <Gauge className={`h-3 w-3 ${highGranularity ? 'text-amber-400' : 'text-muted/50'}`} />
               <button
@@ -1900,15 +1947,44 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
             )}
           </div>
+          <StrategyPicker
+            strategies={strategyList}
+            value={selectedStrategy}
+            loading={strategies.isLoading}
+            error={strategies.isError}
+            onRetry={() => void strategies.refetch()}
+            onChange={id => {
+              if (id !== selectedStrategy) setCandidateFilterVersion(undefined)
+              setSelectedStrategy(id)
+            }}
+          />
           {/* 分钟策略提示条: 数据窗口 + 成交语义 */}
           {!snapshotInput && isMinuteStrategy && (
-            <div className="mb-2 flex items-start gap-1.5 rounded-btn border border-sky-500/30 bg-sky-500/5 px-2 py-1.5">
-              <Clock className="h-3 w-3 text-sky-400 shrink-0 mt-px" />
+            <div className="mt-2 flex items-start gap-1.5 rounded-btn border border-sky-500/30 bg-sky-500/5 px-2.5 py-2">
+              <Clock className="mt-px h-3 w-3 shrink-0 text-sky-400" />
               <div className="text-[10px] leading-snug text-sky-400/90">
                 <span className="font-medium">分钟策略回测</span>
-                ：逐日回放分钟K，信号分钟收盘价买入；日线条件按 T-1 完成态评估。
+                {isMinuteLimit ? (
+                  <>
+                    {hasMinuteExit
+                      ? ` 信号结束后${Number(strategyParams.wait_minutes ?? 1) === 1 ? '等一整分钟' : '立即挂单'}，只核验下一分钟限价成交。`
+                      : minuteDisplay?.entry_hint ?? ' 只核验下一分钟限价成交。'}
+                    {minuteExitHint}
+                    {hasMinuteExit && ' 历史竞价按行情时间模拟，无法核实实时送达。'}
+                    {' '}仓位模拟最多持有 {Math.min(Number(maxPositions), Number(strategyParams.max_picks ?? detail?.minute_position_limit ?? 1))} 只，空余名额保留现金。
+                    {hasMinuteExit && preset && simMode === 'position' && (
+                      <span className="mt-1 block">
+                        当前单笔预算约为账户的 {targetPositionPct.toFixed(1)}%。
+                        <button type="button" className="ml-1 cursor-pointer underline underline-offset-2"
+                          onClick={() => { setInitialCapital(String(preset.capital)); setMaxPositions(String(preset.positions)); setMaxExposure(String(preset.exposure)); setPositionSizing('equal') }}>
+                          {preset.label}
+                        </button>
+                      </span>
+                    )}
+                  </>
+                ) : ' 逐日回放分钟 K，信号分钟收盘价买入。日线条件按前一交易日收盘数据评估。'}
                 {minuteDataStatus?.minute?.earliest_date
-                  ? ` 本地分钟K ${minuteDataStatus.minute.earliest_date} ~ ${minuteDataStatus.minute.latest_date}（${minuteDataStatus.minute.trading_days} 个交易日），缺分区的日子自动跳过。`
+                  ? ` 本地分钟K ${minuteDataStatus.minute.earliest_date} ~ ${minuteDataStatus.minute.latest_date}（${minuteDataStatus.minute.trading_days} 个交易日）。${hasMinuteExit ? '持仓日缺分钟数据时停止回测。' : '缺分区的日子自动跳过。'}`
                   : ' 本地暂无分钟K数据，请先在数据页拉取。'}
                 {minuteStartMismatch && (
                   <span className="mt-0.5 block text-amber-400">
@@ -1919,119 +1995,48 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
           )}
           {/* 分钟K开启时的提示条 */}
-          {!snapshotInput && !dynamicMode && highGranularity && hasMinuteBatch && !isMinuteStrategy && (
-            <div className="mb-2 flex items-start gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/5 px-2 py-1.5">
-              <Zap className="h-3 w-3 text-amber-400 shrink-0 mt-px" />
+          {!snapshotInput && !dynamicMode && highGranularity && hasMinuteBatch && !isMinuteStrategy && !isPostAuction && (
+            <div className="mt-2 flex items-start gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/5 px-2.5 py-2">
+              <Zap className="mt-px h-3 w-3 shrink-0 text-amber-400" />
               <div className="text-[10px] leading-snug text-amber-400/90">
                 <span className="font-medium">分钟K成交价</span>
                 ：默认在成交日细化穿越价/VWAP；选择“信号触发卖出”时，会对兼容的卖出信号做分钟回放。需本地有足够的分钟K历史。
               </div>
             </div>
           )}
-          <div className="overflow-hidden rounded-input border border-border bg-surface">
-            <div className="flex border-b border-border/60 bg-base/30 p-0.5">
-              {STRATEGY_GROUPS.map(group => (
-                <button
-                  key={group.id}
-                  type="button"
-                  onClick={() => setStrategyGroup(group.id)}
-                  className={`flex-1 rounded-[6px] px-1.5 py-1 text-[10px] font-medium transition-colors ${strategyGroup === group.id
-                    ? 'bg-accent/15 text-accent shadow-sm'
-                    : 'text-muted hover:bg-elevated/70 hover:text-secondary'
-                  }`}
-                >
-                  {group.label}
-                </button>
-              ))}
-            </div>
-            {libraryGroups.some(group => group.id) && (
-              <div className="border-b border-border/60 p-1">
-                <select aria-label="策略分组" value={effectiveLibraryGroup} onChange={event => setLibraryGroup(event.target.value)}
-                  className="w-full rounded-btn border border-border bg-base px-2 py-1 text-xs text-secondary focus:border-accent focus:outline-none">
-                  <option value="all">全部分组</option>
-                  {libraryGroups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-                </select>
-              </div>
-            )}
-            <div className="flex flex-wrap gap-1 overflow-y-auto p-1" style={{ maxHeight: strategyListMaxH }}>
-            {strategies.isLoading && (
-              <span className="text-xs text-muted px-2 py-1">加载中…</span>
-            )}
-            {!strategies.isLoading && filteredStrategyList.length === 0 && (
-              <span className="text-xs text-muted px-2 py-1">当前分组暂无策略</span>
-            )}
-            {filteredStrategyList.map(st => (
-              <button
-                key={st.id}
-                onClick={() => {
-                  if (st.id !== selectedStrategy) setCandidateFilterVersion(undefined)
-                  setSelectedStrategy(st.id)
-                }}
-                className={`px-2 py-1 rounded-btn text-[11px] border transition-all duration-150 ease-smooth cursor-pointer
-                  ${selectedStrategy === st.id
-                    ? 'border-accent/50 bg-accent/10 text-accent shadow-[0_0_10px_rgba(59,130,246,0.1)]'
-                    : 'border-border bg-base text-secondary hover:border-accent/40'
-                  }`}
-              >
-                <span className="font-medium">{strategyOptionLabel(st)}</span>
-                {st.timeframes?.includes('1m') && (
-                  <span className="ml-1 text-[8px] px-1 py-px rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">分钟</span>
-                )}
-                {st.source && (
-
-                  <span className={`ml-1 text-[8px] px-1 py-px rounded border ${BADGE_CLS_MAP[st.source] ?? ''}`}>
-                    {SRC_MAP[st.source] ?? ''}
-                  </span>
-                )}
-              </button>
-            ))}
-            </div>
-            {/* 底部拖拽手柄: 上下拉动调整策略列表高度 */}
-            <div
-              role="separator"
-              aria-orientation="horizontal"
-              aria-label="拖动调整策略列表高度"
-              tabIndex={0}
-              onPointerDown={onListResizeStart}
-              onPointerMove={onListResizeMove}
-              onPointerUp={onListResizeEnd}
-              onPointerCancel={onListResizeEnd}
-              onKeyDown={e => {
-                if (e.key === 'ArrowDown') setStrategyListMaxH(h => Math.min(480, h + 16))
-                else if (e.key === 'ArrowUp') setStrategyListMaxH(h => Math.max(80, h - 16))
-              }}
-              className="group flex h-2 shrink-0 cursor-ns-resize items-center justify-center border-t border-border/50 bg-base/40 transition-colors hover:bg-accent/10 focus:outline-none focus-visible:bg-accent/15"
-            >
-              <span className="h-0.5 w-8 rounded-full bg-border transition-colors group-hover:bg-accent/60" />
-            </div>
-          </div>
         </div>
 
         {selectedStrategy && strategyDetail.isLoading && (
-          <div className="rounded-btn border border-border bg-surface px-2.5 py-2 text-xs text-muted">加载策略配置…</div>
+          <div className="flex items-center gap-2 rounded-btn border border-border bg-surface px-2.5 py-2 text-xs text-muted">
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" />
+            <span>加载策略配置…</span>
+          </div>
         )}
 
         <button
           type="button"
           onClick={() => detail && setSettingsOpen(true)}
           disabled={!detail || strategyDetail.isLoading}
-          className="group w-full rounded-btn border border-border bg-surface px-3 py-2.5 text-left transition-colors hover:border-accent/40 hover:bg-elevated/70 disabled:cursor-not-allowed disabled:opacity-55"
+          className="group w-full rounded-btn border border-border bg-surface px-2.5 py-2 text-left transition-colors hover:border-accent/40 hover:bg-elevated/50 disabled:cursor-not-allowed disabled:opacity-55"
         >
-          <span className="flex items-center gap-2 text-xs font-semibold text-foreground">
+          <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
             <SlidersHorizontal className="h-3.5 w-3.5 text-accent" />
-            回测配置
-            <span className="ml-auto text-[10px] font-normal text-muted group-hover:text-accent">编辑</span>
-          </span>
-          <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-secondary">
-            <span className="truncate">{selectedStrategyName}</span>
-            {selectedStrategySource && (
-              <span className={`shrink-0 text-[8px] px-1 py-px rounded border ${BADGE_CLS_MAP[selectedStrategySource] ?? ''}`}>
-                {SRC_MAP[selectedStrategySource] ?? selectedStrategySource}
-              </span>
-            )}
-          </span>
-          <span className="mt-1 block text-[10px] font-medium text-secondary">{stockPoolSummary}</span>
-          <span className="mt-1 block text-[10px] leading-4 text-muted">{advancedSummary}</span>
+            <span>回测配置</span>
+            <span className="ml-auto text-[10px] font-normal text-muted group-hover:text-accent">调整参数/风控 →</span>
+          </div>
+          {detail ? (
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {configChips.map(chip => (
+                <span key={chip} className="rounded bg-base/80 px-1.5 py-0.5 text-[10px] text-secondary">
+                  {chip}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <span className="mt-1 block text-[10px] leading-4 text-muted">
+              选定策略后可覆盖参数、买卖触发器、评分权重与风控
+            </span>
+          )}
         </button>
 
         <div className="rounded-btn border border-border bg-surface p-2.5">
@@ -2047,7 +2052,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
           <div className="mt-2 grid grid-cols-2 gap-2">
             <div>
-              <label className="text-[11px] text-secondary block mb-1">开始</label>
+              <label className="mb-1 block text-[11px] text-secondary">开始</label>
               <DatePicker
                 value={start}
                 onChange={setStart}
@@ -2060,7 +2065,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               />
             </div>
             <div>
-              <label className="text-[11px] text-secondary block mb-1">结束</label>
+              <label className="mb-1 block text-[11px] text-secondary">结束</label>
               <DatePicker
                 value={end}
                 onChange={setEnd}
@@ -2152,76 +2157,111 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           )}
         </div>
 
-        {priceSelector}
-
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <div className="mb-1.5 flex items-center gap-1">
-              <label className="text-xs font-medium text-secondary">建仓口径</label>
-              <FillRuleHint />
-            </div>
-            {isMinuteStrategy ? (
-              <div className={`${INPUT_CLS} flex items-center gap-1.5`} title="信号在盘中触发分钟成交，无次日开盘口径">
-                <Clock className="h-3 w-3 text-sky-400 shrink-0" />
-                <span className="text-secondary">信号分钟收盘</span>
-                <span className="text-[8px] px-1 py-px rounded border border-sky-500/30 bg-sky-500/10 text-sky-400">分钟</span>
+        {/* 成交与复权口径 */}
+        <div className="space-y-2.5 rounded-btn border border-border bg-surface p-2.5">
+          <div className="text-xs font-medium text-foreground">成交口径</div>
+          {priceSelector}
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <div className="mb-1 flex items-center gap-1">
+                <label className="text-[11px] text-secondary">建仓口径</label>
+                {!isMinuteLimit && <FillRuleHint />}
               </div>
-            ) : (
-              <select value={entryFill} onChange={e => setEntryFill(e.target.value as 'close_t' | 'open_t+1')} className={INPUT_CLS}>
-                <option value="open_t+1">次日开盘（推荐）</option>
-                <option value="close_t">信号日收盘</option>
-              </select>
-            )}
-          </div>
-          <div>
-            <label className="mb-1.5 block text-xs font-medium text-secondary">清仓口径</label>
-            <select
-              value={exitFill}
-              onChange={e => setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')}
-              className={INPUT_CLS}
-            >
-              <option value="close_t">信号日收盘（推荐）</option>
-              <option value="open_t+1">次日开盘</option>
-              {!dynamicMode && highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
-                <option value="signal_next_minute">信号触发卖出 BETA</option>
+              {isPostAuction ? (
+                <div className={`${INPUT_CLS} text-secondary`} title="09:26 生成限价单，按连续竞价第一分钟开盘价检验成交">
+                  09:30 连续竞价限价
+                </div>
+              ) : isMinuteStrategy ? (
+                <div className={`${INPUT_CLS} flex items-center gap-1.5`} title={isMinuteLimit ? '信号结束后挂限价，仅下一分钟有效' : '信号在盘中触发分钟成交，无次日开盘口径'}>
+                  <Clock className="h-3 w-3 shrink-0 text-sky-400" />
+                  <span className="truncate text-secondary">{minuteEntry}</span>
+                </div>
+              ) : (
+                <select value={entryFill} onChange={e => setEntryFill(e.target.value as 'close_t' | 'open_t' | 'open_t+1')} className={INPUT_CLS}>
+                  <option value="open_t">当日开盘（盘前信号）</option>
+                  <option value="open_t+1">次日开盘（推荐）</option>
+                  <option value="close_t">信号日收盘</option>
+                </select>
               )}
-            </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-[11px] text-secondary">清仓口径</label>
+              {isPostAuction ? (
+                <div className={`${INPUT_CLS} text-secondary`}>到期日开盘</div>
+              ) : isMinuteLimit ? (
+                <div className={`${INPUT_CLS} truncate text-secondary`} title={minuteExitHint}>
+                  {minuteExit}
+                </div>
+              ) : (
+                <select
+                  value={exitFill}
+                  onChange={e => setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')}
+                  className={INPUT_CLS}
+                >
+                  <option value="close_t">信号日收盘（推荐）</option>
+                  <option value="open_t+1">次日开盘</option>
+                  {!dynamicMode && highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
+                    <option value="signal_next_minute">信号触发卖出 BETA</option>
+                  )}
+                </select>
+              )}
+            </div>
           </div>
-          {!isMinuteStrategy && (entryFill === 'close_t' || exitFill === 'close_t') && (
-            <div className="col-span-2 flex items-start gap-1 text-[10px] leading-4 text-warning">
+          {!isMinuteStrategy && !isPostAuction && (entryFill === 'close_t' || exitFill === 'close_t') && (
+            <div className="flex items-start gap-1 text-[10px] leading-4 text-warning">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
               <span>信号日收盘仅适合收盘前已确认的信号</span>
             </div>
           )}
-          {exitFill === 'signal_next_minute' && (
-            <div className="col-span-2 text-[10px] leading-4 text-accent">
+          {requestedExitFill === 'signal_next_minute' && (
+            <div className="text-[10px] leading-4 text-accent">
               分钟收盘确认卖出信号后，按下一分钟开盘成交；尾盘或分钟数据缺失时顺延到下一交易日开盘
             </div>
           )}
-          {!dynamicMode && highGranularity && effectiveExitSignals.length > 0 && !minuteExitTriggerSupported && (
-            <div className="col-span-2 flex items-start gap-1 text-[10px] leading-4 text-muted">
+          {!isPostAuction && !dynamicMode && highGranularity && effectiveExitSignals.length > 0 && !minuteExitTriggerSupported && (
+            <div className="flex items-start gap-1 text-[10px] leading-4 text-muted">
               <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
               <span>当前卖出信号暂不支持分钟触发回放</span>
             </div>
           )}
         </div>
 
+        {/* 资金、仓位与交易费率 */}
         {simMode === 'position' && (
-        <div className="grid grid-cols-2 gap-2">
-          <div>
-            <label className="text-xs font-medium text-secondary block mb-1.5">初始资金</label>
-            <input type="number" value={initialCapital} onChange={e => setInitialCapital(e.target.value)}
-              className={INPUT_CLS} />
-          </div>
-          <div>
-            <label className="text-xs font-medium text-secondary block mb-1.5">买入权重</label>
-            <select value={positionSizing} onChange={e => setPositionSizing(e.target.value as any)} className={INPUT_CLS}>
-              <option value="equal">等权买入</option>
-              <option value="score_weight">评分加权</option>
-              <option value="policy">自定义策略</option>
-            </select>
-            {positionSizing === 'policy' && (
-              <div className="mt-2 space-y-2 rounded-card border border-border bg-surface p-2.5">
+          <div className="space-y-2.5 rounded-btn border border-border bg-surface p-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-foreground">资金与仓位</span>
+              <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] tabular-nums text-secondary">
+                单票约 {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(1) : '—'}%
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="mb-1 block text-[11px] text-secondary">初始资金</label>
+                <input type="number" value={initialCapital} onChange={e => setInitialCapital(e.target.value)}
+                  className={INPUT_CLS} />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-secondary">买入权重</label>
+                <select value={(isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing} onChange={e => setPositionSizing(e.target.value as any)} className={INPUT_CLS}>
+                  <option value="equal">等权买入</option>
+                  <option value="score_weight">评分加权</option>
+                  {!isPostAuction && !hasMinuteExit && <option value="policy">自定义策略</option>}
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-secondary">最大持仓数</label>
+                <input type="number" value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
+                  className={INPUT_CLS} />
+              </div>
+              <div>
+                <label className="mb-1 block text-[11px] text-secondary">最大总仓位(%)</label>
+                <input type="number" min={0} max={100} value={maxExposure} onChange={e => setMaxExposure(e.target.value)}
+                  className={INPUT_CLS} />
+              </div>
+            </div>
+            {!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && (
+              <div className="space-y-2 rounded-input border border-border/70 bg-base/40 p-2">
                 <select
                   value={positionPolicyId}
                   onChange={e => setPositionPolicyId(e.target.value)}
@@ -2255,118 +2295,126 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                     </label>
                   ))}
                 <div className="text-[10px] text-muted">
-                  在 设置 → 定义 → 仓位策略 创建与管理; 建仓时按当日候选与历史表现动态分配资金。
+                  在 设置 → 定义 → 仓位策略 创建与管理；建仓时按当日候选与历史表现动态分配资金。
                 </div>
               </div>
             )}
+
+            <div className="border-t border-border/60 pt-2">
+              <button
+                type="button"
+                aria-expanded={feeSettingsOpen}
+                onClick={() => setFeeSettingsOpen(v => !v)}
+                className="flex w-full items-center justify-between gap-2 text-left text-[11px] text-secondary hover:text-foreground"
+              >
+                <span>交易费率</span>
+                <span className="flex items-center gap-1 font-mono text-[10px] text-muted">
+                  佣{fees}‱ · 税{stampTax}‰ · 滑{slippage}‱
+                  <ChevronDown className={`h-3 w-3 transition-transform ${feeSettingsOpen ? 'rotate-180' : ''}`} />
+                </span>
+              </button>
+              {feeSettingsOpen && (
+                <div className="mt-2 grid grid-cols-3 gap-2">
+                  <div>
+                    <label className="mb-1 block text-[10px] font-medium text-secondary">佣金 ‱</label>
+                    <input type="number" min={0} value={fees} onChange={e => setFees(e.target.value)} className={INPUT_CLS} />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] font-medium text-secondary">印花税 ‰</label>
+                    <input type="number" min={0} value={stampTax} onChange={e => setStampTax(e.target.value)} className={INPUT_CLS} />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[10px] font-medium text-secondary">滑点 ‱</label>
+                    <input type="number" min={0} value={slippage} onChange={e => setSlippage(e.target.value)} className={INPUT_CLS} />
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
-          <div>
-            <label className="text-xs font-medium text-secondary block mb-1.5">最大持仓数</label>
-            <input type="number" value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
-              className={INPUT_CLS} />
-          </div>
-          <div>
-            <label className="text-xs font-medium text-secondary block mb-1.5">最大总仓位(%)</label>
-            <input type="number" min={0} max={100} value={maxExposure} onChange={e => setMaxExposure(e.target.value)}
-              className={INPUT_CLS} />
-          </div>
-        </div>
-        )}
-        {simMode === 'position' && (
-        <div className="grid grid-cols-3 gap-2">
-          <div>
-            <label className="text-[10px] font-medium text-secondary block mb-1">佣金 ‱</label>
-            <input type="number" min={0} value={fees} onChange={e => setFees(e.target.value)} className={INPUT_CLS} />
-          </div>
-          <div>
-            <label className="text-[10px] font-medium text-secondary block mb-1">印花税 ‰</label>
-            <input type="number" min={0} value={stampTax} onChange={e => setStampTax(e.target.value)} className={INPUT_CLS} />
-          </div>
-          <div>
-            <label className="text-[10px] font-medium text-secondary block mb-1">滑点 ‱</label>
-            <input type="number" min={0} value={slippage} onChange={e => setSlippage(e.target.value)} className={INPUT_CLS} />
-          </div>
-        </div>
-        )}
-        {simMode === 'position' && (
-        <div className="text-[10px] leading-4 text-muted">
-          单票目标约 {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(1) : '—'}%。最大总仓位控制资金投入；剩余现金不是新增持仓名额，只有实际卖出成功才释放持仓数。
-        </div>
         )}
         {simMode === 'full' && (
-        <div className="rounded-btn border border-accent/20 bg-accent/5 px-3 py-2.5 text-[11px] leading-relaxed text-secondary">
-          <span className="font-medium text-foreground">全量模拟</span>：每日将策略选出的全部候选独立买入，不受资金/最大持仓数限制；每一笔仍按策略卖点、止损、移动止盈/止损和最长持仓执行，用于评估策略本身的候选质量 + 交易规则质量。
-          {snapshotInput && <p className="mt-1.5">区间外的卖出观察最多延续到 {snapshotInput.end}。</p>}
+          <div className="rounded-btn border border-accent/20 bg-accent/5 px-2.5 py-2 text-[11px] leading-relaxed text-secondary">
+            <span className="font-medium text-foreground">全量模拟</span>：将每日选出的全部候选独立买入并按每日在持仓位等权盯市核算，不受资金与持仓数限制，用于评估候选与规则质量。
+            {snapshotInput && <p className="mt-1">区间外卖出观察最多延续到 {snapshotInput.end}。</p>}
+          </div>
+        )}
         </div>
-        )}
 
-        {backtestDataUnavailable && (
-          <div className="flex items-start gap-1.5 rounded-btn border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] leading-4 text-danger">
-            <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
-            <span>缺少{backtestDataLabel}，请先在数据页面同步日K并完成指标计算。</span>
-          </div>
-        )}
+        {/* 紧贴参数区底部，不固定悬浮 */}
+        <div className="space-y-2 border-t border-border/70 bg-surface/95 px-3 py-2.5">
+          {backtestDataUnavailable && (
+            <div className="flex items-start gap-1.5 rounded-btn border border-danger/30 bg-danger/10 px-2.5 py-1.5 text-[11px] leading-4 text-danger">
+              <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+              <span>缺少{backtestDataLabel}，请先在数据页面同步日K并完成指标计算。</span>
+            </div>
+          )}
 
-        {filterProblem && (
-          <button type="button" className="text-left text-xs text-danger underline underline-offset-2"
-            onClick={() => {
-              setEntryFiltersOpen(true)
-              entryFilterTrigger.current?.focus()
-            }}>{filterProblem}</button>
-        )}
-        {candidateFilterVersion && (
-          <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-secondary">
-            <span>载入过滤版本 {candidateFilterVersion.slice(0, 10)}</span>
-            <button type="button" className="rounded-btn px-1.5 py-1 text-accent hover:bg-elevated"
-              onClick={() => setCandidateFilterVersion(null)}>使用最新数据</button>
-          </div>
-        )}
-        {isPending ? (
-          <button
-            onClick={stopBacktest}
-            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-btn
-              bg-danger/15 border border-danger/40 text-sm font-medium text-danger hover:bg-danger/25
-              transition-colors duration-150 ease-smooth"
-          >
-            <Square className="h-3.5 w-3.5 fill-current" />
-            停止回测
-          </button>
-        ) : (
-          <div className="flex gap-2">
-            <button
-              onClick={() => handleRun()}
-              title={candidateFilterVersion ? "使用载入方案的过滤数据版本" : "运行并固定当前的过滤数据版本"}
-              disabled={!canRun}
-              className="group min-w-0 flex-1 inline-flex items-center justify-center gap-2.5 rounded-btn border border-accent/40
-                bg-gradient-to-r from-accent to-blue-500 px-3 py-2.5 text-white shadow-[0_10px_24px_rgba(59,130,246,0.22)]
-                transition-all duration-150 ease-smooth hover:-translate-y-0.5 hover:shadow-[0_14px_28px_rgba(59,130,246,0.28)]
-                disabled:translate-y-0 disabled:cursor-not-allowed disabled:opacity-50 disabled:shadow-none"
-            >
-              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-white/18 ring-1 ring-white/25 transition-transform group-hover:scale-105">
-                <Play className="h-3.5 w-3.5 translate-x-px fill-current" />
+          {filterProblem && (
+            <button type="button" className="block text-left text-[11px] text-danger underline underline-offset-2"
+              onClick={() => {
+                setEntryFiltersOpen(true)
+                entryFilterTrigger.current?.focus()
+              }}>{filterProblem}</button>
+          )}
+          {candidateFilterVersion && (
+            <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-secondary">
+              <span>载入过滤版本 {candidateFilterVersion.slice(0, 10)}</span>
+              <button type="button" className="rounded-btn px-1.5 py-0.5 text-accent hover:bg-elevated"
+                onClick={() => setCandidateFilterVersion(null)}>使用最新数据</button>
+            </div>
+          )}
+          <label className="flex cursor-pointer items-start gap-2 rounded-btn border border-border/60 bg-base/40 px-2.5 py-1.5 text-[11px] leading-4 text-secondary hover:text-foreground">
+            <input
+              type="checkbox"
+              checked={auditFutureLeak}
+              onChange={e => setAuditFutureLeak(e.target.checked)}
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-accent"
+            />
+            <span>
+              <span className="font-medium text-foreground">未来数据检查</span>
+              <span className="block text-[10px] text-muted">
+                {auditFutureLeak ? '开启会抽样重算 6 次；长区间调参建议关闭以省内存' : '已关闭（省内存快速模式，买卖结果完全不变）'}
               </span>
-              <span className="text-sm font-semibold tracking-wide">运行回测</span>
-            </button>
+            </span>
+          </label>
+          {isPending ? (
             <button
-              onClick={() => handleRun(true)}
-              disabled={!canRun}
-              title={previousFilterVersion || candidateFilterVersion ? "使用已固定的过滤数据版本重新运行" : "重新运行本次回测"}
-              className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-btn border border-border
-                bg-surface px-3 py-2.5 text-sm font-medium text-secondary transition-colors duration-150 ease-smooth
-                hover:border-accent/40 hover:text-accent disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={stopBacktest}
+              className="w-full inline-flex items-center justify-center gap-1.5 rounded-btn border border-danger/40 bg-danger/15 px-3 py-2 text-xs font-medium text-danger transition-colors hover:bg-danger/25"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              重跑
+              <Square className="h-3.5 w-3.5 fill-current" />
+              停止回测
             </button>
-          </div>
-        )}
+          ) : (
+            <div className="flex gap-2">
+              <button
+                onClick={() => handleRun()}
+                title={candidateFilterVersion ? "使用载入方案的过滤数据版本" : "运行并固定当前的过滤数据版本"}
+                disabled={!canRun}
+                className="min-w-0 flex-1 inline-flex items-center justify-center gap-2 rounded-btn bg-accent px-3 py-2 text-xs font-semibold text-white shadow-sm transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Play className="h-3.5 w-3.5 fill-current" />
+                <span>运行回测</span>
+              </button>
+              <button
+                onClick={() => handleRun(true)}
+                disabled={!canRun}
+                title={previousFilterVersion || candidateFilterVersion ? "使用已固定的过滤数据版本重新运行" : "重新运行本次回测"}
+                className="inline-flex shrink-0 items-center justify-center gap-1 rounded-btn border border-border bg-base px-2.5 py-2 text-xs font-medium text-secondary transition-colors hover:border-accent/40 hover:text-accent disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                重跑
+              </button>
+            </div>
+          )}
+        </div>
       </section>
 
       {/* 结果面板 */}
-      <section className="min-w-0 space-y-3 bg-base/15 px-3 py-3 xl:overflow-y-auto">
+      <section className="min-w-0 space-y-3.5 bg-base/15 px-4 py-3.5 xl:overflow-y-auto">
         {/* 模式切换: 仓位模拟 / 全量模拟 */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex rounded-btn border border-border bg-surface/80 p-0.5 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-btn border border-border bg-surface p-0.5 shadow-sm">
             {([['position', '仓位模拟'], ['full', '全量模拟']] as const).map(([val, label]) => (
               <button
                 key={val}
@@ -2386,20 +2434,20 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           <div className="flex items-center gap-2">
             {simMode === 'full' && (
               maxHoldDaysValue !== '' ? (
-                <div className="rounded-btn border border-border bg-surface px-2 py-1 text-[11px] text-secondary">
+                <div className="rounded-btn border border-border bg-surface px-2.5 py-1 text-[11px] text-secondary">
                   策略最长 <span className="font-mono text-foreground">{maxHoldDaysValue}</span> 天
                 </div>
               ) : (
                 <div className="flex items-center gap-1.5 text-[11px] text-secondary">
                   <span>兜底上限</span>
-                  <div className="flex rounded-btn border border-border overflow-hidden">
+                  <div className="flex rounded-btn border border-border bg-surface overflow-hidden">
                     {(['1', '5', '10', '20'] as const).map(d => (
                       <button
                         key={d}
                         onClick={() => setHoldingDays(d)}
                         className={`px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
                           holdingDays === d
-                            ? 'bg-accent/10 text-accent'
+                            ? 'bg-accent/15 text-accent'
                             : 'text-muted hover:text-secondary hover:bg-elevated'
                         }`}
                       >
@@ -2415,7 +2463,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 type="button"
                 onClick={() => saveCandidate.mutate()}
                 disabled={saveCandidate.isPending}
-                className="inline-flex h-8 items-center gap-1.5 rounded-btn border border-border bg-surface px-2.5 text-[11px] text-secondary transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-50"
+                className="inline-flex h-8 items-center gap-1.5 rounded-btn border border-border bg-surface px-2.5 text-[11px] font-medium text-secondary transition-colors hover:border-accent/40 hover:text-accent disabled:opacity-50"
               >
                 <BookmarkPlus className="h-3.5 w-3.5" />
                 {saveCandidate.isPending ? '保存中' : '保存候选'}
@@ -2424,7 +2472,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           </div>
         </div>
 
-        <div className="rounded-btn border border-border bg-surface/50">
+        <div className="rounded-btn border border-border bg-surface">
           <button type="button" ref={entryFilterTrigger}
             aria-expanded={entryFiltersOpen} aria-controls={entryFilterPanelId}
             onClick={() => setEntryFiltersOpen(open => !open)}
@@ -2545,11 +2593,128 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         )}
 
         {!result && !isPending && (
-          <EmptyState
-            icon={FlaskConical}
-            title="选择策略并开始回测"
-            hint="策略回测复用策略定义 ( 买入/卖出触发器、止损、最大持仓 ) 做全周期模拟。服务器建议优先使用最近3个月；长周期建议本机或 8GB 以上内存环境运行。"
-          />
+          detail ? (
+            <div className="rounded-card border border-border bg-surface p-5">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border/60 pb-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-semibold text-foreground">{detail.name}</h2>
+                    {detail.source && (
+                      <span className={`rounded border px-1.5 py-px text-[10px] font-medium ${BADGE_CLS_MAP[detail.source] ?? ''}`}>
+                        {SRC_MAP[detail.source] ?? detail.source}
+                      </span>
+                    )}
+                    {isMinuteStrategy && (
+                      <span className="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-px text-[10px] text-sky-400">
+                        分钟策略
+                      </span>
+                    )}
+                    <span className="rounded-full bg-elevated px-2 py-0.5 text-[10px] text-secondary">
+                      就绪 · 待运行
+                    </span>
+                  </div>
+                  {detail.description && (
+                    <p className="mt-1.5 text-xs leading-5 text-secondary">{detail.description}</p>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-btn border border-border bg-base px-2.5 py-1.5 text-xs text-secondary transition-colors hover:border-accent/40 hover:text-accent"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>调整策略配置</span>
+                </button>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="rounded-btn border border-border/70 bg-base/40 p-3.5 space-y-2.5">
+                  <div className="text-xs font-medium text-foreground">交易与风控规则</div>
+                  <div className="space-y-1.5 text-xs">
+                    <div className="flex items-start gap-2">
+                      <span className="w-12 shrink-0 text-muted">买入点</span>
+                      <div className="flex flex-wrap gap-1">
+                        {entrySignals.length > 0 ? entrySignals.map(sig => (
+                          <span key={sig} className="rounded border border-bull/25 bg-bull/10 px-1.5 py-0.5 text-[11px] text-bull">
+                            {cnSignal(sig, signalNames)}
+                          </span>
+                        )) : <span className="text-secondary">{hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : '默认条件'}</span>}
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="w-12 shrink-0 text-muted">卖出点</span>
+                      <div className="flex flex-wrap gap-1">
+                        {exitSignals.length > 0 ? exitSignals.map(sig => (
+                          <span key={sig} className="rounded border border-bear/25 bg-bear/10 px-1.5 py-0.5 text-[11px] text-bear">
+                            {cnSignal(sig, signalNames)}
+                          </span>
+                        )) : <span className="text-secondary">{hasMinuteExit
+                          ? selectedTerm?.rule ?? minuteExit
+                          : '仅按风控/持仓上限退出'}</span>}
+                      </div>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="w-12 shrink-0 text-muted">风控</span>
+                      <span className="text-secondary">
+                        {[
+                          stopLossPct !== '' ? `止损 ${stopLossPct}%` : null,
+                          takeProfitPct !== '' ? `止盈 ${takeProfitPct}%` : null,
+                          trailingStopPct !== '' ? `移损 ${trailingStopPct}%` : null,
+                          trailingTakeProfitActivatePct !== '' && trailingTakeProfitDrawdownPct !== ''
+                            ? `回撤止盈 ${trailingTakeProfitActivatePct}-${trailingTakeProfitDrawdownPct}%`
+                            : null,
+                          maxHoldDaysValue !== '' ? `最长持仓 ${maxHoldDaysValue} 天` : null,
+                        ].filter(Boolean).join(' · ') || '未设固定止盈止损'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-btn border border-border/70 bg-base/40 p-3.5 space-y-2.5">
+                  <div className="text-xs font-medium text-foreground">本次模拟参数</div>
+                  <dl className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs">
+                    <div>
+                      <dt className="text-[10px] text-muted">回测区间</dt>
+                      <dd className="mt-0.5 font-mono text-foreground">{rangeTitle}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted">复权与模式</dt>
+                      <dd className="mt-0.5 text-foreground">
+                        {priceBasisLabels[priceBasis]} · {simMode === 'position' ? '仓位模拟' : '全量模拟'}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted">股票池</dt>
+                      <dd className="mt-0.5 text-foreground">{stockPoolCount > 0 ? `限定 ${stockPoolCount} 只` : '全市场'}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted">成交口径</dt>
+                      <dd className="mt-0.5 text-foreground">
+                        {isPostAuction ? '09:30 连续竞价限价' : isMinuteStrategy ? minuteEntry : entryFill === 'open_t' ? '当日开盘' : entryFill === 'close_t' ? '信号日收盘' : '次日开盘'}
+                        {' / '}
+                        {isPostAuction ? '到期日开盘' : isMinuteLimit ? minuteExit : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
+                      </dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-btn bg-base/50 px-3 py-2 text-[11px] text-muted">
+                <span>点击左下角「运行回测」开始全周期模拟；服务器建议优先使用最近 3 个月。</span>
+                {detail.params.length > 0 && (
+                  <span className="tabular-nums text-secondary">含 {detail.params.length} 项可调策略参数</span>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-card border border-dashed border-border bg-surface/50 px-6 py-10">
+              <EmptyState
+                icon={FlaskConical}
+                title="选择策略并开始回测"
+                hint="策略回测复用策略定义（买入/卖出触发器、止损、最大持仓）做全周期模拟。在左侧「选择策略」中支持关键词搜索与分组筛选。"
+              />
+            </div>
+          )
         )}
 
         {isPending && (
@@ -2602,7 +2767,32 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
         {result && !result.error && resultPriceBasis === 'dynamic' && (
           <p className="text-xs leading-5 text-secondary">
-            成交使用原始日 K。跨除权收益按本地因子计算，因子按除权生效日重建。
+            {result.config?.minute_exit
+              ? '按原始分钟价买入，按原始竞价或分钟价卖出。'
+              : result.strategy_info?.execution_backend === 'minute_filter'
+              ? '按原始分钟价买入、原始日 K 卖出。'
+              : '成交使用原始日 K。'}
+            跨除权收益按本地因子计算，因子按除权生效日重建。
+          </p>
+        )}
+        {result?.config?.minute_exit && (
+          <p className="text-xs leading-5 text-secondary">
+            动态卖点按信号和实际模拟成交分开记录。{result.config?.strategy_id === strategyDetail.data?.id && minuteDisplay?.timing_note}
+            {!!result.stats?.open_positions?.length && ` 期末仍有 ${result.stats.open_positions.length} 笔持仓，仅按收盘估值，未计入平仓胜率。`}
+          </p>
+        )}
+        {result?.stats?.opening_orders?.covered_trading_days != null && (
+          <p className="text-xs leading-5 text-secondary">
+            竞价回测数据覆盖{' '}
+            <strong className="font-medium tabular-nums text-foreground">
+              {result.stats.opening_orders.covered_trading_days} / {result.stats.opening_orders.trading_days}
+            </strong>{' '}个交易日
+            {result.stats.opening_orders.missing_status_candidates > 0 && (
+              <span>，{result.stats.opening_orders.missing_status_candidates} 个候选因缺少历史 ST 或退市状态已跳过</span>
+            )}
+            {result.stats.opening_orders.missing_auction_dates?.length > 0 && (
+              <span>，{result.stats.opening_orders.missing_auction_dates.length} 天缺少正式竞价数据</span>
+            )}
           </p>
         )}
         {result && <BacktestEvidencePanel key={result.run_id} evidence={result.evidence} />}
@@ -2687,90 +2877,114 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
           >
             {/* 策略信息 */}
             {result.strategy_info && (
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-sm font-medium text-foreground">{result.strategy_info.name}</span>
-                  <span className="text-[10px] text-secondary">{resultPriceBasisLabel}</span>
-                  {result.stats.full_kind === 'candidate_execution' && (
-                    <span className="text-[9px] px-1 py-px rounded border border-accent/30 bg-accent/10 text-accent">全量独立执行</span>
-                  )}
-                  {result.strategy_info.source && (
-                    <span className={`text-[9px] px-1 py-px rounded border ${BADGE_CLS_MAP[result.strategy_info.source] ?? ''}`}>
-                      {SRC_MAP[result.strategy_info.source] ?? ''}
-                    </span>
-                  )}
-                </div>
-                {/* 叠加策略: 子策略构成归因 */}
-                {result.strategy_info.composite_children && result.strategy_info.composite_children.length > 0 && (
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <Layers className="h-3 w-3 text-teal-400 shrink-0" />
-                    <span className="text-[10px] text-muted">叠加 {result.strategy_info.composite_children.length} 策略</span>
-                    {result.strategy_info.composite_children.map(c => (
-                      <span key={c.id} className="text-[9px] px-1.5 py-px rounded border border-teal-500/25 bg-teal-500/10 text-teal-400">
-                        {c.id}<span className="text-teal-400/60 ml-0.5">{(c.weight * 100).toFixed(0)}%</span>
+              <div className="rounded-card border border-border bg-surface px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="text-base font-semibold text-foreground">{result.strategy_info.name}</span>
+                    {result.strategy_info.source && (
+                      <span className={`rounded border px-1.5 py-px text-[10px] font-medium ${BADGE_CLS_MAP[result.strategy_info.source] ?? ''}`}>
+                        {SRC_MAP[result.strategy_info.source] ?? ''}
                       </span>
-                    ))}
+                    )}
+                    <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-secondary">{resultPriceBasisLabel}</span>
+                    {result.stats.full_kind === 'candidate_execution' && (
+                      <span className="rounded border border-accent/30 bg-accent/10 px-1.5 py-px text-[10px] text-accent">全量独立执行</span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
+                    {resultTradeDays > 0 && (
+                      <span className="flex items-center gap-1.5">
+                        <span className="font-mono text-secondary">{String(resultStartDate).slice(0, 10)} ~ {String(resultEndDate).slice(0, 10)}</span>
+                        <span>{resultTradeDays} 天</span>
+                      </span>
+                    )}
+                    {result.elapsed_ms > 0 && (
+                      <span className="flex items-center gap-1">
+                        <Clock className="h-3 w-3" />
+                        <span>耗时</span>
+                        <span className="num text-secondary">{fmtDuration(result.elapsed_ms)}</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={exportResultCsv}
+                      title="导出回测结果 CSV (概要 + 净值曲线 + 交易明细 + 分标的统计)"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded-btn border border-border bg-base px-2.5 text-[11px] font-medium text-secondary transition-colors hover:border-accent/40 hover:text-accent"
+                    >
+                      <Download className="h-3 w-3" />
+                      导出 CSV
+                    </button>
+                  </div>
+                </div>
+                {(
+                  (result.strategy_info.composite_children && result.strategy_info.composite_children.length > 0)
+                  || result.strategy_info.stop_loss != null
+                  || result.strategy_info.take_profit != null
+                  || result.strategy_info.hold_limit_up
+                  || result.strategy_info.trailing_stop != null
+                  || (result.strategy_info.trailing_take_profit_activate != null && result.strategy_info.trailing_take_profit_drawdown != null)
+                  || result.strategy_info.max_hold_days != null
+                ) && (
+                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-border/50 pt-2">
+                    {result.strategy_info.composite_children && result.strategy_info.composite_children.length > 0 && (
+                      <>
+                        <Layers className="h-3 w-3 shrink-0 text-teal-400" />
+                        <span className="text-[10px] text-muted">叠加 {result.strategy_info.composite_children.length} 策略</span>
+                        {result.strategy_info.composite_children.map(c => (
+                          <span key={c.id} className="rounded border border-teal-500/25 bg-teal-500/10 px-1.5 py-px text-[10px] text-teal-400">
+                            {c.id}<span className="ml-0.5 text-teal-400/70">{(c.weight * 100).toFixed(0)}%</span>
+                          </span>
+                        ))}
+                      </>
+                    )}
+                    {result.strategy_info.stop_loss != null && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">止损 {fmtPct(result.strategy_info.stop_loss)}</span>
+                    )}
+                    {result.strategy_info.take_profit != null && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">
+                        {result.strategy_info.take_profit_mode === 'close' ? '收盘止盈' : '止盈'} {fmtPct(result.strategy_info.take_profit)}
+                      </span>
+                    )}
+                    {result.strategy_info.hold_limit_up && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">涨停锁仓</span>
+                    )}
+                    {result.strategy_info.trailing_stop != null && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">移损 {fmtPct(result.strategy_info.trailing_stop)}</span>
+                    )}
+                    {result.strategy_info.trailing_take_profit_activate != null && result.strategy_info.trailing_take_profit_drawdown != null && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">
+                        回撤 {fmtPct(result.strategy_info.trailing_take_profit_activate)}-{fmtPct(result.strategy_info.trailing_take_profit_drawdown)}
+                      </span>
+                    )}
+                    {result.strategy_info.max_hold_days != null && (
+                      <span className="rounded bg-base/80 px-2 py-0.5 text-[10px] text-secondary">最长 {result.strategy_info.max_hold_days} 天</span>
+                    )}
                   </div>
                 )}
-                {result.strategy_info.stop_loss != null && (
-                  <span className="text-[10px] text-secondary">止损 {fmtPct(result.strategy_info.stop_loss)}</span>
-                )}
-                {result.strategy_info.take_profit != null && (
-                  <span className="text-[10px] text-secondary">止盈 {fmtPct(result.strategy_info.take_profit)}</span>
-                )}
-                {result.strategy_info.trailing_stop != null && (
-                  <span className="text-[10px] text-secondary">移损 {fmtPct(result.strategy_info.trailing_stop)}</span>
-                )}
-                {result.strategy_info.trailing_take_profit_activate != null && result.strategy_info.trailing_take_profit_drawdown != null && (
-                  <span className="text-[10px] text-secondary">回撤 {fmtPct(result.strategy_info.trailing_take_profit_activate)}-{fmtPct(result.strategy_info.trailing_take_profit_drawdown)}</span>
-                )}
-                {result.strategy_info.max_hold_days != null && (
-                  <span className="text-[10px] text-secondary">最长 {result.strategy_info.max_hold_days} 天</span>
-                )}
-                {resultTradeDays > 0 && (
-                  <span className="ml-auto flex items-center gap-2 text-[11px] text-muted">
-                    <span className="font-mono">{String(resultStartDate).slice(0, 10)} ~ {String(resultEndDate).slice(0, 10)}</span>
-                    <span>{resultTradeDays} 天</span>
-                  </span>
-                )}
-                {result.elapsed_ms > 0 && (
-                  <span className={`flex items-center gap-1 text-[11px] text-muted ${resultTradeDays > 0 ? '' : 'ml-auto'}`}>
-                    <Clock className="h-3 w-3" />
-                    <span>总耗时</span>
-                    <span className="num">{fmtDuration(result.elapsed_ms)}</span>
-                  </span>
-                )}
-                <button
-                  type="button"
-                  onClick={exportResultCsv}
-                  title="导出回测结果 CSV (概要 + 净值曲线 + 交易明细 + 分标的统计)"
-                  className="ml-1 inline-flex h-6 shrink-0 items-center gap-1 rounded border border-border bg-base px-2 text-[10px] text-secondary transition-colors hover:border-accent/40 hover:text-accent"
-                >
-                  <Download className="h-3 w-3" />
-                  导出
-                </button>
               </div>
             )}
 
-            {/* 统计卡片 */}
-            <div className="rounded-card border border-border bg-surface p-4">
-              <div className="grid grid-cols-[repeat(auto-fit,minmax(9rem,1fr))] gap-3">
-                <Stat label={<MetricLabel label="总收益" metric="totalReturn" />} value={strategyReturn != null ? fmtPct(strategyReturn) : '—'}
+            {/* 统计卡片: 核心指标 + 次级指标 */}
+            <div className="space-y-2.5 rounded-card border border-border bg-surface p-3.5">
+              <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+                <Stat featured label={<MetricLabel label="总收益" metric="totalReturn" />} value={strategyReturn != null ? fmtPct(strategyReturn) : '—'}
                   color={statValueColor(strategyReturn)} />
-                <Stat label={<MetricLabel label="年化" metric="annualReturn" />} value={pick('annual_return') != null ? fmtPct(pick('annual_return') as number) : '—'}
+                <Stat featured label={<MetricLabel label="年化" metric="annualReturn" />} value={pick('annual_return') != null ? fmtPct(pick('annual_return') as number) : '—'}
                   color={statValueColor(pick('annual_return') as number)} />
+                <Stat featured label={<MetricLabel label="超额收益" metric="excessReturn" />} value={excessReturn != null ? fmtPct(excessReturn) : '—'}
+                  color={statValueColor(excessReturn)} />
+                <Stat featured label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={pick('max_drawdown') != null ? fmtPct(pick('max_drawdown') as number) : '—'}
+                  color="hsl(var(--bear))" />
+              </div>
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
                 <Stat label={<MetricLabel label="同期上证" metric="benchmarkReturn" />} value={benchmarkReturn != null ? fmtPct(benchmarkReturn) : '—'}
                   color={statValueColor(benchmarkReturn)} />
-                <Stat label={<MetricLabel label="超额收益" metric="excessReturn" />} value={excessReturn != null ? fmtPct(excessReturn) : '—'}
-                  color={statValueColor(excessReturn)} />
                 <Stat label={<MetricLabel label="夏普" metric="sharpe" />} value={pick('sharpe') != null ? Number(pick('sharpe')).toFixed(2) : '—'} />
                 <Stat label={<MetricLabel label="索提诺" metric="sortino" />} value={pick('sortino') != null ? Number(pick('sortino')).toFixed(2) : '—'} />
-                <Stat label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={pick('max_drawdown') != null ? fmtPct(pick('max_drawdown') as number) : '—'}
-                  color="#34d399" />
                 <Stat
                   label={<MetricLabel label="蒙卡回撤 中位/95%" metric="mcDrawdown" />}
                   value={`${pick('mc_maxdd_p50') != null ? fmtPct(pick('mc_maxdd_p50') as number) : '—'}/${pick('mc_maxdd_p95') != null ? fmtPct(pick('mc_maxdd_p95') as number) : '—'}`}
-                  color="#34d399"
+                  color="hsl(var(--bear))"
                 />
                 <Stat label={<MetricLabel label="胜率" metric="winRate" />} value={pick('win_rate') != null ? fmtPct(pick('win_rate') as number) : '—'} />
                 <Stat
@@ -2788,23 +3002,27 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
 
             {selectionStages.length > 0 && (
-              <div className="flex flex-wrap items-center gap-y-2 rounded-card border border-border bg-base/35 px-3 py-2 text-[11px] text-secondary">
-                <span className="mr-2 font-medium text-foreground">选择漏斗</span>
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-2 rounded-card border border-border bg-surface px-3.5 py-2.5 text-[11px] text-secondary">
+                <span className="mr-1 font-medium text-foreground">选择漏斗</span>
                 {selectionStages.map((stage, index) => (
                   <div key={stage.key} className="flex items-center">
                     {index > 0 && <ChevronRight className="mx-1.5 h-3 w-3 text-muted/60" />}
-                    <span>{stage.label} <b className="font-mono text-foreground">{stage.value}</b></span>
+                    <span className="rounded bg-base/70 px-2 py-0.5">
+                      {stage.label} <b className="ml-0.5 font-mono text-foreground">{stage.value}</b>
+                    </span>
                   </div>
                 ))}
                 {Number(selectionStats?.entry_trigger_filtered ?? 0) > 0 && (
-                  <span className="ml-auto text-amber-400">入场触发器过滤 {Number(selectionStats?.entry_trigger_filtered)} 个</span>
+                  <span className="ml-auto rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-400">
+                    {result.config?.minute_exit ? '限价未成交' : '入场触发器过滤'} {Number(selectionStats?.entry_trigger_filtered)} 个
+                  </span>
                 )}
               </div>
             )}
 
             {executionSummary.length > 0 && (
-              <div className="rounded-card border border-amber-400/25 bg-amber-400/5 px-3 py-2 text-[11px] leading-5 text-secondary">
-                <span className="font-medium text-amber-300">成交约束：</span>
+              <div className="rounded-card border border-amber-400/25 bg-amber-400/5 px-3.5 py-2.5 text-[11px] leading-5 text-secondary">
+                <span className="font-medium text-amber-400">成交约束：</span>
                 {executionSummary.map((item, index) => (
                   <span key={item.key} className="ml-2">
                     {index > 0 ? '· ' : ''}{item.label} <span className="font-mono text-foreground">{item.value}</span> 次
@@ -2815,15 +3033,15 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
             {/* 净值曲线 */}
             {result.equity_curve.length > 0 && (
-              <div className="rounded-card border border-border overflow-hidden">
+              <div className="overflow-hidden rounded-card border border-border bg-surface">
                 <StrategyNavChart result={result} />
               </div>
             )}
 
             {Array.isArray(result.stats.return_distribution) && result.stats.return_distribution.length > 0 && (
-              <div className="rounded-card border border-border p-3">
+              <div className="rounded-card border border-border bg-surface p-3.5">
                 <div className="mb-2 flex items-center justify-between">
-                  <span className="text-xs font-medium text-secondary">独立候选交易收益分布</span>
+                  <span className="text-xs font-medium text-foreground">独立候选交易收益分布</span>
                   <span className="text-[10px] text-muted">红=正收益 · 绿=负收益</span>
                 </div>
                 <ReturnDistributionChart distribution={result.stats.return_distribution} />
@@ -2832,8 +3050,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
             {/* Tab: 按日期 / 交易明细 / 策略分析 / 因子归因 */}
             {(result.trades.length > 0 || result.per_symbol_stats.length > 0 || (result.factor_attribution?.factors.length ?? 0) > 0) && (
-              <div className="rounded-card border border-border overflow-hidden">
-                <div className="flex items-center gap-1 border-b border-border px-4 pt-2">
+              <div className="overflow-hidden rounded-card border border-border bg-surface">
+                <div className="flex items-center gap-1 border-b border-border bg-base/40 px-4 pt-2">
                   {(['daily', 'trades', 'picks', 'attribution'] as const).map(t => {
                     const attributionCount = result.factor_attribution?.factors.length ?? 0
                     if (t === 'attribution' && attributionCount === 0) return null
@@ -3401,13 +3619,29 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <div className="rounded-btn border border-accent/25 bg-accent/5 px-3 py-2.5 text-[11px] leading-5 text-secondary">
                   <div className="font-medium text-foreground">触发 / 成交 / 仓位关系</div>
                   <div className="mt-1">触发器决定什么时候产生买卖信号；评分只在多个买点同时出现时排序。</div>
-                  <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
-                  <div>退出优先级：止损/移动止损 &gt; 卖点信号 &gt; 到期平仓；到期只作兜底，不抢占卖点或风控。</div>
+                  {isMinuteLimit ? (
+                    <div>买入日为 T，持仓按交易日计算。{minuteExitHint}</div>
+                  ) : (
+                    <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
+                  )}
+                  {!hasMinuteExit && <div>退出优先级：止损/移动止损 &gt; 卖点信号 &gt; 到期平仓；到期只作兜底，不抢占卖点或风控。</div>}
                   <div>最大持仓数控制同时持股数量，最大总仓位控制资金投入比例；剩余现金不等于可新增持仓名额。</div>
                   {matrixStrategy && <div className="text-accent">当前为 Matrix 策略，进出场信号由策略公式生成，不能用列信号覆盖。</div>}
                 </div>
 
                 <ConfigSection title="风控与持仓纪律">
+                  {hasMinuteExit ? (
+                    <label className="block text-[11px] text-secondary">
+                      最长持仓
+                      <select className={INPUT_CLS} value={maxHoldDaysValue}
+                        onChange={e => updateOverride('max_hold_days', Number(e.target.value))}>
+                        {minuteDisplay?.options?.map(option => (
+                          <option key={option.days} value={option.days}>{option.label}</option>
+                        ))}
+                      </select>
+                      <span className="mt-1 block text-muted">使用策略内置卖点，不叠加日线止盈止损。跌停或成交量不足时顺延。</span>
+                    </label>
+                  ) : (
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <label className="block">
                       <span className="mb-1 block text-[11px] text-secondary">止损(%)</span>
@@ -3470,12 +3704,39 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                         onChange={n => updateOverride('max_hold_days', n == null ? null : Math.round(n))}
                         className={INPUT_CLS}
                       />
+                      {isMinuteLimit && <span className="mt-1 block text-[10px] text-muted">
+                        {detail.max_hold_days == null
+                          ? '清空后恢复策略默认值。'
+                          : `策略默认 ${detail.max_hold_days} 个交易日，清空即可恢复。`}
+                      </span>}
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[11px] text-secondary">固定止盈时机</span>
+                      <select
+                        value={takeProfitMode}
+                        onChange={e => updateOverride('take_profit_mode', e.target.value === 'close' ? 'close' : 'intraday')}
+                        className={INPUT_CLS}
+                      >
+                        <option value="intraday">盘中触及即卖</option>
+                        <option value="close">15:00 收盘确认再卖</option>
+                      </select>
+                    </label>
+                    <label className="flex items-center gap-2 self-end pb-1.5 sm:col-span-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={holdLimitUp}
+                        onChange={e => updateOverride('hold_limit_up', e.target.checked)}
+                        className="h-3.5 w-3.5 rounded border-border accent-accent cursor-pointer"
+                      />
+                      <span className="text-[11px] text-secondary">涨停锁仓不卖</span>
+                      <span className="text-[10px] text-muted">封死涨停日跳过固定止盈，收盘出场模式下到期日封板顺延</span>
                     </label>
                   </div>
+                  )}
                 </ConfigSection>
 
                 {/* matrix/composite 的触发器由策略公式/子策略决定, 不可覆盖 */}
-                {!matrixStrategy && !compositeStrategy && (
+                {!matrixStrategy && !compositeStrategy && !hasMinuteExit && (
                   <>
                     <ConfigSection
                       title="入场触发器"
@@ -3564,6 +3825,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
       <TradeKlineModal
         trade={selectedTrade}
+        config={result?.config}
+        minuteStrategy={result?.strategy_info?.execution_backend === 'minute_filter'}
         priceBasis={resultPriceBasis}
         isSnapshotRun={!!snapshotInput}
         assetType={result?.config.asset_type === 'etf' ? 'etf' : result?.config.asset_type === 'stock' ? 'stock' : undefined}

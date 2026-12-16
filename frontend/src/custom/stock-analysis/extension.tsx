@@ -11,7 +11,7 @@ const extension: FrontendExtension = {
     { id: 'stock-analysis', path: '/stock-analysis', component: StockAnalysis },
   ],
   navigation: [
-    { id: 'stock-analysis', routeId: 'stock-analysis', label: '个股分析', icon: IconStockFocus },
+    { id: 'stock-analysis', routeId: 'stock-analysis', label: '个股指标', icon: IconStockFocus },
   ],
 }
 

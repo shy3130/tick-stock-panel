@@ -31,15 +31,18 @@ export function computeIntradayAverage(data: MinuteKlineRow[], assetType?: 'stoc
   const result: (number | null)[] = []
   let amount = 0
   let volume = 0
-  let hasAmount = true
+  let canAverage = true
   for (const row of data) {
-    if (typeof row.amount === 'number' && Number.isFinite(row.amount)) {
-      amount += row.amount
+    // 仅换算均价的分子，保留行情栏展示的原成交额。旧服务和同口径行情不带比例。
+    const { vwap_factor: factor = 1 } = row
+    if (typeof row.amount === 'number' && Number.isFinite(row.amount)
+      && factor != null && Number.isFinite(factor) && factor > 0) {
+      amount += row.amount * factor
     } else {
-      hasAmount = false
+      canAverage = false
     }
     volume += row.volume * 100
-    result.push(hasAmount && volume > 0 ? amount / volume : null)
+    result.push(canAverage && volume > 0 ? amount / volume : null)
   }
   return result
 }

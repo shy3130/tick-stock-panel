@@ -4,7 +4,7 @@ import { fmtPct, pricePrecision } from '@/lib/format'
 import * as echarts from 'echarts'
 import type { ECharts, EChartsOption } from 'echarts'
 
-import type { OHLC, ChartMarker, ChartRange, ChartPriceLine, VolumeCompareConfig, DailyChartProps } from '@/lib/chart-types'
+import { isCandleBullish, isFlatBearishCandle, type OHLC, type ChartMarker, type ChartRange, type ChartPriceLine, type VolumeCompareConfig, type DailyChartProps } from '@/lib/chart-types'
 export type { OHLC, ChartMarker, ChartRange, ChartPriceLine, StockInfo, VolumeCompareConfig } from '@/lib/chart-types'
 import { volMaN, volumeRatioAt, SUB_CHART_META } from '@/lib/chart-indicators'
 
@@ -22,7 +22,7 @@ export interface SubChartDef {
   /** 构建 series 数组 */
   buildSeries: (data: OHLC[], context: SubChartContext) => any[]
   /** 构建信息栏文字 (当前数据行 -> 显示内容) */
-  buildInfo: (d: OHLC | null) => { label: string; color: string; value: string }[]
+  buildInfo: (d: OHLC | null, prev?: OHLC | null) => { label: string; color: string; value: string }[]
   /** Y 轴特殊配置 */
   yAxisConfig?: Record<string, any>
 }
@@ -57,7 +57,7 @@ export const SUB_CHARTS: SubChartDef[] = [
               value: d.volume ?? 0,
               volumeRatioLabel: ratio == null ? '' : fmtVolumeRatio(ratio, 1),
               itemStyle: {
-                color: d.close >= d.open ? 'rgba(240,68,56,0.6)' : 'rgba(18,183,106,0.6)',
+                color: isCandleBullish(d, data[index - 1]?.close) ? 'rgba(240,68,56,0.6)' : 'rgba(18,183,106,0.6)',
               },
             }
           }),
@@ -92,10 +92,10 @@ export const SUB_CHARTS: SubChartDef[] = [
         },
       ]
     },
-    buildInfo: (d) => {
+    buildInfo: (d, prev) => {
       if (!d) return []
       return [
-        { label: '量', color: d.close >= d.open ? '#C74040' : '#2D9B65', value: fmtVol(d.volume) },
+        { label: '量', color: isCandleBullish(d, prev?.close) ? '#C74040' : '#2D9B65', value: fmtVol(d.volume) },
       ]
     },
   },
@@ -262,6 +262,7 @@ function buildSubInfoGraphics(
   volumeCompare: VolumeCompareConfig,
 ): any[] {
   const d = infoIdx >= 0 && infoIdx < data.length ? data[infoIdx] : null
+  const prev = infoIdx > 0 && infoIdx < data.length ? data[infoIdx - 1] : null
   const graphics: any[] = []
   let curTop = subStartTop
 
@@ -269,7 +270,7 @@ function buildSubInfoGraphics(
     const def = SUB_CHARTS.find(s => s.key === key)
     if (!def) return
 
-    const items = def.buildInfo(d)
+    const items = def.buildInfo(d, prev)
     if (def.key === 'vol' && d) {
       const calcVolMa = (n: number) => {
         if (infoIdx < n - 1) return null
@@ -365,7 +366,20 @@ function buildOption(
   addedDate: string | null | undefined,
   digits = 2,
 ): EChartsOption {
-  const candleData = data.map(d => [d.open, d.close, d.low, d.high])
+  const candleData = data.map((d, index) => {
+    const value = [d.open, d.close, d.low, d.high]
+    if (!isFlatBearishCandle(d, data[index - 1]?.close)) return value
+    return {
+      value,
+      itemStyle: {
+        color: THEME.bear,
+        color0: THEME.bear,
+        borderColor: THEME.bear,
+        borderColor0: THEME.bear,
+        borderColorDoji: THEME.bear,
+      },
+    }
+  })
 
   const hasMA = showMA && data.some(d => d.ma5 != null || d.ma10 != null || d.ma20 != null || d.ma60 != null)
 

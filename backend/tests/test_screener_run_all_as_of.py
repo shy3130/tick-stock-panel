@@ -39,7 +39,8 @@ class _FakeEngine:
 
 class _FakeService:
     def __init__(self, repo, asset_type="stock"):
-        pass
+        self.repo = repo
+        self.asset_type = asset_type
 
     def latest_date(self):
         return date.fromisoformat(AS_OF)
@@ -101,3 +102,11 @@ def test_valid_as_of_still_runs_and_writes_iso_cache(tmp_path):
 def test_missing_as_of_falls_back_to_latest_date(tmp_path):
     resp = screener_api.run_all(_request(tmp_path), _body(None))
     assert resp["as_of"] == AS_OF
+
+
+def test_undated_minute_run_reports_the_minute_partition_it_actually_uses(tmp_path):
+    req = _request(tmp_path)
+    req.app.state.repo.latest_minute_date_global = lambda: date(2026, 9, 3)
+    resp = screener_api.run_all(req, {**_body(None), "timeframe": "1m"})
+    assert resp["as_of"] == "2026-09-03"
+    assert resp["results"]["s1"]["as_of"] == resp["as_of"]

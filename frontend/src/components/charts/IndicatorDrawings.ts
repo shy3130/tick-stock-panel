@@ -1,5 +1,6 @@
 import type { IChartApi, ISeriesApi, SeriesType, Time } from 'lightweight-charts'
 import type { PlotDrawing } from '@/lib/custom-chart-indicators'
+import { isCandleBullish } from '@/lib/chart-types'
 import { timeKey } from '@/lib/lightweight-model'
 
 const comparable = (time: Time): string | number => typeof time === 'object' ? timeKey(time) : time
@@ -10,6 +11,7 @@ export function paintIndicatorDrawings(ctx: CanvasRenderingContext2D, chart: ICh
   const scale = chart.timeScale(), range = scale.getVisibleRange?.(), spacing = scale.options().barSpacing
   const lower = range ? comparable(range.from) : null, upper = range ? comparable(range.to) : null
   for (const drawing of drawings) {
+    let startIndex = 0
     let points = drawing.points
     if (range && drawing.kind !== 'fixed_text') {
       const bound = (value: string | number, inclusive: boolean) => {
@@ -17,7 +19,8 @@ export function paintIndicatorDrawings(ctx: CanvasRenderingContext2D, chart: ICh
         while (lo < hi) { const mid = (lo + hi) >>> 1; if (comparable(points[mid].time) < value || (inclusive && comparable(points[mid].time) === value)) lo = mid + 1; else hi = mid }
         return lo
       }
-      points = points.slice(Math.max(0, bound(lower!, false) - 1), bound(upper!, true) + 1)
+      startIndex = Math.max(0, bound(lower!, false) - 1)
+      points = points.slice(startIndex, bound(upper!, true) + 1)
     }
     ctx.save()
     ctx.lineWidth = drawing.line_width ?? 1
@@ -30,7 +33,8 @@ export function paintIndicatorDrawings(ctx: CanvasRenderingContext2D, chart: ICh
       ctx.textBaseline = 'top'
       lines.forEach((line, index) => ctx.fillText(line, x, y + index * 14 - (above ? lines.length * 14 : 0)))
     }
-    for (const point of points) {
+    for (const [pointOffset, point] of points.entries()) {
+      const previousClose = drawing.points[startIndex + pointOffset - 1]?.close ?? null
       if (point.break_before) previous = undefined
       ctx.fillStyle = point.color ?? drawing.color
       ctx.strokeStyle = ctx.fillStyle
@@ -70,7 +74,7 @@ export function paintIndicatorDrawings(ctx: CanvasRenderingContext2D, chart: ICh
       } else if (drawing.kind === 'candle' && end != null && point.open != null && point.close != null) {
         const open = series.priceToCoordinate(point.open), close = series.priceToCoordinate(point.close)
         if (open != null && close != null) {
-          ctx.fillStyle = point.color ?? (point.close >= point.open ? '#C74040' : '#2D9B65'); ctx.strokeStyle = ctx.fillStyle
+          ctx.fillStyle = point.color ?? (isCandleBullish({ open: point.open, close: point.close }, previousClose) ? '#C74040' : '#2D9B65'); ctx.strokeStyle = ctx.fillStyle
           ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, end); ctx.stroke()
           const size = Math.max(1, spacing * 0.7)
           ctx.fillRect(x - size / 2, Math.min(open, close), size, Math.max(1, Math.abs(open - close)))

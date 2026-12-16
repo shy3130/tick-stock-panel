@@ -27,6 +27,8 @@ import { resolveDisplayValue, displayToneClass, parseComputedTemplate, resolveCo
 import { compileDisplayExpression } from '@/lib/display-expression'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { EVENT_COLORS, EVENT_LABELS } from '@/lib/daily-candle-events'
+import { useTheme } from '@/lib/theme'
 import type { MinuteKlineRow, KlineRow } from '@/lib/api'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 
@@ -59,7 +61,10 @@ export interface ListColumnCustomizerProps {
   baselineStore?: {
     get: () => ColumnConfig[] | null
     set: (cols: ColumnConfig[]) => void
+    /** 有多套方案时，将本地默认快照称为还原点，避免和全局方案混淆。 */
+    profileDefaults?: ColumnConfig[]
   }
+  toolbar?: React.ReactNode
   /** 需要显式保存的调用方可提供提交区。 */
   footer?: React.ReactNode
   submitting?: boolean
@@ -135,12 +140,12 @@ const EMPTY_EXT_TABLES: readonly { id: string; label: string; mode: string; colu
 /** 分时列「效果预览」固定样例数据 (零网络依赖): 6 根分钟K 围绕昨收 10 波动,
  *  竞价价格/匹配量/未匹配量各给少量点 — 配置面板据此即时反映当前配置效果 */
 const PREVIEW_ROWS: MinuteKlineRow[] = [
-  { datetime: '2026-10-20 09:31:00', open: 9.96, high: 9.97, low: 9.95, close: 9.96, volume: 320, amount: 3187 },
-  { datetime: '2026-10-20 09:32:00', open: 9.90, high: 9.91, low: 9.89, close: 9.90, volume: 540, amount: 5346 },
-  { datetime: '2026-10-20 09:33:00', open: 9.94, high: 9.95, low: 9.93, close: 9.94, volume: 210, amount: 2077 },
-  { datetime: '2026-10-20 09:34:00', open: 10.02, high: 10.03, low: 10.01, close: 10.02, volume: 760, amount: 7615 },
-  { datetime: '2026-10-20 09:35:00', open: 10.08, high: 10.09, low: 10.07, close: 10.08, volume: 900, amount: 9072 },
-  { datetime: '2026-10-20 09:36:00', open: 10.05, high: 10.06, low: 10.04, close: 10.05, volume: 430, amount: 4321 },
+  { datetime: '2026-10-20 09:31:00', open: 9.96, high: 9.97, low: 9.95, close: 9.96, volume: 320, amount: 318720 },
+  { datetime: '2026-10-20 09:32:00', open: 9.90, high: 9.91, low: 9.89, close: 9.90, volume: 540, amount: 534600 },
+  { datetime: '2026-10-20 09:33:00', open: 9.94, high: 9.95, low: 9.93, close: 9.94, volume: 210, amount: 208740 },
+  { datetime: '2026-10-20 09:34:00', open: 10.02, high: 10.03, low: 10.01, close: 10.02, volume: 760, amount: 761520 },
+  { datetime: '2026-10-20 09:35:00', open: 10.08, high: 10.09, low: 10.07, close: 10.08, volume: 900, amount: 907200 },
+  { datetime: '2026-10-20 09:36:00', open: 10.05, high: 10.06, low: 10.04, close: 10.05, volume: 430, amount: 432150 },
 ]
 /** 竞价预览序列: 价格 3 点 (<2 点会退化, 预览需要成线) + 匹配量/未匹配量各 2 点 */
 const PREVIEW_AUCTION = {
@@ -151,18 +156,20 @@ const PREVIEW_AUCTION = {
 /** 日k列「效果预览」固定样例数据 (零网络依赖): 12 根日 K, 涨跌交替、
  *  成交量有高有低 — 配置面板据此即时反映宽高与量带效果 */
 const PREVIEW_KLINES: KlineRow[] = [
-  { date: '2026-09-24', open: 9.78, high: 9.86, low: 9.74, close: 9.84, volume: 2100 },
-  { date: '2026-09-25', open: 9.85, high: 9.98, low: 9.82, close: 9.95, volume: 3500 },
-  { date: '2026-09-26', open: 9.96, high: 10.04, low: 9.90, close: 9.92, volume: 1800 },
-  { date: '2026-09-29', open: 9.90, high: 9.96, low: 9.80, close: 9.83, volume: 2600 },
-  { date: '2026-09-30', open: 9.82, high: 9.88, low: 9.76, close: 9.86, volume: 1400 },
-  { date: '2026-10-08', open: 9.88, high: 10.10, low: 9.86, close: 10.06, volume: 5200 },
-  { date: '2026-10-09', open: 10.08, high: 10.18, low: 10.02, close: 10.14, volume: 4300 },
-  { date: '2026-10-12', open: 10.15, high: 10.16, low: 10.01, close: 10.05, volume: 3100 },
-  { date: '2026-10-13', open: 10.04, high: 10.08, low: 9.94, close: 9.97, volume: 2400 },
-  { date: '2026-10-14', open: 9.96, high: 10.02, low: 9.92, close: 10.00, volume: 1900 },
-  { date: '2026-10-15', open: 10.00, high: 10.12, low: 9.99, close: 10.10, volume: 4600 },
-  { date: '2026-10-16', open: 10.11, high: 10.22, low: 10.06, close: 10.18, volume: 5800 },
+  { date: '2026-10-12', open: 9.85, high: 10.05, low: 9.74, close: 10.00, volume: 2100 },
+  { date: '2026-10-13', open: 10.04, high: 10.14, low: 9.82, close: 10.10, volume: 3500 },
+  { date: '2026-10-14', open: 10.14, high: 11.11, low: 10.06, close: 11.11, volume: 5200, signal_limit_up: true },
+  { date: '2026-10-15', open: 11.85, high: 12.22, low: 11.40, close: 11.54, volume: 5800, signal_broken_limit_up: true },
+  { date: '2026-10-16', open: 11.50, high: 11.80, low: 11.20, close: 11.32, volume: 3100 },
+  { date: '2026-10-19', open: 11.20, high: 11.26, low: 10.19, close: 10.19, volume: 4300, signal_limit_down: true },
+  { date: '2026-10-20', open: 9.33, high: 10.08, low: 9.17, close: 10.03, volume: 5800,
+    raw_low: 9.17, raw_close: 10.03, limit_down_price: 9.175 },
+  { date: '2026-10-21', open: 10.05, high: 10.28, low: 9.94, close: 10.21, volume: 2400 },
+  { date: '2026-10-22', open: 10.19, high: 11.23, low: 10.12, close: 10.70, volume: 4600, signal_broken_limit_up: true },
+  { date: '2026-10-23', open: 10.68, high: 10.76, low: 10.28, close: 10.34, volume: 2600 },
+  { date: '2026-10-26', open: 10.10, high: 10.30, low: 9.31, close: 9.70, volume: 3200,
+    raw_low: 9.31, raw_close: 9.70, limit_down_price: 9.315 },
+  { date: '2026-10-27', open: 9.75, high: 10.15, low: 9.63, close: 10.05, volume: 1900 },
 ]
 
 /** 显示规则字段组（表达式 / 着色 / 小数位 / 正号）。内置数值列与扩展列共用；
@@ -220,22 +227,39 @@ function DisplayRuleFields({ col, onUpdate }: {
           {[0, 1, 2, 3, 4].map(d => <option key={d} value={d}>{d}</option>)}
         </select>
       </label>
-      <div className="flex items-center gap-2 text-xs">
-        <span className="text-secondary w-16 shrink-0">正号</span>
-        <button
-          type="button"
-          onClick={() => onUpdate({ plusSign: !rule.plusSign })}
-          className={`relative inline-flex h-4 w-7 items-center rounded-full transition-colors duration-200 cursor-pointer ${
-            rule.plusSign ? 'bg-accent' : 'bg-elevated'
-          }`}
-          aria-pressed={!!rule.plusSign}
-          aria-label="正数显示加号"
-        >
-          <span className={`inline-block h-3 w-3 rounded-full bg-white shadow-sm transition-transform duration-200 ${
-            rule.plusSign ? 'translate-x-[14px]' : 'translate-x-0.5'
-          }`} />
-        </button>
-        <span className="text-[10px] text-muted">正数前显示 +，如 +16</span>
+      {/* 符号模板: 一次机制覆盖所有符号需求 (箭头/正号/涨跌/自定义文字)。
+          旧配置的 plusSign / arrows 仍生效 —— 展示时回退到对应模板。 */}
+      <div className="flex items-start gap-2 text-xs">
+        <span className="text-secondary w-16 shrink-0 pt-1.5">符号</span>
+        <div className="flex-1 space-y-1.5">
+          {([
+            ['positive', '正', '+{n}', '如 +16 / ↑5 / 涨5 / 5↑'],
+            ['negative', '负', '-{n}', '留空 = 默认带负号'],
+            ['zero', '零', '0', '留空 = 原样 0'],
+          ] as const).map(([key, label, placeholder, hint]) => (
+            <div key={key} className="flex items-center gap-1.5">
+              <span className="text-[10px] text-muted w-3 shrink-0">{label}</span>
+              <input
+                type="text"
+                aria-label={`符号模板 ${label}`}
+                value={rule.format?.[key] ?? ''}
+                onChange={e => {
+                  const next = { ...(rule.format ?? {}), [key]: e.target.value || undefined }
+                  const hasAny = Object.values(next).some(v => !!v?.trim())
+                  // 三项都清空时移除 format, 回到默认写法
+                  onUpdate({ format: hasAny ? next : undefined })
+                }}
+                placeholder={placeholder}
+                title="{n} 代表数值绝对值，小数位由上面的「小数位」控制"
+                className={RULE_INPUT_CLS}
+              />
+              <span className="text-[9px] text-muted/60 shrink-0">{hint}</span>
+            </div>
+          ))}
+          <p className="text-[10px] text-muted pl-4">
+            {'{n}'} 代表数值，如 <code className="text-accent">↑{'{n}'}</code> → ↑5
+          </p>
+        </div>
       </div>
       <div className="flex items-center gap-2 text-xs">
         <span className="text-secondary w-16 shrink-0">示例预览</span>
@@ -426,9 +450,11 @@ export function ListColumnCustomizerInner({
   showStandaloneToggle = false,
   disableBackdropBlur = false,
   baselineStore,
+  toolbar,
   footer,
   submitting = false,
 }: ListColumnCustomizerProps) {
+  const theme = useTheme()
   const extSchema = useQuery({
     queryKey: QK.extDataSchemaAll,
     queryFn: api.extDataSchemaAll,
@@ -671,7 +697,7 @@ function extGranularityOf(
     const prev = columnsRef.current
     setConfigOpenId(null)
 
-    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? null)
+    const restored = restoreColumnsFromBaseline(prev, baselineStore?.get() ?? baselineStore?.profileDefaults)
     if (restored) {
       onChangeRef.current(restored)
       return
@@ -1426,6 +1452,34 @@ function extGranularityOf(
             宽度 40–300 / 高度 32–200 / 天数 1–60，越界自动钳制到边界
           </div>
           {renderLinkControls('candle')}
+          <label className="flex items-center gap-2 border-t border-border/40 pt-2 text-xs">
+            <span className="text-secondary w-16 shrink-0">日 K 配色</span>
+            <select
+              aria-label="日 K 配色"
+              value={cfg.eventColors ? 'events' : 'direction'}
+              onChange={e => updateCandleConfig(col.id, { eventColors: e.target.value === 'events' })}
+              className="min-w-0 flex-1 h-7 rounded bg-elevated border border-border text-foreground px-2 focus-visible:outline-accent"
+            >
+              <option value="direction">常规涨跌</option>
+              <option value="events">异动着色（同个股详情）</option>
+            </select>
+          </label>
+          {cfg.eventColors && (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-secondary">
+              {(['limit_up', 'limit_down', 'broken_limit_up', 'limit_down_recovery'] as const).map(event => {
+                const colors = EVENT_COLORS[event]
+                return (
+                  <span key={event} className="inline-flex items-center gap-1">
+                    <span aria-hidden="true" className="inline-flex h-2.5 w-2.5 overflow-hidden rounded-sm">
+                      <span className="flex-1" style={{ backgroundColor: colors.body[theme] }} />
+                      {'bullBody' in colors && <span className="flex-1" style={{ backgroundColor: colors.bullBody[theme] }} />}
+                    </span>
+                    {EVENT_LABELS[event]}
+                  </span>
+                )
+              })}
+            </div>
+          )}
           {/* 成交量副图: 本列自管 (与分时各自独立) */}
           <div className="border-t border-border/40 pt-2 mt-1 flex items-center justify-between">
             <div className="text-[10px] text-muted">成交量副图</div>
@@ -1451,6 +1505,7 @@ function extGranularityOf(
                 width={Math.min(cfg.enabledWidth, 260)}
                 height={cfg.enabledHeight}
                 volume={cfg.volume}
+                eventTheme={cfg.eventColors ? theme : undefined}
               />
             </div>
           </div>
@@ -1794,7 +1849,8 @@ function extGranularityOf(
             aria-label={title}
             aria-modal="true"
             aria-busy={submitting || undefined}
-            className="relative w-[900px] max-w-[94vw] max-h-[min(720px,82vh)] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden"
+            className={`relative w-[900px] max-w-[94vw] bg-base border border-border rounded-card shadow-2xl flex flex-col overflow-hidden
+              ${toolbar ? 'h-[min(780px,92dvh)]' : 'max-h-[min(720px,82vh)]'}`}
           >
             {/* 头部: 标题 + 全局搜索 + 已选计数 + 关闭 */}
             <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 px-4 py-2.5 border-b border-border shrink-0">
@@ -1816,11 +1872,11 @@ function extGranularityOf(
                   onClick={saveAsBaseline}
                   disabled={submitting}
                   className="ml-auto sm:ml-0 shrink-0 h-7 px-2.5 rounded-btn bg-elevated border border-border text-[11px] text-secondary hover:text-foreground hover:border-accent/50 transition-colors disabled:opacity-50"
-                  title="把当前列配置设为默认方案；之后「恢复默认」回到这份设置"
+                  title={baselineStore.profileDefaults ? '保存后在本机记住当前方案的列配置，供以后还原' : '把当前列配置设为默认方案；之后「恢复默认」回到这份设置'}
                 >
                   {baselineSavedAt && Date.now() - baselineSavedAt < 2000
-                    ? (footer ? '✓ 已设为默认' : '✓ 已保存')
-                    : (footer ? '设为默认方案' : '保存为默认方案')}
+                    ? (baselineStore.profileDefaults ? '✓ 已标记' : footer ? '✓ 已设为默认' : '✓ 已保存')
+                    : (baselineStore.profileDefaults ? '设为还原点' : footer ? '设为默认方案' : '保存为默认方案')}
                 </button>
               )}
               <button onClick={onClose} disabled={submitting} aria-label="关闭列设置" className="p-1 rounded hover:bg-elevated text-muted hover:text-foreground transition-colors shrink-0 disabled:opacity-50">
@@ -1828,10 +1884,11 @@ function extGranularityOf(
               </button>
             </div>
 
+            {toolbar}
             {/* 两栏: 左=所有可选列, 右=已选择 (配置在已选行下方就地展开)。
                 弹窗高度自适应内容: min-h 下限防列少时过扁, 超过 max-h 时本行
                 收缩、两栏列表各自滚动。 */}
-            <div className="flex-1 flex flex-col sm:flex-row min-h-[260px]">
+            <div className={`flex-1 flex flex-col sm:flex-row ${toolbar ? 'min-h-0' : 'min-h-[260px]'}`}>
               {/* ── 左栏: 所有列 ── */}
               <div className="w-full sm:w-[340px] max-h-40 sm:max-h-none shrink-0 border-b sm:border-b-0 sm:border-r border-border flex flex-col min-h-0 bg-surface/20">
                 <div className="flex items-center justify-between px-3 py-1.5 border-b border-border/50 shrink-0">
@@ -1993,7 +2050,7 @@ function extGranularityOf(
                       onClick={() => setConfirmReset(true)}
                       className="text-[10px] text-muted hover:text-foreground transition-colors"
                     >
-                      恢复默认
+                      {baselineStore?.profileDefaults && hasBaseline ? '还原列配置' : '恢复默认'}
                     </button>
                   </div>
                 </div>
@@ -2041,9 +2098,11 @@ function extGranularityOf(
                   className="w-[360px] rounded-card border border-border bg-base p-4 shadow-2xl"
                   onClick={e => e.stopPropagation()}
                 >
-                  <h4 className="text-sm font-medium text-foreground mb-1.5">确认恢复默认？</h4>
+                  <h4 className="text-sm font-medium text-foreground mb-1.5">{baselineStore?.profileDefaults ? '确认还原当前列方案？' : '确认恢复默认？'}</h4>
                   <p className="text-[11px] text-secondary leading-relaxed">
-                    {hasBaseline
+                    {baselineStore?.profileDefaults
+                      ? (hasBaseline ? '将恢复到此方案在本机设置的还原点。' : '本机尚未设置还原点，将恢复内置列并隐藏扩展列和合成列。')
+                      : hasBaseline
                       ? '将回到你保存的「默认方案」——列的顺序、显隐和所有列配置都会恢复成保存时的样子。'
                       : '还没有保存过默认方案，将回到内置默认：清空所有列配置、扩展列移出列表。'}
                   </p>
@@ -2061,7 +2120,7 @@ function extGranularityOf(
                       onClick={() => { resetAllColumns(); setConfirmReset(false) }}
                       className="px-3 py-1.5 rounded-btn bg-danger/90 text-white text-xs font-medium hover:bg-danger transition-colors"
                     >
-                      {hasBaseline ? '恢复到默认方案' : '恢复内置默认'}
+                      {hasBaseline ? (baselineStore?.profileDefaults ? '还原列配置' : '恢复到默认方案') : '恢复内置默认'}
                     </button>
                   </div>
                 </div>

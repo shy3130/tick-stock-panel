@@ -15,7 +15,7 @@ from app.backtest.matrix import (
 META = {
     "id": "oversold_bounce",
     "name": "超跌反弹",
-    "description": "RSI14 < 30超卖区 + 当日收阳 + 放量, 抄底信号",
+    "description": "RSI14 < 30超卖区 + 当日收阳 + 放量, 超卖反弹形态",
     "tags": ["超跌", "反弹", "RSI"],
     "asset_types": ["stock", "etf"],
     "timeframes": ["1d"],

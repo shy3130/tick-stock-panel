@@ -55,35 +55,3 @@ def parquet_bytes(rows=None):
     file = io.BytesIO()
     pq.write_table(pa.Table.from_pylist(archive_rows() if rows is None else rows), file)
     return file.getvalue()
-
-
-def tdx_replies():
-    bars = raw_bars()
-    history = {"Date": [20250701, 20250702, 20250703]}
-    history.update(
-        {
-            wire: [b[key] for b in bars]
-            for wire, key in (
-                ("Open", "open_price"),
-                ("High", "high_price"),
-                ("Close", "close_price"),
-                ("Volume", "volume"),
-                ("Amount", "turnover"),
-            )
-        }
-    )
-    return {
-        "replies": {
-            "events": {
-                STOCK: {
-                    "ErrorId": 0,
-                    "Date": [20240701, 20250702, 20250703],
-                    "Type": ["1"] * 3,
-                    "Value": [[20, 0, 0, 0], [0, 0, 10, 0], [0, 2.2, 0, 5]],
-                },
-                EMPTY: {"ErrorId": 0, "Date": [], "Value": []},
-                MISSING: {},
-            },
-            "history": {STOCK: {"ErrorId": 0, "Value": history}},
-        }
-    }

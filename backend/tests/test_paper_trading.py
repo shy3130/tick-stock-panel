@@ -301,6 +301,65 @@ def test_position_symbol_cap(tmp_path, monkeypatch):
     assert err is None and ok["status"] == "pending"
 
 
+@pytest.mark.parametrize("failed_write", ["save_order", "save_account", "positions"])
+def test_committed_fill_recovers_before_next_quote(tmp_path, monkeypatch, failed_write):
+    paper.create_account(tmp_path, 100_000, slippage_bps=0)
+    paper.rebuild_positions(tmp_path)  # 中断时磁盘上仍有旧的空持仓快照
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10)
+    write = paper.atomic_write_text
+
+    def fail(*args, **kwargs):
+        raise OSError("interrupted write")
+
+    def write_except_positions(path, data):
+        return fail() if path.name == "positions.json" else write(path, data)
+
+    with monkeypatch.context() as fault:
+        if failed_write == "positions":
+            fault.setattr(paper, "atomic_write_text", write_except_positions)
+        else:
+            fault.setattr(paper, failed_write, fail)
+        with pytest.raises(OSError, match="interrupted write"):
+            paper.evaluate_intraday(tmp_path, {SYM: 10})
+    assert len(paper.load_fills(tmp_path)) == 1
+    assert paper.evaluate_intraday(tmp_path, {SYM: 11}) == []
+    assert len(paper.load_fills(tmp_path)) == 1
+    recovered = paper.get_order(tmp_path, order["id"])
+    assert (recovered["status"], recovered["fill_price"]) == ("filled", 10)
+    assert paper.get_account(tmp_path)["cash"] == 98_995
+    assert paper.load_positions(tmp_path)[SYM]["qty"] == 100
+
+    def unexpected_replay(*args, **kwargs):
+        pytest.fail("成交已同步，下一次行情不应扫描台账")
+
+    monkeypatch.setattr(paper, "load_fills", unexpected_replay)
+    assert paper.evaluate_intraday(tmp_path, {SYM: 12}) == []
+
+
+def test_legacy_committed_order_recovered_before_cancel(tmp_path):
+    paper.create_account(tmp_path, 100_000, slippage_bps=0)
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10)
+    # 旧版本只写完了台账，账户中还没有台账长度，用户重启后立即撤单。
+    paper._append_fill(tmp_path, {
+        "order_id": order["id"], "side": "buy", "symbol": SYM, "qty": 100,
+        "price": 10, "fee": 5, "date": "2026-09-24", "ts": "2026-09-24T11:00:00+08:00",
+    })
+    cancelled, error = paper.cancel_order(tmp_path, order["id"])
+    assert cancelled is None and "filled" in error
+    assert paper.get_account(tmp_path)["cash"] == 98_995
+    assert paper.load_positions(tmp_path)[SYM]["qty"] == 100
+
+
+def test_partial_ledger_line_does_not_swallow_retried_fill(tmp_path):
+    paper.create_account(tmp_path, 100_000, slippage_bps=0)
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, ref_price=10)
+    paper._fills_path(tmp_path).write_bytes(b'{"order_id":"')
+    assert len(paper.evaluate_intraday(tmp_path, {SYM: 10})) == 1
+    assert [fill["order_id"] for fill in paper.load_fills(tmp_path)] == [order["id"]]
+    assert paper.get_account(tmp_path)["cash"] == 98_995
+    assert paper.load_positions(tmp_path)[SYM]["qty"] == 100
+
+
 def test_settle_idempotent_no_double_fill(tmp_path):
     day = date(2026, 9, 24)
     _cap_account(tmp_path)

@@ -49,7 +49,11 @@ def data_source_stamp() -> tuple:
     data.pop("last_fetch_ms", None)
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
+    data.pop("screener_result_columns", None)
+    data.pop("screener_column_profiles", None)
+    data.pop("index_intraday_equal_weight_enabled", None)
     result = [hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()]
     for name in ("secrets.json",):
         path = settings.data_dir / "user_data" / name
@@ -115,6 +119,67 @@ def get_realtime_quotes_enabled() -> bool:
     return load().get("realtime_quotes_enabled", False)
 
 
+def get_index_intraday_equal_weight_enabled() -> bool:
+    """是否开启侧栏指数分时等权黄线计算 (默认 True)。"""
+    return bool(load().get("index_intraday_equal_weight_enabled", True))
+
+
+# ── 集合竞价策略评估窗口 ──────────────────────────────
+# 竞价策略要在开盘前出结果 (默认 9:26 左右), 才能在 9:30 前留出决策时间。
+# 窗口必须晚于数据源的定型时刻: 9:25 撮合后逐股结果还要刷新 30~45s, TSP-Hub
+# 的定型盘约 9:25:40~9:26:10 落盘, 本地增量拉取再等一个轮询周期。数据源行为
+# 会变 (2026-11 之前 9:24 就有数据, 之后要到 9:25), 故做成可配置而非写死。
+_AUCTION_WINDOW_DEFAULT_START = "09:25:30"
+_AUCTION_WINDOW_DEFAULT_END = "09:30:00"
+
+
+def _norm_clock(value, default: str) -> str:
+    """"HH:MM" / "HH:MM:SS" 归一为 "HH:MM:SS"; 非法值回退默认 (fail-safe)。"""
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) not in (2, 3):
+        return default
+    try:
+        hh, mm = int(parts[0]), int(parts[1])
+        ss = int(parts[2]) if len(parts) == 3 else 0
+    except ValueError:
+        return default
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+
+def get_auction_strategy_window() -> tuple[bool, str, str]:
+    """竞价策略评估窗口 (enabled, start, end)。默认 09:25:30~09:30:00 开启。
+
+    窗口内只评估 type=strategy 规则: 竞价策略读的是 9:25 撮合定型盘 (口径正确),
+    而价格/信号/板块类规则仍锁连续竞价时段, 避免用竞价指示价误触发。
+    """
+    data = load()
+    enabled = bool(data.get("auction_strategy_window_enabled", True))
+    start = _norm_clock(data.get("auction_strategy_window_start"), _AUCTION_WINDOW_DEFAULT_START)
+    end = _norm_clock(data.get("auction_strategy_window_end"), _AUCTION_WINDOW_DEFAULT_END)
+    return enabled, start, end
+
+
+def set_auction_strategy_window(
+    *, enabled: bool | None = None, start: str | None = None, end: str | None = None,
+) -> tuple[bool, str, str]:
+    """保存竞价策略评估窗口。只更新传入的字段, 其余保持原值。"""
+    updates: dict = {}
+    if enabled is not None:
+        updates["auction_strategy_window_enabled"] = bool(enabled)
+    if start is not None:
+        updates["auction_strategy_window_start"] = _norm_clock(
+            start, _AUCTION_WINDOW_DEFAULT_START)
+    if end is not None:
+        updates["auction_strategy_window_end"] = _norm_clock(
+            end, _AUCTION_WINDOW_DEFAULT_END)
+    if updates:
+        save(updates)
+    return get_auction_strategy_window()
+
+
 def get_watchlist_groups_in_nav() -> bool:
     """自选分组是否显示在侧边栏（可展开二级子菜单）。默认 False。"""
     return load().get("watchlist_groups_in_nav", False)
@@ -148,6 +213,136 @@ def valid_stock_preview_daily_bars(value: object) -> bool:
 def get_stock_preview_daily_bars() -> int:
     value = load().get("stock_preview_daily_bars")
     return value if valid_stock_preview_daily_bars(value) else 60
+
+
+BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(
+    {"daily", "intraday", "weekly", "monthly", "quarterly", "yearly", "m1", "m5", "m15", "m30", "m60"}
+)
+_BUILTIN_MINUTE_MULTIPLIERS = frozenset({1, 5, 15, 30, 60})
+STOCK_PREVIEW_SIDE_INTRADAY_MODES = frozenset({"daily_only", "always", "off"})
+STOCK_PREVIEW_SIDE_PANEL_FIELDS = frozenset({"side_panel", "side_indicator_mode", "side_auto_pairs"})
+_SIDE_PANEL_EXTENSION = re.compile(r"extension:[a-z0-9]+(?:[._-][a-z0-9]+)*")
+
+DEFAULT_STOCK_PREVIEW_PERIODS: dict = {
+    "default_period": "daily",
+    "pinned": ["daily", "intraday"],
+    "menu": ["weekly", "monthly", "m15", "m60"],
+    "custom": [],
+    "side_intraday": "daily_only",
+    "side_panel": "intraday",
+    "side_indicator_mode": "compact",
+    "side_auto_pairs": {},
+}
+
+
+def validate_stock_preview_periods(raw: object) -> dict:
+    """校验并规范化个股详情周期配置；非法时抛 ValueError。"""
+    if not isinstance(raw, dict):
+        raise ValueError("个股详情周期配置必须为对象")
+
+    allowed_keys = {"default_period", "pinned", "menu", "custom", "side_intraday"} | STOCK_PREVIEW_SIDE_PANEL_FIELDS
+    unknown = set(raw.keys()) - allowed_keys
+    if unknown:
+        raise ValueError(f"包含未知配置项: {', '.join(sorted(unknown))}")
+
+    raw_custom = raw.get("custom", [])
+    if not isinstance(raw_custom, list) or len(raw_custom) > 12:
+        raise ValueError("自定义周期列表无效或超过上限(12)")
+    custom: list[dict] = []
+    custom_ids: set[str] = set()
+    for item in raw_custom:
+        if not isinstance(item, dict):
+            raise ValueError("自定义周期项必须为对象")
+        unit = item.get("unit")
+        mult = item.get("multiplier")
+        if unit not in ("day", "minute") or type(mult) is not int:
+            raise ValueError("自定义周期单位仅支持 day/minute，倍数必须为整数")
+        if unit == "day" and not (2 <= mult <= 120):
+            raise ValueError("自定义日周期必须在 2~120 交易日之间")
+        if unit == "minute" and (not (2 <= mult <= 240) or mult in _BUILTIN_MINUTE_MULTIPLIERS):
+            raise ValueError("自定义分钟周期必须在 2~240 分钟之间且不能与内置周期重复")
+        expected_id = f"custom:{mult}{'d' if unit == 'day' else 'm'}"
+        item_id = item.get("id", expected_id)
+        if item_id != expected_id:
+            raise ValueError(f"自定义周期 ID 与规则不匹配: {item_id}")
+        if expected_id in custom_ids:
+            raise ValueError(f"自定义周期重复: {expected_id}")
+        raw_label = item.get("label")
+        default_label = f"{mult}日" if unit == "day" else f"{mult}分"
+        label = (raw_label.strip() if isinstance(raw_label, str) else "") or default_label
+        if len(label) > 16:
+            raise ValueError("自定义周期名称不能超过 16 个字符")
+        custom_ids.add(expected_id)
+        custom.append({"id": expected_id, "unit": unit, "multiplier": mult, "label": label})
+
+    valid_ids = BUILTIN_STOCK_PREVIEW_PERIOD_IDS | custom_ids
+
+    def _clean_list(name: str, default: list[str], *, allow_empty: bool, max_len: int) -> list[str]:
+        val = raw.get(name, default)
+        if not isinstance(val, list):
+            raise ValueError(f"{name} 必须为列表")
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for entry in val:
+            if not isinstance(entry, str) or entry not in valid_ids:
+                raise ValueError(f"{name} 包含无效周期: {entry}")
+            if entry not in seen:
+                seen.add(entry)
+                cleaned.append(entry)
+        if not allow_empty and not cleaned:
+            raise ValueError(f"{name} 至少保留一个周期")
+        if len(cleaned) > max_len:
+            raise ValueError(f"{name} 超过上限({max_len})")
+        return cleaned
+
+    pinned = _clean_list("pinned", list(DEFAULT_STOCK_PREVIEW_PERIODS["pinned"]), allow_empty=False, max_len=12)
+    pinned_set = set(pinned)
+    menu_raw = _clean_list("menu", list(DEFAULT_STOCK_PREVIEW_PERIODS["menu"]), allow_empty=True, max_len=24)
+    menu = [pid for pid in menu_raw if pid not in pinned_set]
+
+    default_period = raw.get("default_period", DEFAULT_STOCK_PREVIEW_PERIODS["default_period"])
+    if not isinstance(default_period, str) or default_period not in valid_ids:
+        raise ValueError(f"默认周期无效: {default_period}")
+
+    side_intraday = raw.get("side_intraday", DEFAULT_STOCK_PREVIEW_PERIODS["side_intraday"])
+    if not isinstance(side_intraday, str) or side_intraday not in STOCK_PREVIEW_SIDE_INTRADAY_MODES:
+        raise ValueError(f"副面板展开模式无效: {side_intraday}")
+
+    side_panel = raw.get("side_panel", DEFAULT_STOCK_PREVIEW_PERIODS["side_panel"])
+    if not isinstance(side_panel, str) or (
+        side_panel != "auto" and side_panel not in valid_ids and not _SIDE_PANEL_EXTENSION.fullmatch(side_panel)
+    ):
+        raise ValueError(f"副面板类型无效: {side_panel}")
+    side_indicator_mode = raw.get("side_indicator_mode", DEFAULT_STOCK_PREVIEW_PERIODS["side_indicator_mode"])
+    if side_indicator_mode not in ("compact", "custom"):
+        raise ValueError("副面板指标模式仅支持 compact/custom")
+    side_auto_pairs = raw.get("side_auto_pairs", {})
+    if not isinstance(side_auto_pairs, dict):
+        raise ValueError("副面板自动配对必须为对象")
+    for source, target in side_auto_pairs.items():
+        if source == "intraday" or source not in valid_ids or not isinstance(target, str) or (
+            target not in valid_ids or target == source
+        ):
+            raise ValueError(f"副面板自动配对周期无效: {source}")
+
+    return {
+        "default_period": default_period,
+        "pinned": pinned,
+        "menu": menu,
+        "custom": custom,
+        "side_intraday": side_intraday,
+        "side_panel": side_panel,
+        "side_indicator_mode": side_indicator_mode,
+        "side_auto_pairs": dict(side_auto_pairs),
+    }
+
+
+def get_stock_preview_periods() -> dict:
+    raw = load().get("stock_preview_periods")
+    try:
+        return validate_stock_preview_periods({} if raw is None else raw)
+    except ValueError:
+        return validate_stock_preview_periods({})
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -1053,6 +1248,23 @@ def get_system_notify_enabled() -> bool:
 def set_system_notify_enabled(enabled: bool) -> bool:
     """保存系统通知开关。"""
     save({"system_notify_enabled": bool(enabled)})
+    return bool(enabled)
+
+
+def get_paper_webhook_enabled() -> bool:
+    """模拟盘成交推送开关 — 默认关闭, 需要时在设置页显式打开。
+
+    模拟盘成交走独立通道 (不经监控规则的 webhook_channels 勾选)。默认关闭:
+    配了 Webhook 地址是为了收策略告警, 自动跟单的成交/下单是高频事件, 默认就
+    推会把告警刷没。偏好文件里没有这个键 (新装/重置) 时也按关闭处理, 避免
+    换机器部署后模拟盘推送又回来。
+    """
+    return bool(load().get("paper_webhook_enabled", False))
+
+
+def set_paper_webhook_enabled(enabled: bool) -> bool:
+    """保存模拟盘成交推送开关。"""
+    save({"paper_webhook_enabled": bool(enabled)})
     return bool(enabled)
 
 

@@ -395,3 +395,20 @@ def test_draw_above_circle_style_custom_candles_and_band_null_breaks():
     assert [point["break_before"] for point in points] == [True, True, False]
     with pytest.raises(ValueError, match="文字栏"):
         outputs("DRAWTEXT(ISLASTBAR,C,'文字'),NODRAW;")
+
+
+def test_tdx_volstick_colors_flat_limit_down_green_and_flat_limit_up_red():
+    df = pl.DataFrame(
+        {
+            "symbol": ["002036.SZ"] * 5,
+            "date": [f"2026-12-0{i}" for i in range(1, 6)],
+            "time": [f"2026-12-0{i}" for i in range(1, 6)],
+            "open": [10.0, 10.0, 9.9, 9.9, 10.89],
+            "high": [10.0, 11.2, 9.9, 9.9, 10.89],
+            "low": [10.0, 10.0, 9.9, 9.9, 10.89],
+            "close": [10.0, 11.0, 9.9, 9.9, 10.89],
+            "volume": [100.0, 200.0, 50.0, 40.0, 120.0],
+        }
+    )
+    result = outputs("VOL:VOL,VOLSTICK;", df)
+    assert result["outputs"][0]["colors"] == ["#C74040", "#C74040", "#2D9B65", "#C74040", "#C74040"]

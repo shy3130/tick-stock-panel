@@ -54,9 +54,26 @@ export function validDailyRows(rows: OHLC[]): OHLC[] {
     .map(row => [row.date, row])).values()].sort((a, b) => a.date.localeCompare(b.date))
 }
 
-export function lineData(rows: OHLC[], field: keyof OHLC): PlotData[] {
-  return rows.map(row => typeof row[field] === 'number' && Number.isFinite(row[field])
-    ? { time: row.date, value: row[field] as number } : { time: row.date })
+export function validChartRows(rows: OHLC[], timeMode: 'daily' | 'minute' = 'daily'): OHLC[] {
+  if (timeMode === 'daily') return validDailyRows(rows)
+  return [...new Map(rows.filter(row => /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2})?$/.test(row.date)
+    && [row.open, row.high, row.low, row.close].every(v => Number.isFinite(v) && v > 0))
+    .map(row => {
+      const normalized = row.date.length === 16 ? `${row.date.replace('T', ' ')}:00` : row.date.replace('T', ' ')
+      return [normalized, { ...row, date: normalized }]
+    })).values()].sort((a, b) => a.date.localeCompare(b.date))
+}
+
+export function chartBarTime(date: string, timeMode: 'daily' | 'minute' = 'daily'): Time {
+  return timeMode === 'minute' ? minuteTime(date) : date
+}
+
+export function lineData(rows: OHLC[], field: keyof OHLC, timeMode: 'daily' | 'minute' = 'daily'): PlotData[] {
+  return rows.map(row => {
+    const time = chartBarTime(row.date, timeMode)
+    return typeof row[field] === 'number' && Number.isFinite(row[field])
+      ? { time, value: row[field] as number } : { time }
+  })
 }
 
 export interface IntradayPoint {

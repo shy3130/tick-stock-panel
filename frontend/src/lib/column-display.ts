@@ -3,7 +3,9 @@
  * 单元格渲染（primitives / 自选页 / 策略页）共用同一份，避免各处口径漂移。
  */
 
-import type { ColumnConfig, ColumnDisplayRule, ComputedColumnConfig, ComputedColumnPart } from './list-columns'
+import type {
+  ColumnConfig, ColumnDisplayRule, ColumnNumberFormat, ComputedColumnConfig, ComputedColumnPart,
+} from './list-columns'
 import { compileDisplayExpression } from './display-expression'
 import { formatExtNumber } from './format'
 import { getSortValue } from './stock-table'
@@ -18,9 +20,15 @@ export interface ResolvedDisplayValue {
   tone: DisplayTone | null
 }
 
-/** 规则是否生效：有表达式，或开启了着色 */
+/** 规则是否生效：有表达式、有符号模板，或开启了着色 */
 export function hasDisplayRule(rule: ColumnDisplayRule | undefined): boolean {
-  return !!rule && (!!rule.expression?.trim() || rule.color === 'sign' || rule.color === 'invert')
+  if (!rule) return false
+  const hasFormat = !!rule.format
+    && Object.values(rule.format).some(v => !!v?.trim())
+  return (
+    !!rule.expression?.trim() || rule.color === 'sign' || rule.color === 'invert'
+    || hasFormat || !!rule.plusSign || !!rule.arrows
+  )
 }
 
 /** 按列的显示规则把原始数值变成文本与着色方向。
@@ -44,7 +52,10 @@ export function resolveDisplayValue(
   const decimals = rule!.decimals ?? (Number.isInteger(value) ? 0 : 2)
   return {
     value,
-    text: formatRuleNumber(value, decimals, !!rule!.plusSign, !!col.extDisplay?.thousandSeparator),
+    text: formatRuleNumber(
+      value, decimals, !!rule!.plusSign, !!col.extDisplay?.thousandSeparator,
+      !!rule!.arrows, rule!.format,
+    ),
     tone: toneOf(value, rule!.color),
   }
 }
@@ -64,12 +75,51 @@ export function displayToneClass(tone: DisplayTone | null): string {
   return ''
 }
 
-export function formatRuleNumber(value: number, decimals: number, plusSign: boolean, thousandSeparator: boolean): string {
+/** 旧布尔开关 → 符号模板。format 未配置时用这里的映射保证旧配置继续工作。 */
+function legacyFormat(plusSign: boolean, arrows: boolean): ColumnNumberFormat | null {
+  if (arrows) return { positive: '↑{n}', negative: '↓{n}' }
+  if (plusSign) return { positive: '+{n}' }
+  return null
+}
+
+/** 把模板里的 {n} 换成实际数值; 没有 {n} 时按「前缀/后缀」语义补上数值,
+ *  避免用户填 "↑" 结果数字消失。 */
+function applyNumberFormat(template: string, magnitude: string): string {
+  if (template.includes('{n}')) return template.replaceAll('{n}', magnitude)
+  return `${template}${magnitude}`
+}
+
+export function formatRuleNumber(
+  value: number,
+  decimals: number,
+  plusSign: boolean,
+  thousandSeparator: boolean,
+  arrows = false,
+  format?: ColumnNumberFormat,
+): string {
   // 先按小数位取整再判断符号: (-0.4).toFixed(0) 会得到 "-0", 应显示 "0"
   const rounded = Number(value.toFixed(decimals))
   const normalized = rounded === 0 ? 0 : rounded
-  const base = formatExtNumber(normalized, { thousandSeparator, unitConvert: 'none', unitDecimals: decimals })
-  return plusSign && normalized > 0 ? `+${base}` : base
+  const magnitude = formatExtNumber(Math.abs(normalized), {
+    thousandSeparator, unitConvert: 'none', unitDecimals: decimals,
+  })
+  // 显式 format 优先; 否则回退旧布尔开关 (向后兼容既有列配置)
+  const effective = format ?? legacyFormat(plusSign, arrows)
+  if (!effective) {
+    if (normalized < 0) return `-${magnitude}`
+    return plusSign && normalized > 0 ? `+${magnitude}` : magnitude
+  }
+  if (normalized > 0) {
+    return effective.positive?.trim()
+      ? applyNumberFormat(effective.positive, magnitude)
+      : magnitude
+  }
+  if (normalized < 0) {
+    return effective.negative?.trim()
+      ? applyNumberFormat(effective.negative, magnitude)
+      : `-${magnitude}`
+  }
+  return effective.zero?.trim() ? effective.zero : magnitude
 }
 
 export type ComputedSegment =

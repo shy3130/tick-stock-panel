@@ -1,13 +1,15 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { lazy, Suspense, useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
-import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal } from 'lucide-react'
-import { api, genRuleId, type ScreenerStrategy, type ScreenerResult } from '@/lib/api'
+import { ScanSearch, Clock, TrendingUp, Star, Filter, Layers, Network, Sparkles, RefreshCw, Settings2, Store, RotateCcw, X, SlidersHorizontal, ChevronLeft, ChevronRight, ChevronLast } from 'lucide-react'
+import { api, genRuleId, type ScreenerStrategy, type ScreenerResult, type ScreenerRunAllSummary } from '@/lib/api'
 import { useMinuteBatchQuery } from '@/lib/useMinuteBatchQuery'
 import { fetchDailyBatchChunked } from '@/lib/klineBatchChunked'
+import { cnToday } from '@/lib/kline'
+import { extendDailyTail } from '@/lib/dailyTailExtend'
 import { DEFAULT_STRATEGY_NOTIFY_EVENTS } from '@/lib/strategyMonitorEvents'
 import { toast } from '@/components/Toast'
-import { useDataStatus, usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
+import { usePreferences, useCapabilities, useQuoteStatus } from '@/lib/useSharedQueries'
 import { useWatchlistBatchAdd } from '@/lib/useSharedMutations'
 import { QK } from '@/lib/queryKeys'
 import { pendingStrategyIds, pollingInterval, useDocumentVisible } from '@/lib/refreshPolicy'
@@ -23,7 +25,19 @@ import { useStrategyPool } from '@/lib/useStrategyPool'
 import { StrategyCard, CardSize, loadCardSize, cardWrapCls } from '@/components/screener/StrategyCard'
 import { ScreenerTable } from '@/components/screener/ScreenerTable'
 import type { MiniIntradayYMode } from '@/components/stock-table/MiniIntraday'
-import { ScreenerFilter as ScreenerFilterType, defaultFilter, filterActive, countActiveFilters, applyFilter, FilterPanel } from '@/components/screener/ScreenerFilter'
+import {
+  ScreenerFilter as ScreenerFilterType,
+  defaultFilter,
+  filterActive,
+  countActiveFilters,
+  hasAnyFilterConfig,
+  applyFilter,
+  loadScreenerFilter,
+  saveScreenerFilter,
+  mergeExtColumnsParam,
+  hasPendingFilterExtData,
+  FilterPanel,
+} from '@/components/screener/ScreenerFilter'
 import { StrategySettingsDialog } from '@/components/screener/StrategySettingsDialog'
 import { DefaultStrategyParamsDialog } from '@/components/screener/DefaultStrategyParamsDialog'
 import { ResourceTransferButton } from '@/components/ResourceTransferDialog'
@@ -32,22 +46,49 @@ import { cn } from '@/lib/cn'
 import { StrategyBuilderDialog } from '@/components/screener/StrategyBuilderDialog'
 import { StrategyStoreDialog } from '@/components/screener/StrategyStoreDialog'
 import { CompositeStrategyDialog } from '@/components/screener/CompositeStrategyDialog'
-import { ListColumnCustomizer } from '@/components/ListColumnCustomizer'
+import { useResultExt, type ProjectedResult } from '@/components/screener/useResultExt'
 import { useTableSort } from '@/components/stock-table/useTableSort'
 import { resolveCandleConfig } from '@/lib/list-columns'
 import { useAuctionConfig, useAuctionSeries } from '@/lib/intraday-auction'
-import {
-  SCREENER_BUILTIN_COLUMNS,
-  SCREENER_COLUMN_GROUPS,
-  buildExtColumnsParam,
-  loadScreenerColumnConfig,
-  saveScreenerColumnConfig,
-  refreshExtColumns,
-  type ColumnConfig,
-} from '@/lib/screener-columns'
+import { buildExtColumnsParam, refreshExtColumns, type ColumnConfig } from '@/lib/screener-columns'
+import { columnProfilesQuery, createProfileResolver, localDefaultColumns } from '@/lib/screenerColumnProfiles'
+
+const ColumnProfilesDialog = lazy(() => import('@/components/screener/ColumnProfilesDialog'))
 
 // 获取策略为占位功能, 暂时隐藏入口; 恢复时改回 true
 const SHOW_STRATEGY_STORE = false
+
+type StrategySession = { assetType: 'stock' | 'etf'; date: string }
+
+function resultForDate(result: ScreenerResult, date: string) {
+  if (result.as_of !== date) throw new Error(`所选日期为 ${date}，返回的策略结果日期为 ${result.as_of}，请重新运行。`)
+  return result
+}
+
+function TradingDayArrow({ direction, date, onChange }: {
+  direction: 'previous' | 'next'
+  date: string | undefined
+  onChange: (date: string) => void
+}) {
+  const previous = direction === 'previous'
+  const label = previous ? '上一个交易日' : '下一个交易日'
+  const Icon = previous ? ChevronLeft : ChevronRight
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={date ? `${label}（${date}）` : label}
+      disabled={!date}
+      onClick={() => { if (date) onChange(date) }}
+      className={`inline-flex h-7 w-7 items-center justify-center border border-border bg-elevated text-secondary
+        enabled:hover:border-accent/50 enabled:hover:text-accent focus-visible:outline-none focus-visible:ring-2
+        focus-visible:ring-inset focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:text-muted/40
+        ${previous ? 'rounded-l-input border-r-0' : 'rounded-r-input border-l-0'}`}
+    >
+      <Icon aria-hidden="true" className="h-3.5 w-3.5" />
+    </button>
+  )
+}
 
 export function Screener() {
   const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
@@ -55,17 +96,29 @@ export function Screener() {
   // 执行按每个策略自己声明的 timeframes 路由 (日线走盘后缓存, 分钟走本地分钟K分区)
   const [tfFilter, setTfFilter] = useState<'all' | '1d' | '1m'>('all')
   const [activeStrategy, setActiveStrategy] = useState<string | null>(null)
-  const [result, setResult] = useState<ScreenerResult | null>(null)
-  const [asOf, setAsOf] = useState<string>('')
+  const [receivedResult, setResult] = useState<ProjectedResult | null>(null)
+  const tradingDates = useQuery({
+    queryKey: QK.screenerTradingDates(assetType),
+    queryFn: () => api.screenerTradingDates(assetType),
+    staleTime: 60_000,
+  })
+  const orderedDates = tradingDates.data?.available_dates
+  const availableDates = useMemo(() => new Set(orderedDates), [orderedDates])
+  const holidays = useMemo(() => new Set(tradingDates.data?.holiday_dates), [tradingDates.data])
+  const latestDate = orderedDates?.at(-1) ?? ''
+  const [pickedDate, setPickedDate] = useState('')
+  const asOf = availableDates.has(pickedDate) ? pickedDate : latestDate
+  const dateIndex = useMemo(() => orderedDates?.indexOf(asOf) ?? -1, [orderedDates, asOf])
+  const today = cnToday()
+  const historical = !!asOf && asOf < today
+  const selectedResult = receivedResult?.as_of === asOf && receivedResult.strategy === activeStrategy ? receivedResult : null
+  const selectedSession = useRef<StrategySession>({ assetType, date: asOf })
+  selectedSession.current = { assetType, date: asOf }
+  const isSelectedSession = ({ assetType, date }: StrategySession) =>
+    assetType === selectedSession.current.assetType && date === selectedSession.current.date
   const [batchMsg, setBatchMsg] = useState<string>('')
-  const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
-  const [previewName, setPreviewName] = useState<string>('')
-  const [previewNavList, setPreviewNavList] = useState<NavItem[]>([])
-  const closePreview = useCallback(() => {
-    setPreviewSymbol(null)
-    setPreviewName('')
-    setPreviewNavList([])
-  }, [])
+  const [preview, setPreview] = useState<{ symbol: string; name?: string; date: string; navList?: NavItem[] } | null>(null)
+  const closePreview = useCallback(() => setPreview(null), [])
   const [settingsStrategyId, setSettingsStrategyId] = useState<string | null>(null)
   const [showPoolDialog, setShowPoolDialog] = useState(false)
   const [showBuilder, setShowBuilder] = useState(false)
@@ -117,43 +170,42 @@ export function Screener() {
   const [intradayCapDismissed, setIntradayCapDismissed] = useState(false)
   const [showAll, setShowAll] = useState(false)
   const [showFilter, setShowFilter] = useState(false)
-  const [filter, setFilter] = useState<ScreenerFilterType>(defaultFilter)
-  const filterMap = useRef<Map<string, ScreenerFilterType>>(new Map())
+  const [filter, setFilter] = useState<ScreenerFilterType>(loadScreenerFilter)
   const runAllDateRef = useRef<string | null>(null)
   const minuteRunDateRef = useRef<string | null>(null)
   const qc = useQueryClient()
 
-  // 结果列配置 — 默认内置列，异步合并后端/localStorage 偏好
-  const [columns, setColumns] = useState<ColumnConfig[]>([...SCREENER_BUILTIN_COLUMNS])
+  // 全页只加载一次。策略绑定按稳定 ID 解析，未绑定和「全部」跟随全局。
   const [customizerOpen, setCustomizerOpen] = useState(false)
-  const columnsLoaded = useRef(false)
+  const closeCustomizer = useCallback(() => setCustomizerOpen(false), [])
+  const profiles = useQuery(columnProfilesQuery)
+  const profileFor = useMemo(() => createProfileResolver(profiles.data ?? {
+    revision: '', columns: localDefaultColumns(), profiles: [], bindings: {},
+  }), [profiles.data])
+  const activeProfile = profileFor(showAll ? null : activeStrategy)
 
-  useEffect(() => {
-    if (columnsLoaded.current) return
-    columnsLoaded.current = true
-    loadScreenerColumnConfig().then(setColumns)
-  }, [])
-
-  const handleColumnsChange = useCallback((next: ColumnConfig[]) => {
-    setColumns(next)
-    saveScreenerColumnConfig(next)
-  }, [])
-
-  // 扩展表 schema: 用实时字段标签刷新 ext 列显示名 (快照是添加时刻的, 编辑
-  // 字段后不跟随)。与列定制弹窗同一 query key, 共享缓存; 无 ext 列时不请求。
-  // 引用相等收敛 — 无变化时 setColumns 传原引用, 不触发重渲染。
-  const hasExtColumns = columns.some(c => c.source.type === 'ext')
+  // 扩展表 schema: 用实时字段标签刷新 ext 列显示名，同时为条件过滤面板提供扩展字段目录。
+  // 与列定制弹窗同一 query key, 共享缓存; 无 ext 列、未展开过滤且无 ext 过滤条件时不请求。
+  const hasExtColumns = activeProfile.columns.some(c => c.source.type === 'ext')
+  const hasExtFilter = filter.conditions.some(c => c.field.type === 'ext')
   const extSchema = useQuery({
     queryKey: QK.extDataSchemaAll,
     queryFn: api.extDataSchemaAll,
-    enabled: hasExtColumns,
+    enabled: hasExtColumns || showFilter || hasExtFilter,
     staleTime: 60_000,
   })
-  useEffect(() => {
-    setColumns(prev => refreshExtColumns(prev, extSchema.data?.items))
-  }, [extSchema.data])
+  const extTables = extSchema.data?.items
+  const columns = useMemo(() => refreshExtColumns(activeProfile.columns, extTables), [activeProfile, extTables])
+  const candleColumn = columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible)
+  const { days: candleDays, eventColors } = resolveCandleConfig(candleColumn?.candleConfig)
+  const dailyKVisible = !!candleColumn && dailyKChartVisible
+  const includeCandleEvents = dailyKVisible && eventColors
 
-  const extColumnsParam = useMemo(() => buildExtColumnsParam(columns, extSchema.data?.items), [columns, extSchema.data])
+  // 过滤字段也要取。列的拖动顺序不影响请求或缓存键。
+  const fieldsFor = useCallback((cols: ColumnConfig[]) =>
+    mergeExtColumnsParam(buildExtColumnsParam(cols, extTables), filter, cols, extTables)
+      .split(',').sort().join(','), [filter, extTables])
+  const extColumnsParam = useMemo(() => fieldsFor(columns), [fieldsFor, columns])
 
   // 各策略命中数 (进入页面自动跑)
   const [hitCounts, setHitCounts] = useState<Record<string, number>>({})
@@ -165,22 +217,19 @@ export function Screener() {
   const [pendingRun, setPendingRun] = useState<{ ids: string[]; startedAt: number; taskId?: string } | null>(null)
   const pendingRunIds = useMemo(() => new Set(pendingRun?.ids ?? []), [pendingRun])
 
-  // 筛选条件变化时同步到 map（供切换策略时读取最新值）
   useEffect(() => {
-    if (activeStrategy) filterMap.current.set(activeStrategy, filter)
-  }, [filter, activeStrategy])
+    // 手动换日、数据更新和切换资产都可能改变当前交易日。
+    setHitCounts({})
+    setExpiredCounts({})
+    setPendingRun(null)
+    runAllDateRef.current = null
+    minuteRunDateRef.current = null
+  }, [assetType, asOf])
 
-  // 切换策略时恢复该策略之前保存的筛选
-  const handleStrategySwitch = useCallback((strategyId: string) => {
-    setFilter(filterMap.current.get(strategyId) ?? { ...defaultFilter })
-  }, [])
-
-  // 对原始结果应用过滤 (memo: 否则每次渲染都对全部结果行过滤,
-  // 且新数组身份会击穿下游 displayRows 的 memo)
-  const filteredRows = useMemo(
-    () => (result ? applyFilter(result.rows, filter) : []),
-    [result, filter],
-  )
+  // 条件过滤全局持久化（跨策略卡片切换与刷新保持生效）
+  useEffect(() => {
+    saveScreenerFilter(filter)
+  }, [filter])
 
   const { data: prefs } = usePreferences()
   const screenerAutoRun = prefs?.screener_auto_run ?? true
@@ -214,38 +263,47 @@ export function Screener() {
     documentVisible,
   )
   const summaryQuery = useQuery({
-    queryKey: pendingRun?.taskId ? [...QK.screenerCachedSummary, pendingRun.taskId] : QK.screenerCachedSummary,
-    queryFn: () => api.screenerCachedSummary(pendingRun?.taskId),
-    placeholderData: previous => previous,
-    enabled: assetType === 'stock',
+    queryKey: QK.screenerSummaryForDate(asOf, pendingRun?.taskId),
+    queryFn: () => api.screenerCachedSummary(pendingRun?.taskId, asOf),
+    meta: { historicalScreener: historical },
+    placeholderData: (previous, query) => query?.queryKey[2] === asOf ? previous : undefined,
+    enabled: assetType === 'stock' && !!asOf,
     refetchInterval: pendingRun ? pollingInterval(2000, false, documentVisible) : false,
   })
 
   const fullCachedQuery = useQuery({
-    queryKey: QK.screenerCached(asOf, extColumnsParam),
-    queryFn: () => api.screenerCached(extColumnsParam || undefined),
-    enabled: assetType === 'stock' && tfFilter !== '1m' && showAll,
-    refetchInterval: resultPollInterval,
+    queryKey: QK.screenerCached(asOf, extColumnsParam, includeCandleEvents),
+    queryFn: () => api.screenerCached(extColumnsParam || undefined, includeCandleEvents, asOf),
+    meta: { historicalScreener: historical },
+    enabled: !profiles.isPending && assetType === 'stock' && tfFilter !== '1m' && showAll && !!asOf,
+    placeholderData: (prev, prevQuery) => prevQuery?.queryKey[2] === asOf && prevQuery.queryKey[3] === extColumnsParam ? prev : undefined,
+    refetchInterval: historical ? false : resultPollInterval,
   })
 
+  const hasCachedDetail = assetType === 'stock' && activeStrategyTimeframe === '1d' && !showAll
+    && !!activeStrategy && summaryQuery.data?.results[activeStrategy]?.as_of === asOf
   const singleCachedQuery = useQuery({
-    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam),
-    queryFn: () => api.screenerCachedResult(activeStrategy!, extColumnsParam || undefined),
-    enabled: assetType === 'stock'
-      && activeStrategyTimeframe === '1d'
-      && !showAll
-      && !!activeStrategy
-      && summaryQuery.data?.results[activeStrategy]?.as_of === asOf,
-    refetchInterval: resultPollInterval,
+    queryKey: QK.screenerCachedResult(activeStrategy ?? '', asOf, extColumnsParam, includeCandleEvents),
+    queryFn: async () => {
+      const id = activeStrategy!
+      const cached = await api.screenerCachedResult(id, extColumnsParam || undefined, includeCandleEvents, asOf)
+      if (cached.result?.as_of === asOf) return { ...cached, result: { ...cached.result, requestedExt: extColumnsParam } }
+      // 摘要与明细之间，另一轮批算可能已将磁盘缓存切换到其他交易日。
+      const computed = await api.screenerRunPreset(id, undefined, asOf, extColumnsParam || undefined, 'stock', '1d', true)
+      return { ...cached, result: { ...resultForDate(computed, asOf), requestedExt: extColumnsParam }, today_ever_rows: null, strategy_ids_by_symbol: {} }
+    },
+    meta: { historicalScreener: historical },
+    enabled: !profiles.isPending && hasCachedDetail,
+    placeholderData: (prev, prevQuery) =>
+      prevQuery?.queryKey[2] === (activeStrategy ?? '') && prevQuery?.queryKey[3] === asOf ? prev : undefined,
+    refetchInterval: historical ? false : resultPollInterval,
   })
 
-  const dataStatus = useDataStatus({ staleTime: 0 })
-
-  // 默认日期 = enriched 最新日期（始终跟随最新）
-  useEffect(() => {
-    const latest = dataStatus.data?.enriched?.latest_date
-    if (latest) setAsOf(latest)
-  }, [dataStatus.data?.enriched?.latest_date])
+  const { result, projection } = useResultExt(selectedResult, assetType, extColumnsParam, hasCachedDetail)
+  const filteredRows = useMemo(
+    () => (result ? applyFilter(result.rows, filter, extTables) : []),
+    [result, filter, extTables],
+  )
 
   const strategyPresets = useMemo(
     () => (strategies.data?.presets ?? []).filter(s => s.asset_types.includes(assetType)),
@@ -381,10 +439,23 @@ export function Screener() {
     )
   }, [loadErrors])
 
+  // 首次响应和后续轮询都可能携带同一任务累积的错误。
+  const reportedBatchErrors = useRef(new Set<string>())
+  const notifyBatchFailure = useCallback((taskId: string | undefined, { error, errors }: Pick<ScreenerRunAllSummary, 'error' | 'errors'>) => {
+    if (!error && !Object.keys(errors ?? {}).length) return
+    const message = error ? `策略计算失败：${error}` : '部分策略计算失败，请检查策略后重新运行'
+    if (taskId) {
+      const key = `${taskId}:${message}`
+      if (reportedBatchErrors.current.has(key)) return
+      reportedBatchErrors.current.add(key)
+    }
+    toast(message, 'error')
+  }, [])
+
   // 进入页面自动跑策略池中的策略，获取命中数 (日线走盘后缓存/渐进式 runAll;
   // 分钟策略结果不落缓存, 由 runAllMinute 异步批量计算后合入 hitCounts)
   const runAll = useMutation({
-    mutationFn: ({ date, strategyIds, ensure = false }: { date?: string; strategyIds?: string[]; ensure?: boolean } = {}) =>
+    mutationFn: ({ date, assetType, strategyIds, ensure = false }: StrategySession & { strategyIds?: string[]; ensure?: boolean }) =>
       api.screenerRunAll(
         date,
         strategyIds ?? dailyPoolIds,
@@ -392,8 +463,10 @@ export function Screener() {
         '1d',
         ensure,
       ),
-    onSuccess: (data) => {
-      if (data.as_of) setAsOf(data.as_of)
+    onSuccess: (data, vars) => {
+      qc.invalidateQueries({ queryKey: QK.screenerCachedPrefix })
+      // 批量计算可能在切换日期后才完成。它可以更新缓存，但不可切回旧日期或写入旧命中数。
+      if (!isSelectedSession(vars) || data.as_of !== vars.date) return
       const counts: Record<string, number> = {}
       for (const [id, item] of Object.entries(data.results)) {
         counts[id] = item.total
@@ -405,39 +478,40 @@ export function Screener() {
           ? { ids: [...data.pending], startedAt: data.started_at ?? 0, taskId: data.task_id }
           : null,
       )
-      if (data.error) toast(`策略计算失败：${data.error}`, 'error')
-      if (Object.keys(data.errors ?? {}).length) toast('部分策略计算失败，请检查后重新运行', 'error')
+      notifyBatchFailure(data.task_id, data)
       // 策略池残留的失效 ID (如内置策略移除后的旧数据目录): 后端已跳过,
       // 这里从池中清掉并提示一次, 空库场景 prune(按有效列表) 清不掉的兜底。
       if (data.skipped_unknown?.length) {
         for (const id of data.skipped_unknown) removeFromPool(id)
         toast(`已跳过 ${data.skipped_unknown.length} 个不存在的策略，并从策略池移除`, 'success')
       }
-      qc.invalidateQueries({ queryKey: ['screener-cached'] })
     },
   })
 
   // 分钟策略批量计算: 结果不落盘后缓存 (strategy_cache 为日线语义), 只取 total
-  // 合入 hitCounts 点亮卡片。传空日期让后端用分钟分区自身最新交易日 (与单跑同口径)。
+  // 合入 hitCounts 点亮卡片。批量和单跑都使用页面的交易日。
   // 与日线同走渐进式: 慢策略转后台, 结果经 cached-summary 合入, pending 复用
   // 同一套 2s 轮询点亮 (arrived 判据用 computed_at)。
   const runAllMinute = useMutation({
-    mutationFn: (strategyIds: string[]) =>
-      api.screenerRunAll(undefined, strategyIds, assetType, '1m', true),
-    onSuccess: (data) => {
+    mutationFn: ({ date, assetType, strategyIds }: StrategySession & { strategyIds: string[] }) =>
+      api.screenerRunAll(date, strategyIds, assetType, '1m', true),
+    onSuccess: (data, vars) => {
+      if (!isSelectedSession(vars) || data.as_of !== vars.date) return
       const counts: Record<string, number> = {}
       for (const [id, item] of Object.entries(data.results)) {
         counts[id] = item.total
       }
       if (Object.keys(counts).length) setHitCounts(prev => ({ ...prev, ...counts }))
-      if (data.error || Object.keys(data.errors ?? {}).length) toast('部分策略计算失败，请检查后重新运行', 'error')
+      notifyBatchFailure(data.task_id, data)
       setPendingRun(
         data.pending?.length
           ? { ids: [...data.pending], startedAt: data.started_at ?? 0, taskId: data.task_id }
           : null,
       )
     },
-    onError: (e) => toast(`分钟策略计算失败：${String((e as any).message ?? e)}`, 'error'),
+    onError: (e, vars) => {
+      if (isSelectedSession(vars)) toast(`分钟策略计算失败：${e.message}`, 'error')
+    },
   })
   const minuteMutate = runAllMinute.mutate
 
@@ -451,23 +525,23 @@ export function Screener() {
   // 用 ref 同步门闩，避免同一渲染周期内 isPending 尚未更新导致重复触发
   const runAllPendingRef = useRef(false)
   const requestRunAll = useCallback((
-    vars: { date?: string; strategyIds?: string[]; ensure?: boolean } = {},
+    vars: { date: string; strategyIds?: string[]; ensure?: boolean },
     options?: Parameters<typeof runAll.mutate>[1],
   ) => {
-    if (runAllPendingRef.current || runAll.isPending) return
+    if (!vars.date || runAllPendingRef.current || runAll.isPending) return
     runAllPendingRef.current = true
-    runAll.mutate(vars, {
+    runAll.mutate({ ...vars, assetType }, {
       ...options,
       onSettled: (...args) => {
         runAllPendingRef.current = false
         options?.onSettled?.(...args)
       },
     })
-  }, [runAll])
+  }, [runAll, assetType])
 
   // 摘要只同步当前日期的卡片数量，避免旧日期缓存短暂显示成当前结果。
   useEffect(() => {
-    if (!summaryQuery.data || !asOf) return
+    if (assetType !== 'stock' || !summaryQuery.data || !asOf) return
     const counts: Record<string, number> = {}
     const expired: Record<string, number> = {}
     for (const [id, r] of Object.entries(summaryQuery.data.results)) {
@@ -502,8 +576,7 @@ export function Screener() {
       const task = summaryQuery.data.task
       if (task && task.id === pendingRun.taskId) {
         if (task.complete || task.pending.length < pendingRun.ids.length) {
-          if (task.error) toast(`策略计算失败：${task.error}`, 'error')
-          if (Object.keys(task.errors).length) toast('部分策略计算失败，请检查策略后重新运行', 'error')
+          notifyBatchFailure(task.id, task)
           setPendingRun(task.complete || !task.pending.length ? null : { ...pendingRun, ids: task.pending })
         }
         return
@@ -512,7 +585,7 @@ export function Screener() {
         setPendingRun(rest.length ? { ...pendingRun, ids: rest } : null)
       }
     }
-  }, [summaryQuery.data, asOf, pendingRun, strategyMap])
+  }, [summaryQuery.data, asOf, assetType, pendingRun, strategyMap, notifyBatchFailure])
 
   // 渐进式兜底: 后台计算最长等 8 分钟, 防止异常时无限轮询
   useEffect(() => {
@@ -524,19 +597,20 @@ export function Screener() {
   // 当前单策略缓存更新后同步明细；参数保存的强制重算结果仍由 run 直接覆盖。
   useEffect(() => {
     const cached = singleCachedQuery.data?.result
-    if (!cached || showAll || cached.strategy !== activeStrategy || cached.as_of !== asOf) return
+    if (assetType !== 'stock' || activeStrategyTimeframe !== '1d' || !cached || showAll
+      || cached.strategy !== activeStrategy || cached.as_of !== asOf) return
     setResult(cached)
     if (activeStrategy) {
       setHitCounts(prev => ({ ...prev, [activeStrategy]: cached.total }))
     }
-  }, [singleCachedQuery.data, showAll, activeStrategy, asOf])
+  }, [singleCachedQuery.data, showAll, activeStrategy, activeStrategyTimeframe, assetType, asOf])
 
   const effectiveResults = useMemo(() => {
-    if (fullCachedQuery.data?.as_of !== asOf) return null
+    if (assetType !== 'stock' || tfFilter === '1m' || fullCachedQuery.data?.as_of !== asOf) return null
     const entries = Object.entries(fullCachedQuery.data.results)
       .filter(([, item]) => item.as_of === asOf)
     return Object.fromEntries(entries)
-  }, [fullCachedQuery.data, asOf])
+  }, [fullCachedQuery.data, asOf, assetType, tfFilter])
 
   // symbol → 所属策略列表。单策略接口同时返回轻量归属映射，保留策略列原有展示。
   const symbolStrategyMap = useMemo(() => {
@@ -551,7 +625,9 @@ export function Screener() {
       }
       return map
     }
-    for (const [symbol, ids] of Object.entries(singleCachedQuery.data?.strategy_ids_by_symbol ?? {})) {
+    const cached = singleCachedQuery.data
+    const membership = assetType === 'stock' && cached?.result?.as_of === asOf ? cached.strategy_ids_by_symbol : {}
+    for (const [symbol, ids] of Object.entries(membership)) {
       map.set(symbol, ids)
     }
     if (activeStrategy && result) {
@@ -560,7 +636,7 @@ export function Screener() {
       }
     }
     return map
-  }, [showAll, effectiveResults, singleCachedQuery.data, activeStrategy, result])
+  }, [showAll, effectiveResults, singleCachedQuery.data, activeStrategy, result, assetType, asOf])
 
   // "全部" 模式: 合并所有策略的去重个股
   const allRows = useMemo(() => {
@@ -581,20 +657,22 @@ export function Screener() {
   // 计算当前策略的失效行: 今日曾命中但当前已不命中。
   const expiredRows = useMemo(() => {
     const everRows = singleCachedQuery.data?.today_ever_rows
-    if (!everRows || !result || result.as_of !== asOf) return []
+    if (assetType !== 'stock' || !everRows || !result || singleCachedQuery.data?.result?.as_of !== asOf
+      || singleCachedQuery.data.result.requestedExt !== extColumnsParam) return []
     const currentSymbols = new Set(result.rows.map((row: any) => row.symbol))
     return Object.entries(everRows)
       .filter(([symbol]) => !currentSymbols.has(symbol))
       .map(([, row]) => ({ ...row, _expired: true }))
-  }, [singleCachedQuery.data, result, asOf])
+  }, [singleCachedQuery.data, result, asOf, assetType, extColumnsParam])
 
   // 表头排序（受控）：用户点击列则按该列；未点时下方按评分默认降序
-  const { sort, toggle, sortRows } = useTableSort()
+  const { sort: currentSort, toggle, sortRows } = useTableSort(undefined, activeProfile.id)
+  const sort = currentSort && columns.some(c => c.id === currentSort.key && c.visible) ? currentSort : null
 
   // 当前显示的行数据 (全部模式 或 单策略模式) + 失效行
   const displayRows = useMemo(() => {
     let rows = showAll
-      ? applyFilter(allRows, filter)
+      ? applyFilter(allRows, filter, extTables)
       : filteredRows
     // 排序：用户点了表头则按该列，否则默认评分降序
     rows = sort
@@ -612,18 +690,7 @@ export function Screener() {
       }
     }
     return mainRows
-  }, [showAll, allRows, filteredRows, filter, activeStrategy, strategyLimits, expiredRows, sort, sortRows, columns])
-
-  // 日k列是否启用 → 决定是否加载批量 kline 数据
-  const candleColumn = useMemo(() =>
-    columns.find(c => c.source.type === 'builtin' && c.source.key === 'candle' && c.visible),
-    [columns],
-  )
-  const candleColumnEnabled = !!candleColumn
-  // 日k天数（来自列配置，已钳制边界）
-  const candleDays = useMemo(() => resolveCandleConfig(candleColumn?.candleConfig).days, [candleColumn])
-  // 真正请求/渲染蜡烛图：列可见 且 眼睛开关开启
-  const dailyKVisible = candleColumnEnabled && dailyKChartVisible
+  }, [showAll, allRows, filteredRows, filter, extTables, activeStrategy, strategyLimits, expiredRows, sort, sortRows, columns])
 
   // 批量日k数据 (仅当蜡烛图可见时加载，省请求)
   const dailyKSymbols = useMemo(
@@ -631,15 +698,38 @@ export function Screener() {
     [displayRows],
   )
   const resultSymbolsKey = dailyKSymbols.join(',')
+  const candleDate = showAll ? asOf : result?.as_of ?? ''
+  const hasDailyBatch = dailyKVisible && !!candleDate && dailyKSymbols.length > 0
   const klineBatch = useQuery({
-    queryKey: QK.screenerKlineBatch(`${resultSymbolsKey}|${candleDays}`),
-    // 后端单次 symbols 上限 400, 千级行结果按 300/块分块拉取合并
-    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, candleDays),
-    enabled: dailyKVisible && dailyKSymbols.length > 0,
+    queryKey: QK.screenerKlineBatch(candleDate, resultSymbolsKey, candleDays, eventColors),
+    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, candleDays, eventColors, { asOf: candleDate }),
+    enabled: hasDailyBatch,
     staleTime: 5 * 60_000,
-    placeholderData: previousData => previousData,
+    placeholderData: (prev, query) => query?.queryKey[1] === candleDate && query.queryKey[2] === candleDays
+      && query.queryKey[3] === eventColors ? prev : undefined,
   })
-  const klineData = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
+  // 分钟策略行描述命中的分钟，日 K 末根单独读取同日行情快照。
+  // 与策略明细共用行情推送的节流刷新，只回传当前一根 OHLCV。
+  const minuteResult = !showAll && activeStrategyTimeframe === '1m'
+  const dailyTail = useQuery({
+    queryKey: QK.screenerDailyTail(candleDate, resultSymbolsKey, eventColors),
+    queryFn: () => fetchDailyBatchChunked(dailyKSymbols, 1, eventColors, { asOf: candleDate, latestOnly: true }),
+    enabled: hasDailyBatch && minuteResult && !historical,
+    refetchInterval: resultPollInterval,
+  })
+  const klineData = useMemo(() => {
+    const base = dailyKVisible ? (klineBatch.data?.data ?? {}) : {}
+    if (minuteResult) {
+      if (historical) return base
+      const live = Object.entries(dailyTail.data?.data ?? {}).flatMap(([symbol, bars]) => {
+        const bar = bars.at(-1)
+        return bar?.date === candleDate ? [{ ...bar, symbol, candle_events: bar }] : []
+      })
+      return extendDailyTail(base, live, undefined, eventColors, candleDays)
+    }
+    if (!includeCandleEvents) return base
+    return extendDailyTail(base, displayRows.filter(row => row.candle_events?.date === candleDate), undefined, true, candleDays)
+  }, [dailyKVisible, klineBatch.data, minuteResult, historical, dailyTail.data, candleDate, candleDays, eventColors, includeCandleEvents, displayRows])
 
   // 分时列是否启用 → 决定是否加载批量分时数据 (需 kline.minute.batch 能力)
   const intradayColumn = useMemo(() =>
@@ -684,22 +774,35 @@ export function Screener() {
     () => [...new Set(intradaySymbols)].sort(),
     [intradaySymbols],
   )
+  const symbolsWithinMinuteCap = useMemo(
+    () => intradayTruncated ? new Set(intradaySymbols) : null,
+    [intradayTruncated, intradaySymbols],
+  )
 
+  const intradayAutoRefresh = !historical && intradayRefreshEnabled && realtimeRunning
   const minuteBatch = useMinuteBatchQuery(intradayRequestSymbols, {
     // 共享增量缓存; 切换列表时立即补拉当前标的, 不依赖轮询是否开启。
-    enabled: intradayVisible && documentVisible,
+    enabled: intradayVisible && documentVisible && !!candleDate,
+    date: candleDate || undefined,
     preferLocal: fullMinuteHealthy || !hasMinuteBatch,
     // 仅当开启分时刷新偏好 且 盘中实时行情运行时 才轮询 (省 rpm)
-    refetchInterval: (intradayRefreshEnabled && realtimeRunning)
+    refetchInterval: intradayAutoRefresh
       ? pollingInterval(intradayRefreshInterval * 1000, false, documentVisible) : false,
   })
   const minuteData = intradayVisible ? (minuteBatch.data?.data ?? {}) : {}
+  function minuteEmptyLabel(symbol: string) {
+    if (symbolsWithinMinuteCap && !symbolsWithinMinuteCap.has(symbol)) return '超出分时加载上限'
+    if (caps.isPending || minuteBatch.isFetching) return '分时加载中…'
+    if (!hasMinuteBatch && !hasFullMinute) return '分时数据源不可用'
+    return minuteBatch.isError ? '分时加载失败' : '当日暂无分时'
+  }
 
   // 扩展列迷你图按本列显示周期读取, 未指定时跟随数据表默认。
   const extChartColumns = useMemo(
     () => columns.filter(c =>
       c.visible && c.source.type === 'ext'
-      && (c.extDisplay?.snapshotRender === 'bar' || c.extDisplay?.snapshotRender === 'line')),
+      && (c.extDisplay?.snapshotRender === 'bar' || c.extDisplay?.snapshotRender === 'line'))
+      .sort((a, b) => a.id.localeCompare(b.id)),
     [columns],
   )
   const extChartColsKey = extChartColumns
@@ -762,60 +865,111 @@ export function Screener() {
 
   // 分钟策略自动计算: 结果不落盘后缓存, 每次进入页面/池变化后异步跑一轮点亮卡片。
   // 与日线 runAll 串行 (并发 run_all 会崩 Numba); 分钟卡片不可见 (日线视图) 时不白算。
-  // 不随 asOf 变化重跑 — 分钟分区只有最新交易日, 与 asOf 无关 (单跑同口径)。
   useEffect(() => {
     if (!documentVisible || assetType !== 'stock' || tfFilter === '1d') return
     if (runAll.isPending || runAllPendingRef.current) return
     if (!asOf || strategyPresets.length === 0 || runAllMinute.isPending || minutePoolIds.length === 0) return
-    const runKey = `${minutePoolIds.join(',')}|${assetType}`
+    const runKey = `${asOf}|${minutePoolIds.join(',')}|${assetType}`
     if (minuteRunDateRef.current === runKey) return
     // 受系统开关控制 (与日线一致); 关闭时卡片保留「待计算」点击引导
     if (!screenerAutoRun) return
     minuteRunDateRef.current = runKey
-    minuteMutate(minutePoolIds)
+    minuteMutate({ date: asOf, assetType, strategyIds: minutePoolIds })
   }, [documentVisible, asOf, strategyPresets.length, minutePoolIds, screenerAutoRun, assetType, tfFilter, runAll.isPending, runAllMinute.isPending, minuteMutate])
 
   // 执行周期由策略自身声明决定: 日线走盘后缓存/单跑, 分钟走本地分钟K分区实时跑
   const run = useMutation({
-    mutationFn: ({ id, date, timeframe: tf, ensure = false }: { id: string; date: string; timeframe: '1d' | '1m'; ensure?: boolean }) =>
-      api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure),
+    mutationFn: async ({ id, date, assetType, timeframe: tf, ensure = false }: StrategySession & { id: string; timeframe: '1d' | '1m'; ensure?: boolean }) => {
+      // 点击时 setActiveStrategy 尚未生效，必须按目标卡片选列。首屏沿用正在加载的请求。
+      let resolve = profileFor
+      if (profiles.isPending) {
+        const loaded = await qc.ensureQueryData(columnProfilesQuery).catch(() => null)
+        if (loaded) resolve = createProfileResolver(loaded)
+      }
+      const requestedExt = fieldsFor(resolve(id).columns)
+      const data = await api.screenerRunPreset(id, undefined, date, requestedExt || undefined, assetType, tf, ensure)
+      return { ...resultForDate(data, date), requestedExt }
+    },
     onSuccess: (data, vars) => {
-      setResult(data)
       // 同步更新卡片上的命中数
-      setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
+      if (isSelectedSession(vars) && data.as_of === vars.date) {
+        setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
+      }
       // 单策略重跑后刷新摘要和当前按需明细，避免参数保存后回退到旧缓存。
       qc.invalidateQueries({ queryKey: ['screener-cached'] })
     },
   })
+  const resetRun = run.reset
+  useEffect(() => {
+    if (!activeStrategy || strategyPool.isLoading || strategyPool.isError || pool.includes(activeStrategy)) return
+    // 以已保存的策略池为准。移出失败或已切到另一张卡片时保留当前结果。
+    resetRun()
+    setActiveStrategy(null)
+    setResult(null)
+  }, [activeStrategy, pool, strategyPool.isLoading, strategyPool.isError, resetRun])
+
+  // 仅当前订阅的运行结果可更新表格。离开卡片或日期后的迟到响应仍可刷新缓存。
+  useEffect(() => {
+    if (run.data && run.variables?.id === activeStrategy && !showAll
+      && run.variables.assetType === assetType && run.variables.date === asOf && run.data.as_of === asOf) setResult(run.data)
+  }, [run.data, run.variables, activeStrategy, asOf, assetType, showAll])
+
+  const rawResultRows = showAll ? allRows : (result?.rows ?? [])
+  const readingSelection = run.isPending || singleCachedQuery.isFetching || summaryQuery.isFetching
+    || profiles.isPending || runAll.isPending || (!!activeStrategy && pendingRunIds.has(activeStrategy))
+  const extFilterPending = useMemo(
+    () => hasPendingFilterExtData(rawResultRows, filter, extTables)
+      && (showAll ? fullCachedQuery.isFetching : (singleCachedQuery.isFetching || run.isPending || projection.isFetching)),
+    [rawResultRows, filter, extTables, showAll, fullCachedQuery.isFetching, singleCachedQuery.isFetching, run.isPending, projection.isFetching],
+  )
+  const isFilterActive = useMemo(() => filterActive(filter, extTables), [filter, extTables])
+  const activeFilterCount = useMemo(() => countActiveFilters(filter, extTables), [filter, extTables])
 
   const handleRun = (s: ScreenerStrategy) => {
+    if (!asOf || (run.isPending && run.variables.id === s.id && run.variables.date === asOf)) return
     // 缓存命中时不会发起新计算，须主动清除上个卡片的错误和订阅。
     run.reset()
-    handleStrategySwitch(s.id)
     setActiveStrategy(s.id)
     setShowAll(false)
     if (result?.strategy !== s.id || result.as_of !== asOf) setResult(null)
     const tf = s.timeframes?.includes('1m') ? '1m' as const : '1d' as const
     // ETF 模式无股票盘后缓存、分钟策略走本地分钟分区 → 始终实时单跑。
-    // 传空日期让后端用自身的最新交易日 (ETF 与分钟分区跟股票 enriched 可能不同日)。
     if (assetType !== 'stock' || tf === '1m') {
-      run.mutate({ id: s.id, date: '', timeframe: tf, ensure: true })
+      run.mutate({ id: s.id, date: asOf, assetType, timeframe: tf, ensure: true })
       return
     }
     // 摘要命中时由 singleCachedQuery 按需加载明细；缺失时才单独计算。
-    if (summaryQuery.data?.results[s.id]?.as_of === asOf || runAll.isPending || pendingRunIds.has(s.id)) return
-    run.mutate({ id: s.id, date: asOf, timeframe: tf, ensure: true })
+    // 查询结果可能已进入缓存，订阅通知还在下一帧。此时也不要重复计算。
+    const summary = summaryQuery.data ?? qc.getQueryData<NonNullable<typeof summaryQuery.data>>(
+      QK.screenerSummaryForDate(asOf, pendingRun?.taskId),
+    )
+    if (summary?.results[s.id]?.as_of === asOf
+      || (runAll.isPending && runAll.variables?.date === asOf) || pendingRunIds.has(s.id)) return
+    run.mutate({ id: s.id, date: asOf, assetType, timeframe: tf, ensure: true })
   }
 
-  // 日期变化交给统一 effect 计算一次，避免这里与 effect 重复请求。
+  // 自动批算会补齐日线缓存，其余模式直接重算当前打开的策略。
   const handleDateChange = (newDate: string) => {
-    setAsOf(newDate)
-    runAllDateRef.current = null
+    if (newDate === asOf || !availableDates.has(newDate)) return
+    run.reset()
+    setPendingRun(null)
+    setPickedDate(newDate === latestDate ? '' : newDate)
     setResult(null)
+    if (activeStrategy && !showAll && (assetType !== 'stock' || activeStrategyTimeframe === '1m' || !screenerAutoRun)) {
+      run.mutate({ id: activeStrategy, date: newDate, assetType, timeframe: activeStrategyTimeframe, ensure: true })
+    }
   }
 
-  const minDate = dataStatus.data?.enriched?.earliest_date ?? ''
-  const maxDate = dataStatus.data?.enriched?.latest_date ?? ''
+  const dayRestriction = (day: string, weekday: number) => {
+    if (weekday === 0 || weekday === 6 || holidays.has(day)) return { reason: '休市' }
+    if (day > today) return { reason: '未来日期' }
+    if (!availableDates.has(day)) {
+      return {
+        reason: assetType === 'stock' ? '无本地股票行情' : '无本地 ETF 行情',
+        className: 'underline decoration-dotted underline-offset-4',
+      }
+    }
+  }
 
   const batchAdd = useWatchlistBatchAdd()
 
@@ -940,7 +1094,7 @@ export function Screener() {
         awaitRun={hitCounts[id] == null && isMinute && !selfRunning && !minuteRunning}
         cardSize={cardSize}
         onRun={() => handleRun(s)}
-        disabled={run.isPending && activeStrategy === s.id}
+        disabled={!asOf || (run.isPending && activeStrategy === s.id)}
         onSettings={() => setSettingsStrategyId(s.id)}
         monitored={strategyMonitorMap.has(`${assetType}:${s.id}`)}
         onToggleMonitor={() => toggleStrategyMonitor(s.id, s.name)}
@@ -967,7 +1121,14 @@ export function Screener() {
               {(['stock', 'etf'] as const).map(t => (
                 <button
                   key={t}
-                  onClick={() => { setAssetType(t); setActiveStrategy(null); setResult(null); setShowAll(false) }}
+                  onClick={() => {
+                    run.reset()
+                    setPendingRun(null)
+                    setAssetType(t)
+                    setActiveStrategy(null)
+                    setResult(null)
+                    setShowAll(false)
+                  }}
                   className={`h-full px-2.5 text-xs font-medium transition-colors
                     cursor-pointer ${assetType === t
                       ? 'bg-accent/10 text-accent'
@@ -1011,14 +1172,41 @@ export function Screener() {
               <RefreshCw className={`h-3.5 w-3.5 ${reloadStrategies.isPending ? 'animate-spin' : ''}`} />
               重载
             </button>
-            {asOf && (
-              <DatePicker
-                value={asOf}
-                onChange={handleDateChange}
-                min={minDate}
-                max={maxDate}
-              />
-            )}
+            {tradingDates.data ? (
+              <div role="group" aria-label="策略日期" className="inline-flex max-w-full flex-wrap items-center justify-end gap-1.5">
+                <div className="inline-flex shrink-0 items-center">
+                  <TradingDayArrow direction="previous" date={orderedDates?.[dateIndex - 1]} onChange={handleDateChange} />
+                  <DatePicker
+                    value={asOf}
+                    onChange={handleDateChange}
+                    max={today}
+                    today={today}
+                    getDayRestriction={dayRestriction}
+                    hint="休市日置灰，缺行情的日期带点线。"
+                    placeholder="暂无可选交易日"
+                    buttonClassName="!rounded-none"
+                    onOpen={() => { if (tradingDates.isStale) void tradingDates.refetch() }}
+                  />
+                  <TradingDayArrow direction="next" date={orderedDates?.[dateIndex + 1]} onChange={handleDateChange} />
+                </div>
+                <button
+                  type="button"
+                  aria-label="回到最新交易日"
+                  disabled={!latestDate || asOf === latestDate}
+                  title={latestDate ? `回到最新交易日（${latestDate}）` : '暂无可选交易日'}
+                  onClick={() => handleDateChange(latestDate)}
+                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-input border border-border bg-surface text-secondary
+                    enabled:hover:border-accent/50 enabled:hover:text-accent focus-visible:outline-none focus-visible:ring-2
+                    focus-visible:ring-inset focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:text-muted/40"
+                >
+                  <ChevronLast aria-hidden="true" className="h-4 w-4" />
+                </button>
+              </div>
+            ) : tradingDates.isError ? (
+              <button type="button" className="h-7 px-2 text-xs text-accent" onClick={() => void tradingDates.refetch()}>
+                交易日读取失败，重试
+              </button>
+            ) : <span role="status" className="text-xs text-muted">正在读取交易日…</span>}
             {/* 全部切换 */}
             <button
               onClick={() => setShowAll(v => { if (!v) setActiveStrategy(null); return !v })}
@@ -1169,13 +1357,30 @@ export function Screener() {
 
         {/* 结果 */}
         <section>
+          {showAll && !effectiveResults && (profiles.isPending || fullCachedQuery.isFetching) && (
+            <div role="status" className="py-8 text-center text-sm text-muted">
+              {profiles.isPending ? '正在读取列方案…' : `正在读取 ${asOf} 的策略结果…`}
+            </div>
+          )}
+          {showAll && !effectiveResults && fullCachedQuery.isError && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-danger">
+              {asOf} 的策略结果读取失败。{fullCachedQuery.error.message}
+              <button type="button" className="text-accent" onClick={() => void fullCachedQuery.refetch()}>重试</button>
+            </div>
+          )}
           {run.isError && (
             <div className="text-sm text-danger bg-danger/10 border border-danger/30 rounded-btn px-3 py-2">
               {String((run.error as any).message)}
             </div>
           )}
+          {!showAll && !result && !run.isError && singleCachedQuery.isError && (
+            <div role="alert" className="flex items-center gap-2 text-sm text-danger">
+              {asOf} 的策略结果读取失败。{singleCachedQuery.error.message}
+              <button type="button" className="text-accent" onClick={() => void singleCachedQuery.refetch()}>重试</button>
+            </div>
+          )}
 
-          {(showAll ? allRows.length > 0 : !!result) && (
+          {(showAll ? !!effectiveResults : !!result) && (
             <motion.div
               key={showAll ? `all-${asOf}` : `${result!.as_of}-${result!.strategy}`}
               initial={{ opacity: 0, y: 8 }}
@@ -1183,18 +1388,18 @@ export function Screener() {
               transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
               className="space-y-3"
             >
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-medium text-foreground flex items-center gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-medium text-foreground flex flex-wrap items-center gap-2">
                   {!showAll && activeStrategy && (
                     <span className="text-secondary">{strategyIdToName[activeStrategy] ?? ''}</span>
                   )}
                   <TrendingUp className="h-4 w-4 text-accent" />
                   {showAll ? '全部' : ''}命中 <span className="text-accent num">{displayRows.length}</span> 只
-                  {filterActive(filter) && displayRows.length !== (showAll ? allRows.length : result!.total) && (
+                  {isFilterActive && displayRows.length !== (showAll ? allRows.length : result!.total) && (
                     <span className="text-muted text-xs">/ {showAll ? allRows.length : result!.total}</span>
                   )}
                   <span className="text-[11px] text-muted font-normal">
-                    · {displayPool.length} 策略
+                    · <time dateTime={asOf}>{asOf}</time> · {displayPool.length} 策略
                     {!showAll && displayPool.length > 0 && (
                       <> · 共 {displayPool.reduce((sum, id) => sum + (hitCounts[id] ?? 0), 0)} 只</>
                     )}
@@ -1203,13 +1408,13 @@ export function Screener() {
                     <span className="text-[11px] text-muted animate-pulse">扫描中…</span>
                   )}
                 </h2>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                   {(showAll ? allRows.length > 0 : !!result?.rows.length) && (
                     <div className="inline-flex items-stretch h-7 rounded-btn border border-border bg-surface overflow-hidden">
                       <button
                         onClick={() => setShowFilter(v => !v)}
                         className={`inline-flex items-center gap-1.5 px-2.5 text-xs font-medium transition-colors duration-150 cursor-pointer
-                          ${filterActive(filter)
+                          ${isFilterActive
                             ? 'bg-accent/15 text-accent'
                             : showFilter
                               ? 'bg-accent/8 text-accent'
@@ -1217,22 +1422,19 @@ export function Screener() {
                           }`}
                       >
                         <Filter className="h-3 w-3" />
-                        筛选
-                        {filterActive(filter) && (
+                        条件过滤
+                        {isFilterActive && (
                           <span className="bg-accent text-white rounded-full min-w-4 h-4 px-1 flex items-center justify-center text-[10px] font-bold leading-none">
-                            {countActiveFilters(filter)}
+                            {activeFilterCount}
                           </span>
                         )}
                       </button>
-                      {filterActive(filter) && (
+                      {hasAnyFilterConfig(filter) && (
                         <>
                           <span className="w-px self-stretch my-1 bg-border" />
                           <button
-                            onClick={() => {
-                              setFilter(defaultFilter)
-                              if (activeStrategy) filterMap.current.delete(activeStrategy)
-                            }}
-                            title="清空筛选条件"
+                            onClick={() => setFilter({ ...defaultFilter, boards: [], conditions: [] })}
+                            title="清空条件过滤"
                             className="inline-flex items-center gap-1 px-2 text-muted
                               hover:bg-danger/10 hover:text-danger transition-colors duration-150 cursor-pointer"
                           >
@@ -1258,15 +1460,20 @@ export function Screener() {
                     </WatchlistAddMenu>
                   )}
                   <button
-                    onClick={() => setCustomizerOpen(true)}
+                    onClick={() => profiles.isError ? void profiles.refetch() : setCustomizerOpen(true)}
+                    disabled={profiles.isFetching}
                     title="列表配置"
-                    className={`inline-flex items-center justify-center h-7 w-7 rounded-btn border text-xs font-medium transition-colors cursor-pointer
+                    aria-label={profiles.isError ? '列方案读取失败，点击重试' : '列表配置'}
+                    className={`inline-flex items-center justify-center gap-1.5 h-7 px-2 rounded-btn border text-xs font-medium transition-colors cursor-pointer disabled:opacity-60
                       ${customizerOpen
                         ? 'border-accent/50 bg-accent/10 text-accent'
                         : 'border-border bg-surface text-secondary hover:text-accent hover:border-accent/50'
                       }`}
                   >
-                    <Settings2 className="h-3 w-3" />
+                    <Settings2 className="h-3.5 w-3.5 shrink-0" />
+                    <span title={activeProfile.name} className={cn('truncate max-w-32', profiles.isError && 'text-warning')}>
+                      {profiles.isFetching ? '读取列方案…' : profiles.isError ? '列方案读取失败，重试' : activeProfile.name}
+                    </span>
                   </button>
                   {batchMsg && (
                     <span className="text-xs text-accent animate-pulse">{batchMsg}</span>
@@ -1294,26 +1501,37 @@ export function Screener() {
                 </div>
               </div>
 
-              {/* 筛选面板: 只要原始结果有数据就显示 (哪怕筛完后为空, 用户才能改条件) */}
+              {(projection.isError || (!showAll && result && result.requestedExt !== extColumnsParam && hasCachedDetail && singleCachedQuery.isError)) && (
+                <div role="alert" className="flex gap-2 text-xs text-warning">
+                  扩展字段读取失败
+                  <button className="text-accent" onClick={() => projection.isError ? void projection.refetch() : void singleCachedQuery.refetch()}>重试</button>
+                </div>
+              )}
+              {/* 条件过滤面板: 只要原始结果有数据就显示 (哪怕滤完后为空, 用户才能改条件) */}
               {showFilter && (showAll ? allRows.length > 0 : !!result?.rows.length) && (
                 <FilterPanel
                   value={filter}
                   onChange={setFilter}
                   onClose={() => setShowFilter(false)}
-                  onReset={() => {
-                    setFilter(defaultFilter)
-                    if (activeStrategy) filterMap.current.delete(activeStrategy)
-                  }}
+                  onReset={() => setFilter({ ...defaultFilter, boards: [], conditions: [] })}
+                  extTables={extTables}
+                  extSchemaLoading={extSchema.isLoading}
+                  extSchemaError={extSchema.isError}
+                  extDataLoading={extFilterPending}
                 />
               )}
 
-              {displayRows.length === 0 ? (
+              {showAll && effectiveResults && Object.keys(effectiveResults).length === 0 ? (
+                <EmptyState icon={ScanSearch} title={`${asOf} 暂无已计算的策略结果`} hint="点击策略卡片可以计算该交易日的结果。" />
+              ) : displayRows.length === 0 ? (
                 <EmptyState
                   icon={ScanSearch}
-                  title={filterActive(filter) ? '筛选后无命中' : '今日无命中'}
-                  hint={filterActive(filter)
-                    ? '当前筛选条件过严, 试试放宽或重置筛选。'
-                    : '可能数据未跑盘后管道,或策略条件过于严苛。试试 POST /api/pipeline/run。'}
+                  title={extFilterPending ? '正在加载扩展字段…' : isFilterActive ? '过滤后无命中' : `${asOf} 无命中`}
+                  hint={extFilterPending
+                    ? '正在按当前过滤条件拉取扩展数据，请稍候。'
+                    : isFilterActive
+                      ? '当前条件过滤过严或所选扩展字段缺失数据，试试调整、暂停或清空条件。'
+                      : '该交易日没有符合当前策略条件的标的。'}
                 />
               ) : (
                 <>
@@ -1323,19 +1541,21 @@ export function Screener() {
                     strategyIdToName={strategyIdToName}
                     symbolStrategyMap={symbolStrategyMap}
                     activeStrategy={activeStrategy}
-                    activeSymbol={previewSymbol}
+                    activeSymbol={preview?.symbol}
                     watchlistSet={watchlistSet}
-                    onPreview={(symbol, name, navList) => { setPreviewSymbol(symbol); setPreviewName(name ?? ''); setPreviewNavList(navList ?? []) }}
+                    onPreview={(symbol, name, navList) => setPreview({ symbol, name, navList, date: asOf })}
                     onAddToWatchlist={(symbol, groupId) => toggleWatchlist.mutate({ symbol, action: 'add', groupId })}
                     onRemoveFromWatchlist={symbol => toggleWatchlist.mutate({ symbol, action: 'remove' })}
                     watchlistPending={toggleWatchlist.isPending}
                     klineData={klineData}
+                    historicalCandleDate={historical && klineBatch.isSuccess && !klineBatch.isPlaceholderData ? candleDate : undefined}
                     dailyKChartVisible={dailyKChartVisible}
                     onToggleDailyKChart={toggleDailyKChart}
                     minuteData={minuteData}
+                    minuteEmptyLabel={historical ? minuteEmptyLabel : undefined}
                     intradayChartVisible={intradayChartVisible}
                     onToggleIntradayChart={toggleIntradayChart}
-                    intradayAutoRefresh={intradayRefreshEnabled && realtimeRunning}
+                    intradayAutoRefresh={intradayAutoRefresh}
                     onRefreshIntraday={() => minuteBatch.refetch()}
                     intradayRefreshing={minuteBatch.isFetching}
                     intradayYMode={intradayYMode}
@@ -1353,7 +1573,16 @@ export function Screener() {
             </motion.div>
           )}
 
-          {!showAll && !result && !run.isPending && (
+          {!showAll && asOf && !result && !run.isError && !singleCachedQuery.isError && activeStrategy && (
+            <div role="status" className="py-8 text-center text-sm text-muted">
+              {readingSelection ? (profiles.isPending ? '正在读取列方案…' : `正在读取 ${asOf} 的策略结果…`) : (
+                <button type="button" className="text-accent" onClick={() => run.mutate({
+                  id: activeStrategy, date: asOf, assetType, timeframe: activeStrategyTimeframe, ensure: true,
+                })}>计算 {asOf} 的策略结果</button>
+              )}
+            </div>
+          )}
+          {!showAll && !activeStrategy && !result && !run.isPending && !run.isError && (
             <div className="flex flex-col items-center justify-center py-16 gap-4">
               <div className="w-16 h-16 rounded-2xl bg-accent/5 border border-border flex items-center justify-center">
                 <ScanSearch className="h-7 w-7 text-accent/40" />
@@ -1367,8 +1596,7 @@ export function Screener() {
                   </>
                 ) : (
                   <>
-                    <span className="text-sm text-secondary">点击策略卡片查看策略结果</span>
-                    <span className="text-[11px] text-muted">若提示 enriched 表无数据，请先运行盘后管道</span>
+                  <span className="text-sm text-secondary">{tradingDates.data && !asOf ? '暂无可选交易日，请先同步行情' : '点击策略卡片查看策略结果'}</span>
                   </>
                 )}
               </div>
@@ -1377,27 +1605,27 @@ export function Screener() {
         </section>
       </div>
 
-      <ListColumnCustomizer
-        columns={columns}
-        groups={SCREENER_COLUMN_GROUPS}
-        onChange={handleColumnsChange}
-        open={customizerOpen}
-        onClose={() => setCustomizerOpen(false)}
-        title="自定义策略结果列"
-        builtinSectionLabel="策略内置列"
-        extColumnAlign="center"
-        baselineStore={{
-          get: () => storage.screenerResultColumnsBaseline.get(null) as ColumnConfig[] | null,
-          set: cols => storage.screenerResultColumnsBaseline.set(cols),
-        }}
-      />
+      {customizerOpen && profiles.data && (
+        <Suspense fallback={<div role="status" className="fixed inset-0 z-50 grid place-items-center bg-black/40 text-sm text-foreground">正在打开列表配置…</div>}>
+          <ColumnProfilesDialog
+            initial={profiles.data}
+            currentId={showAll ? null : activeStrategy}
+            strategies={strategies.data?.presets ?? []}
+            pool={pool}
+            groups={groups}
+            metaMap={metaMap}
+            onClose={closeCustomizer}
+          />
+        </Suspense>
+      )}
 
       <StockPreviewDialog
-        symbol={previewSymbol}
-        name={previewName}
+        symbol={preview?.symbol ?? null}
+        strategyDate={preview?.date}
+        name={preview?.name}
         onClose={closePreview}
-        navList={previewNavList}
-        onNavigate={(sym, n) => { setPreviewSymbol(sym); setPreviewName(n ?? '') }}
+        navList={preview?.navList}
+        onNavigate={(symbol, name) => setPreview(prev => prev && { ...prev, symbol, name })}
       />
 
       <DefaultStrategyParamsDialog
@@ -1406,14 +1634,17 @@ export function Screener() {
       />
 
       <StrategySettingsDialog
+        key={settingsStrategyId}
         strategyId={settingsStrategyId}
         onClose={() => setSettingsStrategyId(null)}
+        onRemoveFromPool={settingsStrategyId && pool.includes(settingsStrategyId)
+          ? () => removeFromPool(settingsStrategyId, `「${strategyIdToName[settingsStrategyId] ?? settingsStrategyId}」已移出，可在策略库重新勾选`)
+          : undefined}
         onSaved={(limit) => {
           if (settingsStrategyId) {
             setStrategyLimits(prev => ({ ...prev, [settingsStrategyId]: limit }))
-            // 按策略自身周期重跑: 日线用当前 asOf, 分钟实时单跑交后端取最新分区
             const tf = strategyMap.get(settingsStrategyId)?.timeframes?.includes('1m') ? '1m' as const : '1d' as const
-            run.mutate({ id: settingsStrategyId, date: tf === '1m' ? '' : asOf, timeframe: tf })
+            if (asOf && pool.includes(settingsStrategyId)) run.mutate({ id: settingsStrategyId, date: asOf, assetType, timeframe: tf })
           }
         }}
         onAiModify={async () => {
@@ -1455,7 +1686,7 @@ export function Screener() {
               const addedDaily = addedIds.filter(
                 id => !(strategyMap.get(id)?.timeframes?.includes('1m') ?? false),
               )
-              if (addedDaily.length > 0) requestRunAll({ date: asOf || undefined, strategyIds: addedDaily, ensure: true })
+              if (addedDaily.length > 0) requestRunAll({ date: asOf, strategyIds: addedDaily, ensure: true })
             }
           }}
           onClose={() => setShowPoolDialog(false)}
@@ -1480,7 +1711,7 @@ export function Screener() {
           // 新建策略为日线时立即扫描, 免去手动点刷新 (分钟策略仍手动单跑)
           const preset = data.presets.find(s => s.id === id)
           if (assetType === 'stock' && preset && !preset.timeframes?.includes('1m')) {
-            requestRunAll({ date: asOf || undefined, strategyIds: [id] })
+            requestRunAll({ date: asOf, strategyIds: [id] })
           }
         }}
       />
@@ -1494,7 +1725,7 @@ export function Screener() {
           // 新建叠加策略为日线时立即扫描, 免去手动点刷新 (分钟策略仍手动单跑)
           const preset = data.presets.find(s => s.id === id)
           if (assetType === 'stock' && preset && !preset.timeframes?.includes('1m')) {
-            requestRunAll({ date: asOf || undefined, strategyIds: [id] })
+            requestRunAll({ date: asOf, strategyIds: [id] })
           }
         }}
       />

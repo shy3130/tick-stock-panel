@@ -12,7 +12,7 @@ from app.backtest.mining import (
     required_trading_bars,
     validation_config_for_profile,
 )
-from app.repository import enriched_dirname
+from app.repository import enriched_partition_dates
 
 
 @dataclass(frozen=True)
@@ -35,28 +35,6 @@ class MiningAvailability:
             key: value.isoformat() if isinstance(value, date) else value
             for key, value in asdict(self).items()
         }
-
-
-def enriched_partition_dates(
-    data_dir: Path,
-    asset_type: str,
-    start: date | None = None,
-    end: date | None = None,
-) -> list[date]:
-    root = data_dir / enriched_dirname(asset_type)
-    values: set[date] = set()
-    for partition in root.glob("date=*"):
-        try:
-            value = date.fromisoformat(partition.name.removeprefix("date="))
-        except ValueError:
-            continue
-        if start is not None and value < start:
-            continue
-        if end is not None and value > end:
-            continue
-        if (partition / "part.parquet").is_file():
-            values.add(value)
-    return sorted(values)
 
 
 def mining_availability(

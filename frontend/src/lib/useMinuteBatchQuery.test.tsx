@@ -43,11 +43,12 @@ async function tick(ms = 1) {
   await act(async () => { await vi.advanceTimersByTimeAsync(ms) })
 }
 
-function Probe({ symbols, polling = false, visible = true, renderTick = 0 }: {
-  symbols: string[]; polling?: boolean; visible?: boolean; renderTick?: number
+function Probe({ symbols, date, polling = false, visible = true, renderTick = 0 }: {
+  symbols: string[]; date?: string; polling?: boolean; visible?: boolean; renderTick?: number
 }) {
   const query = useMinuteBatchQuery(symbols, {
     enabled: visible,
+    date,
     preferLocal: true,
     refetchInterval: polling ? pollingInterval(100, false, visible) : false,
   })
@@ -107,6 +108,26 @@ it('does not repeatedly request genuine empty data or errors', async () => {
   await tick(1000)
   await render({ symbols: ['failed'], renderTick: 2 })
   expect(api.klineMinuteBatch).toHaveBeenCalledTimes(2)
+})
+
+it('isolates dated minutes from the live cache, including empty and late responses', async () => {
+  await render({ symbols: ['a'] })
+  const day = '2026-11-04'
+  const other = '2026-11-03'
+  let finish!: (data: { data: Record<string, MinuteKlineRow[]> }) => void
+  vi.mocked(api.klineMinuteBatch).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+  await render({ symbols: ['a'], date: day })
+  expect(host.textContent).toBe('a:0')
+  expect(api.klineMinuteBatch).toHaveBeenLastCalledWith(['a'], day, true, undefined)
+  vi.mocked(api.klineMinuteBatch).mockResolvedValueOnce({ data: {} })
+  await render({ symbols: ['a'], date: other })
+  expect(api.klineMinuteBatch).toHaveBeenLastCalledWith(['a'], other, true, undefined)
+  const dated = bars.map(bar => ({ ...bar, datetime: day + 'T' + bar.datetime + ':00' }))
+  await act(async () => finish({ data: { a: dated } }))
+  await tick()
+  expect(host.textContent).toBe('a:0')
+  expect(client.getQueryData(QK.minuteBatch())).toEqual({ data: { a: bars } })
+  expect(client.getQueryData(QK.minuteBatch(day))).toEqual({ data: { a: dated } })
 })
 
 it('pauses hidden scopes and loads their latest symbols on visibility restore', async () => {

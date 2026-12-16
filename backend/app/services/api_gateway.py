@@ -207,8 +207,12 @@ def _allow(key: str, limit: int) -> tuple[bool, int, int]:
         return True, limit - len(q), 0
 
 
-def evaluate(data_dir: Path, method: str, path: str, plaintext: str) -> dict:
+def evaluate(data_dir: Path, method: str, path: str, plaintext: str, *, direct_loopback: bool = False) -> dict:
     """Token 请求裁决: {status: None=放行 | 401/403/429, detail, headers}。"""
+    local_mcp = plaintext.startswith(api_tokens.MCP_TOKEN_PREFIX)
+    if local_mcp and not direct_loopback:
+        return {"status": 403, "detail": "MCP 令牌仅允许本机直连后端", "headers": {}}
+
     record = api_tokens.verify_token(data_dir, plaintext)
     if record is None:
         return {"status": 401, "detail": "API Token 无效或已吊销", "headers": {}}
@@ -221,7 +225,9 @@ def evaluate(data_dir: Path, method: str, path: str, plaintext: str) -> dict:
             "headers": {},
         }
     if scope == "*":
-        pass  # 仅需有效 Token (票据签发): 已通过认证, 不校验具体 scope
+        # SSE 票据可在其他设备使用，不能将本机令牌换成不受来源限制的凭据。
+        if local_mcp:
+            return {"status": 403, "detail": "MCP 令牌不支持事件流票据", "headers": {}}
     elif scope not in record.get("scopes", []):
         return {
             "status": 403,

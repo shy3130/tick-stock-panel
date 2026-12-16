@@ -5,7 +5,7 @@
 - 价格折线：过昨收基准线红、不到绿、正好压线灰 — 与个股对话框 EChartsIntraday
   同一逻辑 (最后一根实时分钟 close vs 图中灰线基准), 颜色永远与线的位置一致
 - 昨收基准线：浅灰实线（从开到右），比虚线更明显
-- 分时均线：黄色细线（成交均价，这里用 close 的累计均值近似）
+- 分时均线：黄色细线（与个股详情共用日内累计成交均价）
 - 价格线下方渐变填充: 顶部半透明实色 → 底部全透明(与个股对话框 EChartsIntraday 一致)
 空数据返回等尺寸占位 SVG，保证加载前后尺寸一致（同 MiniCandlestick 模式）。
 
@@ -36,9 +36,35 @@ React.memo: rows 引用由上游收敛 (Watchlist 的 minuteData 出口 reuseUnc
 */
 import { memo, useId } from 'react'
 import type { MinuteKlineRow } from '@/lib/api'
+import { computeIntradayAverage, FULL_DAY_TIMES, formatMinuteTime } from '@/lib/intraday-chart'
 import { AUCTION_WIDTH_RATIOS, type AuctionBarWidth } from '@/lib/list-columns'
 
 export type MiniIntradayYMode = 'adaptive' | 'limit'
+export type MiniIntradayTimeline = 'fit' | 'full_day'
+
+export interface MiniIntradayComparisonPoint {
+  datetime: string
+  /** 相对昨收涨跌幅（小数，如 0.015 = +1.5%） */
+  pct: number
+}
+
+const FULL_DAY_SLOTS = FULL_DAY_TIMES.filter(t => t !== '11:30')
+const FULL_DAY_SLOT_INDEX = new Map(FULL_DAY_SLOTS.map((t, idx) => [t, idx]))
+FULL_DAY_SLOT_INDEX.set('11:30', FULL_DAY_SLOT_INDEX.get('13:00') ?? 120)
+const FULL_DAY_MAX_SLOT = FULL_DAY_SLOTS.length - 1
+
+function minuteTimeSlot(datetime: string): number | null {
+  const hhmm = formatMinuteTime(datetime)
+  const hit = FULL_DAY_SLOT_INDEX.get(hhmm)
+  if (hit != null) return hit
+  const match = /^(\d{2}):(\d{2})$/.exec(hhmm)
+  if (!match) return null
+  const mins = Number(match[1]) * 60 + Number(match[2])
+  if (mins < 9 * 60 + 30) return 0
+  if (mins > 11 * 60 + 30 && mins < 13 * 60) return FULL_DAY_SLOT_INDEX.get('13:00') ?? 120
+  if (mins > 15 * 60) return FULL_DAY_MAX_SLOT
+  return null
+}
 
 /** 竞价点列: [HH:MM:SS, value] */
 export interface MiniIntradayAuctionSeries {
@@ -236,7 +262,7 @@ function AuctionOnly({ rows, prevClose, match, unmatched, width, height, auction
   )
 }
 
-export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, changePct, width = 100, height = 56, yMode = 'adaptive', limitRate = null, auction = null, volume = false, auctionWidth = 'standard' }: {
+export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, changePct, width = 100, height = 56, yMode = 'adaptive', timeline = 'fit', limitRate = null, auction = null, volume = false, auctionWidth = 'standard', comparisonRows = null, showAvgLine = true }: {
   rows: MinuteKlineRow[]
   /** 昨收价 (前收), 用于基准线。无则用 close/changePct 反算 */
   prevClose?: number | null
@@ -247,6 +273,8 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   height?: number
   /** 纵轴模式: adaptive=实际价格区间, limit=按涨跌停带 */
   yMode?: MiniIntradayYMode
+  /** 横轴时间模式: fit=按现有点数铺满(列表默认), full_day=按A股全天240分钟实际位置留白 */
+  timeline?: MiniIntradayTimeline
   /** 涨跌停幅度 (小数, 如 0.1)。null=无涨跌停带 (ETF/指数), limit 模式退化为自适应 */
   limitRate?: number | null
   /** 左侧集合竞价叠加 (价格必填, 量可选); 点数不足 2 时退化为整幅分时 */
@@ -256,12 +284,17 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   volume?: boolean
   /** 竞价窄栏宽度档 (R3): 窄/标准/宽, 默认 'standard'≈30% 整图宽 */
   auctionWidth?: AuctionBarWidth
+  /** 同基准百分比对比线（用于指数等权黄线）；传入 ≥2 个点时启用白+黄双线模式 */
+  comparisonRows?: MiniIntradayComparisonPoint[] | null
+  /** 是否绘制内部分时累计均线（默认 true；指数单线模式可传 false 关闭） */
+  showAvgLine?: boolean
 }) {
   const BULL = '#C74040'
   const BEAR = '#2D9B65'
   const FLAT = '#A1A1AA'              // 压线 (平盘): 灰, 与 EChartsIntraday 一致
   const LINE_PREV_CLOSE = '#7A7A85'   // 昨收基准线: 深灰实线
-  const LINE_AVG = '#E0B84A'          // 均线: 暖黄
+  const LINE_AVG = '#E0B84A'          // 均线 / 领先黄线: 暖黄
+  const LINE_WHITE = 'hsl(var(--fg-primary))' // 白线主色: 暗色近白、亮色深墨，双主题均清晰
 
   const W = width
   const H = height
@@ -297,20 +330,28 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   // 却仍按旧快照涂绿, 与详情图和自身几何互相矛盾 (002469.SZ 2026-10-19 案例)。
   const color = lastClose > baseline ? BULL : lastClose < baseline ? BEAR : FLAT
 
-  // 价格区间: close + 昨收 + 均线 全部纳入, 确保都在可视范围
+  const compPointsRaw = (comparisonRows ?? []).filter(p => Number.isFinite(p.pct))
+  const compActive = compPointsRaw.length >= 2
+  const avgLine = showAvgLine && !compActive ? computeIntradayAverage(rows) : []
+
+  // 价格区间: close + 昨收 + (均线或等权黄线) 全部纳入, 确保都在可视范围
   let hi = -Infinity, lo = Infinity
-  // 累计均价 (分时均线的近似: close 的累计平均)
-  const avgLine: number[] = []
-  let cumSum = 0
   for (let i = 0; i < n; i++) {
     const c = rows[i].close
-    cumSum += c
-    const avg = cumSum / (i + 1)
-    avgLine.push(avg)
+    const avg = avgLine[i]
     if (c > hi) hi = c
     if (c < lo) lo = c
-    if (avg > hi) hi = avg
-    if (avg < lo) lo = avg
+    if (avg != null) {
+      if (avg > hi) hi = avg
+      if (avg < lo) lo = avg
+    }
+  }
+  const compValues = compActive ? compPointsRaw.map(pt => baseline * (1 + pt.pct)) : []
+  if (compActive) {
+    for (const v of compValues) {
+      if (v > hi) hi = v
+      if (v < lo) lo = v
+    }
   }
 
   // 竞价量点列 (与 auctionPriceRaw 同一过滤: 时间可解析 + 数值有限;
@@ -377,12 +418,29 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   const auctionW = auctionActive ? Math.max(24, Math.round((W - paneGap) * (AUCTION_WIDTH_RATIOS[auctionWidth] ?? AUCTION_WIDTH_RATIOS.standard))) : 0
   const plotX0 = auctionW + paneGap
   const plotW = W - plotX0
-  const xScale = (i: number, x0 = plotX0, w = plotW, count = n) => x0 + (i / Math.max(1, count - 1)) * w
+  const fullDay = timeline === 'full_day'
+  const rowSlots = fullDay ? rows.map((r, i) => minuteTimeSlot(r.datetime) ?? Math.min(FULL_DAY_MAX_SLOT, i)) : null
+  const xAtSlot = (slot: number) => plotX0 + (slot / FULL_DAY_MAX_SLOT) * plotW
+  const xAtRow = (i: number) => fullDay
+    ? xAtSlot(rowSlots![i])
+    : plotX0 + (i / Math.max(1, n - 1)) * plotW
+  const compSlots = compActive && fullDay
+    ? compPointsRaw.map((p, i) => minuteTimeSlot(p.datetime) ?? Math.min(FULL_DAY_MAX_SLOT, i))
+    : null
+  const compXAt = (i: number) => fullDay
+    ? xAtSlot(compSlots![i])
+    : plotX0 + (i / Math.max(1, compPointsRaw.length - 1)) * plotW
 
   // 价格折线 points
-  const pricePoints = rows.map((r, i) => `${xScale(i).toFixed(1)},${yScale(r.close).toFixed(1)}`).join(' ')
-  // 均线 points
-  const avgPoints = avgLine.map((v, i) => `${xScale(i).toFixed(1)},${yScale(v).toFixed(1)}`).join(' ')
+  const pricePoints = rows.map((r, i) => `${xAtRow(i).toFixed(1)},${yScale(r.close).toFixed(1)}`).join(' ')
+  // 首笔成交前或累计成交额缺失时没有均价，保留有效点原来的分钟位置。
+  const avgPoints: string[] = []
+  avgLine.forEach((v, i) => {
+    if (v != null) avgPoints.push(`${xAtRow(i).toFixed(1)},${yScale(v).toFixed(1)}`)
+  })
+  const comparisonPoints = compActive
+    ? compValues.map((v, i) => `${compXAt(i).toFixed(1)},${yScale(v).toFixed(1)}`).join(' ')
+    : ''
 
   // 竞价时间轴 + 分桶 (buildAuctionAxis): 固定墙钟轴 [09:15,09:25], 三序列有效点
   // 并集整体在窗外时该次渲染回退数据轴。价格点 x = 所在桶中心, 与量柱逐点对齐
@@ -418,7 +476,9 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
     const bw = slotM * 0.66
     const agg = new Map<number, { max: number; up: boolean }>()
     for (let i = 0; i < n; i++) {
-      const b = Math.min(B - 1, Math.floor((i / n) * B))
+      const b = fullDay
+        ? Math.min(B - 1, Math.floor((rowSlots![i] / FULL_DAY_SLOTS.length) * B))
+        : Math.min(B - 1, Math.floor((i / n) * B))
       const v = rows[i].volume
       const ref = i > 0 ? rows[i - 1].close : (rows[0].open ?? rows[0].close)
       const up = rows[i].close >= ref
@@ -440,20 +500,22 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   }
 
   // 渐变填充多边形 points: 价格折线 + 右下角 + 左下角, 闭合到价格区底 (渐变不进量带)
-  const areaPoints = `${pricePoints} ${xScale(n - 1).toFixed(1)},${priceBottom.toFixed(1)} ${xScale(0).toFixed(1)},${priceBottom.toFixed(1)}`
+  const areaPoints = `${pricePoints} ${xAtRow(n - 1).toFixed(1)},${priceBottom.toFixed(1)} ${xAtRow(0).toFixed(1)},${priceBottom.toFixed(1)}`
 
   // 昨收参考线 y 坐标
   const prevCloseY = yScale(baseline)
 
   // 渐变 id 唯一化(自选列表同屏多张图, 避免互相覆盖)
   const gradId = useId().replace(/:/g, '')
+  const mainStroke = compActive ? LINE_WHITE : color
+  const gradOpacity = compActive ? 0.14 : 0.4
 
   return (
     <svg width={W} height={H} viewBox={`0 0 ${W} ${H}`} className="block">
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0" stopColor={color} stopOpacity={0.4} />
-          <stop offset="1" stopColor={color} stopOpacity={0} />
+          <stop offset="0" stopColor={mainStroke} stopOpacity={gradOpacity} />
+          <stop offset="1" stopColor={mainStroke} stopOpacity={0} />
         </linearGradient>
       </defs>
       {/* 竞价窄栏底色 (最底层, 轻微区分两栏); 0.08 起步, 明暗两主题截图复验
@@ -480,6 +542,13 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
       {minuteBars.map((b, i) => (
         <rect key={`m${i}`} x={b.x} y={b.y} width={b.w} height={b.h} fill={b.fill} opacity={b.opacity} />
       ))}
+      {/* 全天时间轴模式: 午休中点参考线 (11:30/13:00) */}
+      {fullDay && (
+        <line
+          x1={plotX0 + plotW * 0.5} y1={padY} x2={plotX0 + plotW * 0.5} y2={bottomY}
+          stroke={LINE_PREV_CLOSE} strokeWidth={0.5} strokeDasharray="2 2" opacity={0.25}
+        />
+      )}
       {/* 价格区/量带分隔线 (贯穿整幅, 两栏借此粘合为一个整体) */}
       {volActive && (
         <line x1={0} y1={volTop - 1} x2={W} y2={volTop - 1} stroke={LINE_PREV_CLOSE} strokeWidth={0.5} opacity={0.25} />
@@ -511,21 +580,23 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
           />
         </>
       )}
-      {/* 分时均线 (暖黄细线) */}
-      <polyline
-        points={avgPoints}
-        fill="none"
-        stroke={LINE_AVG}
-        strokeWidth={0.8}
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        opacity={0.85}
-      />
-      {/* 分时价格折线 */}
+      {/* 分时均线 (暖黄细线) 或 等权黄线 */}
+      {(avgPoints.length >= 2 || compActive) && (
+        <polyline
+          points={compActive ? comparisonPoints : avgPoints.join(' ')}
+          fill="none"
+          stroke={LINE_AVG}
+          strokeWidth={compActive ? 0.95 : 0.8}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          opacity={compActive ? 0.92 : 0.85}
+        />
+      )}
+      {/* 分时价格折线 (黄白线模式下使用白线主色) */}
       <polyline
         points={pricePoints}
         fill="none"
-        stroke={color}
+        stroke={mainStroke}
         strokeWidth={1.1}
         strokeLinejoin="round"
         strokeLinecap="round"

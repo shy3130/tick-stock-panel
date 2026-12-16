@@ -1,8 +1,7 @@
 """盘中板块切换监控 — 基于全量分钟数据的实时轮动走势。
 
 数据来源 (零新增数据源, 全部复用现有资产):
-  - 全市场当日分钟K: data/kline_minute/date=X/part.parquet (全量分钟能力落盘,
-    MinuteRefreshService 盘中持续增量写入), 直读单日分区 4 列, 不走仓库层批量接口
+  - 全市场当日分钟K: 读单日分区 4 列，叠加仓库里尚未落盘的盘中分钟
   - 板块成分映射: rps_rotation._load_concept_map_df (概念/行业二选一, 600s 缓存)
   - 资金流向: 用户选择的扩展数据列 ("表id.列名", 运行时参数不写死),
     读该扩展表最新分区按板块聚合成分股数值
@@ -35,7 +34,8 @@ from typing import Any
 
 import polars as pl
 
-from app.market_time import trading_minutes_elapsed_from_dt
+from app.market_time import cn_today, trading_minutes_elapsed_from_dt
+from app.repository.minute_mixin import read_minute_partition
 from app.services.ext_data import ExtConfigStore
 from app.services.rps_rotation import _load_concept_map_df
 
@@ -136,22 +136,22 @@ def _prev_daily_close(data_dir: Path, target_date: str) -> pl.DataFrame | None:
     )
 
 
-def _minute_pcts(minute_dir: Path, target: str) -> tuple[pl.DataFrame | None, str, bool]:
+def _minute_pcts(minute_dir: Path, target: str, pending: pl.DataFrame | None = None) -> tuple[pl.DataFrame | None, str, bool]:
     """当日全市场分钟 → (_bare, _bucket, _pct[, amount]); 读取失败返回 (None, reason, False)。
 
     amount 列缺失 (旧 schema) 时走精简读取, has_amount=False 由上层降级活跃度。
     """
     path = minute_dir / f"date={target}" / "part.parquet"
+    cols = ["symbol", "datetime", "close"]
     try:
-        bars = pl.read_parquet(path, glob=False, columns=["symbol", "datetime", "close", "amount"])
-        has_amount = True
-    except Exception:
+        bars = read_minute_partition(path, [*cols, "amount"], pending)
+    except (OSError, pl.exceptions.PolarsError):
         try:
-            bars = pl.read_parquet(path, glob=False, columns=["symbol", "datetime", "close"])
-            has_amount = False
-        except Exception as exc:
+            bars = read_minute_partition(path, cols, pending)
+        except (OSError, pl.exceptions.PolarsError) as exc:
             logger.warning("sector_rotation read minute partition failed: %s", exc)
             return None, "minute_schema", False
+    has_amount = "amount" in bars.columns
     # close <= 0 / 非有限的分钟行无效: 作基准时 pct 为 inf, 作分子时是 -100% 假跌幅
     bars = bars.drop_nulls(subset=["datetime", "close"]).filter(
         pl.col("close").cast(pl.Float64).is_finite() & (pl.col("close") > 0)
@@ -399,7 +399,7 @@ def build_sector_rotation(
 
     data_dir: Path = repo.store.data_dir
     cache_key = (
-        kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
+        data_dir, kind, flow_field or "", top, bucket_minutes, tuple(series_names or ()),
         exclude_effective, rows_limit, sort_by,
     )
     now = time.monotonic()
@@ -422,6 +422,14 @@ def build_sector_rotation(
 def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, bucket_minutes: int, series_names: list[str] | None, exclude_sectors: tuple[str, ...], auto_rows: int, sort_by: str) -> dict:
     minute_dir = data_dir / "kline_minute"
     target = _latest_minute_partition(minute_dir)
+    pending = None
+    pending_minutes = getattr(repo, "get_pending_stock_minutes", None)
+    if pending_minutes is not None:
+        day = cn_today()
+        if target is None or target <= day.isoformat():
+            pending = pending_minutes(day)
+            if not pending.is_empty():
+                target = day.isoformat()
     if not target:
         return {"status": "no_data", "reason": "minute_missing", "kind": kind}
 
@@ -429,7 +437,7 @@ def _compute(repo, data_dir: Path, kind: str, flow_field: str | None, top: int, 
     if map_df.is_empty() or member_count == 0:
         return {"status": "no_data", "reason": "members_missing", "date": target, "kind": kind}
 
-    pcts, basis, has_amount = _minute_pcts(minute_dir, target)
+    pcts, basis, has_amount = _minute_pcts(minute_dir, target, pending)
     if pcts is None:
         return {"status": "no_data", "reason": basis, "date": target, "kind": kind}
 

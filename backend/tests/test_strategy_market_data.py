@@ -86,6 +86,26 @@ def test_get_daily_dispatch_by_asset_type(fake_repo, symbol, expected_kind):
     assert last[1] == symbol
 
 
+def test_stock_daily_closes_reads_the_whole_market_in_the_requested_window(tmp_path, monkeypatch, fake_repo):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(fake_repo, "store", SimpleNamespace(data_dir=tmp_path), raising=False)
+    for day in ("2026-12-03", "2026-12-04", "2026-12-07"):
+        partition = tmp_path / "kline_daily_enriched" / f"date={day}"
+        partition.mkdir(parents=True)
+        pl.DataFrame({
+            "symbol": ["600519.SH", "000001.SZ"], "close": [1350.0, 12.0], "raw_close": [1450.0, 13.0],
+        }).write_parquet(partition / "part.parquet")
+
+    result = market_data.get_stock_daily_closes("2026-12-04", "2026-12-06")
+    assert result.columns == ["symbol", "date", "close"]
+    assert result.sort("symbol").rows() == [
+        ("000001.SZ", datetime.date(2026, 12, 4), 12.0),
+        ("600519.SH", datetime.date(2026, 12, 4), 1350.0),
+    ]
+    assert market_data.get_stock_daily_closes("2026-12-05", "2026-12-06").is_empty()
+
+
 def test_bad_symbol_returns_empty_without_calling_repo(fake_repo):
     assert market_data.get_index_daily("").is_empty()
     assert market_data.get_index_daily(None).is_empty()
@@ -100,6 +120,26 @@ def test_missing_symbol_returns_empty_no_raise(fake_repo):
 
 def test_list_index_symbols(fake_repo):
     assert market_data.list_index_symbols() == [{"symbol": "000001.SH", "name": "上证指数"}]
+
+
+def test_tickflow_opening_volume_reads_only_valid_single_price_opening_bars(fake_repo, monkeypatch):
+    from app.services import preferences
+
+    day = datetime.date(2026, 12, 4)
+    stocks = ["000001.SZ", "600519.SH", "600036.SH"]
+    frame = pl.DataFrame({
+        "symbol": [stocks[0], stocks[0], stocks[1], stocks[2], stocks[2]],
+        "datetime": [datetime.datetime.combine(day, datetime.time(9, minute))
+                     for minute in (30, 31, 30, 30, 30)],
+        "open": [10.0] * 5, "close": [10.0] * 5, "low": [10.0] * 5,
+        "high": [10.0, 10.0, 10.2, 10.0, 10.0], "volume": [1249, 1800, 400, 20, 21],
+    })
+    monkeypatch.setattr(fake_repo, "get_minute_by_dates", lambda symbols, dates: frame, raising=False)
+    monkeypatch.setattr(preferences, "load", lambda: {"full_minute_data_provider": "tickflow"})
+    result = market_data.get_tickflow_opening_volume(stocks, day)
+    assert result.to_dicts() == [{"symbol": stocks[0], "volume": 1249.0}]
+    monkeypatch.setattr(preferences, "load", lambda: {"minute_data_provider": "another-source"})
+    assert market_data.get_tickflow_opening_volume(stocks, day).is_empty()
 
 
 BJ = datetime.date(2026, 3, 2)  # 钉死的北京日期, 不会碰巧等于跑测试那天的 date.today()

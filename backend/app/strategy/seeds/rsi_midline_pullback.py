@@ -1,4 +1,4 @@
-"""RSI 中轴回踩 — 强趋势中 RSI 回落至 50 中轴附近而不破, 低吸点"""
+"""RSI 中轴回踩 — 强趋势中 RSI 回落至 50 中轴附近而不破的回踩形态"""
 
 import numpy as np
 
@@ -15,8 +15,8 @@ from app.backtest.matrix import (
 META = {
     "id": "rsi_midline_pullback",
     "name": "RSI 中轴回踩",
-    "description": "多头趋势 (MA60 上方) 中 RSI 回落至 50 中轴区间企稳, 强势股低吸",
-    "tags": ["RSI", "趋势", "低吸"],
+    "description": "多头趋势 (MA60 上方) 中 RSI 回落至 50 中轴区间企稳形态",
+    "tags": ["RSI", "趋势", "回踩"],
     "asset_types": ["stock", "etf"],
     "timeframes": ["1d"],
     "params": [

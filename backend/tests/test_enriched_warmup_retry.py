@@ -32,7 +32,7 @@ def test_warmup_rebuilds_after_generation_discard(tmp_path, monkeypatch):
         return False
 
     monkeypatch.setattr(repo, "_refresh_enriched", fake_refresh)
-    monkeypatch.setattr("app.tickflow.repository.enriched_publication_incomplete", lambda *a: False)
+    monkeypatch.setattr("app.repository.cache_mixin.enriched_publication_incomplete", lambda *a: False)
 
     repo._warmup_enriched()
 
@@ -67,8 +67,8 @@ def test_warmup_gives_up_after_max_attempts(tmp_path, monkeypatch):
         return True  # 每次都换代丢弃
 
     monkeypatch.setattr(repo, "_refresh_enriched", fake_refresh)
-    monkeypatch.setattr("app.tickflow.repository.enriched_publication_incomplete", lambda *a: True)
-    monkeypatch.setattr("app.tickflow.repository.time.sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr("app.repository.cache_mixin.enriched_publication_incomplete", lambda *a: True)
+    monkeypatch.setattr("app.repository.cache_mixin.time.sleep", lambda s: sleeps.append(s))
 
     repo._warmup_enriched()
 

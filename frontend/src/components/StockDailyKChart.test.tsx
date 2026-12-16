@@ -3,6 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { KlineRow } from '@/lib/api'
+import { DEFAULT_STOCK_PREVIEW_PERIODS, findPeriodSpec } from '@/lib/kline-periods'
 import { StockDailyKChart } from './StockDailyKChart'
 
 const fixture = vi.hoisted(() => ({ rows: [
@@ -36,7 +37,7 @@ const render = async (extra: Partial<Parameters<typeof StockDailyKChart>[0]> = {
 it('moves volume comparison controls out of the custom daily toolbar while preserving legacy callers and preferences', async () => {
   localStorage.setItem('stock_volume_compare', JSON.stringify({ enabled: false, days: 7 }))
   await render({ customIndicators: true })
-  expect([...host.querySelectorAll('button[aria-pressed]')].map(button => button.textContent)).toEqual(['异动'])
+  expect([...host.querySelectorAll('button[aria-pressed]')].map(button => button.textContent)).toEqual(['缺口', '异动'])
   expect(host.querySelector('[aria-label="开启量能对比"]')).toBeNull()
   expect(host.querySelector('[aria-label="量能对比周期"]')).toBeNull()
   expect(props().volumeCompare).toBeUndefined()
@@ -97,14 +98,37 @@ it('persists the style independently of the existing marker on/off switch', asyn
   expect(JSON.parse(localStorage.getItem('stock_daily_marker_style')!)).toBe('candle')
   const toggle = [...host.querySelectorAll('button')].find(button => button.textContent === '异动')!
   await act(async () => toggle.click())
-  expect(props().showMarkers).toBe(false)
+  expect(props().markers).toEqual([])
   expect(select.disabled).toBe(true)
   await act(async () => toggle.click())
-  expect(props().showMarkers).toBe(true)
+  expect(props().markers).toContainEqual(expect.objectContaining({ event: 'limit_up' }))
   await act(async () => root.unmount())
   root = createRoot(host)
   await render()
   expect(props().markerStyle).toBe('candle')
+})
+
+it('defaults replay to colored events and keeps same-day fills visible when events are hidden', async () => {
+  const markers = [
+    { date: '2026-11-03', kind: 'buy' as const, label: '买 10.80' },
+    { date: '2026-11-04', kind: 'sell' as const, label: '卖 11.00' },
+  ]
+  await render({ defaultMarkerStyle: 'candle', markers })
+  expect(props().markerStyle).toBe('candle')
+  expect(localStorage.getItem('stock_daily_marker_style')).toBeNull()
+  expect(props().markers).toContainEqual(expect.objectContaining({ date: markers[0].date, event: 'limit_up' }))
+  const toggle = [...host.querySelectorAll('button')].find(button => button.textContent === '异动')!
+  await act(async () => toggle.click())
+  expect(props().markers).toEqual(markers)
+  expect(props().showMarkers).not.toBe(false)
+  await act(async () => toggle.click())
+  expect(props().markers).toContainEqual(expect.objectContaining({ date: markers[1].date, event: 'broken_limit_up' }))
+})
+
+it('respects the stock detail text preference in a replay with a candle default', async () => {
+  localStorage.setItem('stock_daily_marker_style', JSON.stringify('label'))
+  await render({ defaultMarkerStyle: 'candle' })
+  expect(props().markerStyle).toBe('label')
 })
 
 it('falls back from a saved arrow preference to text labels without discarding candle preferences', async () => {
@@ -131,4 +155,59 @@ it('hides the style selector wherever the existing event toggle is unavailable',
   expect(host.querySelector('[aria-label="异动显示方式"]')).toBeNull()
   await render({ showLimitMarkers: false })
   expect(host.querySelector('[aria-label="异动显示方式"]')).toBeNull()
+})
+
+it('缺口开关默认关闭，开启后持久化并在切股、周K及分钟周期下保持', async () => {
+  await render({ symbol: '605365.SH' })
+  const gapButton = () => [...host.querySelectorAll('button')].find(button => button.textContent === '缺口')
+  expect(gapButton()?.getAttribute('aria-pressed')).toBe('false')
+  expect(props().showGaps).toBe(false)
+
+  await act(async () => gapButton()!.click())
+  expect(gapButton()?.getAttribute('aria-pressed')).toBe('true')
+  expect(props().showGaps).toBe(true)
+  expect(JSON.parse(localStorage.getItem('stock_daily_show_gaps')!)).toBe(true)
+
+  // 卸载重开并切换到其他个股（模拟切股与重开弹窗），缺口开关仍保持打开
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  await render({
+    symbol: '000001.SZ',
+    period: { id: 'weekly', label: '周', family: 'daily_plus', unit: 'week', multiplier: 1, tdxPeriodCode: 6, requiresMinuteCap: false, builtin: true },
+  })
+  expect(gapButton()?.getAttribute('aria-pressed')).toBe('true')
+  expect(props().showGaps).toBe(true)
+
+  // 切换到分钟周期时同样保留缺口开关与叠加传递
+  await render({
+    symbol: '000001.SZ',
+    period: { id: 'm5', label: '5分', family: 'minute', unit: 'minute', multiplier: 5, tdxPeriodCode: 1, requiresMinuteCap: true, builtin: true },
+  })
+  expect(gapButton()?.getAttribute('aria-pressed')).toBe('true')
+  expect(props().showGaps).toBe(true)
+})
+
+it('主图与副图各自控制缺口，并独立记住切周期和重开后的状态', async () => {
+  localStorage.setItem('stock_daily_show_gaps', 'true')
+  const renderPair = (sidePeriod: string) => act(async () => {
+    root.render(<>
+      <StockDailyKChart symbol="605365.SH" renderer="lightweight" />
+      <StockDailyKChart key={sidePeriod} symbol="605365.SH" renderer="lightweight" isSidePanel
+        period={findPeriodSpec(DEFAULT_STOCK_PREVIEW_PERIODS, sidePeriod)} showLimitMarkers={false} />
+    </>)
+  })
+  const buttons = () => [...host.querySelectorAll('button')].filter(button => button.textContent === '缺口')
+  const states = () => buttons().map(button => button.getAttribute('aria-pressed'))
+  await renderPair('m15')
+  expect(states()).toEqual(['true', 'false'])
+  await act(async () => buttons()[1].click())
+  expect(states()).toEqual(['true', 'true'])
+  await act(async () => buttons()[0].click())
+  expect(states()).toEqual(['false', 'true'])
+  await renderPair('weekly')
+  expect(states()).toEqual(['false', 'true'])
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  await renderPair('m15')
+  expect(states()).toEqual(['false', 'true'])
 })

@@ -1,16 +1,36 @@
 """The host must consume the independent implementation, not a copied matcher."""
 
 import json
+import tomllib
 from dataclasses import asdict
 from pathlib import Path
 
 import polars as pl
+from packaging.tags import cpython_tags
+from packaging.utils import parse_wheel_filename
 from tivelo_backtest.legacy import position_sizing
 from tivelo_backtest.legacy.simulator import LegacySimulator, MatcherConfig, SimulationOptions
 from tivelo_backtest.research.matrix import MarketMatrix, build_market_matrix
 
 from app.backtest import engine, matrix
 from app.backtest import position_sizing as host_position_sizing
+
+
+def test_locked_backtest_covers_supported_cpython_targets():
+    lock = tomllib.loads((Path(__file__).resolve().parents[1] / "uv.lock").read_text("utf-8"))
+    package, = (item for item in lock["package"] if item["name"] == "tivelo-backtest")
+    platforms = ("win_amd64", "macosx_11_0_arm64", "manylinux_2_28_x86_64", "manylinux_2_28_aarch64")
+    assert len(package["wheels"]) == len(platforms)
+    available = {
+        tag
+        for wheel in package["wheels"]
+        for tag in parse_wheel_filename(wheel["url"].rsplit("/", 1)[-1])[3]
+    }
+    assert {(tag.interpreter, tag.abi) for tag in available} == {("cp311", "abi3")}
+    for minor in (11, 12, 13, 14):
+        for platform in platforms:
+            tags = cpython_tags((3, minor), abis=[f"cp3{minor}"], platforms=[platform])
+            assert not available.isdisjoint(tags), f"No CPython 3.{minor} wheel for {platform}"
 
 
 def test_shared_types_and_position_contract_have_one_identity():

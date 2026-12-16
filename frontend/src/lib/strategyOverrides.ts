@@ -19,6 +19,8 @@ export function buildDefaultOverrides(detail: StrategyDetail): Record<string, an
     overlay_filter: detail.overlay_filter ?? [],
     stop_loss: detail.stop_loss,
     take_profit: detail.take_profit,
+    hold_limit_up: detail.hold_limit_up ?? false,
+    take_profit_mode: detail.take_profit_mode ?? 'intraday',
     trailing_stop: detail.trailing_stop,
     trailing_take_profit_activate: detail.trailing_take_profit_activate,
     trailing_take_profit_drawdown: detail.trailing_take_profit_drawdown,

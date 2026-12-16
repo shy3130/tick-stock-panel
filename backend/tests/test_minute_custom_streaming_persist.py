@@ -104,7 +104,7 @@ def test_persist_path_falls_through_to_tickflow_on_provider_failure(monkeypatch)
             def batch(*args, **kwargs):
                 raise AssertionError("TickFlow 路径不应被本测试真实触达")
 
-    monkeypatch.setattr(kline_sync, "get_client", lambda: _FakeTF())
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: _FakeTF())
     # TickFlow 分段路径会构造时间段并逐块调用; 这里只验证"落到了 TickFlow
     # 路径"(自定义源不再被继续调用), SDK 层抛错被 sync_minute_batch 捕获计数。
     from app.data_providers.base import ProviderRequestError
@@ -149,7 +149,7 @@ def test_explicit_provider_failure_is_not_reported_as_successful_empty_sync(monk
 
     monkeypatch.setattr(kline_sync, "_selected_minute_provider_name", lambda: "example")
     monkeypatch.setattr(kline_sync, "_resolve_minute_provider", lambda name: (SimpleNamespace(get_minute=fail), False, None))
-    monkeypatch.setattr(kline_sync, "get_client", lambda: pytest.fail("不得跨源请求 TickFlow"))
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: pytest.fail("不得跨源请求 TickFlow"))
     persisted = []
     with pytest.raises(ProviderRequestError, match="凭据或额度"):
         kline_sync.sync_minute_batch(["600519.SH", "000001.SZ"], on_segment=persisted.append if streaming else None)
@@ -175,7 +175,7 @@ def test_background_minute_sync_marks_provider_denial_as_failed(monkeypatch, tmp
     monkeypatch.setattr("app.tickflow.pools.get_pool", lambda name: ["600519.SH"])
     monkeypatch.setattr("app.api.data.invalidate_storage_cache", lambda: None)
     def denied(*args, **kwargs):
-        raise ProviderRequestError("TdxQuant 凭据、接口权限或额度不可用")
+        raise ProviderRequestError("数据源凭据、接口权限或额度不可用")
     monkeypatch.setattr(kline_sync, "sync_and_persist_minute", denied)
     repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path), get_index_symbol_set=lambda: set())
     async def run():

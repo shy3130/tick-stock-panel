@@ -123,7 +123,8 @@ export function useQuoteStream(
         if (!refreshSummary && !enabledRef.current) return
         void qc.invalidateQueries({
           queryKey: QK.screenerCachedPrefix,
-          predicate: query => refreshSummary || query.queryKey[1] !== QK.screenerCachedSummary[1],
+          predicate: query => !query.meta?.historicalScreener
+            && (refreshSummary || query.queryKey[1] !== QK.screenerCachedSummary[1]),
           refetchType: refetchType(),
         }, { cancelRefetch: false })
       })

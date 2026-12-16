@@ -1,7 +1,7 @@
 """多日分时 API 契约。"""
 
 import asyncio
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -23,7 +23,10 @@ def _request(repo=None, capset=None):
     )
 
 
-def test_minute_range_returns_latest_sessions_with_previous_closes():
+@pytest.mark.parametrize("as_of", [None, date(2026, 8, 6)])
+def test_minute_range_returns_latest_sessions_with_previous_closes(monkeypatch, as_of):
+    today = date(2026, 8, 7)
+    monkeypatch.setattr(kline_api, "cn_today", lambda: today)
     repo = MagicMock()
     repo.resolve_asset_type.return_value = "stock"
     # _get_stock_info 走 instruments 内存缓存 (不再走 execute_one DuckDB 查询)
@@ -33,7 +36,7 @@ def test_minute_range_returns_latest_sessions_with_previous_closes():
         "total_shares": [1.0],
         "float_shares": [1.0],
     })
-    repo.get_minute_range.return_value = pl.DataFrame({
+    minutes = pl.DataFrame({
         "symbol": ["600000.SH"] * 3,
         "datetime": [
             datetime(2026, 8, 5, 1, 30),
@@ -47,6 +50,9 @@ def test_minute_range_returns_latest_sessions_with_previous_closes():
         "volume": [100.0, 110.0, 120.0],
         "amount": [101_000.0, 122_100.0, 145_200.0],
     })
+    repo.get_minute_range.side_effect = lambda _symbols, _start, end, **_: minutes.filter(
+        pl.col("datetime").dt.date() <= end,
+    )
     repo.get_daily_asset.return_value = pl.DataFrame({
         "date": [
             date(2026, 8, 4),
@@ -57,20 +63,19 @@ def test_minute_range_returns_latest_sessions_with_previous_closes():
         "close": [9.9, 10.1, 11.1, 12.1],
     })
 
-    result = kline_api.get_minute_range(_request(repo), "600000.SH", 2)
+    result = kline_api.get_minute_range(_request(repo), "600000.SH", 2, as_of=as_of)
 
+    end = as_of or today
+    repo.get_minute_range.assert_called_once_with(["600000.SH"], end - timedelta(days=26), end, asset_type="stock")
     assert result["name"] == "浦发银行"
     assert result["requested_days"] == 2
     assert result["source"] == "local"
     assert [session["date"] for session in result["sessions"]] == [
-        "2026-08-06",
-        "2026-08-07",
+        (end - timedelta(days=1)).isoformat(),
+        end.isoformat(),
     ]
-    assert [session["prev_close"] for session in result["sessions"]] == [
-        10.1,
-        11.1,
-    ]
-    assert result["sessions"][0]["rows"][0]["close"] == 11.1
+    assert [session["prev_close"] for session in result["sessions"]] == ([9.9, 10.1] if as_of else [10.1, 11.1])
+    assert result["sessions"][0]["rows"][0]["close"] == (10.1 if as_of else 11.1)
 
 
 def test_minute_range_does_not_read_stock_store_for_index():

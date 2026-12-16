@@ -70,7 +70,7 @@ function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups }: 
     archivedIds: Object.entries(meta).filter(([, m]) => m.archived).map(([id]) => id),
     isLoading: false, isError: false,
     addToPool: (id: string) => { calls.push(`add:${id}`); setIds(prev => prev.includes(id) ? prev : [...prev, id]) },
-    removeFromPool: (id: string) => { calls.push(`remove:${id}`); setIds(prev => prev.filter(x => x !== id)) },
+    removeFromPool: async (id: string) => { calls.push(`remove:${id}`); setIds(prev => prev.filter(x => x !== id)) },
     reorderPool: (next: string[]) => { calls.push(`reorder:${next.join(',')}`); setIds(next) },
     archiveStrategy: (id: string) => {
       calls.push(`archive:${id}`)
