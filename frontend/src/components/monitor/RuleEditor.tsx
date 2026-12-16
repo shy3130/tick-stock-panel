@@ -10,6 +10,7 @@ import { boardTag } from '@/components/stock-table/primitives'
 import { resolveWatchlistGroupColor } from '@/lib/watchlist-group-colors'
 import { SignalPicker } from '@/components/screener/SignalPicker'
 import { MONITOR_INTRADAY_SIGNAL_OPTIONS } from '@/lib/signals'
+import { buildPushChannelOptions } from '@/lib/pushChannels'
 import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 
 interface Props {
@@ -85,15 +86,6 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
   const { data: prefs } = usePreferences()
   const { data: quoteStatus } = useQuoteStatus()
   const quoteInterval = quoteStatus?.interval_s
-  const feishuConfigured = !!(prefs?.feishu_webhook_url)
-  const wecomConfigured = !!(prefs?.wecom_webhook_url)
-  const customConfigured = !!(prefs?.custom_webhook_url)
-  const emailConfigured = !!(
-    prefs?.email_smtp_config?.host
-    && prefs.email_smtp_config.from_address
-    && prefs.email_smtp_config.to_addresses.length
-    && (!prefs.email_smtp_config.username || prefs.email_smtp_password_set)
-  )
   const [editing] = useState(!!rule)
   // 新建规则: 预填全局「默认推送渠道」(多选数组), preset 显式指定时以 preset 为准。
   // 编辑规则: 完全沿用规则自身配置, 不受默认值影响。
@@ -1503,113 +1495,68 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
       </div>
 
       {/* 外部推送 */}
-      <div className="rounded-btn border border-border/40 bg-base/40 p-3 space-y-2">
-        <div className="flex items-center gap-1.5">
-          <span className="text-[11px] font-medium text-foreground">外部推送</span>
-          <span className="text-[9px] text-muted">触发时推送告警到外部</span>
-        </div>
+      {(() => {
+        const selected = draft.webhook_channels ?? []
+        const channelOptions = buildPushChannelOptions(prefs, selected)
+        const selectedOptions = channelOptions.filter(opt => selected.includes(opt.id))
+        const unconfigured = selectedOptions.filter(opt => !opt.configured && !opt.missing).map(opt => opt.label)
+        const missingItems = selectedOptions.filter(opt => opt.missing).map(opt => opt.label)
+        const ready = selectedOptions.filter(opt => opt.configured).map(opt => opt.label)
+        return (
+          <div className="rounded-btn border border-border/40 bg-base/40 p-3 space-y-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] font-medium text-foreground">外部推送</span>
+              <span className="text-[9px] text-muted">触发时推送告警到外部（可多选不同飞书群）</span>
+            </div>
 
-        {/* 渠道列表 */}
-        <div className="space-y-1.5">
-          {/* 飞书 (可用) */}
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={(draft.webhook_channels ?? []).includes('feishu')}
-              onChange={() => toggleChannel('feishu')}
-              className="h-3 w-3 accent-accent cursor-pointer"
-            />
-            <span className="text-[11px] text-foreground">飞书</span>
-            <span className="text-[9px] text-muted">群推送 Webhook</span>
-            {(draft.webhook_channels ?? []).includes('feishu') && (
-              <span className={`ml-auto text-[9px] ${feishuConfigured ? 'text-emerald-500' : 'text-warning'}`}>
-                {feishuConfigured ? '已配置' : '未配置'}
-              </span>
+            {/* 渠道列表 */}
+            <div className="space-y-1.5">
+              {channelOptions.map(opt => {
+                const isSelected = selected.includes(opt.id)
+                return (
+                  <label key={opt.id} className="flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleChannel(opt.id)}
+                      className="h-3 w-3 accent-accent cursor-pointer"
+                    />
+                    <span className={`text-[11px] ${opt.missing ? 'text-warning' : 'text-foreground'}`}>
+                      {opt.label}
+                    </span>
+                    <span className="text-[9px] text-muted">{opt.subtitle}</span>
+                    {isSelected && (
+                      <span className={`ml-auto text-[9px] ${opt.configured ? 'text-emerald-500' : 'text-warning'}`}>
+                        {opt.missing ? '已删除' : (opt.configured ? '已配置' : '未配置')}
+                      </span>
+                    )}
+                  </label>
+                )
+              })}
+            </div>
+
+            {missingItems.length > 0 && (
+              <p className="text-[10px] leading-relaxed text-warning/80">
+                {missingItems.join('、')}已被删除，取消勾选并保存可清理。
+              </p>
             )}
-          </label>
 
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={(draft.webhook_channels ?? []).includes('custom')}
-              onChange={() => toggleChannel('custom')}
-              className="h-3 w-3 accent-accent cursor-pointer"
-            />
-            <span className="text-[11px] text-foreground">第三方系统</span>
-            <span className="text-[9px] text-muted">JSON Webhook</span>
-            {(draft.webhook_channels ?? []).includes('custom') && (
-              <span className={`ml-auto text-[9px] ${customConfigured ? 'text-emerald-500' : 'text-warning'}`}>
-                {customConfigured ? '已配置' : '未配置'}
-              </span>
+            {/* 勾选了某渠道但该渠道地址未配置 → 提示前往设置 */}
+            {unconfigured.length > 0 && (
+              <p className="text-[10px] leading-relaxed text-warning/80">
+                {unconfigured.join('、')}尚未配置,
+                <Link to="/settings?tab=monitoring&highlight=webhooks" className="text-accent hover:text-accent/80">前往设置页配置 →</Link>
+              </p>
             )}
-          </label>
 
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={(draft.webhook_channels ?? []).includes('email')}
-              onChange={() => toggleChannel('email')}
-              className="h-3 w-3 accent-accent cursor-pointer"
-            />
-            <span className="text-[11px] text-foreground">邮件</span>
-            <span className="text-[9px] text-muted">SMTP</span>
-            {(draft.webhook_channels ?? []).includes('email') && (
-              <span className={`ml-auto text-[9px] ${emailConfigured ? 'text-emerald-500' : 'text-warning'}`}>
-                {emailConfigured ? '已配置' : '未配置'}
-              </span>
+            {ready.length > 0 && (
+              <p className="text-[10px] leading-relaxed text-muted">
+                命中本规则时,告警将推送到已配置的{ready.join(' + ')}。
+              </p>
             )}
-          </label>
-
-          {/* 企业微信 (可用) */}
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={(draft.webhook_channels ?? []).includes('wecom')}
-              onChange={() => toggleChannel('wecom')}
-              className="h-3 w-3 accent-accent cursor-pointer"
-            />
-            <span className="text-[11px] text-foreground">企业微信</span>
-            <span className="text-[9px] text-muted">群推送 Webhook</span>
-            {(draft.webhook_channels ?? []).includes('wecom') && (
-              <span className={`ml-auto text-[9px] ${wecomConfigured ? 'text-emerald-500' : 'text-warning'}`}>
-                {wecomConfigured ? '已配置' : '未配置'}
-              </span>
-            )}
-          </label>
-
-        </div>
-
-        {/* 勾选了某渠道但该渠道地址未配置 → 提示前往设置 */}
-        {(draft.webhook_channels ?? []).length > 0 && (() => {
-          const selected = draft.webhook_channels ?? []
-          const unconfigured: string[] = []
-          if (selected.includes('feishu') && !feishuConfigured) unconfigured.push('飞书')
-          if (selected.includes('wecom') && !wecomConfigured) unconfigured.push('企业微信')
-          if (selected.includes('custom') && !customConfigured) unconfigured.push('第三方系统')
-          if (selected.includes('email') && !emailConfigured) unconfigured.push('邮件')
-          if (unconfigured.length === 0) return null
-          return (
-            <p className="text-[10px] leading-relaxed text-warning/80">
-              {unconfigured.join('、')}尚未配置,
-              <Link to="/settings?tab=monitoring&highlight=webhooks" className="text-accent hover:text-accent/80">前往设置页配置 →</Link>
-            </p>
-          )
-        })()}
-        {(draft.webhook_channels ?? []).length > 0 && (() => {
-          const selected = draft.webhook_channels ?? []
-          const ready: string[] = []
-          if (selected.includes('feishu') && feishuConfigured) ready.push('飞书')
-          if (selected.includes('wecom') && wecomConfigured) ready.push('企业微信')
-          if (selected.includes('custom') && customConfigured) ready.push('第三方系统')
-          if (selected.includes('email') && emailConfigured) ready.push('邮件')
-          if (ready.length === 0) return null
-          return (
-            <p className="text-[10px] leading-relaxed text-muted">
-              命中本规则时,告警将推送到已配置的{ready.join(' + ')}。
-            </p>
-          )
-        })()}
-      </div>
+          </div>
+        )
+      })()}
 
       {error && <div className="rounded-btn border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-danger">{error}</div>}
 

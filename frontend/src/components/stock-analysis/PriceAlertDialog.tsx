@@ -12,6 +12,7 @@ import {
   type PriceAlertDirection,
 } from '@/lib/price-alerts'
 import { QK } from '@/lib/queryKeys'
+import { buildPushChannelOptions } from '@/lib/pushChannels'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { fmtAssetPrice, pricePrecision, roundPriceToTick } from '@/lib/format'
@@ -106,14 +107,17 @@ export function PriceAlertDialog({
     setSelectedLabel(initial.label)
   }, [currentPrice, recommended, target, assetType])
 
+  const channelOptions = useMemo(
+    () => buildPushChannelOptions(prefs, channels),
+    [prefs, channels],
+  )
+
   useEffect(() => {
     if (channelsInitialized.current || !prefs) return
     channelsInitialized.current = true
-    const configured = new Set<string>()
-    if (prefs.feishu_webhook_url) configured.add('feishu')
-    if (prefs.wecom_webhook_url) configured.add('wecom')
-    if (prefs.custom_webhook_url) configured.add('custom')
-    if (prefs.email_smtp_config?.host && prefs.email_smtp_config.from_address && prefs.email_smtp_config.to_addresses.length && (!prefs.email_smtp_config.username || prefs.email_smtp_password_set)) configured.add('email')
+    const configured = new Set(
+      buildPushChannelOptions(prefs).filter(item => item.configured).map(item => item.id),
+    )
     setChannels((prefs.webhook_default_channels ?? []).filter(channel => configured.has(channel)))
   }, [prefs])
 
@@ -335,16 +339,11 @@ export function PriceAlertDialog({
                 <label className="inline-flex items-center gap-2 text-xs text-foreground">
                   <input type="checkbox" checked disabled className="h-3.5 w-3.5 accent-sky-500" />站内
                 </label>
-                {([
-                  { key: 'feishu', label: '飞书', configured: !!prefs?.feishu_webhook_url },
-                  { key: 'wecom', label: '企业微信', configured: !!prefs?.wecom_webhook_url },
-                  { key: 'custom', label: '第三方系统', configured: !!prefs?.custom_webhook_url },
-                  { key: 'email', label: '邮件', configured: !!(prefs?.email_smtp_config?.host && prefs.email_smtp_config.from_address && prefs.email_smtp_config.to_addresses.length && (!prefs.email_smtp_config.username || prefs.email_smtp_password_set)) },
-                ]).map(channel => (
-                  <label key={channel.key} className={`inline-flex items-center gap-2 text-xs ${channel.configured ? 'text-foreground' : 'text-muted/60'}`}>
-                    <input type="checkbox" checked={channels.includes(channel.key)} disabled={!channel.configured} onChange={() => toggleChannel(channel.key)} className="h-3.5 w-3.5 accent-sky-500" />
+                {channelOptions.map(channel => (
+                  <label key={channel.id} className={`inline-flex items-center gap-2 text-xs ${channel.configured ? 'text-foreground' : 'text-muted/60'}`}>
+                    <input type="checkbox" checked={channels.includes(channel.id)} disabled={!channel.configured} onChange={() => toggleChannel(channel.id)} className="h-3.5 w-3.5 accent-sky-500" />
                     {channel.label}
-                    {!channel.configured && <span className="text-[9px]">未配置</span>}
+                    {!channel.configured && <span className="text-[9px]">{channel.missing ? '已删除' : '未配置'}</span>}
                   </label>
                 ))}
               </div>

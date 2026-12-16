@@ -371,10 +371,10 @@ def normalize(rule: dict) -> dict:
     if r.get("webhook_channels") is None:
         r["webhook_channels"] = ["feishu", "wecom"] if r.get("webhook_enabled") else []
     else:
-        # 防御性过滤, 只保留合法渠道
-        r["webhook_channels"] = [
-            c for c in r["webhook_channels"] if c in ("feishu", "wecom", "custom", "email")
-        ]
+        # 防御性过滤, 只保留合法渠道 (含多飞书 ID feishu:<slug>)
+        from app.services.preferences import clean_push_channels
+
+        r["webhook_channels"] = clean_push_channels(r["webhook_channels"])
     r.setdefault("created_at", datetime.now(timezone.utc).isoformat())
     return r
 

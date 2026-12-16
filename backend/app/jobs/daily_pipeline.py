@@ -1266,16 +1266,17 @@ def _maybe_push_review(content: str, meta: dict) -> None:
         subtitle = as_of + (f" · 情绪 {emotion}" if emotion else "")
 
         for ch in channels:
-            if ch == "feishu":
-                url = preferences.get_feishu_webhook_url()
+            if preferences.is_feishu_channel(ch):
+                target = preferences.get_feishu_webhook(ch)
+                url = (target or {}).get("url", "")
                 if not url:
-                    logger.info("review push(feishu) skipped: webhook not configured")
+                    logger.info("review push(%s) skipped: webhook not configured", ch)
                     continue
-                secret = preferences.get_feishu_webhook_secret()
+                secret = (target or {}).get("secret", "")
                 ok = webhook_adapter.send_feishu_card(
                     url, "每日复盘", subtitle, content, secret
                 )
-                logger.info("review push(feishu) %s", "sent" if ok else "failed")
+                logger.info("review push(%s) %s", ch, "sent" if ok else "failed")
             elif ch == "wecom":
                 url = preferences.get_wecom_webhook_url()
                 if not url:

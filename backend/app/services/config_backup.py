@@ -44,6 +44,7 @@ MAX_TOTAL_BYTES = 64 * 1024 * 1024      # 全包解压总量上限
 SENSITIVE_PREFERENCE_KEYS = (
     "feishu_webhook_url",
     "feishu_webhook_secret",
+    "feishu_webhooks",
     "wecom_webhook_url",
     "custom_webhook_url",
     "wecom_bot_id",

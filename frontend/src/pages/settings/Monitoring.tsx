@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, createContext, useContext } from 'react'
+import { useState, useCallback, useEffect, useMemo, createContext, useContext } from 'react'
 import { useQueryClient, useMutation, useQuery } from '@tanstack/react-query'
 import {
   Activity,
@@ -7,6 +7,8 @@ import {
   Zap,
   Webhook,
   ChevronDown,
+  Plus,
+  Trash2,
 } from 'lucide-react'
 import {
   usePreferences,
@@ -15,7 +17,14 @@ import {
   useCapabilities,
 } from '@/lib/useSharedQueries'
 import { useUpdateQuoteInterval, useToggleRealtimeQuotes } from '@/lib/useSharedMutations'
-import { api, type EmailSmtpConfig } from '@/lib/api'
+import { api, type EmailSmtpConfig, type FeishuWebhookItem } from '@/lib/api'
+import {
+  FEISHU_CHANNEL_DEFAULT,
+  FEISHU_WEBHOOK_URL_PREFIX,
+  MAX_FEISHU_WEBHOOKS,
+  buildPushChannelOptions,
+  resolveFeishuWebhooks,
+} from '@/lib/pushChannels'
 import { QK } from '@/lib/queryKeys'
 import { useCardFlash, cardFlashCls } from '@/lib/useCardFlash'
 import { toast } from '@/components/Toast'
@@ -40,6 +49,17 @@ const EMPTY_EMAIL_SMTP: EmailSmtpConfig = {
   username: '',
   from_address: '',
   to_addresses: [],
+}
+
+interface FeishuDraftItem extends FeishuWebhookItem {
+  _key: string
+  isNew?: boolean
+}
+
+interface FeishuTestFeedback {
+  pending: boolean
+  data?: { ok: boolean; detail: string } | null
+  error?: string | null
 }
 
 // ===== 导出为 Panel 组件 (由 Settings.tsx 嵌入) =====
@@ -84,13 +104,16 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const minInterval = intervalData?.min_interval ?? 6
   const maxInterval = intervalData?.max_interval ?? 60
   const [intervalDraft, setIntervalDraft] = useState(interval)
-  const feishuWebhookUrl = prefs?.feishu_webhook_url ?? ''
-  const feishuWebhookSecret = prefs?.feishu_webhook_secret ?? ''
+  const savedFeishuItems = useMemo(() => resolveFeishuWebhooks(prefs), [prefs])
   // 老后端没有这个字段时按关闭处理, 与后端默认值一致。
   const paperWebhookEnabled = prefs?.paper_webhook_enabled ?? false
-  const [feishuDraft, setFeishuDraft] = useState(feishuWebhookUrl)
-  const [feishuSecretDraft, setFeishuSecretDraft] = useState(feishuWebhookSecret)
-  const [feishuError, setFeishuError] = useState('')
+  const paperWebhookChannels = prefs?.paper_webhook_channels ?? ['feishu', 'wecom', 'custom']
+  const [feishuDrafts, setFeishuDrafts] = useState<FeishuDraftItem[]>(() =>
+    savedFeishuItems.map(item => ({ ...item, _key: item.id })),
+  )
+  const [feishuErrors, setFeishuErrors] = useState<Record<string, string>>({})
+  const [openFeishuKeys, setOpenFeishuKeys] = useState<Record<string, boolean>>({})
+  const [feishuTests, setFeishuTests] = useState<Record<string, FeishuTestFeedback>>({})
   // 企业微信 webhook
   const wecomWebhookUrl = prefs?.wecom_webhook_url ?? ''
   const [wecomDraft, setWecomDraft] = useState(wecomWebhookUrl)
@@ -121,18 +144,24 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
   const [botSecretDraft, setBotSecretDraft] = useState(wecomBotSecret)
   const [botError, setBotError] = useState('')
   const [botStatus, setBotStatus] = useState<{connected: boolean; last_error: string} | null>(null)
-  // 飞书渠道配置区展开态 (推送通知卡片内)
-  const [channelOpen, setChannelOpen] = useState(false)
   // 企业微信渠道配置区展开态
   const [wecomOpen, setWecomOpen] = useState(false)
   const [customOpen, setCustomOpen] = useState(false)
   const [emailOpen, setEmailOpen] = useState(false)
   // 智能机器人配置区展开态
   const [botOpen, setBotOpen] = useState(false)
+  const savedFeishuSig = JSON.stringify(savedFeishuItems)
   useEffect(() => {
-    setFeishuDraft(feishuWebhookUrl)
-    setFeishuSecretDraft(feishuWebhookSecret)
-  }, [feishuWebhookUrl, feishuWebhookSecret])
+    setFeishuDrafts(prev => {
+      const pendingNew = prev.filter(item => item.isNew)
+      return [
+        ...savedFeishuItems.map(item => ({ ...item, _key: item.id })),
+        ...pendingNew,
+      ]
+    })
+    // 仅在服务端飞书列表内容真正变化时同步，避免勾选默认渠道等其他偏好刷新冲掉未保存草稿
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedFeishuSig])
   useEffect(() => {
     setWecomDraft(wecomWebhookUrl)
   }, [wecomWebhookUrl])
@@ -177,35 +206,142 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     qc.invalidateQueries({ queryKey: QK.preferences })
   }, [qc, prefs])
 
-  const saveFeishuWebhook = useMutation({
-    mutationFn: ({ url, secret }: { url: string; secret: string }) => api.updateFeishuWebhook(url, secret),
-    onSuccess: () => {
-      setFeishuError('')
-      toast('飞书 Webhook 已保存', 'success')
+  const saveFeishuWebhooks = useMutation({
+    mutationFn: ({ items }: { items: FeishuWebhookItem[]; targetKey: string; successMsg: string; removeDraftKey?: string }) =>
+      api.updateFeishuWebhooks(items),
+    onSuccess: (res, vars) => {
+      setFeishuErrors(prev => {
+        const next = { ...prev }
+        delete next[vars.targetKey]
+        return next
+      })
+      if (vars.removeDraftKey) {
+        setFeishuDrafts(prev => prev.filter(item => item._key !== vars.removeDraftKey))
+        setOpenFeishuKeys(prev => {
+          const next = { ...prev }
+          delete next[vars.removeDraftKey!]
+          const newest = res.feishu_webhooks[res.feishu_webhooks.length - 1]
+          if (newest) next[newest.id] = true
+          return next
+        })
+      }
+      toast(vars.successMsg, 'success')
       qc.invalidateQueries({ queryKey: QK.preferences })
     },
-    onError: (err: any) => setFeishuError(String(err?.message ?? '保存失败')),
+    onError: (err: any, vars) => {
+      setFeishuErrors(prev => ({ ...prev, [vars.targetKey]: String(err?.message ?? '保存失败') }))
+    },
   })
 
-  // 模拟盘成交推送开关: 只影响模拟盘, 监控规则与竞价推送各走自己的渠道勾选。
+  const updateFeishuDraft = useCallback((key: string, patch: Partial<FeishuWebhookItem>) => {
+    setFeishuDrafts(prev => prev.map(item => (item._key === key ? { ...item, ...patch } : item)))
+    setFeishuTests(prev => (prev[key]?.pending ? prev : { ...prev, [key]: { pending: false } }))
+  }, [])
+
+  const addFeishuDraft = useCallback(() => {
+    if (feishuDrafts.length >= MAX_FEISHU_WEBHOOKS) {
+      toast(`飞书通道最多配置 ${MAX_FEISHU_WEBHOOKS} 个`, 'error')
+      return
+    }
+    const localKey = `draft_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+    const nextIndex = feishuDrafts.length + 1
+    setFeishuDrafts(prev => [
+      ...prev,
+      { _key: localKey, id: '', name: `飞书 ${nextIndex}`, url: '', secret: '', isNew: true },
+    ])
+    setOpenFeishuKeys(prev => ({ ...prev, [localKey]: true }))
+  }, [feishuDrafts.length])
+
+  const submitFeishuItem = useCallback((draft: FeishuDraftItem) => {
+    const url = draft.url.trim()
+    const secret = draft.secret.trim()
+    const name = draft.name.trim()
+    if (url && !url.startsWith(FEISHU_WEBHOOK_URL_PREFIX)) {
+      setFeishuErrors(prev => ({ ...prev, [draft._key]: '地址需以 ' + FEISHU_WEBHOOK_URL_PREFIX + ' 开头' }))
+      return
+    }
+    if (draft.isNew && !url) {
+      setFeishuErrors(prev => ({ ...prev, [draft._key]: '请先填写 Webhook 地址再保存' }))
+      return
+    }
+    const nextItems: FeishuWebhookItem[] = draft.isNew
+      ? [...savedFeishuItems, { id: '', name, url, secret }]
+      : savedFeishuItems.map(item => (
+          item.id === draft.id ? { id: item.id, name, url, secret } : item
+        ))
+    saveFeishuWebhooks.mutate({
+      items: nextItems,
+      targetKey: draft._key,
+      successMsg: `「${name || '飞书'}」已保存`,
+      removeDraftKey: draft.isNew ? draft._key : undefined,
+    })
+  }, [savedFeishuItems, saveFeishuWebhooks])
+
+  const removeFeishuItem = useCallback((draft: FeishuDraftItem) => {
+    if (draft.isNew) {
+      setFeishuDrafts(prev => prev.filter(item => item._key !== draft._key))
+      setOpenFeishuKeys(prev => {
+        const next = { ...prev }
+        delete next[draft._key]
+        return next
+      })
+      setFeishuErrors(prev => {
+        const next = { ...prev }
+        delete next[draft._key]
+        return next
+      })
+      return
+    }
+    if (draft.id === FEISHU_CHANNEL_DEFAULT) return
+    const nextItems = savedFeishuItems.filter(item => item.id !== draft.id)
+    saveFeishuWebhooks.mutate({
+      items: nextItems,
+      targetKey: draft._key,
+      successMsg: `已删除「${draft.name || '飞书'}」`,
+    })
+  }, [savedFeishuItems, saveFeishuWebhooks])
+
+  const runTestFeishu = useCallback(async (channelId: string) => {
+    setFeishuTests(prev => ({ ...prev, [channelId]: { pending: true } }))
+    try {
+      const res = await api.sendTestWebhook(channelId)
+      setFeishuTests(prev => ({ ...prev, [channelId]: { pending: false, data: res } }))
+      if (res.ok) {
+        window.setTimeout(() => {
+          setFeishuTests(prev => (
+            prev[channelId]?.data === res ? { ...prev, [channelId]: { pending: false } } : prev
+          ))
+        }, 2000)
+      }
+    } catch (err: any) {
+      setFeishuTests(prev => ({
+        ...prev,
+        [channelId]: { pending: false, error: String(err?.message ?? '发送失败') },
+      }))
+    }
+  }, [])
+
+  // 模拟盘成交推送开关与渠道多选: 只影响模拟盘, 监控规则与竞价推送各走自己的渠道勾选。
   const updatePaperWebhook = useMutation({
-    mutationFn: (enabled: boolean) => api.updatePaperWebhook(enabled),
-    onSuccess: (r) => {
-      toast(r.paper_webhook_enabled ? '模拟盘成交推送已开启' : '模拟盘成交推送已关闭', 'success')
+    mutationFn: ({ enabled, channels }: { enabled: boolean; channels?: string[] }) =>
+      api.updatePaperWebhook(enabled, channels),
+    onSuccess: (r, vars) => {
+      if (vars.channels !== undefined) {
+        toast('模拟盘推送渠道已更新', 'success')
+      } else {
+        toast(r.paper_webhook_enabled ? '模拟盘成交推送已开启' : '模拟盘成交推送已关闭', 'success')
+      }
       qc.invalidateQueries({ queryKey: QK.preferences })
     },
     onError: (err: any) => toast(String(err?.message ?? '保存失败'), 'error'),
   })
-  const FEISHU_PREFIX = 'https://open.feishu.cn/open-apis/bot/v2/hook/'
-  const submitFeishu = useCallback(() => {
-    const url = feishuDraft.trim()
-    const secret = feishuSecretDraft.trim()
-    if (url && !url.startsWith(FEISHU_PREFIX)) {
-      setFeishuError('地址需以 ' + FEISHU_PREFIX + ' 开头')
-      return
-    }
-    saveFeishuWebhook.mutate({ url, secret })
-  }, [feishuDraft, feishuSecretDraft, saveFeishuWebhook])
+
+  const togglePaperChannel = useCallback((ch: string) => {
+    const next = paperWebhookChannels.includes(ch)
+      ? paperWebhookChannels.filter(c => c !== ch)
+      : [...paperWebhookChannels, ch]
+    updatePaperWebhook.mutate({ enabled: paperWebhookEnabled, channels: next })
+  }, [paperWebhookChannels, paperWebhookEnabled, updatePaperWebhook])
 
   const saveWecomWebhook = useMutation({
     mutationFn: (url: string) => api.updateWecomWebhook(url),
@@ -227,9 +363,6 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
     saveWecomWebhook.mutate(url)
   }, [wecomDraft, saveWecomWebhook])
 
-  const testFeishu = useMutation({
-    mutationFn: () => api.sendTestWebhook('feishu'),
-  })
   const testWecom = useMutation({
     mutationFn: () => api.sendTestWebhook('wecom'),
   })
@@ -572,119 +705,181 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
         {/* 推送通知 — 监控告警的外部推送渠道 (全局配置)。
             飞书 / 企业微信 / 第三方 Webhook / 邮件。
             每个渠道合并成一行: 勾选=新建规则默认推送, 点行展开地址配置。 */}
-        <Card icon={Webhook} title="推送通知" anchor="webhooks">
+        <Card
+          icon={Webhook}
+          title="推送通知"
+          anchor="webhooks"
+          right={
+            <button
+              type="button"
+              onClick={addFeishuDraft}
+              disabled={feishuDrafts.length >= MAX_FEISHU_WEBHOOKS}
+              title={feishuDrafts.length >= MAX_FEISHU_WEBHOOKS ? `最多配置 ${MAX_FEISHU_WEBHOOKS} 个飞书通道` : '添加一个新的飞书群机器人'}
+              className="inline-flex items-center gap-1 rounded-btn border border-border bg-base px-2.5 py-1 text-[11px] font-medium text-secondary hover:border-accent/40 hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <Plus className="h-3 w-3" />
+              添加飞书
+            </button>
+          }
+        >
           <p className="text-xs text-secondary mb-3">
-            监控规则命中后,可把告警推送到外部。勾选渠道作为<b className="text-foreground/80">新建规则的默认推送</b>,
-            单条规则仍可在编辑页独立修改。
+            监控规则命中后,可把告警推送到外部。支持配置多个飞书群并自定义名称（改名不影响已绑定规则）。
+            勾选左侧复选框作为<b className="text-foreground/80">新建规则的默认推送</b>, 单条规则仍可在编辑页独立多选。
           </p>
 
           {/* 渠道列表 — 每行一个渠道, 勾选默认 + 点行展开地址配置 */}
           <div className="space-y-2">
-            {/* 飞书 (可用): 勾选默认 + 展开地址配置 */}
-            <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
-              <div
-                onClick={() => setChannelOpen(o => !o)}
-                className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
-              >
-                <input
-                  type="checkbox"
-                  checked={webhookDefaultChannels.includes('feishu')}
-                  onChange={e => { e.stopPropagation(); toggleDefaultChannel('feishu', e.target.checked) }}
-                  onClick={e => e.stopPropagation()}
-                  title="作为新建规则的默认推送渠道"
-                  className="h-3 w-3 accent-accent cursor-pointer"
-                />
-                <span className="text-[11px] font-medium text-foreground">飞书</span>
-                <span className="text-[9px] text-muted">群推送 Webhook</span>
-                {webhookDefaultChannels.includes('feishu') && (
-                  <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent">默认</span>
-                )}
-                <span className={`ml-auto text-[9px] ${feishuWebhookUrl ? 'text-emerald-500' : 'text-warning'}`}>
-                  {feishuWebhookUrl ? '已配置' : '未配置'}
-                </span>
-                <ChevronDown className={`h-3 w-3 text-muted transition-transform ${channelOpen ? 'rotate-180' : ''}`} />
-              </div>
-
-              {/* 飞书地址配置 — 行内展开 */}
-              {channelOpen && (
-                <div className="border-t border-border/60 bg-base/30 p-3">
-                  <label className="block space-y-1.5">
-                    <span className="text-[11px] text-muted">Webhook 地址</span>
-                    <input
-                      value={feishuDraft}
-                      onChange={e => { setFeishuDraft(e.target.value); if (!testFeishu.isPending) testFeishu.reset() }}
-                      placeholder={FEISHU_PREFIX + 'xxxxxxxx'}
-                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
-                    />
-                  </label>
-
-                  <label className="block mt-2 space-y-1.5">
-                    <span className="text-[11px] text-muted">签名密钥 (可选 · 启用签名校验时填)</span>
-                    <input
-                      type="password"
-                      value={feishuSecretDraft}
-                      onChange={e => { setFeishuSecretDraft(e.target.value); if (!testFeishu.isPending) testFeishu.reset() }}
-                      placeholder="机器人未启用签名校验则留空"
-                      className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
-                    />
-                  </label>
-
-                  {feishuError && (
-                    <div className="mt-2 text-[11px] text-danger">{feishuError}</div>
-                  )}
-
-                  <div className="mt-2 flex items-center gap-2">
-                    <button
-                      onClick={submitFeishu}
-                      disabled={saveFeishuWebhook.isPending || (feishuDraft.trim() === feishuWebhookUrl && feishuSecretDraft.trim() === feishuWebhookSecret)}
-                      className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
-                    >
-                      {saveFeishuWebhook.isPending ? '保存中…' : '保存'}
-                    </button>
-                    <TestSendButton test={testFeishu} configured={!!feishuWebhookUrl} />
-                    {feishuWebhookUrl && (
-                      <span className="text-[10px] text-emerald-500">● 已配置</span>
-                    )}
-                    <TestResult test={testFeishu} />
-                  </div>
-
-                  {/* 模拟盘成交推送开关 — 成交事件没有规则载体, 不受上面「按规则勾选渠道」
-                      约束; 自动跟单频繁时会刷屏, 关掉只停模拟盘, 规则与竞价推送不受影响。 */}
-                  <label className="mt-3 flex items-start gap-2 rounded-btn border border-border/50 bg-base/40 px-2.5 py-2 cursor-pointer">
+            {/* 多个飞书群推送 Webhook: 各自可改名、勾选默认、展开配置与测试 */}
+            {feishuDrafts.map((draft, idx) => {
+              const saved = draft.isNew ? null : savedFeishuItems.find(item => item.id === draft.id) ?? null
+              const isDefaultSlot = draft.id === FEISHU_CHANNEL_DEFAULT
+              const isOpen = !!openFeishuKeys[draft._key]
+              const isConfigured = !!saved?.url
+              const isDirty = draft.isNew || (
+                draft.name.trim() !== (saved?.name ?? '')
+                || draft.url.trim() !== (saved?.url ?? '')
+                || draft.secret.trim() !== (saved?.secret ?? '')
+              )
+              const errMsg = feishuErrors[draft._key]
+              const testState = feishuTests[draft.id]
+              const isDefaultChecked = !draft.isNew && webhookDefaultChannels.includes(draft.id)
+              return (
+                <div key={draft._key} className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
+                  <div
+                    onClick={() => setOpenFeishuKeys(prev => ({ ...prev, [draft._key]: !prev[draft._key] }))}
+                    className="flex items-center gap-2 px-2.5 py-2 cursor-pointer transition-colors hover:bg-base/60"
+                  >
                     <input
                       type="checkbox"
-                      checked={paperWebhookEnabled}
-                      onChange={e => updatePaperWebhook.mutate(e.target.checked)}
-                      disabled={updatePaperWebhook.isPending}
-                      className="mt-0.5 h-3 w-3 accent-accent cursor-pointer"
+                      checked={isDefaultChecked}
+                      disabled={draft.isNew}
+                      onChange={e => { e.stopPropagation(); if (!draft.isNew) toggleDefaultChannel(draft.id, e.target.checked) }}
+                      onClick={e => e.stopPropagation()}
+                      title={draft.isNew ? '保存后可设为新建规则默认推送渠道' : '作为新建规则的默认推送渠道'}
+                      className="h-3 w-3 accent-accent cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
-                    <span className="space-y-0.5">
-                      <span className="block text-[11px] font-medium text-foreground">推送模拟盘成交</span>
-                      <span className="block text-[10px] leading-relaxed text-muted">
-                        关闭后模拟盘调仓/跟单不再推到飞书；监控规则告警与盘前竞价策略推送<b className="text-foreground/70">照常发送</b>。
-                      </span>
+                    <span className="text-[11px] font-medium text-foreground truncate max-w-44">
+                      {draft.name.trim() || (isDefaultSlot ? '飞书' : `飞书 ${idx + 1}`)}
                     </span>
-                  </label>
+                    <span className="text-[9px] text-muted shrink-0">
+                      {isDefaultSlot ? '飞书群推送 Webhook' : '飞书 Webhook'}
+                    </span>
+                    {isDefaultChecked && (
+                      <span className="rounded bg-accent/15 px-1 py-px text-[9px] text-accent shrink-0">默认</span>
+                    )}
+                    <span className={`ml-auto text-[9px] shrink-0 ${draft.isNew ? 'text-accent' : (isConfigured ? 'text-emerald-500' : 'text-warning')}`}>
+                      {draft.isNew ? '未保存' : (isConfigured ? '已配置' : '未配置')}
+                    </span>
+                    <ChevronDown className={`h-3 w-3 text-muted shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                  </div>
 
-                  <details className="mt-3 text-[10px] text-muted">
-                    <summary className="cursor-pointer hover:text-secondary">如何获取飞书 Webhook 地址?</summary>
-                    <ol className="mt-1.5 space-y-1 pl-4 list-decimal leading-relaxed">
-                      <li>打开飞书,进入目标群聊 → 群设置 → <b>群推送 Webhook</b></li>
-                      <li>点击「添加机器人」→ 选择「<b>自定义机器人</b>」</li>
-                      <li>填写机器人名称后添加,复制生成的 Webhook 地址</li>
-                      <li>安全设置若启用了「<b>签名校验</b>」,把密钥一并复制填到「签名密钥」框</li>
-                      <li>粘贴到上方输入框并保存</li>
-                    </ol>
-                    <p className="mt-1.5 pl-4 text-muted/70">
-                      📖 官方文档:
-                      <a href="https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN" target="_blank" rel="noreferrer" className="text-accent hover:text-accent/80">
-                        自定义机器人使用指南 ↗
-                      </a>
-                    </p>
-                  </details>
+                  {isOpen && (
+                    <div className="border-t border-border/60 bg-base/30 p-3">
+                      <label className="block space-y-1.5">
+                        <span className="text-[11px] text-muted">
+                          通道名称 <span className="text-[10px] text-muted/70">(随时可改，不影响已绑定规则)</span>
+                        </span>
+                        <input
+                          value={draft.name}
+                          maxLength={40}
+                          onChange={e => updateFeishuDraft(draft._key, { name: e.target.value })}
+                          placeholder="如：短线异动群、ETF 复盘群"
+                          className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground focus:outline-none focus:border-accent/50"
+                        />
+                      </label>
+
+                      <label className="block mt-2 space-y-1.5">
+                        <span className="text-[11px] text-muted">Webhook 地址</span>
+                        <input
+                          value={draft.url}
+                          onChange={e => updateFeishuDraft(draft._key, { url: e.target.value })}
+                          placeholder={FEISHU_WEBHOOK_URL_PREFIX + 'xxxxxxxx'}
+                          className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                        />
+                      </label>
+
+                      <label className="block mt-2 space-y-1.5">
+                        <span className="text-[11px] text-muted">签名密钥 (可选 · 启用签名校验时填)</span>
+                        <input
+                          type="password"
+                          value={draft.secret}
+                          onChange={e => updateFeishuDraft(draft._key, { secret: e.target.value })}
+                          placeholder="机器人未启用签名校验则留空"
+                          className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs font-mono text-foreground focus:outline-none focus:border-accent/50"
+                        />
+                      </label>
+
+                      {errMsg && (
+                        <div className="mt-2 text-[11px] text-danger">{errMsg}</div>
+                      )}
+
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => submitFeishuItem(draft)}
+                          disabled={saveFeishuWebhooks.isPending || !isDirty}
+                          className="px-3 py-1.5 rounded-btn bg-accent text-white text-xs font-medium disabled:opacity-50 cursor-pointer hover:bg-accent/90 transition-colors"
+                        >
+                          {saveFeishuWebhooks.isPending ? '保存中…' : '保存'}
+                        </button>
+                        {!draft.isNew && (
+                          <button
+                            type="button"
+                            onClick={() => runTestFeishu(draft.id)}
+                            disabled={!!testState?.pending || !isConfigured}
+                            title={!isConfigured ? '请先保存 Webhook 地址' : '发送测试消息'}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-btn bg-elevated text-secondary hover:text-foreground text-xs disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                          >
+                            {testState?.pending ? '测试中…' : '测试'}
+                          </button>
+                        )}
+                        {(!isDefaultSlot || draft.isNew) && (
+                          <button
+                            type="button"
+                            onClick={() => removeFeishuItem(draft)}
+                            disabled={saveFeishuWebhooks.isPending}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-btn border border-border/60 text-secondary hover:border-danger/40 hover:text-danger text-xs transition-colors cursor-pointer disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            {draft.isNew ? '取消' : '删除'}
+                          </button>
+                        )}
+                        {isConfigured && (
+                          <span className="text-[10px] text-emerald-500">● 已配置</span>
+                        )}
+                        {testState?.error && (
+                          <span className="min-w-0 text-[11px] leading-snug text-danger">{testState.error}</span>
+                        )}
+                        {!testState?.error && testState?.data && (
+                          <span className={`min-w-0 text-[11px] leading-snug ${testState.data.ok ? 'text-emerald-500' : 'text-danger'}`}>
+                            {(testState.data.ok ? '✓ ' : '✗ ') + testState.data.detail}
+                          </span>
+                        )}
+                      </div>
+
+                      {isDefaultSlot && (
+                        <details className="mt-3 text-[10px] text-muted">
+                          <summary className="cursor-pointer hover:text-secondary">如何获取飞书 Webhook 地址?</summary>
+                          <ol className="mt-1.5 space-y-1 pl-4 list-decimal leading-relaxed">
+                            <li>打开飞书,进入目标群聊 → 群设置 → <b>群推送 Webhook</b></li>
+                            <li>点击「添加机器人」→ 选择「<b>自定义机器人</b>」</li>
+                            <li>填写机器人名称后添加,复制生成的 Webhook 地址</li>
+                            <li>安全设置若启用了「<b>签名校验</b>」,把密钥一并复制填到「签名密钥」框</li>
+                            <li>粘贴到上方输入框并保存；需要推多个群时点右上角「+ 添加飞书」</li>
+                          </ol>
+                          <p className="mt-1.5 pl-4 text-muted/70">
+                            📖 官方文档:
+                            <a href="https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN" target="_blank" rel="noreferrer" className="text-accent hover:text-accent/80">
+                              自定义机器人使用指南 ↗
+                            </a>
+                          </p>
+                        </details>
+                      )}
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              )
+            })}
 
             {/* 企业微信群推送 Webhook (可用): 与飞书并列, 勾选默认 + 展开地址配置 */}
             <div className="rounded-btn border border-border/60 bg-base/40 overflow-hidden">
@@ -996,6 +1191,51 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
                       </a>
                     </p>
                   </details>
+                </div>
+              )}
+            </div>
+
+            {/* 模拟盘成交推送 — 独立于监控规则的渠道多选，支持推送到指定飞书群/企微/第三方/邮件 */}
+            <div className="rounded-btn border border-border/60 bg-base/40 p-3 space-y-2">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={paperWebhookEnabled}
+                  onChange={e => updatePaperWebhook.mutate({ enabled: e.target.checked })}
+                  disabled={updatePaperWebhook.isPending}
+                  className="mt-0.5 h-3 w-3 accent-accent cursor-pointer"
+                />
+                <span className="space-y-0.5">
+                  <span className="block text-[11px] font-medium text-foreground">推送模拟盘成交</span>
+                  <span className="block text-[10px] leading-relaxed text-muted">
+                    关闭后模拟盘调仓/跟单不再外发；监控规则告警与盘前竞价策略推送<b className="text-foreground/70">照常发送</b>。
+                  </span>
+                </span>
+              </label>
+
+              {paperWebhookEnabled && (
+                <div className="border-t border-border/50 pt-2">
+                  <div className="text-[10px] text-muted mb-1.5">选择接收模拟盘成交的推送渠道</div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                    {buildPushChannelOptions(prefs, paperWebhookChannels).map(opt => (
+                      <label
+                        key={opt.id}
+                        className={`inline-flex items-center gap-1.5 text-[11px] ${opt.configured ? 'text-foreground cursor-pointer' : 'text-muted/70 cursor-pointer'}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={paperWebhookChannels.includes(opt.id)}
+                          disabled={updatePaperWebhook.isPending}
+                          onChange={() => togglePaperChannel(opt.id)}
+                          className="h-3 w-3 accent-accent cursor-pointer"
+                        />
+                        <span>{opt.label}</span>
+                        {!opt.configured && (
+                          <span className="text-[9px] text-warning">{opt.missing ? '已删除' : '未配置'}</span>
+                        )}
+                      </label>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

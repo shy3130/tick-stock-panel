@@ -84,7 +84,7 @@ logger = logging.getLogger(__name__)
 # send_feishu 内置重试(最坏 ~3×5s 超时 + 退避), 若在 _poll_loop 上同步投递,
 # webhook 慢/宕机会逐条累加, 拖垮整条实时行情+告警轮询。这里 fire-and-forget,
 # 失败由 webhook_adapter 记 WARNING(可见), 但绝不阻塞热路径。
-_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-webhook")
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-webhook")
 
 # 系统通知投递专用单线程池 —— 同因隔离。notify_adapter 底层是 subprocess
 # (osascript/notify-send, 每条最长 5s 超时), 在 _poll_loop 上同步逐条执行的话,
@@ -2026,21 +2026,24 @@ class QuoteService:
             from app import secrets_store
             from app.services import email_adapter, preferences, webhook_adapter
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
             email_config = preferences.get_email_smtp_config()
             email_password = secrets_store.get_email_smtp_password()
-            if not any((feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config))):
+            if not any((feishu_map, wecom_url, custom_url, email_adapter.is_configured(email_config))):
                 return
 
             registry = getattr(getattr(self, "_app_state", None), "extension_registry", None)
             repo = getattr(self, "_repo", None)
             card_formatters = (
                 registry.feishu_card_formatters()
-                if feishu_url and registry is not None and repo is not None else ()
+                if feishu_map and registry is not None and repo is not None else ()
             )
 
             # 反查规则, 过滤出启用推送的事件
@@ -2053,6 +2056,7 @@ class QuoteService:
                 channels = rule.get("webhook_channels") if rule else None
                 if not channels:
                     continue
+                selected_channels = list(dict.fromkeys(channels))
                 source = ev.get("source", "")
                 source_label = SOURCE_LABELS.get(source, source or "通知")
                 symbol = ev.get("symbol") or ""
@@ -2063,22 +2067,29 @@ class QuoteService:
                 # 补上触发时的现价/涨跌幅, 让推送可执行 (止损到底触发在哪个价位)
                 body = _body_with_quote(body, ev)
                 # 提交到独立线程池, 不阻塞行情轮询线程 (webhook 慢/重试不拖累实时行情+告警)。
-                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道。
+                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道 (支持同规则多飞书群)。
                 # 应用内 alerts.jsonl 记录与 SSE 已在前面完成, 不依赖 webhook 成败,
                 # 失败由 webhook_adapter 记 WARNING(可见)。
-                if feishu_url and "feishu" in channels:
+                for ch in selected_channels:
+                    if not preferences.is_feishu_channel(ch):
+                        continue
+                    target = feishu_map.get(ch)
+                    if not target:
+                        continue
+                    f_url = target["url"]
+                    f_secret = target.get("secret", "")
                     if card_formatters:
                         context = FeishuCardContext(BACKEND_EXTENSION_API_VERSION, repo.store.data_dir)
                         _WEBHOOK_EXECUTOR.submit(
-                            _deliver_feishu_alert, feishu_url, title, body, feishu_secret, ev, context, card_formatters,
+                            _deliver_feishu_alert, f_url, title, body, f_secret, ev, context, card_formatters,
                         )
                     else:
-                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
+                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, f_url, title, body, f_secret)
                     enqueued += 1
-                if wecom_url and "wecom" in channels:
+                if wecom_url and "wecom" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, title, body)
                     enqueued += 1
-                if custom_url and "custom" in channels:
+                if custom_url and "custom" in selected_channels:
                     # 合批标的供飞书卡片使用，第三方 webhook 沿用既有事件字段。
                     custom_event = {key: value for key, value in ev.items() if key != "strategy_members"}
                     _WEBHOOK_EXECUTOR.submit(
@@ -2091,7 +2102,7 @@ class QuoteService:
                         custom_secret,
                     )
                     enqueued += 1
-                if email_adapter.is_configured(email_config) and "email" in channels:
+                if email_adapter.is_configured(email_config) and "email" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(
                         email_adapter.send_email,
                         email_config,
@@ -2122,19 +2133,37 @@ class QuoteService:
         """
         try:
             from app import secrets_store
-            from app.services import preferences, webhook_adapter
+            from app.services import email_adapter, preferences, webhook_adapter
 
-            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
-            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            # 独立开关 + 多选渠道: 模拟盘成交不经规则的 webhook_channels 勾选,
+            # 只受 paper_webhook_enabled 总开关与 paper_webhook_channels 勾选控制。
             if not preferences.get_paper_webhook_enabled():
                 return
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            paper_channels = preferences.get_paper_webhook_channels()
+            if not paper_channels:
+                return
+
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
-            if not any((feishu_url, wecom_url, custom_url)):
+            email_config = preferences.get_email_smtp_config()
+            email_password = secrets_store.get_email_smtp_password()
+            email_ready = email_adapter.is_configured(email_config)
+
+            selected_feishu = [
+                feishu_map[ch] for ch in paper_channels
+                if preferences.is_feishu_channel(ch) and ch in feishu_map
+            ]
+            use_wecom = bool(wecom_url and "wecom" in paper_channels)
+            use_custom = bool(custom_url and "custom" in paper_channels)
+            use_email = bool(email_ready and "email" in paper_channels)
+            if not any((selected_feishu, use_wecom, use_custom, use_email)):
                 return
 
             # 名称: symbol → name (维表 memo, 不做 iter_rows 重建)
@@ -2199,16 +2228,30 @@ class QuoteService:
                     ),
                 })
 
-                if feishu_url:
+                for target in selected_feishu:
                     _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
+                        webhook_adapter.send_feishu,
+                        target["url"],
+                        "模拟盘成交",
+                        body,
+                        target.get("secret", ""),
+                    )
                     enqueued += 1
-                if wecom_url:
+                if use_wecom:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, "模拟盘成交", body)
                     enqueued += 1
-                if custom_url:
+                if use_custom:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom, custom_url, "模拟盘成交", body, "paper_fill", ev, custom_secret)
+                    enqueued += 1
+                if use_email:
+                    _WEBHOOK_EXECUTOR.submit(
+                        email_adapter.send_email,
+                        email_config,
+                        email_password,
+                        "模拟盘成交",
+                        body,
+                    )
                     enqueued += 1
             if enqueued:
                 logger.info("模拟盘 Webhook 已提交 %d 条 (异步投递, 失败记 WARNING)", enqueued)
