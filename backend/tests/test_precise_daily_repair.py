@@ -243,6 +243,51 @@ def test_confirmed_cleanup_does_not_bypass_source_failure(env, monkeypatch):
     assert path.read_bytes() == before
 
 
+def test_halt_residue_with_stale_amount_is_removed_as_nontrading(env, monkeypatch):
+    """停牌日的实时快照沿用前一日成交额 (实测 2026-12-04 603213.SH: volume=0/amount=1.8亿),
+    且权威日K侧本就不存零成交行 — 带 quote_ts 的零成交遗留必须可清理, 否则修补会把
+    整批日K一起卡死。"""
+    path = env.root / f"kline_daily/date={BAD_DAY}/part.parquet"
+    ts = int(datetime.combine(BAD_DAY, time(15), tzinfo=CN_TZ).timestamp() * 1000)
+    original = pl.read_parquet(path).with_columns(
+        pl.when(pl.col("symbol") == A).then(0.0).otherwise(pl.col("volume")).alias("volume"),
+        pl.when(pl.col("symbol") == A).then(181_581_038.0).otherwise(pl.col("amount")).alias("amount"),
+        pl.when(pl.col("symbol") == A).then(ts).otherwise(None).cast(pl.Int64).alias("quote_ts"),
+    )
+    original.write_parquet(path)
+    before = path.read_bytes()
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", lambda *a, **kw: iter(()))
+
+    report = integrity_check.run_check(env.root, asset_types=["stock"])
+    result = integrity_check.run_repair(env.repo, env.caps, report["id"])
+
+    assert result["status"] == "clean"
+    assert pl.read_parquet(path)["symbol"].to_list() == [B]
+    assert next((env.root / "integrity_backups").rglob("*.parquet")).read_bytes() == before
+
+
+def test_one_unrepairable_day_does_not_abort_other_days(env, monkeypatch):
+    """修补按日隔离: 一个坏日取不到数不能带走其他坏日 (2026-12-15 阻断面天天扩大的放大点)。"""
+    import shutil
+
+    from app.services import daily_health
+
+    later = BAD_DAY + timedelta(days=2)
+    shutil.rmtree(env.root / f"kline_daily/date={later}")
+    monkeypatch.setattr(kline_sync, "iter_daily_frames",
+                        lambda symbols, capset, **kw: iter([frame(BAD_DAY)]))
+
+    report = integrity_check.run_check(env.root, asset_types=["stock"])
+    with pytest.raises(RuntimeError):
+        integrity_check.run_repair(env.repo, env.caps, report["id"])
+
+    repaired = pl.read_parquet(env.root / f"kline_daily/date={BAD_DAY}/part.parquet")
+    assert repaired.filter(pl.col("symbol") == A)["close"].item() == 10.0
+    assert not (env.root / f"kline_daily/date={later}").exists()
+    # 只有真正修补并复检通过的日期解除阻断, 失败日必须继续阻断下游计算。
+    assert {e["day"] for e in daily_health.snapshot(env.root)["entries"]} == {later.isoformat()}
+
+
 def test_repository_rejects_unconfirmed_or_whole_day_cleanup(env):
     empty = pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date})
     path = env.root / f"kline_daily/date={BAD_DAY}/part.parquet"

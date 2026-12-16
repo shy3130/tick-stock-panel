@@ -149,8 +149,9 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
         return run_check(root, lookback_days=days, asset_types=assets, end_date=end)
     backup_id = uuid.uuid4().hex
     failure: BaseException | None = None
+    result: dict | None = None
     try:
-        repair_integrity_issues(
+        result = repair_integrity_issues(
             repo, capset, issues, backup_dir=root / "integrity_backups" / backup_id,
             on_progress=on_progress,
         )
@@ -162,6 +163,12 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
         report["backup_dir"] = f"integrity_backups/{backup_id}"
     if failure is not None:
         report["repair_error"] = str(failure)
+    elif (result or {}).get("failed_targets"):
+        # 按日隔离后部分成功: 报告要说清是哪一天哪只标的没修上, 不能只报剩余问题数。
+        report["repair_error"] = "；".join(
+            f"{item['day']} {ASSET_LABELS[item['asset_type']]}日K: {item['error']}"
+            for item in result["failed_targets"]
+        )
     elif report["repairable_count"]:
         report["repair_error"] = f"修补后仍有 {report['repairable_count']} 个问题, 请查看同步日志和数据源状态"
     _save(root, report)

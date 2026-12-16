@@ -17,7 +17,8 @@ vi.mock('@/lib/api', () => ({ api: {
   pipelineJobs: vi.fn(async () => ({ active_id: null })),
   pipelineJob: vi.fn(),
   pipelineRun: vi.fn(),
-} }))
+}, // 模块级导出: Dashboard 用它区分「日K阻断态」与普通失败, 本用例只测无数据引导流程。
+  isDailyIntegrityError: () => false }))
 vi.mock('@/components/dashboard/useDashboardLayout', () => ({
   useDashboardLayout: () => ({ items: [], setItems: () => {} }),
 }))

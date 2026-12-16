@@ -2,9 +2,9 @@ import { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { motion, AnimatePresence } from 'framer-motion'
-import { ArrowUpRight, Check, Database, Gauge, GripVertical, Info, Loader2, Play, RefreshCw, RotateCcw, Sparkles, Timer } from 'lucide-react'
+import { AlertTriangle, ArrowUpRight, Check, Database, Gauge, GripVertical, Info, Loader2, Play, RefreshCw, RotateCcw, Sparkles, Timer } from 'lucide-react'
 import { DatePicker } from '@/components/DatePicker'
-import { api, type AlertEvent, type DataStatus } from '@/lib/api'
+import { api, isDailyIntegrityError, type AlertEvent, type DataStatus } from '@/lib/api'
 import { getFrontendExtensionRoutes } from '@/extensions/registry'
 import { QK } from '@/lib/queryKeys'
 import { DimensionMembersDialog, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
@@ -24,6 +24,12 @@ import { cloneItems, GRID_COLS, type WidgetType } from '@/components/dashboard/l
 /** 兼容旧后端的预热标志; 同步/自动修复也会使统计暂不可用。 */
 export function isDataStatusPending(ds?: DataStatus): boolean {
   return ds?.stats_pending === true || ds?.indicators_ready === false
+}
+
+/** 日K闸门阻断态: 后端 409 fail-closed 时看板没有可呈现的真实数据。
+ *  已有上一份数据时不整页替换 (§7 保留上一份有效数据), 只在无数据时给处理出口。 */
+export function resolveBoardBlocked(error: unknown, hasData: boolean): boolean {
+  return isDailyIntegrityError(error) && !hasData
 }
 
 /** 无本地数据判定: enriched/daily 交易日均为 0 才算无数据。
@@ -81,6 +87,8 @@ export function Dashboard() {
     queryFn: () => api.overviewMarket(selectedDate),
     staleTime: 5_000,
     placeholderData: (prev) => prev,
+    // 日K闸门是预期内的阻断态: 重试只会连弹 409, 解除后由健康条失效本查询。
+    retry: (_count, error) => !isDailyIntegrityError(error),
   })
   const data = overview.data
   const caps = useCapabilities()
@@ -179,6 +187,27 @@ export function Dashboard() {
       <div className="flex h-full items-center justify-center bg-base">
         <div className="flex items-center gap-2 text-sm text-muted">
           <Loader2 className="h-4 w-4 animate-spin" /> 加载市场看板…
+        </div>
+      </div>
+    )
+  }
+
+  // 日K未定版: 后端 409 fail-closed, 看板没有可呈现的真实数据。
+  // 这是可预期的数据状态而非请求失败, 必须给出去数据页处理的出口, 不能停在转圈上。
+  if (resolveBoardBlocked(overview.error, !!data)) {
+    return (
+      <div className="flex h-full items-center justify-center bg-base p-6">
+        <div className="max-w-md rounded-card border border-warning/30 bg-surface p-6 text-center">
+          <div className="flex items-center justify-center gap-2 text-sm text-warning">
+            <AlertTriangle className="h-4 w-4 shrink-0" /> 日K数据未就绪
+          </div>
+          <p className="mt-2 text-xs leading-relaxed text-muted">
+            {overview.error?.message || '存在未完成的修补或重算，受影响的计算暂不可用。'}
+          </p>
+          <div className="mt-4 flex items-center justify-center gap-2">
+            <Link to="/data" className="rounded-btn bg-accent px-3 py-1.5 text-xs font-medium text-white">前往数据页处理</Link>
+            <button onClick={() => overview.refetch()} className="rounded-btn border border-border px-3 py-1.5 text-xs text-muted">已修补，重试</button>
+          </div>
         </div>
       </div>
     )

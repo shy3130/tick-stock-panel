@@ -1220,7 +1220,11 @@ class QuoteService:
         # 轮询放量状态更新 (volume_delta 规则的差值来源)
         self._update_volume_delta(stock_records, fetched_at)
 
-        daily_df = self._build_daily(stock_records)
+        # ---- 写 kline_daily (不复权原始价格, 只有 OHLCV) ----
+        # 个股帧先过维表守卫: 维表滞后期新上市 ETF 会被当成股票落进 kline_daily,
+        # 而个股日K同步永不覆盖这些行 (详见 _only_known_stock_symbols)。
+        # ETF/指数帧无需守卫 —— 两族按各自维表筛出后才进入下面的写盘循环。
+        daily_df = self._only_known_stock_symbols(self._build_daily(stock_records))
         etf_daily_df = self._build_daily(etf_records)
         quote_extra = self._build_quote_extra(stock_records)
         if self._repo is not None:
@@ -1342,6 +1346,11 @@ class QuoteService:
         # 反复触发历史完整性修复。
         from app.indicators.pipeline import filter_halt_days
         result = filter_halt_days(result)
+        # 停牌日的快照会把前收和**前一日成交额**一起带过来 (实测 volume=0 / amount=1.8亿),
+        # 逃得过 filter_halt_days 的双零判据, 落盘后就是一根复制前日的假蜡烛, 且只能靠
+        # 修补清理。零成交即当日无成交, 直接不落; volume 列缺失的源无法判断, 维持原行为。
+        if "volume" in result.columns:
+            result = result.filter(pl.col("volume").is_null() | (pl.col("volume") > 0))
         # 实时源在盘前/停牌/数据源异常时会给出 0 或 null。日K不能用 close
         # 伪造 open/high/low：这会把整根蜡烛压成 O=L=C，振幅、收盘位置、
         # 跳空、日内收益全部失真。直接丢弃非法行，让下一轮或盘后日K写真实值。
@@ -1359,6 +1368,32 @@ class QuoteService:
             )
             result = result.filter(valid)
         return result
+
+    def _only_known_stock_symbols(self, daily_df: pl.DataFrame) -> pl.DataFrame:
+        """个股实时日K只落个股维表已知的标的。
+
+        分族完全按维表, 而维表每晚才刷新: 新上市 ETF 在被 ETF 维表认出来的那天之前会被
+        当成股票落进 kline_daily。个股日K取数按个股池走, 永远不会覆盖这些行, 于是分区长期
+        停在「盘中快照未定版」, 把整族计算一起阻断 (2026-12-03/04/07 的孤儿行)。
+        ETF/指数侧无需同类守卫: 两族的记录本就是按各自维表筛出来的才进落盘分支。
+        """
+        if daily_df.is_empty() or not self._repo or "symbol" not in daily_df.columns:
+            return daily_df
+        get_instruments = getattr(self._repo, "get_instruments", None)
+        inst = get_instruments() if callable(get_instruments) else pl.DataFrame()
+        known = (set(inst["symbol"].cast(pl.Utf8).to_list())
+                 if not inst.is_empty() and "symbol" in inst.columns else set())
+        if not known:
+            # 维表缺失或尚未同步 → 没有判据, 维持原行为 (首装不能把实时日K全清掉)
+            return daily_df
+        unknown = sorted(s for s in daily_df["symbol"].drop_nulls().unique().to_list() if s not in known)
+        if not unknown:
+            return daily_df
+        logger.warning(
+            "个股日K落盘跳过 %d 个不在个股维表的标的 (维表滞后或错分, 待维表刷新后按族落盘): %s",
+            len(unknown), ", ".join(unknown[:10]),
+        )
+        return daily_df.filter(~pl.col("symbol").is_in(unknown))
 
     @staticmethod
     def _build_quote_extra(records: list[dict]) -> pl.DataFrame:

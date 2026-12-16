@@ -257,6 +257,57 @@ def test_realtime_daily_builder_keeps_rows_without_timestamp():
     assert result["symbol"].to_list() == ["600003.SH"]
 
 
+def test_realtime_daily_builder_drops_zero_volume_halt_leftover():
+    """停牌日快照会把前收和**前一日成交额**一起带过来 (实测 2026-12-04 603213.SH:
+    volume=0 / amount=1.8亿): 双零判据漏网, 落盘即是一根复制前日的假蜡烛, 之后只能靠
+    修补清理。零成交即当日无成交, 写盘前就该丢弃。"""
+    from app.services.quote_service import QuoteService
+
+    result = QuoteService._build_daily([
+        {
+            "symbol": "600001.SH", "last_price": 14.75,
+            "open": 14.75, "high": 14.75, "low": 14.75,
+            "volume": 0.0, "amount": 181_581_038.0,
+            "timestamp": _ts_ms(cn_today(), time(15, 0)),
+        },
+        {
+            "symbol": "600002.SH", "last_price": 10.0,
+            "open": 9.9, "high": 10.1, "low": 9.8,
+            "volume": 1000.0, "amount": 10000.0,
+            "timestamp": _ts_ms(cn_today(), time(15, 0)),
+        },
+    ])
+
+    assert result["symbol"].to_list() == ["600002.SH"]
+
+
+def _quote_service_with_stock_dim(stock_symbols: list[str]):
+    from app.services.quote_service import QuoteService
+
+    service = QuoteService()
+    service.set_repo(SimpleNamespace(
+        get_instruments=lambda: (pl.DataFrame({"symbol": stock_symbols}) if stock_symbols else pl.DataFrame()),
+    ))
+    return service
+
+
+def test_realtime_daily_write_drops_symbols_outside_the_stock_dimension():
+    """维表每晚才刷新: 新上市 ETF 在被 ETF 维表认出之前会被当成股票写进 kline_daily,
+    而个股日K取数永不覆盖这些行 → 分区长期「盘中快照未定版」, 整族计算一起被阻断。"""
+    service = _quote_service_with_stock_dim(["600001.SH"])
+    daily = pl.DataFrame({"symbol": ["600001.SH", "158900.SZ"], "close": [10.0, 1.006]})
+
+    assert service._only_known_stock_symbols(daily)["symbol"].to_list() == ["600001.SH"]
+
+
+def test_realtime_daily_write_keeps_rows_before_the_dimension_syncs():
+    """首装维表为空时不能把实时日K全清掉 — 无判据即维持原行为。"""
+    service = _quote_service_with_stock_dim([])
+    daily = pl.DataFrame({"symbol": ["600001.SH", "158900.SZ"], "close": [10.0, 1.006]})
+
+    assert service._only_known_stock_symbols(daily).height == 2
+
+
 def test_halt_filter_drops_legacy_zero_volume_row_after_ohlc_fill():
     from app.indicators.pipeline import filter_halt_days
 

@@ -74,7 +74,8 @@ class RepairMixin:
     def daily_repair_nontrading_symbols(self, asset_type: str, day: date, symbols: list[str]) -> set[str]:
         """仅确认本地已有的上市前、零成交及旧日快照遗留, 不从源的空返回推断停牌。
 
-        零成交判据沿用 filter_halt_days; 重复行必须全部有依据, 防止删掉同股真实成交。
+        零成交判据沿用 filter_halt_days, 另允许「未定版快照 + 零成交」的停牌遗留;
+        重复行必须全部有依据, 防止删掉同股真实成交。
         指数的零成交量可能是源缺字段, 不套用股票/ETF 的清理规则。
         """
         if not symbols or asset_type not in {"stock", "etf"}:
@@ -102,6 +103,14 @@ class RepairMixin:
             start_ms = int(datetime.combine(day, dt_time.min, tzinfo=CN_TZ).timestamp() * 1000)
             ts = pl.col("quote_ts").cast(pl.Int64, strict=False)
             eligible = eligible | ((ts > 0) & (ts < start_ms))
+            if "volume" in rows.columns:
+                # 停牌日的实时快照会把前一日成交额一起带过来 (实测 volume=0 / amount=1.8亿),
+                # 只按「成交量和成交额同时为零」判遗留就永远清不掉这类行, 而权威日K本就不含
+                # 零成交行 (normalize_daily 已过滤), 于是修补只能报「源缺数据」。
+                # 带 quote_ts 说明该行本就未定版; 权威停牌行 (quote_ts 为空) 不受影响,
+                # 且只有数据源当日无返回时才会走到这条判据。
+                eligible = eligible | ((ts > 0)
+                                       & (pl.col("volume").cast(pl.Float64, strict=False) == 0))
         instruments = self.get_instruments_asset(asset_type)
         if {"symbol", "listing_date"}.issubset(instruments.columns):
             prelisting = instruments.filter(

@@ -174,6 +174,31 @@ def test_post_repair_check_fails_job_when_issues_remain(tmp_path, monkeypatch):
     assert "002005.SZ" in joined
 
 
+def test_pipeline_still_finalizes_daily_when_known_repair_fails(tmp_path, monkeypatch):
+    """已知异常修补失败只能软失败: 否则它挡在日K定版同步之前, 坏交易日会天天新增
+    (2026-12-15 看板 409 的死锁放大点)。"""
+    day = _recent_trading_day_before(TODAY)
+    _write_mixed_partition(tmp_path, "kline_daily", day, [
+        ("600001.SH", None, 100.0),
+        ("002005.SZ", _ts_ms(day, time(14, 59, 59)), 50.0),
+    ])
+    pipeline, repo, capset, state = _offline_env(tmp_path, monkeypatch)
+    from app.jobs.daily_pipeline import PipelineStageError
+    from app.services import integrity_check
+
+    def boom(*args, **kwargs):
+        raise ValueError("2026-12-04 缺少修补股票: 603213.SH, 原数据保持不变")
+
+    monkeypatch.setattr(integrity_check, "repair_known_data", boom)
+    state.knobs.update(fix=["002005.SZ"], fix_day=day)
+
+    with pytest.raises(PipelineStageError) as ei:
+        pipeline.run_now(repo, capset, override_start_date=day, override_symbols=["002005.SZ"])
+
+    assert any("integrity_repair" in str(error) for error in ei.value.errors)
+    assert state.calls, "修补失败后仍必须执行日K定版同步"
+
+
 @pytest.mark.parametrize("manual,source_empty", [(True, False), (False, False), (True, True)])
 def test_etf_repair_fills_missing_days_before_latest_enriched(
     tmp_path, monkeypatch, manual, source_empty,

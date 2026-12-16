@@ -26,13 +26,21 @@ type RequestOptions = RequestInit & {
 export class ApiError extends Error {
   readonly status: number
   readonly retryAfterMs?: number
+  /** 后端结构化错误码 (如 daily_integrity): 表示可预期的数据状态, 不是请求失败。 */
+  readonly code?: string
 
-  constructor(message: string, status: number, retryAfterMs?: number) {
+  constructor(message: string, status: number, retryAfterMs?: number, code?: string) {
     super(message)
     this.name = 'ApiError'
     this.status = status
     this.retryAfterMs = retryAfterMs
+    this.code = code
   }
+}
+
+/** 日K完整性闸门拦下的请求: 重试不会变好, 必须由 数据→自检/修补 解除。 */
+export function isDailyIntegrityError(error: unknown): boolean {
+  return error instanceof ApiError && error.code === 'daily_integrity'
 }
 
 export interface WatchlistPrepareResult {
@@ -105,8 +113,10 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
   }
   if (!res.ok) {
     let detail = ''
+    let code: string | undefined
     try {
       const j = JSON.parse(await res.text())
+      if (typeof j?.code === 'string') code = j.code
       const raw = j.detail ?? j.message ?? ''
       if (Array.isArray(raw)) {
         // FastAPI 422 校验错误: [{type, loc, msg, input}, ...] → 取 msg 拼接
@@ -118,10 +128,11 @@ async function request<T>(path: string, init?: RequestOptions): Promise<T> {
       }
     } catch { /* ignore */ }
     const msg = detail || `${res.status} ${res.statusText}`
-    // 401 (未登录/会话过期) 不弹 toast — 由全局认证拦截器统一跳登录页, 避免刷屏
-    if (res.status !== 401 && !quiet) toast(msg, 'error')
+    // 401 (未登录/会话过期) 不弹 toast — 由全局认证拦截器统一跳登录页, 避免刷屏。
+    // daily_integrity 同理: 它是页面要渲染的阻断态, 重试轮一次弹一条只会刷屏。
+    if (res.status !== 401 && code !== 'daily_integrity' && !quiet) toast(msg, 'error')
     const retryAfter = Number(res.headers.get('Retry-After'))
-    throw new ApiError(msg, res.status, retryAfter > 0 && Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined)
+    throw new ApiError(msg, res.status, retryAfter > 0 && Number.isFinite(retryAfter) ? retryAfter * 1000 : undefined, code)
   }
   if (responseType === 'response') return res as T
   return (responseType === 'blob' ? res.blob() : res.json()) as Promise<T>

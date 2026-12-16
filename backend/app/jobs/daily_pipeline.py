@@ -213,13 +213,31 @@ def run_now(
     emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
     _invalidate("instruments")
 
+    # ETF 维表跟着个股维表一起刷新, 不受 pipeline_pull_etf 门控: 实时落盘按维表把快照
+    # 分成股票/ETF 两族, 维表滞后时新上市 ETF 会被当成股票写进 kline_daily, 而个股日K
+    # 同步永不覆盖这些行 → 分区永久停在「盘中快照未定版」, 把整族计算一起阻断
+    # (2026-12-03/04/07 累积的孤儿行即由此而来)。
+    try:
+        etf_inst_rows = index_sync.sync_etf_instruments(repo)
+        if etf_inst_rows > 0:
+            _invalidate("etf_instruments")
+        emit("sync_instruments", 8, f"ETF 维表同步完成,{etf_inst_rows} 只")
+    except Exception as e:  # noqa: BLE001 — 维表刷新失败沿用上一份, 不影响后续日K阶段
+        logger.warning("ETF 维表同步失败 (沿用上一份维表): %s", e)
+
     emit("resolve_universe", 9, "解析标的池…")
     universe = _resolve_universe(capset, repo)
     emit("resolve_universe", 10, f"标的池规模:{len(universe)} 只")
 
     # 已知异常不能先进入指标计算, 再在末尾才报失败。修补与自检页面共用链路。
+    # 但修补失败只能软失败: 历史坏日取不到数时, 仍必须让下面的日K同步把当天定版,
+    # 否则盘中快照天天堆积, 阻断面从几只股票扩大成全市场 (2026-12-15 看板全量 409)。
     from app.services.integrity_check import repair_known_data
-    repair_known_data(repo, capset, on_progress=emit)
+    try:
+        repair_known_data(repo, capset, on_progress=emit)
+    except Exception as e:  # noqa: BLE001 — 终态仍由管道末尾的 PipelineStageError 反映
+        logger.warning("integrity: 已知异常修补未完成, 继续当日日K定版: %s", e)
+        stage_errors.append(f"integrity_repair: {e}")
 
     # Step 1: 日 K 同步
     #   override_start_date 传入 → 强制 batch 拉取 [override_start_date ~ today] (数据修正)

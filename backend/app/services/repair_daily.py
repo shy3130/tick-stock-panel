@@ -43,17 +43,76 @@ def plan_daily_repair(issues) -> list[DailyRepairTarget]:
             for (asset, day), symbols in sorted(grouped.items())]
 
 
+def _stage_repair_target(repo, capset, target: DailyRepairTarget, staging: Path,
+                         emit: Callable, *, index: int, total: int) -> list[str]:
+    """取数、校验并暂存一个日期, 返回可清理的非交易遗留股票。
+
+    不触碰正式分区; 失败即抛, 由调用方决定隔离粒度。
+    """
+    import polars as pl
+
+    from app.repository import daily_dirname
+    from app.services import daily_health, data_integrity, kline_sync
+
+    if target.symbols is None:
+        symbols, required = repo.daily_repair_universe(target.asset_type, target.day)
+    else:
+        symbols, required = list(target.symbols), set(target.symbols)
+    emit("sync_daily", int(45 * index / max(total, 1)),
+         f"获取 {target.day} {daily_health.ASSET_LABELS[target.asset_type]}日K ({len(symbols)} 只)")
+
+    def progress(cur, total_batches, *args):
+        emit("sync_daily", int(45 * index / max(total, 1)),
+             f"获取 {target.day} 日K批次 {cur}/{total_batches}",
+             stage_pct=int(100 * cur / total_batches) if total_batches else 0)
+
+    frames = []
+    for incoming in kline_sync.iter_daily_frames(
+        symbols, capset, start_time=datetime.combine(target.day, datetime.min.time(), tzinfo=CN_TZ),
+        end_time=datetime.combine(target.day, datetime.max.time(), tzinfo=CN_TZ), asset_type=target.asset_type,
+        on_chunk_done=progress,
+    ):
+        if incoming.is_empty():
+            continue
+        if not {"symbol", "date"}.issubset(incoming.columns):
+            raise ValueError("数据源返回的日K缺少股票或日期字段")
+        incoming = incoming.with_columns(pl.col("date").cast(pl.Date, strict=False), pl.col("symbol").cast(pl.String))
+        incoming = incoming.filter((pl.col("date") == target.day) & pl.col("symbol").is_in(symbols))
+        if not incoming.is_empty():
+            if not data_integrity.invalid_daily_rows(incoming, target.day).is_empty():
+                raise ValueError(f"数据源返回的 {target.day} 日K仍异常, 未写入正式数据")
+            frames.append(incoming)
+    frame = (pl.concat(frames, how="diagonal_relaxed").unique(subset=["symbol", "date"], keep="last")
+             if frames else pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date}))
+    missing = required - set(frame["symbol"].to_list())
+    confirmed = repo.daily_repair_nontrading_symbols(target.asset_type, target.day, sorted(missing))
+    unresolved = missing - confirmed
+    if unresolved or (frame.is_empty() and not confirmed):
+        codes = ", ".join(sorted(unresolved)[:10])
+        if not frames:
+            raise ValueError(f"数据源未返回 {target.day} 的修补日K ({codes}), "
+                             "且无法确认原记录为非交易记录。请核对日K数据源的历史覆盖和权限, 原数据保持不变")
+        raise ValueError(f"{target.day} 缺少修补股票: {codes}, 原数据保持不变")
+    part = staging / daily_dirname(target.asset_type) / f"date={target.day}"
+    part.mkdir(parents=True, exist_ok=True)
+    frame.write_parquet(part / "part.parquet")
+    if not frame.is_empty() and data_integrity.inspect_daily_partition(staging, daily_dirname(target.asset_type), target.day):
+        raise ValueError(f"数据源返回的 {target.day} 日K未通过复检, 未写入正式数据")
+    return sorted(confirmed)
+
+
 def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progress=None) -> dict:
-    """精准修补编排: 所有源数据先暂存校验, 再写原始日K, 最后重算并发布依赖。
+    """精准修补编排: 源数据按日暂存校验, 再写原始日K, 最后重算并发布依赖。
 
     普通同步/旧的手动范围回补仍调用原有管道。本入口只处理已经确认的异常,
     直接组合正式取数、仓库和指标函数, 不启动无关维表/分钟/除权/模拟盘流程。
+    单个日期修补失败只保留该日阻断项, 返回值里的 failed_targets 说明原因。
     """
     import polars as pl
 
     from app.indicators.pipeline import recompute_daily_symbols
     from app.repository import daily_dirname
-    from app.services import daily_health, data_integrity, kline_sync
+    from app.services import daily_health, data_integrity
 
     root = Path(repo.store.data_dir)
     targets = plan_daily_repair(issues)
@@ -65,56 +124,31 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             on_progress(stage, pct, message, stage_pct=stage_pct)
 
     try:
-        # 未完成全部取数和校验前, 正式日K/enriched 均保持原样。
+        # 取数与校验按日隔离: 一个坏日取不到数不能带走其他坏日, 否则修补会把整批日K
+        # 一起卡死, 而失败的修补又挡在当天定版之前 (2026-12-15 看板全量 409)。
+        # 已取到的分区仍然先全部暂存校验、再统一写入正式数据。
+        staged: list[DailyRepairTarget] = []
+        failures: list[dict] = []
+        first_error: Exception | None = None
         for i, target in enumerate(targets):
-            label = daily_health.ASSET_LABELS[target.asset_type]
             repo.validate_daily_repair_target(target.asset_type, target.day)
-            if target.symbols is None:
-                symbols, required = repo.daily_repair_universe(target.asset_type, target.day)
-            else:
-                symbols, required = list(target.symbols), set(target.symbols)
-            emit("sync_daily", int(45 * i / max(len(targets), 1)),
-                 f"获取 {target.day} {label}日K ({len(symbols)} 只)")
+            try:
+                removals[target] = _stage_repair_target(
+                    repo, capset, target, staging, emit, index=i, total=len(targets))
+            except Exception as exc:  # noqa: BLE001 — 单日失败保留其阻断项, 不影响其他日期
+                logger.warning("日K修补未完成 %s %s: %s", target.asset_type, target.day, exc)
+                if first_error is None:
+                    first_error = exc
+                failures.append({
+                    "asset_type": target.asset_type, "day": target.day.isoformat(),
+                    "symbols": list(target.symbols or ()), "error": str(exc),
+                })
+                continue
+            staged.append(target)
+        if not staged and first_error is not None:
+            raise first_error  # 一个日期都没修好 → 与原行为一致, 直接把原因抛给调用方
 
-            def progress(cur, total, *args, target_day=target.day, target_index=i):
-                emit("sync_daily", int(45 * target_index / max(len(targets), 1)),
-                     f"获取 {target_day} 日K批次 {cur}/{total}", stage_pct=int(100 * cur / total) if total else 0)
-
-            frames = []
-            for incoming in kline_sync.iter_daily_frames(
-                symbols, capset, start_time=datetime.combine(target.day, datetime.min.time(), tzinfo=CN_TZ),
-                end_time=datetime.combine(target.day, datetime.max.time(), tzinfo=CN_TZ), asset_type=target.asset_type,
-                on_chunk_done=progress,
-            ):
-                if incoming.is_empty():
-                    continue
-                if not {"symbol", "date"}.issubset(incoming.columns):
-                    raise ValueError("数据源返回的日K缺少股票或日期字段")
-                incoming = incoming.with_columns(pl.col("date").cast(pl.Date, strict=False), pl.col("symbol").cast(pl.String))
-                incoming = incoming.filter((pl.col("date") == target.day) & pl.col("symbol").is_in(symbols))
-                if not incoming.is_empty():
-                    if not data_integrity.invalid_daily_rows(incoming, target.day).is_empty():
-                        raise ValueError(f"数据源返回的 {target.day} 日K仍异常, 未写入正式数据")
-                    frames.append(incoming)
-            frame = (pl.concat(frames, how="diagonal_relaxed").unique(subset=["symbol", "date"], keep="last")
-                     if frames else pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date}))
-            missing = required - set(frame["symbol"].to_list())
-            confirmed = repo.daily_repair_nontrading_symbols(target.asset_type, target.day, sorted(missing))
-            unresolved = missing - confirmed
-            if unresolved or (frame.is_empty() and not confirmed):
-                codes = ", ".join(sorted(unresolved)[:10])
-                if not frames:
-                    raise ValueError(f"数据源未返回 {target.day} 的修补日K ({codes}), "
-                                     "且无法确认原记录为非交易记录。请核对日K数据源的历史覆盖和权限, 原数据保持不变")
-                raise ValueError(f"{target.day} 缺少修补股票: {codes}, 原数据保持不变")
-            removals[target] = sorted(confirmed)
-            part = staging / daily_dirname(target.asset_type) / f"date={target.day}"
-            part.mkdir(parents=True, exist_ok=True)
-            frame.write_parquet(part / "part.parquet")
-            if not frame.is_empty() and data_integrity.inspect_daily_partition(staging, daily_dirname(target.asset_type), target.day):
-                raise ValueError(f"数据源返回的 {target.day} 日K未通过复检, 未写入正式数据")
-
-        for i, target in enumerate(targets):
+        for i, target in enumerate(staged):
             emit("sync_daily", 45 + int(10 * i / max(len(targets), 1)), f"写入已校验的 {target.day} 修补日K")
             table = daily_dirname(target.asset_type)
             frame = pl.read_parquet(staging / table / f"date={target.day}/part.parquet", glob=False)
@@ -131,7 +165,11 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             repo.refresh_view(table, parquet_glob(root / table))
 
         # 每只股票各自的最早异常日起点; 只有无法定位的整日异常才扩大到整类资产。
-        handled = {(data_integrity.TABLE_FAMILY[i.table], i.day.isoformat()) for i in issues}
+        # 只承认真正写入并复检通过的日期, 取数失败的日期必须继续阻断下游计算;
+        # 原始日K已校验、仅待重算的异常不经取数循环, 仍按原计划纳入。
+        handled = {(target.asset_type, target.day.isoformat()) for target in staged}
+        handled |= {(data_integrity.TABLE_FAMILY[i.table], i.day.isoformat()) for i in issues
+                    if i.kind in {"recompute", "unconfirmed"}}
         entries = [e for e in daily_health.snapshot(root)["entries"]
                    if (e["asset_type"], e["day"]) in handled]
         assets = {asset for asset, _ in handled}
@@ -161,9 +199,11 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
 
         _refresh_repair_dependents(repo, entries, assets, emit)
         for asset in assets:
-            day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
-            daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
-        return {"repaired_partitions": len(targets)}
+            days = [date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset]
+            if not days:
+                continue
+            daily_health.complete(root, asset, start=min(days), symbols=None, days=handled_days[asset])
+        return {"repaired_partitions": len(staged), "failed_targets": failures}
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

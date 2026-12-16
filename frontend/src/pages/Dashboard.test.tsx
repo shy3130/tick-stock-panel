@@ -5,7 +5,8 @@
 // 旧判定把 null 一律当 trading_days=0, 导致升级后有数据的老用户打开客户端
 // 即被误弹"当前暂无数据 / 立即获取数据"引导卡与欢迎弹窗。
 import { describe, expect, it } from 'vitest'
-import { resolveHasNoData } from './Dashboard'
+import { resolveBoardBlocked, resolveHasNoData } from './Dashboard'
+import { ApiError } from '@/lib/api'
 import type { DataStatus } from '@/lib/api'
 
 function ds(partial: Partial<DataStatus>): DataStatus {
@@ -83,5 +84,24 @@ describe('resolveHasNoData', () => {
       enriched: undefined,
     })
     expect(resolveHasNoData(s)).toBe(false)
+  })
+})
+
+// 日K闸门阻断态 — 回归复现: 后端 409 daily_integrity 时旧页面停在"加载市场看板…"
+// 转圈并连弹重复红条, 用户看不到这是数据未就绪、也没有去数据页处理的入口。
+describe('resolveBoardBlocked', () => {
+  const blocked = new ApiError('股票日K在 2026-12-03 有未完成修补或重算', 409, undefined, 'daily_integrity')
+
+  it('409 daily_integrity 且无数据 → 阻断态', () => {
+    expect(resolveBoardBlocked(blocked, false)).toBe(true)
+  })
+
+  it('已有上一份看板数据 → 不整页替换 (§7 保留上一份有效数据)', () => {
+    expect(resolveBoardBlocked(blocked, true)).toBe(false)
+  })
+
+  it('普通失败 / 无错误 → 不算阻断态', () => {
+    expect(resolveBoardBlocked(new ApiError('boom', 500), false)).toBe(false)
+    expect(resolveBoardBlocked(undefined, false)).toBe(false)
   })
 })
