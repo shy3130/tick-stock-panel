@@ -82,6 +82,9 @@ ALLOWED_FIELDS: frozenset[str] = frozenset({
     "rsi_6", "rsi_14", "rsi_24",
     # 异动偏离 (交易所异动规则口径, 运行时列)
     "deviate_3d", "deviate_10d", "deviate_30d",
+    # 价均偏离 (运行时列, 仅监控评估注入: 现价/当日累计VWAP - 1, 小数;
+    # enriched 持久层不产出该列, 日线/回测路径缺列自动跳过)
+    "vwap_dev",
 })
 
 # 运算符 → Polars 表达式构造器（输入 col_expr, value）

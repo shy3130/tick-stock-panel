@@ -261,8 +261,14 @@ def validate(rule: dict) -> None:
                     raise ValueError(f"第 {i+1} 个条件: 阈值字段 {field!r} 不在白名单")
                 if not isinstance(c.get("value"), (int, float)):
                     raise ValueError(f"第 {i+1} 个条件: value 必须是数字")
+                if field == "vwap_dev" and rule.get("asset_type", "stock") != "stock":
+                    raise ValueError("价均偏离(vwap_dev) 仅支持个股 (由股票实时快照注入, ETF/指数无该列)")
             else:
                 raise ValueError(f"第 {i+1} 个条件: op {op!r} 非法 (应为 truth 或 {OPS})")
+        # 边沿触发: 条件从不满足→满足的跳变时告警一次 (回落再进入才再发),
+        # 替代 cooldown 轮询复读。仅条件类规则支持。
+        if not isinstance(rule.get("edge_trigger", False), bool):
+            raise ValueError("edge_trigger 必须是布尔值")
 
     # scope 校验
     if rule.get("scope", "symbols") not in SCOPES:
@@ -300,6 +306,11 @@ def normalize(rule: dict) -> dict:
     r = dict(rule)
     r.setdefault("enabled", True)
     r.setdefault("asset_type", "stock")
+    # 边沿触发仅条件类规则 (signal/price/market) 有意义, 其余类型一律落回 False
+    if r.get("type") not in ("signal", "price", "market"):
+        r["edge_trigger"] = False
+    else:
+        r.setdefault("edge_trigger", False)
     # sector/abnormal 默认全市场 (sector 随后强制 all; abnormal 支持指定标的)
     r.setdefault("scope", "all" if r.get("type") in {"sector", "abnormal", "volume_delta"} else "symbols")
     r.setdefault("symbols", [])

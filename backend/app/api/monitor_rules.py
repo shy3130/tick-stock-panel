@@ -108,6 +108,9 @@ class RuleModel(BaseModel):
     conditions: list[ConditionModel] = []
     logic: str = "and"        # and | or
     cooldown_seconds: int = 3600
+    # 边沿触发 (signal/price/market): 条件从不满足→满足跳变时告警一次,
+    # 回落再进入才再发; 与 cooldown 轮询复读互斥。
+    edge_trigger: bool = False
     # date 类型 (日期提醒): 纯日历窗口, 无 conditions
     remind_date: str | None = None   # YYYY-MM-DD
     lead_days: int = 0               # 提前 N 天进入提醒窗口
@@ -143,9 +146,11 @@ def get_options(request: Request):
         load_all as load_csg,
     )
 
-    # 阈值字段 (带中文标签)
+    # 阈值字段 (带中文标签)。vwap_dev 是监控评估期注入的运行时列
+    # (enriched 持久层不产出), 标签单独补, 不伪装成指标列。
+    runtime_field_labels = {"vwap_dev": "价均偏离(现价/当日VWAP-1, 小数)"}
     threshold_fields = [
-        {"key": f, "label": ENRICHED_COLUMNS.get(f, f)}
+        {"key": f, "label": ENRICHED_COLUMNS.get(f) or runtime_field_labels.get(f, f)}
         for f in sorted(ALLOWED_FIELDS)
     ]
     # 盘中信号列 (布尔, 用于 op=truth); 日线信号列已全部定义驱动 → custom_signals
