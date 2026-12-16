@@ -1579,8 +1579,10 @@ class QuoteService:
                             eval_df = self._inject_sealed_vol(enriched_today, enriched_date)
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
-                        # 价均偏离运行时列: 有规则引用才注入 (无规则时零成本跳过)
-                        if engine.uses_vwap_dev("stock"):
+                        # 价均偏离运行时列: 有规则引用才注入 (无规则时零成本跳过)。
+                        # getattr 防御: 测试/嵌入式场景的鸭子类型引擎可能未带该方法
+                        uses_vwap_dev = getattr(engine, "uses_vwap_dev", None)
+                        if callable(uses_vwap_dev) and uses_vwap_dev("stock"):
                             eval_df = self._inject_vwap_dev(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
                         rule_events = engine.evaluate(eval_df, asset_type="stock", rule_types=rule_types)
