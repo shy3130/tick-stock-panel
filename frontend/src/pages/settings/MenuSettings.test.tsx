@@ -8,7 +8,7 @@ import { api, type Preferences } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { useQuery } from '@tanstack/react-query'
 import { SettingsMenuSettingsPanel } from './MenuSettings'
-import type { NavLayout } from '@/lib/navLayout'
+import { navPageIds, type NavLayout } from '@/lib/navLayout'
 
 vi.mock('@/extensions/registry', () => ({ getFrontendExtensionNavigation: () => [] }))
 vi.mock('@/lib/useSharedQueries', () => ({ usePreferences: () => useQuery({ queryKey: QK.preferences, queryFn: api.preferences }) }))
@@ -24,6 +24,7 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
   const prefs = { nav_order: ['/', '/watchlist', '/screener'], nav_hidden: [], nav_layout: null } as unknown as Preferences
   client.setQueryData(QK.preferences, prefs)
+  client.setQueryData(QK.analysisMenus, { items: [] })
   vi.spyOn(api, 'preferences').mockResolvedValue(prefs)
   vi.spyOn(api, 'analysisMenus').mockResolvedValue({ items: [] })
   vi.spyOn(api, 'saveNavLayout').mockImplementation(async (nav_layout, nav_hidden) => ({ nav_layout, nav_hidden, nav_order: [] }))
@@ -127,6 +128,67 @@ it('preserves unavailable plugin references when saving unrelated changes', asyn
   expect(host.textContent).toContain('页面暂不可用，归属已保留')
   await createGroup(); await click('保存布局')
   expect(vi.mocked(api.saveNavLayout).mock.calls[0][0]?.items).toContainEqual(layout.items[1])
+})
+
+it('removes only a selected unavailable page and its hidden flag alongside other draft changes', async () => {
+  const id = '/custom/big-order'
+  client.setQueryData(QK.preferences, { nav_layout: null, nav_order: ['/', id, '/offline'], nav_hidden: [id, '/offline'] })
+  const deleteSource = vi.spyOn(api, 'pageAdminDeleteSourceExtension')
+  const uninstall = vi.spyOn(api, 'extPagesDelete')
+  await mount()
+  const group = await createGroup()
+  await moveWatchlist(group)
+  expect(host.querySelector('[data-nav-id="/watchlist"] button[aria-label^="移除记录"]')).toBeNull()
+  await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="移除记录 ${id}"]`)!.click())
+  expect(host.textContent).toContain('待移除，保存布局后生效')
+  expect(host.textContent).toContain('待移除 1 条菜单记录')
+  expect(api.saveNavLayout).not.toHaveBeenCalled()
+  await click('撤销移除')
+  expect(host.textContent).not.toContain('待移除')
+  expect(host.querySelector<HTMLSelectElement>('[aria-label="移动自选到"]')?.value).toBe(group)
+  expect(host.querySelector(`[aria-label="显示${id}"]`)).not.toBeNull()
+  await act(async () => host.querySelector<HTMLButtonElement>(`[aria-label="移除记录 ${id}"]`)!.click())
+  await click('保存布局')
+  const [saved, hidden] = vi.mocked(api.saveNavLayout).mock.calls[0]
+  expect(saved?.items.flatMap(navPageIds)).not.toContain(id)
+  expect(saved?.items.flatMap(navPageIds)).toContain('/offline')
+  expect(saved?.items.find(x => x.id === group)).toMatchObject({ children: [{ type: 'page', id: '/watchlist' }] })
+  expect(hidden).toEqual(['/offline'])
+  expect(deleteSource).not.toHaveBeenCalled()
+  expect(uninstall).not.toHaveBeenCalled()
+})
+
+it('can undo removal of a grouped page or retry after a failure without deleting its empty group', async () => {
+  const group = { type: 'group', id: 'group:tools', label: '工具', children: [{ type: 'page', id: '/custom/big-order' }] }
+  client.setQueryData(QK.preferences, { nav_layout: { v: 1, items: [group] }, nav_hidden: [] })
+  vi.mocked(api.saveNavLayout).mockRejectedValueOnce(new Error('保存失败，请重试'))
+  await mount()
+  await click('移除记录')
+  await click('撤销修改')
+  expect(host.textContent).not.toContain('待移除')
+  await click('移除记录')
+  await click('保存布局')
+  expect(host.querySelector('[role=alert]')?.textContent).toContain('保存失败')
+  expect(host.textContent).toContain('待移除')
+  await click('保存布局')
+  expect(vi.mocked(api.saveNavLayout).mock.calls[1][0]?.items).toContainEqual({ ...group, children: [] })
+})
+
+it('preserves a missing page if it registers again before save, even when disabled', async () => {
+  const id = '/analysis/auction'
+  client.setQueryData(QK.preferences, { nav_layout: null, nav_order: ['auction'], nav_hidden: ['auction'] })
+  await mount()
+  await click('移除记录')
+  await act(async () => {
+    client.setQueryData(QK.analysisMenus, { items: [{ id: 'auction', label: '竞价', visible: false }] })
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
+  expect(host.textContent).toContain('页面已停用')
+  expect(host.querySelector('button[aria-label^="移除记录"]')).toBeNull()
+  await createGroup(); await click('保存布局')
+  const [saved, hidden] = vi.mocked(api.saveNavLayout).mock.calls[0]
+  expect(saved?.items.flatMap(navPageIds)).toContain(id)
+  expect(hidden).toEqual([id])
 })
 
 it('creates groups on HTTP installations without crypto.randomUUID', async () => {
