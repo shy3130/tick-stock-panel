@@ -23,7 +23,7 @@ export function useFinancialStatus() {
 export function financialMetricsQueryOptions(symbol?: string) {
   return {
     queryKey: FINANCIAL_QK.metrics(symbol),
-    queryFn: () => api.financialMetrics(symbol),
+    queryFn: ({ meta }: { meta?: Record<string, unknown> } = {}) => api.financialMetrics(symbol, meta?.quiet === true),
     staleTime: 300_000,
   }
 }

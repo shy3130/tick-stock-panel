@@ -80,6 +80,7 @@ export interface DailyChartProps {
   indicatorRows?: readonly object[]
   /** Successful quote refreshes also invalidate offscreen indicator warmup. */
   indicatorRevision?: string | number
+  indicatorSource?: string
   customIndicatorValues?: IndicatorEvaluation
   customVolumeCompare?: Record<string, VolumeCompareSettings>
   periodCode?: number

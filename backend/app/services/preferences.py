@@ -51,6 +51,7 @@ def data_source_stamp() -> tuple:
     data.pop("last_fetch_ms", None)
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_prefetch", None)
     data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
     data.pop("screener_result_columns", None)
@@ -215,6 +216,11 @@ def valid_stock_preview_daily_bars(value: object) -> bool:
 def get_stock_preview_daily_bars() -> int:
     value = load().get("stock_preview_daily_bars")
     return value if valid_stock_preview_daily_bars(value) else 60
+
+
+def get_stock_preview_prefetch() -> bool:
+    # 旧配置沿用原有的邻股预取行为。
+    return load().get("stock_preview_prefetch") is not False
 
 
 BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(

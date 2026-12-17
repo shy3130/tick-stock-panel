@@ -594,6 +594,8 @@ def _validate_json_object(payload: bytes, *, what: str) -> dict:
 
 def _validate_preferences(payload: bytes) -> dict:
     document = _validate_json_object(payload, what="偏好设置 ")
+    if "stock_preview_prefetch" in document and not isinstance(document["stock_preview_prefetch"], bool):
+        raise ConfigBackupError("相邻股票预加载开关必须为布尔值")
     if "stock_preview_daily_bars" in document:
         from app.services.preferences import valid_stock_preview_daily_bars
 

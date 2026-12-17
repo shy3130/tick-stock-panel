@@ -629,6 +629,38 @@ def test_stock_preview_bars_persist_and_roundtrip_in_config_backup(src_env, tmp_
         assert client.get(path).json()[field] == 85
 
 
+def test_stock_preview_prefetch_persists_and_roundtrips(src_env, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import settings as settings_api
+    from app.services import preferences
+
+    monkeypatch.setattr(settings_api, "_realtime_allowed", lambda: False)
+    monkeypatch.setattr(settings_api, "_minute_history_days", lambda: None)
+    app = FastAPI()
+    app.include_router(settings_api.router)
+    path = "/api/settings/preferences"
+    field = "stock_preview_prefetch"
+    stamp = preferences.data_source_stamp()
+    with TestClient(app) as client:
+        assert client.get(path).json()[field] is True
+        for invalid in (0, 1, "false"):
+            assert client.put(f"{path}/stock-preview", json={field: invalid}).status_code == 422
+        assert client.put(f"{path}/stock-preview", json={field: False}).json() == {field: False}
+        client.put(f"{path}/stock-preview", json={"stock_preview_daily_bars": 85}).raise_for_status()
+        preferences._invalidate_cache()
+        assert client.get(path).json()[field] is False
+        assert preferences.data_source_stamp() == stamp
+        archive, _ = config_backup.build_backup(categories=["preferences"])
+        assert client.put(f"{path}/stock-preview", json={field: True}).json() == {field: True}
+        config_backup.apply_archive(archive)
+        assert client.get(path).json()[field] is False
+
+    with pytest.raises(config_backup.ConfigBackupError, match="相邻股票预加载"):
+        config_backup._validate_preferences(json.dumps({field: "false"}).encode())
+
+
 def test_stock_preview_bars_reject_invalid_backup_before_merging(src_env):
     from app.services import preferences
 

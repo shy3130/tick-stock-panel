@@ -2572,6 +2572,8 @@ export type StockPreviewSidePrefs = Pick<StockPreviewPeriodsPref, 'side_panel' |
 export interface Preferences {
   /** 个股详情日 K 首屏显示根数 */
   stock_preview_daily_bars?: number
+  /** 个股详情预加载相邻股票，默认开启 */
+  stock_preview_prefetch?: boolean
   /** 个股详情周期与布局配置 */
   stock_preview_periods?: StockPreviewPeriodsPref
   stock_info_bar_layout?: StockInfoBarLayout | null
@@ -3098,9 +3100,10 @@ export const api = {
     }),
   updateStockPreviewPreferences: (patch: {
     stock_preview_daily_bars?: number
+    stock_preview_prefetch?: boolean
     stock_preview_periods?: StockPreviewPeriodsPref | StockPreviewSidePrefs
   }) =>
-    request<{ stock_preview_daily_bars?: number; stock_preview_periods?: StockPreviewPeriodsPref }>(
+    request<Pick<Preferences, 'stock_preview_daily_bars' | 'stock_preview_prefetch' | 'stock_preview_periods'>>(
       '/api/settings/preferences/stock-preview',
       { method: 'PUT', body: JSON.stringify(patch), quiet: true },
     ),
@@ -3682,14 +3685,14 @@ export const api = {
   redetectCapabilities: () =>
     request<CapabilitiesResponse>('/api/capabilities/redetect', { method: 'POST' }),
 
-  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal, compact = false) =>
+  klineDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }, extColumns?: string, signal?: AbortSignal, compact = false, quiet = false) =>
     request<KlineDailyResponse>(
       (dateRange
         ? `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&start_date=${dateRange.start}&end_date=${dateRange.end}`
         : `/api/kline/daily?symbol=${encodeURIComponent(symbol)}&days=${days}`)
       + (extColumns ? `&ext_columns=${encodeURIComponent(extColumns)}` : '')
       + (compact ? '&compact=true' : ''),
-      signal ? { signal } : undefined,
+      { signal, quiet },
     ),
   klineDailyLatest: (symbol: string) =>
     request<KlineDailyLatestResponse>(
@@ -3718,7 +3721,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(symbols),
     }),
-  klineMinute: (symbol: string, date?: string, live?: boolean, signal?: AbortSignal) =>
+  klineMinute: (symbol: string, date?: string, live?: boolean, signal?: AbortSignal, quiet = false) =>
     request<{
       symbol: string
       name?: string
@@ -3735,9 +3738,9 @@ export const api = {
       prev_close?: number | null
     }>(
       `/api/kline/minute?symbol=${encodeURIComponent(symbol)}${date ? `&date=${date}` : ''}${live ? '&live=1' : ''}`,
-      signal ? { signal } : undefined,
+      { signal, quiet },
     ),
-  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal, asOf?: string) =>
+  klineMinuteRange: (symbol: string, days = 10, signal?: AbortSignal, asOf?: string, quiet = false) =>
     request<{
       symbol: string
       name?: string
@@ -3747,7 +3750,7 @@ export const api = {
       source: 'local' | 'none'
     }>(
       `/api/kline/minute-range?symbol=${encodeURIComponent(symbol)}&days=${days}${asOf ? `&as_of=${encodeURIComponent(asOf)}` : ''}`,
-      signal ? { signal } : undefined,
+      { signal, quiet },
     ),
   indexDaily: (symbol: string, days = 120, dateRange?: { start: string; end: string }) =>
     request<{
@@ -4808,9 +4811,10 @@ export const api = {
   financialStatus: () =>
     request<FinancialStatus>('/api/financials/status'),
 
-  financialMetrics: (symbol?: string) =>
+  financialMetrics: (symbol?: string, quiet = false) =>
     request<{ data: FinancialMetricRecord[] }>(
       `/api/financials/metrics${symbol ? `?symbol=${encodeURIComponent(symbol)}` : ''}`,
+      { quiet },
     ),
 
   financialIncome: (symbol?: string) =>

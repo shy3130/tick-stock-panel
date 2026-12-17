@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 're
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
+import { chartSourceKey } from '@/lib/chartIndicatorQuery'
 import { QK } from '@/lib/queryKeys'
 import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
@@ -179,7 +180,7 @@ export function StockIntradayChart({
           <Chart
             alignedLayout={alignedLayout}
             {...(customChart ? { chartNotice: partialNotice } : {})}
-            {...(customChart ? { indicatorRevision: minute.dataUpdatedAt } : {})}
+            {...(customChart ? { indicatorSource: chartSourceKey(minute.data?.rows, minute.dataUpdatedAt, date ?? undefined) } : {})}
             assetType={minute.data?.asset_type}
             symbol={symbol}
             data={minuteRows}

@@ -705,6 +705,7 @@ def get_preferences() -> dict:
         "webhook_default_channels": preferences.get_webhook_default_channels(),
         "minute_intraday_refresh": preferences.get_minute_intraday_refresh(),
         "stock_preview_daily_bars": preferences.get_stock_preview_daily_bars(),
+        "stock_preview_prefetch": preferences.get_stock_preview_prefetch(),
         "stock_preview_periods": preferences.get_stock_preview_periods(),
         "stock_info_bar_layout": preferences.load().get("stock_info_bar_layout"),
         "minute_intraday_refresh_interval": preferences.get_minute_intraday_refresh_interval(),
@@ -1138,6 +1139,7 @@ def update_screener_column_profiles(req: screener_column_profiles.ColumnProfiles
 
 
 class StockPreviewPrefsIn(BaseModel):
+    stock_preview_prefetch: bool | None = Field(default=None, strict=True)
     stock_preview_daily_bars: int | None = Field(
         default=None, strict=True, ge=1, le=STOCK_PREVIEW_DAILY_BARS_MAX
     )
@@ -1146,12 +1148,14 @@ class StockPreviewPrefsIn(BaseModel):
 
 @router.put("/preferences/stock-preview")
 def update_stock_preview_preferences(req: StockPreviewPrefsIn) -> dict:
-    """保存个股详情默认配置（日 K 首屏根数与周期配置）。"""
+    """保存个股详情默认配置（日 K 首屏根数、邻股预加载与周期配置）。"""
     from app.services import preferences
 
     updates: dict = {}
     if req.stock_preview_daily_bars is not None:
         updates["stock_preview_daily_bars"] = req.stock_preview_daily_bars
+    if req.stock_preview_prefetch is not None:
+        updates["stock_preview_prefetch"] = req.stock_preview_prefetch
     with preferences.mutation():
         if req.stock_preview_periods is not None:
             periods = req.stock_preview_periods
