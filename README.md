@@ -13,7 +13,7 @@
 
 [![Build: Docker CI](https://github.com/shy3130/tick-stock-panel/actions/workflows/docker.yml/badge.svg)](https://github.com/shy3130/tick-stock-panel/actions/workflows/docker.yml) [![Test: Backend + Frontend](https://github.com/shy3130/tick-stock-panel/actions/workflows/ci.yml/badge.svg)](https://github.com/shy3130/tick-stock-panel/actions/workflows/ci.yml) [![GitHub stars](https://img.shields.io/github/stars/shy3130/tick-stock-panel?style=social)](https://github.com/shy3130/tick-stock-panel/stargazers)
 
-[![TSP 工作台 MIT](https://img.shields.io/badge/TSP_Workbench-MIT-7C65A8?style=flat-square)](./LICENSE) [![CPython 3.11、3.12、3.13、3.14](https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/) [![Node 20+](https://img.shields.io/badge/Node.js-20+-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![React 18](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/) [![Polars 1.44](https://img.shields.io/badge/Polars-1.44-6f42c1?style=flat-square)](./backend/pyproject.toml)
+[![TSP 工作台 MIT](https://img.shields.io/badge/TSP_Workbench-MIT-7C65A8?style=flat-square)](./LICENSE) [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white "当前支持标准 CPython 3.11 至 3.14")](https://www.python.org/) [![Node 20+](https://img.shields.io/badge/Node.js-20+-339933?style=flat-square&logo=nodedotjs&logoColor=white)](https://nodejs.org/) [![React 18](https://img.shields.io/badge/React-18-61DAFB?style=flat-square&logo=react&logoColor=black)](https://react.dev/) [![Polars 1.44](https://img.shields.io/badge/Polars-1.44-6f42c1?style=flat-square)](./backend/pyproject.toml)
 
 [赞助商](#sponsors)　 [为什么做 TSP](#why-tsp)　 [核心功能](#features)　 **[快速开始](#quick-start)**　 [界面预览](#screenshots)　 [整体架构](#architecture)　 [扩展与导入](#extensions)　 [AI 接入](./docs/ai-integration.md)　 [交流群](#community-group)
 
@@ -24,6 +24,13 @@
 <a id="sponsors"></a>
 
 ## 赞助支持
+
+<p align="center">
+  <a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme" target="_blank" rel="noopener noreferrer">
+    <img src="docs/sponsors/modelgo-banner-zh.png" alt="ModelGo — 一个 API Key，畅用全球好模型。DeepSeek V4.1 Flash 1214 注册享 5 折，首充最高奖励 25 美元" width="100%">
+  </a><br>
+  <strong>感谢 <a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">ModelGo</a> 赞助本项目！</strong> ModelGo 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和最新的图片、语音、视频多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 <strong><a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">注册即享 DeepSeek V4.1 Flash 1214 最新版 5 折，首次充值最高还可享 25 美元奖励&nbsp;→</a></strong>
+</p>
 
 <p align="center">
   <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="noopener noreferrer">
