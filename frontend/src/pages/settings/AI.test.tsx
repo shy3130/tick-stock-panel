@@ -223,6 +223,7 @@ it('keeps Modelflare and RunningHub after ModelGo and tests Modelflare with its 
   expect(modelflare.textContent).toContain('Modelflare')
   expect(modelflare.textContent).toContain('优惠')
   expect(runningHub.textContent).toContain('RunningHub')
+  expect(runningHub.textContent).toContain('优惠')
   expect(runningHub.getAttribute('aria-pressed')).toBe('true')
   await act(async () => modelflare.click())
 
@@ -285,6 +286,7 @@ it('offers the x6.ai preset and keeps an existing Kimi configuration available u
   expect(cards.find(card => card.getAttribute('aria-pressed') === 'true')?.textContent).toBe('自定义')
   expect(baseUrl.value).toBe('https://api.moonshot.cn/v1')
   expect(x6).toBeDefined()
+  expect(x6?.textContent).toContain('优惠')
   await act(async () => x6!.click())
 
   expect(baseUrl.value).toBe('https://api.x6.ai/v1')
