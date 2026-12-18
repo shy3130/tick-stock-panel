@@ -740,7 +740,7 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
             "rule_name": "",
             "strategy_id": None,
             "symbol": symbol,
-            "name": "",
+            "name": _instrument_name(symbol, data_dir),
             "message": f"{label}{'买入' if side == 'buy' else '卖出'} {symbol} {qty}股 @ {price:.3f} (费 {fee:.2f})",
             "price": price,
             "change_pct": 0,
@@ -786,30 +786,51 @@ def day_fill_events(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_
     盘中即时成交走 evaluate_intraday 返回值, 不经过本函数。
     """
     return [
-        _fill_event(f, account_id)
+        _fill_event(f, account_id, data_dir)
         for f in load_fills(data_dir, account_id)
         if f.get("date") == day and f.get("kind") == "fill"
     ]
 
 
-def _fill_event(fill: dict, account_id: str) -> dict:
+def _fill_event(fill: dict, account_id: str, data_dir: Path | None = None) -> dict:
     """成交台账行 → 推送事件。字段对齐监控告警 (AlertEvent), 供 SSE toast /
     语音播报 / 系统通知 / alert_store 留痕 / Webhook 复用, 前端无需新管道。
     ts 用 fill.seq (毫秒), 与 alert_store 的 ts 口径一致; 文案用中文可读措辞。
     """
     side_label = "买入" if fill["side"] == "buy" else "卖出"
+    name = _instrument_name(fill["symbol"], data_dir) if data_dir else ""
     return {
         "source": "paper",
         "type": "fill",
         "severity": "info",
         "ts": int(fill["seq"]),
         "symbol": fill["symbol"],
+        "name": name,
         "side": fill["side"],
         "qty": fill["qty"],
         "price": fill["price"],
         "account_id": account_id,
         "message": f"模拟盘{side_label}成交 {fill['qty']}股 @ {fill['price']:.2f}",
     }
+
+def _instrument_name(symbol: str, data_dir: Path | None = None) -> str:
+    """从 instruments parquet 解析 symbol 对应的展示名称。"""
+    if not symbol or data_dir is None:
+        return ""
+    for sub in ("instruments", "instruments_etf", "instruments_index"):
+        glob = str(data_dir / sub / "**" / "*.parquet")
+        try:
+            df = (
+                pl.scan_parquet(glob, union_by_name=True)
+                .filter(pl.col("symbol") == symbol)
+                .select("name")
+                .collect()
+            )
+            if not df.is_empty() and df["name"][0]:
+                return str(df["name"][0])
+        except Exception:
+            continue
+    return ""
 
 
 def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
@@ -832,7 +853,7 @@ def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: st
                 continue  # 无快照顺延
             fill = _fill_order(data_dir, order, float(price), today, account_id)
             if fill is not None:
-                events.append(_fill_event(fill, account_id))
+                events.append(_fill_event(fill, account_id, data_dir))
     return events
 
 
