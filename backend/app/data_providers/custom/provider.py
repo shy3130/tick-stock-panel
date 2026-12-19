@@ -142,10 +142,10 @@ class GenericHTTPProvider(CheckedDailyClient):
             # depth5/financial 逐批只注入代码参数, 起止时间不参与请求, 不纳入重名检查
             if dataset not in {"realtime", "depth5", "financial"}:
                 request_params = [cfg.symbols_param, cfg.start_param, cfg.end_param]
-                if dataset in {"minute", "full_minute"}:
-                    request_params.extend(
-                        name for name in (cfg.asset_type_param, cfg.freq_param) if name
-                    )
+                if cfg.asset_type_param:
+                    request_params.append(cfg.asset_type_param)
+                if dataset in {"minute", "full_minute"} and cfg.freq_param:
+                    request_params.append(cfg.freq_param)
                 duplicates = sorted({
                     name for name in request_params if request_params.count(name) > 1
                 })
@@ -157,14 +157,17 @@ class GenericHTTPProvider(CheckedDailyClient):
         return errors
 
     def _request_rows_retry(
-        self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1
+        self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1,
+        asset_type: str = "stock",
     ) -> list[dict]:
         """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
+        scope = {cfg.asset_type_param: asset_type} if cfg.asset_type_param else None
         last: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 return self._request_rows(
-                    cfg, symbols=symbols, start_time=start_time, end_time=end_time
+                    cfg, symbols=symbols, start_time=start_time, end_time=end_time,
+                    override_params=scope, override_body=scope,
                 )
             except Exception as e:  # noqa: BLE001
                 last = e
@@ -178,18 +181,25 @@ class GenericHTTPProvider(CheckedDailyClient):
         symbols: list[str],
         start_time: datetime | None,
         end_time: datetime | None,
-        asset_type: str = "stock",  # noqa: ARG002
+        asset_type: str = "stock",
         on_chunk_done=None,
     ) -> pl.DataFrame:
+        frames = list(self.iter_daily(symbols, start_time, end_time, asset_type, on_chunk_done))
+        return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+
+    def iter_daily(
+        self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
+        asset_type: str = "stock", on_chunk_done=None,
+    ) -> Iterator[pl.DataFrame]:
+        """按上游批次交给同步任务暂存，避免全市场多年历史同时驻留内存。"""
         cfg = self._dataset("daily")
-        frames: list[pl.DataFrame] = []
         chunks = chunked(symbols, cfg.batch)
         failed: list[str] = []
         for i, chunk in enumerate(chunks):
             sleep_between_batches(i, cfg.rpm)
             try:
                 rows = self._request_rows_retry(
-                    cfg, chunk, start_time=start_time, end_time=end_time
+                    cfg, chunk, start_time=start_time, end_time=end_time, asset_type=asset_type,
                 )
             except Exception as e:  # noqa: BLE001
                 # 单批失败只隔离该批 (#226): 之前任一批 502 会让整个 stage
@@ -205,16 +215,17 @@ class GenericHTTPProvider(CheckedDailyClient):
             df = self._mapped_frame(cfg, rows)
             df = normalize_daily(df, source=self.name)
             if not df.is_empty():
-                frames.append(df)
+                yield df
             if on_chunk_done:
                 on_chunk_done(i + 1, len(chunks))
         if failed:
+            if asset_type in {"index", "etf"}:
+                label = "ETF" if asset_type == "etf" else "指数"
+                raise ProviderRequestError(f"{label} 日K获取失败，涉及 {len(failed)} 只标的")
             logger.warning(
                 "custom daily: %d/%d symbols missing due to batch failures: %s",
                 len(failed), len(symbols), ", ".join(failed[:20]),
             )
-        return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
-
 
     def get_adj_factors(
         self,
@@ -232,7 +243,7 @@ class GenericHTTPProvider(CheckedDailyClient):
             sleep_between_batches(i, cfg.rpm)
             try:
                 rows = self._request_rows_retry(
-                    cfg, chunk, start_time=start_time, end_time=end_time
+                    cfg, chunk, start_time=start_time, end_time=end_time, asset_type=asset_type,
                 )
             except Exception as e:  # noqa: BLE001
                 failed.extend(chunk)
@@ -298,6 +309,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 result[str(symbol)] = {
                     "asks": asks,
                     "bids": bids,
+                    **{k: row[k] for k in ("timestamp", "datetime") if row.get(k) is not None},
                     "ask_volumes": [level[1] for level in asks],
                     "bid_volumes": [level[1] for level in bids],
                 }
@@ -486,11 +498,11 @@ class GenericHTTPProvider(CheckedDailyClient):
                 override_params=override,
                 override_body={**cfg.body, "table": "metrics"},
             )
-        elif dataset in {"minute", "full_minute"}:
+        elif dataset in {"daily", "adj_factor", "minute", "full_minute"}:
             override: dict[str, Any] = {}
             if cfg.asset_type_param:
                 override[cfg.asset_type_param] = "stock"
-            if cfg.freq_param:
+            if dataset in {"minute", "full_minute"} and cfg.freq_param:
                 override[cfg.freq_param] = "1m"
             rows = self._request_rows(
                 cfg,
@@ -499,13 +511,6 @@ class GenericHTTPProvider(CheckedDailyClient):
                 end_time=end_time,
                 override_params=override or None,
                 override_body=override or None,
-            )
-        elif dataset in {"daily", "adj_factor"}:
-            rows = self._request_rows(
-                cfg,
-                symbols=test_symbols,
-                start_time=start_time,
-                end_time=end_time,
             )
         else:
             rows = self._request_rows(cfg, symbols=test_symbols)

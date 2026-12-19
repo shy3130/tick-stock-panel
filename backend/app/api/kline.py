@@ -404,7 +404,7 @@ def _get_price_limit_info(
 
     # 注册制新股上市初期无涨跌幅: listing_date 命中窗口时 no_limit=True,
     # 压过 rate 与维表值 (前端不再画涨跌停带, y 轴按实际数据自适应)
-    if row is not None:
+    if row is not None and asset_type == "stock":
         listing = parse_listing_date(row.get("listing_date"))
         if listing is not None and is_no_limit_day(symbol, listing, trade_date):
             info["no_limit"] = True
@@ -1918,25 +1918,49 @@ async def extend_history(request: Request):
     """向前扩展历史日K数据 — 独立于盘后管道。
 
     body: { "value": int, "unit": "day"|"month"|"year" }
+    asset_type=etf 时也可单独传 start_date 或 full_history=true。
     返回 job_id,可轮询 /api/pipeline/jobs 查看进度。
     """
     import asyncio
     import traceback as _tb
     try:
         body = await request.json()
+        from app.services.extend_history import ETF_HISTORY_START, compute_offset, run_etf_history
+
+        if not isinstance(body, dict) or body.get("asset_type", "stock") not in ("stock", "etf"):
+            raise HTTPException(status_code=400, detail="资产类型仅支持 stock 或 etf")
+        etf = body.get("asset_type") == "etf"
         value = body.get("value")
         unit = body.get("unit", "month")
-        if not value or value <= 0:
-            raise HTTPException(status_code=400, detail="value 必须为正整数")
-        if unit not in ("day", "month", "year"):
-            raise HTTPException(status_code=400, detail="unit 只支持 day/month/year")
+        start = None
+        offset = None
+        if "full_history" in body or "start_date" in body:
+            if not etf or "value" in body or "unit" in body or ("start_date" in body and "full_history" in body):
+                raise HTTPException(status_code=400, detail="请为 ETF 选择一种历史范围")
+            if body.get("full_history") is True:
+                start = ETF_HISTORY_START
+            else:
+                try:
+                    start = date.fromisoformat(body.get("start_date"))
+                except (ValueError, TypeError):
+                    raise HTTPException(status_code=400, detail="起始日期应为 YYYY-MM-DD") from None
+                if start.isoformat() != body["start_date"] or not ETF_HISTORY_START <= start <= cn_today():
+                    raise HTTPException(status_code=400, detail="ETF 起始日期超出有效范围")
+        else:
+            if type(value) is not int or value <= 0:
+                raise HTTPException(status_code=400, detail="value 必须为正整数")
+            if unit not in ("day", "month", "year"):
+                raise HTTPException(status_code=400, detail="unit 只支持 day/month/year")
+            if etf:
+                if value > {"day": 36500, "month": 1200, "year": 100}[unit]:
+                    raise HTTPException(status_code=400, detail="ETF 扩展范围过大")
+                offset = compute_offset(value, unit)
 
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.data_providers.capability_set import Cap
-        if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
+        if not kline_sync.daily_batch_available(capset):
+            raise HTTPException(status_code=403, detail="请配置可用的批量日K数据源")
 
         from app.api.data import invalidate_storage_cache
         from app.services.extend_history import run_extend_history
@@ -1948,8 +1972,10 @@ async def extend_history(request: Request):
             try_acquire_run_slot,
         )
 
-        job_id, is_new = job_store.create()
+        job_id, is_new = job_store.create(long_running=etf)
         if not is_new:
+            if etf:
+                raise HTTPException(status_code=409, detail="已有数据任务在运行，请完成后再获取 ETF 历史")
             return {"status": "reused", "job_id": job_id}
 
         async def task() -> None:
@@ -1963,11 +1989,22 @@ async def extend_history(request: Request):
                 job_store.progress(job_id, stage, pct, msg,
                                    stage_pct=stage_pct, skip_log=skip_log)
 
+            def run():
+                if not etf:
+                    return run_extend_history(repo, capset, value, unit, on_progress=progress)
+                from contextlib import nullcontext
+
+                quotes = getattr(request.app.state, "quote_service", None)
+                with quotes.paused() if quotes else nullcontext():
+                    try:
+                        return run_etf_history(repo, capset, start=start, offset=offset, on_progress=progress)
+                    finally:
+                        if quotes:
+                            quotes.notify_data_updated("daily")
+                            quotes.notify_daily_integrity_updated(["etf"], data_changed=True)
+
             try:
-                result = await loop.run_in_executor(
-                    _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_extend_history(repo, capset, value, unit, on_progress=progress),
-                )
+                result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, run)
                 if "error" in result:
                     job_store.fail(job_id, result["error"])
                 else:

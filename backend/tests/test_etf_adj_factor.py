@@ -139,6 +139,9 @@ LATEST = date(2026, 12, 15)
 @pytest.fixture
 def etf_pipeline(tmp_path, monkeypatch):
     """盘后管道使用真实 ETF 仓库与复权计算，仅隔离网络和无关阶段。"""
+    from app import market_time
+
+    monkeypatch.setattr(market_time, "cn_now", lambda: datetime(2026, 12, 15, 16, tzinfo=CN_TZ))
     monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
     monkeypatch.setattr(daily_pipeline, "cn_today", lambda: LATEST)
     monkeypatch.setattr(daily_pipeline, "cn_now", lambda: datetime(2026, 12, 15, 16, tzinfo=CN_TZ))
@@ -382,3 +385,234 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_tickflow(tmp_path, monke
     assert affected == [ETF]
     stored = pl.read_parquet(tmp_path / "adj_factor_etf" / "all.parquet")
     assert stored["ex_factor"][0] == pytest.approx(EX_FACTOR)
+
+
+def test_index_failure_does_not_skip_etf(etf_pipeline, monkeypatch):
+    repo, _, _ = etf_pipeline
+    monkeypatch.setattr(preferences, "get_pipeline_pull_index", lambda: True)
+
+    def fail_index(*args, **kwargs):
+        raise RuntimeError("index unavailable")
+    monkeypatch.setattr(index_sync, "sync_index_instruments", fail_index)
+    stages = []
+    with pytest.raises(daily_pipeline.PipelineStageError, match="index unavailable"):
+        daily_pipeline.run_now(repo, _capset(), on_progress=lambda stage, *a, **kw: stages.append(stage))
+    assert "sync_etf" in stages
+    assert repo.get_etf_daily(BANK, LATEST, LATEST)["close"].to_list() == [0.892]
+
+
+def test_failed_etf_daily_batch_cannot_report_success(etf_pipeline, monkeypatch):
+    repo, _, _ = etf_pipeline
+
+    def fetch(symbols, **kwargs):
+        kwargs.get("failed_out", []).extend(symbols)
+        return pl.DataFrame()
+
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", fetch)
+    with pytest.raises(daily_pipeline.PipelineStageError, match="ETF 日K"):
+        daily_pipeline.run_now(repo, _capset())
+
+
+@pytest.mark.parametrize("asset", ["etf", "index"])
+def test_custom_daily_batch_error_is_not_an_unsupported_asset(monkeypatch, asset):
+    provider = GenericHTTPProvider(CustomSourceConfig(
+        name="test_source", display_name="Test", datasets={"daily": DatasetConfig(
+            url="https://example.test/daily", batch=1,
+            field_map={k: k for k in _bar(NEW, 1.0).columns},
+        )},
+    ))
+
+    def fetch(cfg, symbols, **kwargs):
+        if symbols == [BANK]:
+            raise RuntimeError("failed")
+        return _bar(NEW, 1.0).to_dicts()
+
+    monkeypatch.setattr(provider, "_request_rows_retry", fetch)
+    with pytest.raises(ProviderRequestError, match="日K"):
+        provider.get_daily([ETF, BANK], None, None, asset_type=asset)
+
+
+def test_etf_only_extension_with_old_split(etf_pipeline, tmp_path, monkeypatch):
+    from app.services.extend_history import run_etf_history
+
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars.tail(1))
+    repo.append_etf_enriched(bars.tail(1))
+    monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: False)
+    monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", lambda *a, **kw: pytest.fail("拉取了股票"))
+    requested = []
+
+    def fetch(symbols, **kwargs):
+        requested.append((symbols, kwargs["start_time"].date(), kwargs["end_time"].date()))
+        return bars.head(1)
+
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", fetch)
+    result = run_etf_history(repo, _capset(), start=date(2015, 1, 5))
+    assert requested[0][:2] == ([BANK], date(2015, 1, 5))
+    assert calls[0].date() == date(2015, 1, 5)
+    assert result["earliest_after"] == BEFORE_SPLIT.isoformat()
+    assert result["requested_start"] == "2015-01-05"
+    assert result["history_unchanged"] is False
+    assert result["symbols_missing"] == 0
+    assert result["daily_rows"] == 1
+    assert _etf_dates(tmp_path) == [BEFORE_SPLIT.isoformat(), LATEST.isoformat()]
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])
+    assert not list((tmp_path / "kline_daily").glob("date=*"))
+
+
+def _etf_dates(root):
+    return sorted(p.name[5:] for p in (root / "kline_etf_daily").glob("date=*"))
+
+
+def test_etf_history_source_failure_before_publish(etf_pipeline, tmp_path, monkeypatch):
+    from app.services.extend_history import run_etf_history
+
+    repo, bars, _ = etf_pipeline
+
+    def fail(*args, **kwargs):
+        yield bars
+        raise ProviderRequestError("partial")
+
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", fail)
+    with pytest.raises(ProviderRequestError, match="partial"):
+        run_etf_history(repo, _capset(), start=date(2015, 1, 5))
+    assert not _etf_dates(tmp_path)
+    assert not (tmp_path / "adj_factor_etf" / "all.parquet").exists()
+
+
+def test_etf_history_endpoint(etf_pipeline, monkeypatch, tmp_path):
+    import time
+
+    from app.services import pipeline_jobs
+
+    repo, bars, calls = etf_pipeline
+    store = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", store)
+    app = FastAPI()
+    app.include_router(kline.router)
+    app.state.repo = repo
+    app.state.capabilities = CapabilitySet()
+    url = "/api/kline/extend_history"
+    body = {"asset_type": "etf", "full_history": True}
+    with TestClient(app) as client:
+        assert client.post(url, json=body).status_code == 403
+        app.state.capabilities = _capset()
+        for invalid in ({"start_date": "2999-01-01"}, {"start_date": "2026-02-30"},
+                        {"unit": "month", "value": False}, {"full_history": False},
+                        {"value": 1, "full_history": True}, {"asset_type": "index", "value": 1}):
+            assert client.post(url, json={"asset_type": "etf", **invalid}).status_code == 400
+        occupied, _ = store.create()
+        assert client.post(url, json=body).status_code == 409
+        store.fail(occupied, "test")
+        monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: bars)
+        response = client.post(url, json=body)
+        assert response.status_code == 200
+        for _ in range(500):
+            job = store.get(response.json()["job_id"])
+            if job["status"] in ("succeeded", "failed"):
+                break
+            time.sleep(0.01)
+        assert job["status"] == "succeeded", job
+        assert job["result"]["earliest_after"] == BEFORE_SPLIT.isoformat()
+        assert calls[0].date() == date(1990, 1, 1)
+
+
+def test_etf_history_duration_is_anchored_to_first_published_day(etf_pipeline, monkeypatch):
+    from datetime import timedelta
+
+    from app.services.extend_history import run_etf_history
+
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars.tail(1))
+    repo.append_etf_enriched(bars.tail(1))
+
+    def fetch(symbols, *, start_time, end_time, **kwargs):
+        assert start_time.date() == LATEST - timedelta(days=730)
+        assert end_time.date() == LATEST - timedelta(days=1)
+        return bars
+
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", fetch)
+    result = run_etf_history(repo, _capset(), offset=timedelta(days=730))
+    assert result["daily_rows"] == 1 and result["daily_days"] == 2
+    assert result["earliest_before"] == LATEST.isoformat()
+
+
+def test_etf_history_cancel_and_no_data_do_not_publish(etf_pipeline, monkeypatch, tmp_path):
+    from app.services.extend_history import run_etf_history
+    from app.services.pipeline_jobs import JobCancelledError
+
+    repo, _, _ = etf_pipeline
+
+    def cancel(stage, pct, *args, **kwargs):
+        if pct >= 44:
+            raise JobCancelledError("test")
+
+    with pytest.raises(JobCancelledError):
+        run_etf_history(repo, _capset(), start=BEFORE_SPLIT, on_progress=cancel)
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: pl.DataFrame())
+    with pytest.raises(ValueError, match="没有返回 ETF 日K"):
+        run_etf_history(repo, _capset(), start=BEFORE_SPLIT)
+    assert not _etf_dates(tmp_path)
+
+
+def test_etf_only_custom_route_without_sdk_capability(etf_pipeline, monkeypatch):
+    from app.services import pipeline_jobs
+
+    repo, _, _ = etf_pipeline
+    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "example")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda provider, dataset: dataset == "daily")
+    app = FastAPI()
+    app.include_router(kline.router)
+    app.state.repo = repo
+    app.state.capabilities = CapabilitySet()
+    monkeypatch.setattr(pipeline_jobs.job_store, "create", lambda **kw: ("existing", False))
+    with TestClient(app) as client:
+        result = client.post("/api/kline/extend_history", json={"asset_type": "etf", "full_history": True})
+        assert result.status_code == 409
+
+
+def test_failed_exchange_preserves_etf_universe(tmp_path, monkeypatch):
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [BANK, ETF], "name": ["A", "B"]}))
+
+    def fetch(exchange, **kwargs):
+        if exchange == "SZ":
+            raise RuntimeError("unavailable")
+        return [{"symbol": ETF, "name": "B"}] if exchange == "SH" else []
+
+    monkeypatch.setattr(index_sync, "get_client", lambda: SimpleNamespace(exchanges=SimpleNamespace(get_instruments=fetch)))
+    assert index_sync.sync_etf_instruments(repo) == 0
+    assert repo.get_etf_symbol_set() == {BANK, ETF}
+
+
+def test_etf_sync_failed_second_batch_keeps_previous_close_and_reprices_history(etf_pipeline, monkeypatch):
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars.head(1))
+    repo.append_etf_enriched(bars.head(1))
+    monkeypatch.setattr(preferences, "get_index_daily_batch_size", lambda: 1)
+    monkeypatch.setattr(index_sync, "sleep_between_batches", lambda *_: None)
+
+    def fetch(symbols, **kwargs):
+        if symbols == [ETF]:
+            kwargs["failed_out"].extend(symbols)
+            return pl.DataFrame()
+        return bars.tail(1)
+
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", fetch)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    with pytest.raises(ProviderRequestError, match="ETF"):
+        index_sync.sync_and_persist_etf_daily(
+            repo, _capset(), symbols_override=[BANK, ETF], affected_symbols=[BANK],
+        )
+    assert _etf_dates(repo.store.data_dir) == [BEFORE_SPLIT.isoformat()]
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885])
+
+
+def test_etf_expansion_preserves_enriched_only_dates(etf_pipeline, monkeypatch):
+    from app.services.extend_history import run_etf_history
+
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_enriched(bars.tail(1))
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *_, **kw: bars.head(1))
+    run_etf_history(repo, _capset(), start=BEFORE_SPLIT)
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])

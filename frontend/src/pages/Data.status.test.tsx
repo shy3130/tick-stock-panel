@@ -13,6 +13,8 @@ import type { DataStatus } from '@/lib/api'
 
 vi.mock('@/lib/api', () => ({ api: {
   dataStatus: vi.fn(),
+  extendEtfHistory: vi.fn(),
+  etfSyncStatus: vi.fn(), saveEtfSync: vi.fn(), runEtfSync: vi.fn(), importEtfDepth: vi.fn(),
   regimeCoverage: vi.fn(async () => ({ rows: 0, earliest_date: null, latest_date: null })),
   pipelineJobs: vi.fn(async () => ({ active_id: null, jobs: [] })),
   pipelineJob: vi.fn(async () => null),
@@ -126,4 +128,104 @@ it('统计后台刷新时每 2 秒重查, 完成后恢复正常轮询间隔', as
   expect(api.dataStatus).toHaveBeenCalledTimes(2)
   await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
   expect(api.dataStatus).toHaveBeenCalledTimes(2)
+})
+
+it('空库也能单独获取 ETF 历史，区分时长、起点、全部历史和失败重试', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({ ...busyStatus, stats_pending: false })
+  vi.mocked(api.capabilities).mockResolvedValue({
+    label: '测试源', capabilities: { 'kline.daily.batch': { batch: 50, rpm: 30, subscribe: null } },
+  })
+  vi.mocked(api.extendEtfHistory).mockRejectedValue(new Error('同步繁忙'))
+  await renderPage()
+  const click = async (button: HTMLButtonElement) => {
+    expect(button).toBeTruthy()
+    await act(async () => button.click())
+    await act(async () => { await new Promise(r => setTimeout(r, 25)) })
+  }
+  await click(host.querySelector('button[aria-label="获取 ETF 日K历史"]')!)
+  const byText = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!
+  expect(host.textContent).toContain('尚无 ETF')
+  await click(byText('获取 ETF 日K'))
+  expect(api.extendEtfHistory).toHaveBeenLastCalledWith({ unit: 'year', value: 1 })
+  expect(host.textContent).toContain('同步繁忙')
+  await click(byText('指定起点'))
+  await click(byText('获取 ETF 日K'))
+  expect(api.extendEtfHistory).toHaveBeenLastCalledWith({ start_date: expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/) })
+  await click(byText('全部历史'))
+  await click(byText('获取 ETF 日K'))
+  expect(api.extendEtfHistory).toHaveBeenLastCalledWith({ full_history: true })
+
+  vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  vi.mocked(api.extendEtfHistory).mockResolvedValueOnce({ status: 'started', job_id: 'etf-test' })
+  vi.mocked(api.pipelineJob).mockResolvedValueOnce({
+    id: 'etf-test', stage: 'done', status: 'succeeded', progress: 100, stage_pct: 100,
+    started_at: null, finished_at: null, duration_s: 1, log: [], error: null,
+    result: { asset_type: 'etf', daily_days: 2160, universe_size: 1200, symbols_covered: 1100, earliest_after: '2016-02-16' },
+  })
+  vi.mocked(api.dataStatus).mockClear()
+  await click(byText('获取 ETF 日K'))
+  expect(api.pipelineJob).toHaveBeenCalledWith('etf-test')
+  await act(async () => { await new Promise(r => setTimeout(r, 300)) }) // 弹窗退出动画
+  expect(host.querySelector('[role="dialog"]')).toBeNull()
+  expect(host.textContent).toContain('2016-02-16')
+  expect(host.textContent).toContain('1100 只')
+  expect(api.dataStatus).toHaveBeenCalled()
+})
+
+it('ETF 五档与分红保存范围后再手动补齐，提示真实分钟缺口', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({ ...busyStatus, stats_pending: false })
+  const original = {
+    config: { symbols: [] as string[], live: false, actions: false, live_source: 'route' as const, history_source: 'route' as const, auto_days: 0,
+      actions_source: 'route' as const, allow_network: false, rule_sync: false },
+    routes: { depth5: 'fixture-depth', adj_factor: 'fixture-events' },
+    direct_sources: [], rules: { at: '2026-12-18T16:05:00', as_of: null },
+    results: { actions: {
+      task: 'actions' as const, at: '2026-12-18T16:10:00', ok: false, received: 9, missing: 0, added: 0,
+      events: 14, empty_symbols: ['513050.SH'], warnings: Array.from({ length: 8 }, (_, i) => `待核实记录 ${i}`),
+    } }, running: [], slots: 239,
+  }
+  vi.mocked(api.etfSyncStatus).mockResolvedValue(original)
+  vi.mocked(api.saveEtfSync).mockImplementation(async config => ({
+    ...original, config, results: { history: { task: 'history', ok: false, received: 2, missing: 0, events: 0,
+      at: '2026-12-18T16:10:00', added: 5, missing_slots: 473, warnings: [] } },
+  }))
+  vi.mocked(api.runEtfSync).mockRejectedValue(new Error('当前五档插件不支持历史查询'))
+  await renderPage()
+  const click = async (item: HTMLElement) => {
+    expect(item).toBeTruthy()
+    await act(async () => item.click())
+    await act(async () => { await new Promise(r => setTimeout(r, 30)) })
+  }
+  const button = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent === label)!
+  await click(host.querySelector('button[aria-label="获取 ETF 日K历史"]')!)
+  await click(button('五档与分红'))
+  expect(host.textContent).toContain('上次核对未完成，继续使用本地规则')
+  expect(host.textContent).toContain('fixture-depth')
+  expect(host.textContent).toContain('fixture-events')
+  expect(host.textContent).toContain('数据源未返回事件（1 只）513050.SH')
+  expect(button('采集一次五档').disabled).toBe(true)
+  expect(button('同步分红与折算').disabled).toBe(true)
+  expect(host.textContent).not.toContain('腾讯行情')
+  expect(host.textContent).not.toContain('天天基金')
+  const more = [...host.querySelectorAll('summary')].find(el => el.textContent === '查看其余 3 条提示')!
+  await click(more)
+  expect(more.parentElement!.textContent).toContain('待核实记录 7')
+  const codes = host.querySelector<HTMLInputElement>('[aria-label="ETF 代码"]')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(codes, '518880，159920')
+    codes.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const label = [...host.querySelectorAll('label')].find(n => n.textContent?.includes('每天同步分红'))!
+  await click(label.querySelector('input')!)
+  const consent = [...host.querySelectorAll('label')].find(n => n.textContent?.includes('已核对授权'))!
+  await click(consent.querySelector('input')!)
+  expect(button('补齐五档').disabled).toBe(true)
+  await click(button('保存同步设置'))
+  expect(api.saveEtfSync).toHaveBeenCalledWith({ ...original.config, symbols: ['518880', '159920'], actions: true, allow_network: true, authorized_routes: original.routes })
+  expect(host.textContent).toContain('473 个分钟时点未覆盖')
+  await click(button('补齐五档'))
+  expect(api.runEtfSync).toHaveBeenCalledWith('history', expect.any(String), expect.any(String))
+  expect(host.textContent).toContain('当前五档插件不支持历史查询')
 })

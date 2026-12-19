@@ -10,6 +10,31 @@ Tivelo 自有实现采用 [PolyForm Noncommercial License 1.0.0](LICENSE)，**�
 
 此前已按 MIT 许可授出的材料保留原有权利和版权声明，见 [MIT 许可](LICENSE-MIT)和[许可说明](NOTICE)。
 
+## ETF 日内回测
+
+ETF 规则预设整理自交易所公开名单和基金公告，仅保留执行规则所需的事实字段与来源引用。日期与名单见 [ETF 规则说明](../../docs/configuration.md#自动更新和历史日期)。预设可能滞后，需按当日交易所和基金管理人公告核实。软件许可不包含第三方数据的获取、转发或商业使用许可，本实现不代表交易所及基金管理人。
+
+`tivelo_market_cn.etf_rules.load_etf_rules()` 从包内名单生成离线规则。已经由工作台同步过的交易所变更和手工规则也可以显式传入。回测进程不需要工作台、用户账户或行情密钥。
+
+```python
+from pathlib import Path
+from tivelo_market_cn.etf_rules import ExchangeHistory, load_etf_rules
+
+def offline_rules(directory: Path):
+    history = directory / "etf_exchange_history.json"
+    manual = directory / "etf_trading_rules.json"
+    return load_etf_rules(
+        history=ExchangeHistory.model_validate_json(history.read_bytes()) if history.exists() else None,
+        overrides=manual.read_bytes() if manual.exists() else None,
+    )
+```
+
+通过 `tivelo_market_cn.etf.compile_etf_profile(calendar, symbols, rules=rules, commission_rate=..., minimum_commission=...)` 固定交易所、日历、证券代码、费率和历史区间。按交易所分别编译，沪市使用 XSHG，深市使用 XSHE。日历要覆盖实际交易日和需要解锁持仓的后续交易日。用 `etf_instrument(profile, symbol)` 创建基金标的，`create_rules(configuration_json=profile.model_dump_json())` 从 `tivelo_market_cn.adapter` 载入市场规则。基金交易数量单位为份，价格单位为 0.001 元。费用取调用者明确指定的佣金，不套用股票卖出印花税。
+
+在包含日内入口的 `tivelo-backtest` 中，调用 `tivelo_backtest.intraday.run_intraday`，或按独立引擎 README 的示例执行 `tivelo-backtest intraday --request intraday.json`。用 `intraday-schema` 查看请求格式。按 UTC 传入信号时刻、未复权成交样本的可知时刻、区间成交份额以及分证券分交易日的参考价。模型只在连续竞价时段使用信号后的下一条有成交的样本。日线数据无法提供日内成交顺序。
+
+交易所当前列表不包含所有历史调整。内置名单结合公告生效日和上市日重建。缺少准确历史变更日期时，优先用已核实的手工区间修正。保留已编译配置可避免后续名单变化影响复跑。
+
 ## 兼容入口
 
 ```python

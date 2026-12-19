@@ -934,6 +934,44 @@ export interface CompositeChildInfo {
   weight: number
 }
 
+export type EtfSyncTask = 'live' | 'history' | 'actions'
+
+export interface EtfSyncConfig {
+  symbols: string[]
+  allow_network: boolean
+  authorized_routes?: { depth5: string; adj_factor: string } | null
+  rule_sync: boolean
+  actions_source: 'route' | 'eastmoney'
+  live: boolean
+  actions: boolean
+  live_source: 'route' | 'tencent'
+  history_source: 'route' | 'zhundata' | 'archive'
+  auto_days: number
+}
+
+export interface EtfSyncReport {
+  task: EtfSyncTask
+  at: string
+  ok: boolean
+  received: number
+  missing: number
+  added: number
+  events: number
+  missing_slots?: number
+  empty_symbols?: string[]
+  warnings: string[]
+}
+
+export interface EtfSyncStatus {
+  routes?: { depth5: string; adj_factor: string }
+  rules?: { at: string; as_of: string | null } | null
+  config: EtfSyncConfig
+  direct_sources: ('tencent' | 'eastmoney')[]
+  results: Partial<Record<EtfSyncTask, EtfSyncReport>>
+  running: EtfSyncTask[]
+  slots: number
+}
+
 export interface StrategyDetail {
   id: string
   name: string
@@ -3780,7 +3818,7 @@ export const api = {
   syncIndexInstruments: () =>
     request<{ status: string; count: number }>('/api/index/sync_instruments', { method: 'POST' }),
   syncIndexDaily: (days = 365) =>
-    request<{ status: string; index_count: number; rows_written: number }>(
+    request<{ status: string; index_count: number; rows_written: number; custom_coverage?: DailySourceCoverage | null }>(
       `/api/index/sync_daily?days=${days}`,
       { method: 'POST' },
     ),
@@ -3819,6 +3857,26 @@ export const api = {
     request<{ status: string; removed: number }>('/api/kline/clear_minute', {
       method: 'POST',
       body: JSON.stringify({ confirm: true }),
+    }),
+  etfSyncStatus: () => request<EtfSyncStatus>('/api/data/etf-sync'),
+  saveEtfSync: (config: EtfSyncConfig) => request<EtfSyncStatus>('/api/data/etf-sync', {
+    method: 'PUT', body: JSON.stringify(config),
+  }),
+  runEtfSync: (task: EtfSyncTask, start?: string, end?: string) =>
+    request<{ job_id: string }>('/api/data/etf-sync/run', {
+      method: 'POST', body: JSON.stringify({ task, start, end }),
+    }),
+  importEtfDepth: (file: File) => {
+    const body = new FormData()
+    body.append('file', file)
+    return request<{ added: number; days: number; skipped: number }>('/api/data/etf-sync/import', {
+      method: 'POST', body, timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+    })
+  },
+  extendEtfHistory: (range: { value: number; unit: 'month' | 'year' } | { start_date: string } | { full_history: true }) =>
+    request<{ status: string; job_id: string }>('/api/kline/extend_history', {
+      method: 'POST',
+      body: JSON.stringify({ asset_type: 'etf', ...range }),
     }),
   extendHistory: (value: number, unit: 'day' | 'month' | 'year') =>
     request<{ status: string; job_id: string }>('/api/kline/extend_history', {
@@ -5599,6 +5657,7 @@ export interface PipelineJob {
   finished_at: string | null
   duration_s: number | null
   result: {
+    etf_sync?: EtfSyncReport
     integrity_report?: IntegrityReport
     universe_size?: number
     daily_days?: number
@@ -5608,12 +5667,23 @@ export interface PipelineJob {
     enriched_days?: number
     index_count?: number
     index_daily_rows?: number
+    index_custom_coverage?: DailySourceCoverage | null
+    etf_custom_coverage?: DailySourceCoverage | null
+    asset_type?: 'stock' | 'etf'
+    earliest_before?: string | null
+    earliest_after?: string | null
+    requested_start?: string
+    history_unchanged?: boolean
+    symbols_covered?: number
+    etf_daily_rows?: number
+    etf_adj_factor_symbols?: number
     requested_gaps?: number
     remaining_gaps?: number
     minute_rows?: number
     minute_added?: number
     minute_updated?: number
     minute_received?: number
+    symbols_missing?: number
     minute_missing?: number
     skipped_stages?: string[]
   } | null
@@ -5660,6 +5730,16 @@ interface TableStats {
   latest_date: string | null
   symbols_covered: number
   trading_days: number
+}
+
+interface DailySourceCoverage {
+  missing_symbol_days?: number
+  earliest_gap?: string
+  status: 'empty' | 'partial' | 'full'
+  requested: number
+  received: number
+  missing: number
+  missing_examples: string[]
 }
 
 interface InstrumentsStats {

@@ -175,7 +175,7 @@ class RepairMixin:
 
     def replace_enriched_rows(
         self, asset_type: str, frame: pl.DataFrame, *, start: date,
-        symbols: list[str], publication: EnrichedPublication,
+        symbols: list[str], publication: EnrichedPublication, preserve_missing: bool = False,
     ) -> int:
         """发布受影响股票从 start 起的基础指标, 保留同分区其他股票。
 
@@ -196,8 +196,12 @@ class RepairMixin:
             fingerprints = {p: self._partition_fingerprint(p) for p in paths}
             existing = (pl.concat([pl.read_parquet(p, glob=False) for p in paths], how="diagonal_relaxed")
                         if paths else pl.DataFrame())
-            keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
             incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
+            # 扩展历史只更新实际重算到的行情。旧库可能有尚无对应原始分区的指标。
+            if preserve_missing and incoming.is_empty():
+                continue
+            replace = incoming["symbol"].to_list() if preserve_missing else symbols
+            keep = existing.filter(~pl.col("symbol").is_in(replace)) if not existing.is_empty() else existing
             merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
             if merged.equals(existing) and len(paths) <= 1:
                 continue

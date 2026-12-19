@@ -293,6 +293,16 @@ class DailySourceUnavailableError(ProviderRequestError):
     """有效日K路由没有可用数据能力。"""
 
 
+def daily_batch_available(capset: CapabilitySet) -> bool:
+    """日K路由与盘后任务共用同一能力判定，含纯自定义源部署。"""
+    if capset.has(Cap.KLINE_DAILY_BATCH):
+        return True
+    from app.data_providers import custom
+
+    provider = preferences.get_daily_data_provider()
+    return provider != "tickflow" and custom.provider_has_dataset(provider, "daily")
+
+
 def _selected_custom_daily_provider(name: str, asset_type: str = "stock"):
     from app.data_providers import custom
 
@@ -307,6 +317,7 @@ def _selected_custom_daily_provider(name: str, asset_type: str = "stock"):
 def iter_daily_frames(
     symbols: list[str], capset: CapabilitySet, *,
     start_time: datetime, end_time: datetime, asset_type: str = "stock", on_chunk_done=None,
+    history: bool = False,
 ):
     """只取标准日K帧, 不写正式数据、不计算指标; 调用方决定校验和发布边界。"""
     if asset_type not in {"stock", "etf", "index"}:
@@ -324,22 +335,29 @@ def iter_daily_frames(
             if not frame.is_empty():
                 found = True
                 yield frame
-        # 非股票源沿用指数/ETF 原有的「明确不支持时回退」契约。
-        if found or asset_type == "stock":
+        # 指定历史范围可能完全早于上市，不应因空区间而换源。
+        if found or history or asset_type == "stock":
             return
         logger.warning("日K源 %s 未返回 %s 数据, 修补回退 TickFlow", provider_name, asset_type)
     if not capset.has(Cap.KLINE_DAILY_BATCH):
         raise DailySourceUnavailableError("当前日K数据源不可用, 请检查数据源配置")
     limit = resolve_limit(capset, Cap.KLINE_DAILY_BATCH, default_batch=100)
     failures: list[str] = []
-    frame = sync_daily_batch(
-        symbols, start_time=start_time, end_time=end_time,
-        batch_size=limit.batch, rpm=limit.rpm, on_chunk_done=on_chunk_done, failed_out=failures,
-    )
-    if failures:
-        raise RuntimeError(f"日K获取失败: {', '.join(failures[:10])}")
-    if not frame.is_empty():
-        yield frame
+    groups = chunked(symbols, limit.batch) if history else [symbols]
+    for number, group in enumerate(groups, 1):
+        if history:
+            sleep_between_batches(number - 1, limit.rpm)
+        frame = sync_daily_batch(
+            group, start_time=start_time, end_time=end_time,
+            batch_size=limit.batch, rpm=None if history else limit.rpm,
+            on_chunk_done=None if history else on_chunk_done, failed_out=failures,
+        )
+        if failures:
+            raise RuntimeError(f"日K获取失败: {', '.join(failures[:10])}")
+        if not frame.is_empty():
+            yield frame
+        if history and on_chunk_done:
+            on_chunk_done(number, len(groups))
 
 
 def sync_and_persist_daily_batch(
@@ -461,7 +479,11 @@ def sync_and_persist_daily_batch(
     return _finalize(df.height)
 
 
-def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
+def _persist_daily_chunks(
+    chunks, repo: KlineRepository, *, asset_type: str = "stock",
+    before_publish: Callable[[], None] | None = None,
+    on_month_done: Callable[[int, int], None] | None = None,
+) -> int:
     """先把流式 provider 结果写入私有 staging,完整取数后再提交正式分区。"""
     staging_base = repo.store.data_dir / ".daily_sync_staging"
     _sweep_stale_daily_staging(staging_base)
@@ -481,7 +503,10 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
                 month_df.drop("_staging_month").write_parquet(out)
                 written += month_df.height
 
-        for month_dir in sorted(root.glob("month=*")):
+        if written and before_publish:
+            before_publish()
+        months = sorted(root.glob("month=*"))
+        for number, month_dir in enumerate(months, 1):
             files = sorted(month_dir.glob("*.parquet"))
             if not files:
                 continue
@@ -491,6 +516,10 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
                 .sort("date", maintain_order=True)
             )
             for incoming in incoming_month.partition_by("date"):
+                if asset_type != "stock":
+                    # ETF 分区由仓库做原子合并，不触碰股票流式写入的临时文件。
+                    repo.append_daily_asset(asset_type, incoming.unique(subset=["symbol", "date"], keep="last"))
+                    continue
                 dt = incoming["date"][0]
                 ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
                 target_dir = repo.store.data_dir / "kline_daily" / f"date={ds}"
@@ -503,6 +532,8 @@ def _persist_daily_chunks(chunks, repo: KlineRepository) -> int:
                 repo.append_daily(merged)
                 for part in target_dir.glob("part-stream-*.parquet"):
                     part.unlink(missing_ok=True)
+            if on_month_done:
+                on_month_done(number, len(months))
     finally:
         shutil.rmtree(root, ignore_errors=True)
         with contextlib.suppress(OSError):
@@ -730,6 +761,8 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
                 else:
                     return 0, []
             else:
+                if asset_type == "etf" and not new_data["symbol"].is_in(symbols).all():
+                    raise ProviderRequestError("除权因子源返回了未请求的 ETF 标的")
                 factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
                 added, affected = _merge_adj_factor_store(
                     repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,

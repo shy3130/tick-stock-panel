@@ -5,7 +5,7 @@ import logging
 import math
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -14,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from app.data_providers.capability_set import Cap
 from app.indicators.pipeline import compute_enriched
-from app.market_time import cn_today
+from app.market_time import cn_now, cn_today
 from app.services import (
     index_equal_weight,
     index_sync,
@@ -180,7 +180,7 @@ def get_index_minute(
 def sync_index_instruments(request: Request):
     """同步 CN_Index 指数标的列表。"""
     repo = request.app.state.repo
-    count = index_sync.sync_index_instruments(repo)
+    count = index_sync.sync_index_instruments(repo, pull_etf=False)
     return {"status": "ok", "count": count}
 
 
@@ -192,10 +192,17 @@ def sync_index_daily(
     """同步指数日K到独立 parquet。"""
     repo = request.app.state.repo
     capset = request.app.state.capabilities
-    if not capset.has(Cap.KLINE_DAILY_BATCH):
-        raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
-    end = datetime.now()
+    if not kline_sync.daily_batch_available(capset):
+        raise HTTPException(status_code=403, detail="请配置可用的批量日K数据源")
+    end = cn_now()
     start = end - timedelta(days=days)
-    count = index_sync.sync_index_instruments(repo)
-    rows = index_sync.sync_and_persist_index_daily(repo, capset, start_date=start, end_date=end)
-    return {"status": "ok", "index_count": count, "rows_written": rows}
+    count = index_sync.sync_index_instruments(repo, pull_etf=False)
+    try:
+        coverage = {}
+        rows = index_sync.sync_and_persist_index_daily(
+            repo, capset, start_date=start, end_date=end, coverage=coverage,
+        )
+    except kline_sync.ProviderRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    status = "partial" if coverage.get("status") == "partial" else "ok" if rows else "empty"
+    return {"status": status, "index_count": count, "rows_written": rows, "custom_coverage": coverage or None}

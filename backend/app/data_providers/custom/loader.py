@@ -453,8 +453,8 @@ def _config_to_dict(config: CustomSourceConfig) -> dict:
                 "start_param": ds.start_param,
                 "end_param": ds.end_param,
             } if ds_name != "realtime" else {}),
-            **({"asset_type_param": ds.asset_type_param} if ds_name == "minute" and ds.asset_type_param else {}),
-            **({"freq_param": ds.freq_param} if ds_name == "minute" and ds.freq_param else {}),
+            **({"asset_type_param": ds.asset_type_param} if ds_name in {"daily", "adj_factor", "minute", "full_minute"} and ds.asset_type_param else {}),
+            **({"freq_param": ds.freq_param} if ds_name in {"minute", "full_minute"} and ds.freq_param else {}),
             **({"pct_unit": ds.pct_unit} if ds_name == "realtime" and ds.pct_unit else {}),
             **({"research_profile": ds.research_profile} if ds.research_profile else {}),
         }
@@ -607,11 +607,12 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
         if pct_unit not in ("percent", "decimal"):
             raise ValueError(f"{ds_name}: pct_unit 必须是 percent 或 decimal")
         out["pct_unit"] = pct_unit
-    if ds_name == "minute":
+    if ds_name in {"daily", "adj_factor", "minute", "full_minute"}:
         asset_type_param = str(ds_cfg.get("asset_type_param") or "").strip()
-        freq_param = str(ds_cfg.get("freq_param") or "").strip()
         if asset_type_param:
             out["asset_type_param"] = asset_type_param
+    if ds_name in {"minute", "full_minute"}:
+        freq_param = str(ds_cfg.get("freq_param") or "").strip()
         if freq_param:
             out["freq_param"] = freq_param
     request_params = [
@@ -619,10 +620,9 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
         out.get("start_param", "start_time"),
         out.get("end_param", "end_time"),
     ]
-    if ds_name == "minute":
-        request_params.extend(
-            name for name in (out.get("asset_type_param"), out.get("freq_param")) if name
-        )
+    request_params.extend(
+        name for name in (out.get("asset_type_param"), out.get("freq_param")) if name
+    )
     duplicates = sorted({
         name for name in request_params if request_params.count(name) > 1
     })

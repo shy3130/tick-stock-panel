@@ -10,11 +10,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 
 from app.enriched_generation import EnrichedPublication
 from app.indicators.pipeline import ENRICHED_COLUMNS
+from app.services import etf_sync
 from app.services.data_status_cache import DataStatusCache
 from app.services.pipeline_jobs import job_store
 
@@ -52,7 +53,7 @@ class IntegrityRepairIn(BaseModel):
     report_id: str = Field(pattern=r"^[a-f0-9]{32}$")
 
 
-def _start_integrity_job(request: Request, operation: Callable, *, repair: bool) -> dict:
+def _start_data_job(request: Request, operation: Callable, *, repair: bool, etf: bool = False) -> dict:
     from app.services.pipeline_jobs import (
         JobCancelledError,
         release_run_slot,
@@ -60,9 +61,9 @@ def _start_integrity_job(request: Request, operation: Callable, *, repair: bool)
         try_acquire_run_slot,
     )
 
-    job_id, is_new = job_store.create()
+    job_id, is_new = job_store.create(long_running=True) if etf else job_store.create()
     if not is_new:
-        raise HTTPException(status_code=409, detail="已有数据任务正在运行, 请等待完成后再自检或修补")
+        raise HTTPException(status_code=409, detail="已有数据任务正在运行, 请等待完成后再试")
 
     def progress(stage, pct, message, **kwargs):
         job_store.progress(job_id, stage, pct, message, **kwargs)
@@ -78,28 +79,89 @@ def _start_integrity_job(request: Request, operation: Callable, *, repair: bool)
                 job_store.fail(job_id, "已有数据任务尚未结束, 请稍后重试")
                 return
             report = run_with_capacity(job_id, run)
-            job_store.succeed(job_id, {"integrity_report": report})
+            job_store.succeed(job_id, {"etf_sync" if etf else "integrity_report": report})
         except JobCancelledError:
             pass
         except Exception as exc:
-            logger.exception("日K自检/修补失败: %s", job_id)
-            job_store.fail(job_id, str(exc))
+            if etf:
+                logger.warning("ETF 同步任务未完成 (%s)", type(exc).__name__)
+                job_store.fail(job_id, etf_sync.safe_error(exc))
+            else:
+                logger.exception("数据任务失败: %s", job_id)
+                job_store.fail(job_id, str(exc))
         finally:
             release_run_slot(job_id)
             invalidate_data_cache()
             qs = getattr(request.app.state, "quote_service", None)
             notify = getattr(qs, "notify_daily_integrity_updated", None)
-            if callable(notify):
+            if not etf and callable(notify):
                 from app.services.integrity_check import latest_report
                 report = latest_report(request.app.state.repo.store.data_dir)
                 notify(report["asset_types"] if report else [], data_changed=repair)
 
     try:
-        threading.Thread(target=execute, daemon=True, name=f"integrity-{job_id}").start()
+        threading.Thread(target=execute, daemon=True, name=f"data-{job_id}").start()
     except RuntimeError:
-        job_store.fail(job_id, "无法启动数据自检任务")
+        job_store.fail(job_id, "无法启动数据任务")
         raise
     return {"job_id": job_id}
+
+
+@router.get("/etf-sync")
+def etf_sync_status(request: Request) -> dict:
+    return etf_sync.status(request.app.state.repo.store.data_dir)
+
+
+@router.put("/etf-sync")
+def configure_etf_sync(body: etf_sync.Config, request: Request) -> dict:
+    root = request.app.state.repo.store.data_dir
+    try:
+        etf_sync.configure(root, body)
+    except etf_sync.EtfDataError as exc:
+        raise HTTPException(409, str(exc)) from None
+    return etf_sync.status(root)
+
+
+@router.post("/etf-sync/run")
+def run_etf_sync(body: etf_sync.RequestSync, request: Request) -> dict:
+    root = request.app.state.repo.store.data_dir
+    cfg = etf_sync.config(root)
+    try:
+        cfg.require_access(body.task)
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from None
+    if not etf_sync.selected(cfg):
+        raise HTTPException(400, "请指定 ETF 代码或添加自选 ETF")
+    return _start_data_job(
+        request, lambda progress: etf_sync.sync(root, body, progress), repair=False, etf=True,
+    )
+
+
+@router.post("/etf-sync/import")
+def import_etf_depth(request: Request, file: UploadFile) -> dict:
+    import polars as pl
+
+    from app.market_time import cn_now
+    from app.services import etf_depth
+
+    root = request.app.state.repo.store.data_dir
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in {".csv", ".parquet"}:
+        raise HTTPException(400, "仅支持 CSV 或 Parquet 历史五档")
+    if file.size is None or file.size > 32 * 1024 * 1024:
+        raise HTTPException(413, "单次五档导入上限 32 MB")
+    try:
+        reader = pl.read_csv if suffix == ".csv" else pl.read_parquet
+        frame = reader(file.file, n_rows=100001)
+        if frame.height > 100000:
+            raise HTTPException(413, "请按日期分批导入，每次最多 10 万条快照")
+        groups, skipped = etf_depth.normalize(frame.iter_rows(named=True), now=cn_now())
+        if not groups:
+            raise ValueError("文件没有有效的盘中 ETF 五档快照")
+    except (ValueError, TypeError, ArithmeticError, pl.exceptions.PolarsError):
+        raise HTTPException(400, "五档导入失败，请核对 ETF 代码、时间、档位价格和数量，排除冲突快照") from None
+    added = etf_depth.publish(root, groups, "import")
+    return {"added": added, "skipped": skipped, "days": len(groups)}
 
 
 @router.get("/integrity")
@@ -120,7 +182,7 @@ def scan_integrity(body: IntegrityScanIn, request: Request) -> dict:
     from app.services.integrity_check import run_check
 
     root = request.app.state.repo.store.data_dir
-    return _start_integrity_job(request, lambda progress: run_check(
+    return _start_data_job(request, lambda progress: run_check(
         root, lookback_days=body.lookback_days, asset_types=body.asset_types, on_progress=progress,
     ), repair=False)
 
@@ -142,7 +204,7 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     custom_daily = provider != "tickflow" and custom.provider_has_dataset(provider, "daily")
     if not custom_daily and not state.capabilities.has(Cap.KLINE_DAILY_BATCH):
         raise HTTPException(status_code=403, detail="当前日K数据源不可用, 请先检查数据源配置")
-    return _start_integrity_job(request, lambda progress: run_repair(
+    return _start_data_job(request, lambda progress: run_repair(
         state.repo, state.capabilities, body.report_id, on_progress=progress,
     ), repair=True)
 

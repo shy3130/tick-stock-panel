@@ -42,7 +42,7 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
     """解析标的池 — 与 daily_pipeline 同口径: instruments 维表 + 自选 (单一来源)。
 
     不再拉 CN_Equity_A 池 (含 SW1 聚合兜底); 维表由盘后管道同步维护。
-    repo 传入时过滤自选里的指数 symbol (指数日K走独立存储)。
+    repo 传入时排除独立存储的指数和 ETF。
     """
     from pathlib import Path
 
@@ -60,7 +60,7 @@ def _resolve_universe(capset: CapabilitySet, repo=None) -> list[str]:
         except Exception as e:  # noqa: BLE001
             logger.warning("instruments 维表读取失败, 标的池仅剩自选: %s", e)
     if repo is not None:
-        base -= set(repo.get_index_symbol_set())
+        base -= set(repo.get_index_symbol_set()) | set(repo.get_etf_symbol_set())
     return sorted(base)
 
 
@@ -217,4 +217,125 @@ def run_extend_history(
         "adj_factor_rows": written_adj,
         "enriched_days": enriched_days,
         "universe_size": len(universe),
+    }
+
+
+ETF_HISTORY_START = date(1990, 1, 1)
+
+
+def run_etf_history(
+    repo: KlineRepository, capset: CapabilitySet, *, start: date | None = None,
+    offset: timedelta | None = None, on_progress: Callable | None = None,
+) -> dict:
+    """只同步 ETF。时长从已发布的最早日向前补，指定起点则更新到今天。"""
+    import polars as pl
+
+    from app.indicators.pipeline import recompute_daily_symbols
+    from app.market_time import CN_TZ, cn_now
+    from app.repository import enriched_partition_dates
+    from app.services import data_integrity, index_sync, preferences
+    from app.services.screener import ScreenerService
+
+    emit = on_progress or _noop
+    root = repo.store.data_dir
+    now = cn_now()
+    today = now.date()
+    dates = enriched_partition_dates(root, "etf")
+    earliest = dates[0] if dates else None
+    end = today
+    if offset is not None:
+        start = max(ETF_HISTORY_START, (earliest or today) - offset)
+        if earliest:
+            end = earliest - timedelta(days=1)
+    if start is None or not ETF_HISTORY_START <= start <= end:
+        raise ValueError("ETF 历史日期范围无效")
+    emit("sync_etf", 2, "检查 ETF 标的和本地历史")
+    symbols = sorted(repo.get_etf_symbol_set())
+    if not symbols:
+        index_sync.sync_etf_instruments(repo)
+        _invalidate("etf_instruments")
+        symbols = sorted(repo.get_etf_symbol_set())
+    if not symbols:
+        raise ValueError("ETF 标的列表为空，请检查标的信息来源")
+    source = preferences.data_source_stamp()
+    since = datetime.combine(start, datetime.min.time(), CN_TZ)
+    through = datetime.combine(end, datetime.max.time(), CN_TZ)
+    seen: set[str] = set()
+    affected: list[str] = []
+    can_adjust = capset.has(Cap.ADJ_FACTOR) or preferences.get_adj_factor_provider() != "tickflow"
+
+    def progress(label, base, width):
+        def report(cur, total):
+            pct = int(100 * cur / total) if total else 0
+            emit("sync_etf", base + width * pct // 100, f"{label} {cur}/{total}",
+                 stage_pct=pct, skip_log=cur < total)
+        return report
+
+    def fetch():
+        emit("sync_etf", 4, f"获取 {len(symbols)} 只 ETF 日K，{start} 至 {end}")
+        for frame in kline_sync.iter_daily_frames(
+            symbols, capset, asset_type="etf", start_time=since, end_time=through,
+            on_chunk_done=progress("获取 ETF 日K", 4, 40), history=True,
+        ):
+            frame = kline_sync._normalize_daily(frame)
+            if frame.is_empty():
+                continue
+            if not data_integrity.invalid_daily_rows(frame).is_empty():
+                raise ValueError("ETF 日K校验失败，请检查数据源")
+            if not frame["symbol"].is_in(symbols).all():
+                raise ValueError("数据源返回了未请求的 ETF 标的")
+            frame = frame.filter(pl.col("date").is_between(start, end))
+            if not frame.is_empty():
+                seen.update(frame["symbol"].unique().to_list())
+                yield frame
+
+    def prepare_factors():
+        if source != preferences.data_source_stamp():
+            raise ValueError("同步期间数据源配置发生变化，请重新获取 ETF 历史")
+        if can_adjust:
+            emit("sync_etf", 45, "同步 ETF 除权因子至今天")
+            _, changed = index_sync.sync_etf_adj_factor(
+                symbols, repo, capset, start_time=since, end_time=now,
+                on_chunk_done=progress("同步 ETF 除权因子", 45, 14),
+            )
+            affected.extend(changed)
+        else:
+            emit("sync_etf", 59, "无可用除权因子源，仅使用本地已有因子，历史复权可能不完整")
+        if source != preferences.data_source_stamp():
+            raise ValueError("同步期间数据源配置发生变化，请重新获取 ETF 历史")
+
+    try:
+        written = kline_sync._persist_daily_chunks(
+            fetch(), repo, asset_type="etf", before_publish=prepare_factors,
+            on_month_done=progress("写入 ETF 日K", 60, 14),
+        )
+        if not written:
+            raise ValueError("指定区间没有返回 ETF 日K，请检查数据源的 ETF 支持及历史范围")
+        # 早期事件会改变现有价格。重算整段，覆盖上次中断后已入库但尚未发布的因子。
+        emit("sync_etf", 75, "重算 ETF 复权日K和指标")
+        recompute_daily_symbols(
+            repo, "etf", start=ETF_HISTORY_START, symbols=symbols, preserve_missing=True,
+            on_batch_done=progress("重算 ETF", 75, 24),
+        )
+    finally:
+        repo.invalidate_enriched_asset("etf")
+        ScreenerService.clear_history_cache(asset_type="etf")
+        repo.refresh_index_views(etf_only=True)
+        for key in ("etf_daily", "etf_enriched", "storage"):
+            _invalidate(key)
+
+    dates = enriched_partition_dates(root, "etf")
+    if not dates:
+        raise ValueError("未生成可用的 ETF 历史，请检查日K数据")
+    unchanged = bool(earliest and start < earliest and dates[0] >= earliest)
+    if unchanged:
+        emit("sync_etf", 99, "数据源未返回更早的 ETF 日K，历史起点未变")
+    emit("sync_etf", 100, f"本地 ETF 历史自 {dates[0]} 起，共 {len(dates)} 个交易日，本次返回 {len(seen)}/{len(symbols)} 只")
+    return {
+        "asset_type": "etf", "earliest_before": earliest.isoformat() if earliest else None,
+        "earliest_after": dates[0].isoformat(), "daily_days": len(dates), "daily_rows": written,
+        "requested_start": start.isoformat(), "history_unchanged": unchanged,
+        "symbols_missing": len(symbols) - len(seen),
+        "universe_size": len(symbols), "symbols_covered": len(seen), "etf_adj_factor_symbols": len(affected),
+        "skipped_stages": [] if can_adjust else ["sync_adj"],
     }

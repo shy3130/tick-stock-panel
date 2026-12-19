@@ -82,9 +82,18 @@ class WriterMixin:
             return
         out = self.store.data_dir / "instruments_index" / "instruments_index.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
+        # 老库把两种资产放在同一文件。刷新指数前先迁出 ETF，优先保留独立表的更新值。
+        if out.exists() and "asset_type" in pl.read_parquet_schema(out):
+            legacy = pl.read_parquet(out, glob=False).filter(pl.col("asset_type") == "etf")
+            if not legacy.is_empty():
+                current = self.store.data_dir / "instruments_etf" / "instruments_etf.parquet"
+                if current.exists():
+                    legacy = pl.concat([legacy, pl.read_parquet(current, glob=False)], how="diagonal_relaxed")
+                self.save_etf_instruments(legacy)
         self._atomic_write_parquet(df.unique(subset=["symbol"], keep="last").sort("symbol"), out)
         self._index_instruments_cache = None
         self._etf_instruments_cache = None
+        self._etf_symbol_set_cache = None
         self._name_map_cache = None
         self._refresh_index_instruments()
 
