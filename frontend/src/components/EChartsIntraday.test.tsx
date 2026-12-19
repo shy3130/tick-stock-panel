@@ -32,6 +32,7 @@ it('ETF 单日分时读数、轴及涨跌停兜底保留千分位', async () => 
   cleanup = async () => { await act(async () => root.unmount()) }
   await act(async () => root.render(<EChartsIntraday assetType="etf" data={etfRows} prevClose={0.752} />))
   expect(host.textContent).toContain('0.827')
+  expect(host.textContent).toContain('参考范围')
   const axis = lastYAxis()
   expect(axis.axisLabel.formatter(0.827)).toBe('0.827')
   expect(axis.axisPointer.label.formatter({ value: 0.827 })).toBe('0.827')

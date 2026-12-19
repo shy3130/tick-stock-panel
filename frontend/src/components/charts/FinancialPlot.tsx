@@ -325,11 +325,14 @@ export function FinancialPlot(props: Props) {
       }
       item.data = spec.data
       if (spec.pane > 0) item.api.priceScale().applyOptions({
+        invertScale: !!spec.invertScale,
         entireTextOnly: !!props.intraday,
         scaleMargins: volumePanes.has(spec.pane)
           ? { top: props.intraday ? 0.22 : props.paneLabels?.[spec.pane]?.length ? 0.38 : 0.3, bottom: 0 }
           : { top: 0.28, bottom: 0.08 },
       })
+      // 编辑器预览将独立副图放到第 0 个 pane。
+      else if (spec.invertScale != null) item.api.priceScale().applyOptions({ invertScale: spec.invertScale })
     }
     const primarySpec = props.series.find(s => s.pane === 0 && s.visible !== false && s.priceScaleId !== 'left')
     const primary = primarySpec && seriesRef.current.get(primarySpec.id)?.api
@@ -363,9 +366,11 @@ export function FinancialPlot(props: Props) {
         const offsetPixels = props.rightOffsetPixels
         if (offsetPixels && chart.timeScale().width() > offsetPixels) {
           // 右侧像素留白按比例换算成额外的空白 bar，保证标签带出现后可见蜡烛数不变。
-          const extra = offsetPixels * bars / (chart.timeScale().width() - offsetPixels)
-          chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, count - bars - extra), to: count - 1 })
+          const visible = Math.min(count, bars)
+          const extra = offsetPixels * visible / (chart.timeScale().width() - offsetPixels)
+          // 先设标签带，再更新可视区间，避免旧的蜡烛间距覆盖刚算出的偏移。
           chart.timeScale().applyOptions({ rightOffsetPixels: offsetPixels })
+          chart.timeScale().setVisibleLogicalRange({ from: count - visible, to: count - 1 + extra })
         } else {
           chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, count - bars), to: count - 1 })
         }

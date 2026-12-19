@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react'
-import { api, friendlyStreamError, type PriceLevel, type LevelType } from './api'
+import { api, friendlyStreamError, type AiStockReport, type PriceLevel, type LevelType } from './api'
 
 /**
  * AI 个股分析 —— 全局任务/报告 store(与 aiReportStore 解耦、并行存在)。
@@ -33,17 +33,7 @@ export interface ActiveTask {
   dismissed?: boolean
 }
 
-export interface HistoryReport {
-  id: string
-  symbol: string
-  name: string
-  focus: string
-  content: string
-  summary?: string
-  close?: number | null
-  levels?: Record<LevelType, PriceLevel[]>
-  created_at: string
-}
+export type HistoryReport = AiStockReport
 
 const MAX_ACTIVE = 3
 

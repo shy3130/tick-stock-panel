@@ -202,11 +202,22 @@ export function StockPanel({
   const hasFinancialCap = !!caps?.capabilities?.['financial']
   const minuteCap = matrix?.capabilities?.find(c => c.id === 'minute')
   const minuteUsable = minuteCap ? !!minuteCap.usable : true
-  const hasFinanceField = useMemo(
-    () => fields.some(f => f.visible && f.source.type === 'builtin'
-      && ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy'].includes(f.source.key)),
-    [fields],
-  )
+  // 合成列可以引用已隐藏的字段，取数仍受原有能力和日期限制。
+  const infoKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const f of fields) {
+      if (!f.visible) continue
+      if (f.source.type === 'builtin') keys.add(f.source.key)
+      if (f.source.type === 'computed') {
+        for (const { source } of f.computedConfig?.parts ?? []) {
+          if (source.type === 'builtin') keys.add(source.key)
+        }
+      }
+    }
+    return keys
+  }, [fields])
+  const hasFinanceField = ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy']
+    .some(key => infoKeys.has(key))
   const financials = useFinancialMetrics(!hideInfoBar && hasFinanceField && hasFinancialCap ? symbol : undefined)
 
   const defaultDateRange = getDefaultRange()
@@ -215,8 +226,8 @@ export function StockPanel({
   const today = cnToday()
   const historicalStrategy = !!strategyDate && strategyDate < today
   const historicalQuote = !!strategyDate && rangeEnd < today
-  const needsShareHistory = !hideInfoBar && historicalQuote && hasFinancialCap && fields.some(field => field.visible
-    && field.source.type === 'builtin' && ['market_cap', 'float_market_cap', 'turnover'].includes(field.source.key))
+  const needsShareHistory = !hideInfoBar && historicalQuote && hasFinancialCap
+    && ['market_cap', 'float_market_cap', 'turnover'].some(key => infoKeys.has(key))
   const shares = useFinancialShares(needsShareHistory ? symbol : undefined)
   const dateRange = useMemo(() => ({ start: rangeStart, end: rangeEnd }), [rangeStart, rangeEnd])
   useQuoteSubscription(symbol, !hideInfoBar && rangeEnd >= today)

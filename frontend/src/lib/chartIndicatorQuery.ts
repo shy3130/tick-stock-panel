@@ -1,7 +1,7 @@
 import { api } from './api'
 import { QK } from './queryKeys'
 import {
-  indicatorBars, indicatorSourceIdentity, type ChartIndicatorDefinition,
+  indicatorBars, indicatorSourceIdentity, hasExternalFields, type ChartIndicatorDefinition,
   type IndicatorEvaluationRequest, type IndicatorView,
 } from './custom-chart-indicators'
 
@@ -14,18 +14,23 @@ export function indicatorSnapshot(
   symbol: string, view: IndicatorView, definitions: ChartIndicatorDefinition[],
   rows: readonly object[], source: string, periodCode?: number,
 ) {
-  const program = JSON.stringify(definitions)
+  // 日级扩展字段只对齐原始日 K，预取与绘图使用同一规则。
+  const daily = view === 'daily' && (periodCode == null || periodCode === 5)
+  const active = daily ? definitions : definitions.filter(d => !hasExternalFields(d))
+  const program = JSON.stringify(active)
   const body: IndicatorEvaluationRequest = {
-    symbol, timeframe: view, definitions,
+    symbol, timeframe: view, definitions: active,
     ...(periodCode != null ? { period_code: periodCode } : {}),
-    rows: definitions.length ? indicatorBars(rows, view) : [],
+    rows: active.length ? indicatorBars(rows, view) : [],
   }
   return {
     symbol, view, program, periodCode, body,
     options: {
       queryKey: QK.chartIndicatorValues(symbol, view, program, source, periodCode),
       queryFn: ({ signal }: { signal: AbortSignal }) => api.evaluateChartIndicators(body, signal),
-      staleTime: Infinity, gcTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
+      // 扩展表可以在 K 线不变时单独补录。
+      staleTime: active.some(hasExternalFields) ? 30_000 : Infinity,
+      gcTime: 5 * 60_000, retry: false, refetchOnWindowFocus: false,
     },
   }
 }

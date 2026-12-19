@@ -502,7 +502,7 @@ _COMPACT_DAILY_COLUMNS = list(
 def get_daily(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
-    days: int = Query(120, ge=10, le=2000),
+    days: int = Query(120, ge=10, le=2000, description="向前回溯的自然日数，含截止日"),
     start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
     end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),

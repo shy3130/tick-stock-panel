@@ -253,6 +253,9 @@ export interface LevelSeries {
 }
 
 export interface StockLevels {
+  asset_type?: 'stock' | 'etf' | 'index'
+  rows?: KlineRow[]
+  level_days?: number
   levels: Record<LevelType, PriceLevel[]>
   close: number | null
   summary: string
@@ -264,6 +267,7 @@ export interface StockLevels {
 
 export interface AiStockReport {
   id: string
+  asset_type?: StockLevels['asset_type']
   symbol: string
   name: string
   focus: string
@@ -380,6 +384,7 @@ export interface KlineDailyLatestResponse {
 // ===== Watchlist =====
 export interface WatchlistEntry {
   symbol: string
+  asset_type?: 'stock' | 'etf' | 'index'
   added_at: string
   note?: string
   name?: string | null
@@ -5037,7 +5042,7 @@ export const api = {
   },
 
   // ===== 个股分析 =====
-  stockAnalysisLevels: (symbol: string, days = 120) =>
+  stockAnalysisLevels: (symbol: string, days = 250) =>
     request<StockLevels>(`/api/stock-analysis/levels?symbol=${encodeURIComponent(symbol)}&days=${days}`),
 
   stockAnalysisReportsList: () =>

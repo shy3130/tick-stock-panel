@@ -27,15 +27,16 @@ function useIndicators(
 ) {
   const queryClient = useQueryClient()
   const library = useQuery({ queryKey: QK.chartIndicatorLibrary, queryFn: loadChartIndicatorLibrary, staleTime: 10_000, retry: 1 })
-  const definitions = useMemo(() => resolveChartIndicators(library.data?.library, libraryView), [library.data?.library, libraryView])
+  const configured = useMemo(() => resolveChartIndicators(library.data?.library, libraryView), [library.data?.library, libraryView])
+  const snapshot = useMemo(
+    () => indicatorSnapshot(symbol, evalTimeframe, configured, sourceRows, source, periodCode),
+    [symbol, evalTimeframe, configured, sourceRows, source, periodCode],
+  )
+  const definitions = snapshot.body.definitions
   const visibleIds = useMemo(() => new Set(library.data?.library.views[libraryView].filter(s => s.visible !== false).map(s => s.id)), [library.data?.library, libraryView])
   const expectedSubplots = useMemo(
     () => definitions.filter(d => visibleIds.has(d.id) && d.pane === 'sub').length,
     [definitions, visibleIds],
-  )
-  const snapshot = useMemo(
-    () => indicatorSnapshot(symbol, evalTimeframe, definitions, sourceRows, source, periodCode),
-    [symbol, evalTimeframe, definitions, sourceRows, source, periodCode],
   )
   const { program } = snapshot
   const [debounced, setDebounced] = useState(snapshot)
