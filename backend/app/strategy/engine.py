@@ -1209,7 +1209,16 @@ class StrategyEngine:
                     df = df.filter(overlay_expr.fill_null(False))
 
         # Stage 3: 评分
-        df = self._apply_scoring(df, scoring, scoring_directions)
+        # ETF 同一日可多次入场。归一化、排名及名额均只属于当前的信号分钟。
+        minute_etf = s.execution_backend == "minute_filter" and context.asset_type == "etf"
+        group = None
+        if minute_etf:
+            if "last_datetime" not in df.columns:
+                raise ValueError("ETF 分钟信号缺少 last_datetime")
+            group = pl.col("last_datetime")
+            if isinstance(df.schema["last_datetime"], pl.Datetime):
+                group = group.dt.truncate("1m")
+        df = self._apply_scoring(df, scoring, scoring_directions, group=group)
         entry_signal_hits = self._collect_signal_hits(df, entry_signals)
         if not entry_signals and (
             s.filter_history_fn or s.filter_fn or s.execution_backend == "minute_filter"
@@ -1222,13 +1231,22 @@ class StrategyEngine:
         # 排序 + 限制
         limit = self._result_limit(s, overrides)
         order_desc = s.meta.get("descending", True)
-        if "score" in df.columns:
+        if minute_etf:
+            rank = "score" if "score" in df.columns else s.meta.get("order_by")
+            fields = [rank] if rank in df.columns and rank != "symbol" else []
+            df = df.sort(
+                [group, *fields, "symbol"], descending=[False, *([order_desc] * len(fields)), False],
+                nulls_last=True, maintain_order=True,
+            )
+            if limit is not None:
+                df = df.filter(pl.int_range(pl.len()).over(group) < limit)
+        elif "score" in df.columns:
             df = df.sort("score", descending=order_desc, nulls_last=True)
         elif s.meta.get("order_by") and s.meta["order_by"] != "score":
             ob = s.meta["order_by"]
             if ob in df.columns:
                 df = df.sort(ob, descending=order_desc, nulls_last=True)
-        if limit is not None:
+        if limit is not None and not minute_etf:
             df = df.head(limit)
 
         # 输出
@@ -1974,6 +1992,8 @@ class StrategyEngine:
         df: pl.DataFrame,
         weights: dict,
         directions: Mapping[str, str] | None = None,
+        *,
+        group: pl.Expr | None = None,
     ) -> pl.DataFrame:
         """通用评分: min-max 归一化 → 加权求和 → 0~100 分"""
         if not weights:
@@ -2006,6 +2026,8 @@ class StrategyEngine:
         score_expr = score_parts[0]
         for part in score_parts[1:]:
             score_expr = score_expr + part
+        if group is not None:
+            score_expr = score_expr.over(group)
         return df.with_columns((score_expr * 100).alias("score"))
 
     @staticmethod

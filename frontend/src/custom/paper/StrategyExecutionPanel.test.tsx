@@ -47,6 +47,19 @@ async function select(label: string, value: string) {
   await act(async () => { el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })) }); await flush()
 }
 
+it('shows the bound minute strategy timing and fixed budget', async () => {
+  vi.mocked(executionApi.state).mockResolvedValue({ binding: {
+    ...preview, enabled: true, status: 'waiting', message: '等待分钟信号', last_bar: null, events: [],
+    snapshot: { ...preview.snapshot, timing_label: '盘中确认，隔日收盘卖出', fixed_budget: 50000,
+      entry_label: '分钟确认', exit_label: '收盘卖出' },
+  } })
+  await render()
+  expect(host.textContent).toContain('盘中确认，隔日收盘卖出')
+  expect(host.textContent).toContain('每笔预算 50,000 元')
+  expect(host.textContent).toContain('分钟确认 / 收盘卖出')
+  expect(host.textContent).not.toContain('收盘确认 → 次日开盘')
+})
+
 it('previews the selected candidate and binds exactly the reviewed revision', async () => {
   await render()
   expect(host.textContent).toContain('绑定参数快照')

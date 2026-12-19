@@ -912,10 +912,10 @@ class QuoteService:
 
     def _fetch_full_market_quotes(
         self, final_boundary_ms: int | None = None
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """拉取全市场行情 → 写 daily + 计算 enriched + 更新缓存。
 
-        返回 (daily_df, quote_extra) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
+        返回 (daily_df, quote_extra, etf_snapshot) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
         """
         from app.services import preferences
 
@@ -1131,7 +1131,7 @@ class QuoteService:
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
         partial_assets: set[str] | None = None,
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """把全市场 records 更新到内存，定时发布日 K 和 enriched。
 
         final_boundary_ms (final 定版边界) 传入时, 快照最大时间戳未达边界的本轮
@@ -1206,11 +1206,12 @@ class QuoteService:
 
         daily_df = self._build_daily(stock_records)
         etf_daily_df = self._build_daily(etf_records)
+        etf_extra = self._build_quote_extra(etf_records)
         quote_extra = self._build_quote_extra(stock_records)
         if self._repo is not None:
             for asset, daily, extra in (
                 ("stock", daily_df, quote_extra),
-                ("etf", etf_daily_df, self._build_quote_extra(etf_records)),
+                ("etf", etf_daily_df, etf_extra),
                 ("index", self._build_daily(index_records), self._build_quote_extra(index_records)),
             ):
                 if daily.is_empty():
@@ -1226,8 +1227,11 @@ class QuoteService:
 
         # ---- 策略监控 + 告警评估 ----
         # 由调用方 (_fetch_quotes) 持 _evaluate_lock 在取数锁外执行;
-        # 返回本轮快照 (daily_df, quote_extra) 作为评估输入
-        return daily_df, quote_extra
+        # 仅使用本轮通过交易日与停牌过滤的 ETF 原始价，不从磁盘或前轮缓存补齐。
+        etf_snapshot = etf_daily_df
+        if not etf_daily_df.is_empty() and "prev_close" in etf_extra.columns:
+            etf_snapshot = etf_daily_df.join(etf_extra.select("symbol", "prev_close"), on="symbol", how="left")
+        return daily_df, quote_extra, etf_snapshot
 
     def _stage_live_write(self, asset: str, frame: pl.DataFrame, *, merge: bool, enriched: bool) -> None:
         key = (frame["date"][0], asset, enriched)
@@ -1530,7 +1534,9 @@ class QuoteService:
     # 策略监控
     # ================================================================
 
-    def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
+    def _evaluate_monitors(
+        self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None, etf_snapshot: pl.DataFrame | None = None,
+    ) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
             # 连续竞价时段正常评估; 集合竞价窗口 (9:25:30~9:30) 额外允许「策略类规则」
@@ -1710,9 +1716,9 @@ class QuoteService:
 
             # 模拟盘钩子: 与监控评估同频 —— ① 用同一份实时快照撮合 pending 即时单;
             # ② rule_events 喂给自动跟单规则触发自动下单。逐账户执行 (账户间规则与订单隔离)。
-            # 即时撮合仅股票 (ETF 即时单在下单时已转次日开盘); 独立 try ——
-            # 模拟盘任何异常只留痕, 不得影响监控告警链路。
-            if stock_ready and self._app_state is not None:
+            # ETF 可独立报价。集合竞价窗口仍可提交策略单，连续竞价才撮合即时单。
+            etf_ready = etf_snapshot is not None and not etf_snapshot.is_empty()
+            if self._app_state is not None and (stock_ready or etf_ready or paper_watch_events):
                 try:
                     from app.strategy import paper as paper_trading
                     from app.strategy import paper_auto
@@ -1721,11 +1727,30 @@ class QuoteService:
                         enriched_today["symbol"].to_list(),
                         enriched_today["raw_close"].to_list(),
                         strict=False,
-                    ))
+                    )) if stock_ready else {}
+                    refs, stamps = {}, {}
+                    if stock_ready and "quote_ts" in enriched_today.columns:
+                        stamps.update(zip(enriched_today["symbol"], enriched_today["quote_ts"], strict=True))
+                    if etf_ready and {"symbol", "date", "close", "quote_ts"} <= set(etf_snapshot.columns):
+                        from app.services.quote_freshness import QuoteFreshness
+
+                        freshness = QuoteFreshness(now=cn_now(), interval=self._interval)
+                        now_ms = int(freshness.now.timestamp() * 1000)
+                        fresh = etf_snapshot.filter(
+                            (pl.col("date") == freshness.now.date())
+                            & pl.col("quote_ts").is_between(now_ms - freshness.max_age_ms, now_ms)
+                        )
+                        snapshot.update(zip(fresh["symbol"], fresh["close"], strict=True))
+                        stamps.update(zip(fresh["symbol"], fresh["quote_ts"], strict=True))
+                        if "prev_close" in fresh.columns:
+                            refs = dict(zip(fresh["symbol"], fresh["prev_close"], strict=True))
                     paper_events: list[dict] = []
                     for acc_id in paper_trading.list_account_ids(data_dir):
-                        paper_events.extend(
-                            paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                        if in_continuous and snapshot:
+                            paper_events.extend(paper_trading.evaluate_intraday(
+                                data_dir, snapshot, account_id=acc_id, reference_prices=refs, quote_times=stamps,
+                                stock_bars=daily_df if stock_ready else None,
+                            ))
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
@@ -2461,6 +2486,9 @@ class QuoteService:
                             asset_type, e,
                         )
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None
+                if asset_type == "etf":
+                    # 盘中限价由当日标的与规则确定，不依赖整张股票维表或无日期的旧限价。
+                    instruments = daily_ohlcv.select("symbol").unique()
 
                 enriched_full = compute_enriched(
                     full_df,

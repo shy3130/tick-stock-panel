@@ -104,3 +104,15 @@ it('does not advertise Codex iteration against an older backend without capabili
   await render()
   expect(button('AI 迭代（').disabled).toBe(true)
 })
+
+it('提供可切换的 ETF 分钟回测示例', async () => {
+  await render()
+  await act(async () => button('自定义编写').click())
+  await act(async () => button('一分钟策略').click())
+  await act(async () => button('使用 ETF 回测示例').click())
+  expect([...container.querySelectorAll('textarea')].some(node =>
+    node.value.includes('"asset_types": ["etf"]') && node.value.includes('filter_minute_history')
+  )).toBe(true)
+  await act(async () => button('恢复股票模板').click())
+  expect(button('使用 ETF 回测示例')).toBeTruthy()
+})

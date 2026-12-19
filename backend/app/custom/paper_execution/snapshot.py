@@ -17,6 +17,7 @@ from app.strategy import config as strategy_config
 from app.strategy.engine import StrategyEngine
 from app.strategy.paper import MAX_POSITION_SYMBOLS
 from app.strategy.scoring import effective_scoring, effective_scoring_directions
+from app.strategy_library import adapter
 
 DIFFERENCES = [
     "日线买卖点在收盘数据确认后评估，委托交给原模拟仓按次日开盘撮合；不回填历史信号。",
@@ -109,11 +110,25 @@ def definition_revision(strategy) -> str:
                     strategy.filter_fn,
                     strategy.filter_history_fn,
                     getattr(strategy.matrix_strategy, "compute_signals", None),
+                    getattr(strategy, "filter_minute_history_fn", None),
                 )
                 if fn is not None and hasattr(fn, "__code__")
             ],
         }
     )
+
+
+def minute_execution(strategy):
+    """只有受信任的本机策略库可为指定股票分钟策略提供模拟盘执行器。"""
+    if (
+        strategy.execution_backend != "minute_filter"
+        or strategy.meta.get("research_only")
+        or "stock" not in strategy.meta.get("asset_types", ["stock"])
+        or "1m" not in strategy.meta.get("timeframes", [])
+    ):
+        return None
+    resolve = getattr(adapter(strategy), "paper_execution", None)
+    return resolve(strategy) if resolve else None
 
 
 def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = None) -> dict:
@@ -131,8 +146,25 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     if not isinstance(sid, str) or not sid:
         raise ValueError("请选择策略或有效的策略回测配置")
     s = engine.get(sid)
+    executor = minute_execution(s)
+    if executor is not None:
+        if not current or not account or source.get("strategy_info"):
+            raise ValueError("此分钟策略仅支持用当前策略配置绑定独立模拟账户")
+        snapshot = executor.snapshot(data_dir, s, account)
+        snapshot.update(
+            strategy_id=sid,
+            timeframe="1m",
+            definition_revision=definition_revision(s),
+            dependencies={},
+            name=s.meta["name"],
+        )
+        return {
+            "snapshot": snapshot,
+            "revision": digest(snapshot),
+            "differences": snapshot["differences"],
+        }
     if s.meta.get("research_only") or s.execution_backend in {"composite", "minute_filter"}:
-        raise ValueError("当前跟单支持正式日线独立策略，暂不支持叠加、研究模板或分钟策略")
+        raise ValueError("请选择正式日线独立策略或本机已接入模拟盘的分钟策略")
     if "stock" not in s.meta.get("asset_types", ["stock"]) or "1d" not in s.meta.get(
         "timeframes", ["1d"]
     ):
@@ -287,10 +319,16 @@ def make_snapshot(data_dir: Path, engine, source: dict, account: dict | None = N
     return {"snapshot": snapshot, "revision": digest(snapshot), "differences": DIFFERENCES}
 
 
-def check_revision(data_dir: Path, engine, snapshot: dict) -> None:
+def check_revision(data_dir: Path, engine, snapshot: dict):
     s = engine.get(snapshot["strategy_id"])
     if definition_revision(s) != snapshot["definition_revision"]:
         raise ValueError("策略定义已变更，请重新预览并绑定")
+    if snapshot.get("timeframe") == "1m":
+        executor = minute_execution(s)
+        if executor is None:
+            raise ValueError("本机分钟执行器不可用，跟单已停止")
+        executor.verify(data_dir, s, snapshot)
+        return executor
     for name, expected in snapshot["dependencies"].items():
         path = (data_dir / name).resolve()
         try:

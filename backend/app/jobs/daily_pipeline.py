@@ -764,7 +764,7 @@ def run_now(
             stage_errors.append(f"compute_mainline: {e}")
             skipped.append("mainline")
 
-    # Step 2.8: 模拟盘结算: 顺延单按当日开盘/收盘撮合 → 除权调整 → 定版净值。
+    # Step 2.8: 模拟盘结算: ETF 登记权益 → 顺延单撮合 → 股票除权及 ETF 红利到账 → 定版净值。
     # 幂等: 重跑同日不会重复成交/二次除权 (订单状态与 corp_action 台账守卫)。
     # 必须在日K/除权同步之后, 才能读到当日 raw OHLC 与因子。核心账务不受
     # 「市场环境」等可选开关控制, 恒运行 (开销可忽略); 软失败不阻断主管道。
@@ -774,8 +774,21 @@ def run_now(
         from app.strategy import paper as paper_trading
         # 逐账户结算 (账户间订单/台账隔离), 汇总合并供日志与结果展示
         totals = {"filled": 0, "expired": 0, "corp_actions": 0, "nav": None, "accounts": []}
-        for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
-            s = paper_trading.settle_day(repo.store.data_dir, today.isoformat(), account_id=acc_id)
+        account_ids = paper_trading.list_account_ids(repo.store.data_dir)
+        # 手动同步也经过这里。只在北京收盘后且当日日线已落盘时推进模拟盘。
+        now = cn_now()
+        if account_ids and (
+            now.date() != today or now.hour < 15 or not paper_trading.has_settlement_prices(repo.store.data_dir, today)
+        ):
+            account_ids = []
+        for acc_id in account_ids:
+            try:
+                s = paper_trading.settle_day(repo.store.data_dir, today.isoformat(), account_id=acc_id)
+            except ValueError as exc:
+                logger.warning("模拟盘账户 %s 未完成结算 %s", acc_id, exc)
+                stage_errors.append(f"模拟盘账户 {acc_id} 未完成结算 {exc}")
+                totals["accounts"].append({"account": acc_id, "error": str(exc)})
+                continue
             totals["filled"] += s.get("filled", 0)
             totals["expired"] += s.get("expired", 0)
             totals["corp_actions"] += s.get("corp_actions", 0)
@@ -791,14 +804,15 @@ def run_now(
             try:
                 from app.services import alert_store
                 settle_events = []
-                for acc_id in paper_trading.list_account_ids(repo.store.data_dir):
+                for acc_id in account_ids:
                     settle_events.extend(paper_trading.day_fill_events(
                         repo.store.data_dir, today.isoformat(), account_id=acc_id))
                 if settle_events:
                     alert_store.append_many(repo.store.data_dir, settle_events)
             except Exception as e:
                 logger.warning("模拟盘结算成交留痕失败: %s", e)
-        emit("paper_settle", 94, "模拟盘结算完成")
+        failed = sum("error" in item for item in totals["accounts"])
+        emit("paper_settle", 94, f"模拟盘有 {failed} 个账户未完成结算" if failed else "模拟盘结算完成")
     except Exception as e:
         logger.warning("paper_settle failed (soft): %s", e)
         stage_errors.append(f"paper_settle: {e}")

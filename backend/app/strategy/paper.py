@@ -17,36 +17,44 @@
 撮合规则:
   - 即时单: 盘中由行情轮询钩子按最新快照价成交 (evaluate_intraday);
   - next_open / close 单: 盘后管道 settle_day 按当日 raw_open / raw_close 成交;
-  - T+1: 当日买入次一交易日方可卖 (lots 按 buy_date 记账, available = date < today);
+  - limit 卖单: 当日有效，价格须穿过限价。仅开盘撮合前已挂的单可使用开盘价与全天最高价。
+  - 按成交批次计算可卖量，股票和普通 ETF 次日可卖，当日回转 ETF 当日可卖；
   - 涨跌停: 触及涨停的买单 / 跌停的卖单默认拒单 (expired 留痕); 账户开启
     queue_limit_orders 后转「排队次日重试」(转 next_open, 计顺延, 超限过期);
   - 停牌/缺行情: 顺延, 连续顺延超过 max_postpone 日自动过期;
-  - 除权: 按 ex_factor 调整持仓数量(乘 factor)与成本(除以 factor), 台账记 corp_action;
-    现金分红金额不在因子数据中, 不处理。
+  - ETF 按本地权益明细在撮合前调整份额，红利到发放日盘后才进入可用现金。
+    股票保留原有因子调整逻辑。
 """
 from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import threading
 import uuid
 from datetime import date as _date
-from datetime import datetime
+from datetime import datetime, timedelta
 from datetime import time as _time
+from decimal import Decimal
 from pathlib import Path
 
 import polars as pl
 
+from app.etf_rules import etf_rules, is_etf_symbol, tick_price
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.services.fs_utils import atomic_write_text
+from app.services.trading_day import announced_weekday_closures
+from app.strategy import paper_etf
 
 logger = logging.getLogger(__name__)
 
 # 单进程内全部写操作互斥 (API 下单 / 行情钩子撮合 / 盘后结算共用一把锁)
 PAPER_LOCK = threading.RLock()
+# 只跳过同日重复行情推送的全账户扫描。下单、撮合和收盘仍按当前明细重新核对。
+_ETF_OPEN_CHECKED: dict[tuple[Path, str], str] = {}
 
 # 费用默认值 — 与回测 engine.py 一致
 DEFAULT_COMMISSION_PCT = 0.00025   # 双边佣金 万2.5
@@ -320,13 +328,13 @@ def sell_fee(qty: int, price: float, commission_pct: float, stamp_tax_pct: float
 
 
 # ── 涨跌停 (纯函数, 金融口径须测试) ─────────────────────
-def limit_pct(symbol: str, asset_type: str) -> float:
-    """涨跌停幅度。V1 简化: ST 未识别 (无名称数据), 基金统一 10%。
+def limit_pct(symbol: str, asset_type: str, *, day: _date | None = None, data_dir: Path | None = None) -> float:
+    """涨跌停幅度。股票 ST 未识别 (无名称数据)，ETF 按交易日查名单。
 
     股票: 创业板 300/301/302 与科创板 688/689 → 20%; 北交所 43/83/87/92 开头 → 30%; 其余 10%。
     """
     if asset_type == "etf":
-        return 0.10
+        return etf_rules(data_dir).resolve(symbol, day or cn_today()).limit_pct
     code = symbol.split(".")[0]
     if code.startswith(("300", "301", "302", "688", "689")):
         return 0.20
@@ -335,11 +343,14 @@ def limit_pct(symbol: str, asset_type: str) -> float:
     return 0.10
 
 
-def limit_prices(prev_close: float, symbol: str, asset_type: str) -> tuple[float, float]:
-    """(涨停价, 跌停价)。股票 2 位小数, 基金 3 位小数。"""
+def limit_prices(
+    prev_close: float, symbol: str, asset_type: str, *, day: _date | None = None, data_dir: Path | None = None,
+) -> tuple[float, float]:
+    """(涨停价, 跌停价)。股票 2 位小数, 基金按 0.001 元四舍五入。"""
+    if asset_type == "etf":
+        return etf_rules(data_dir).resolve(symbol, day or cn_today()).limits(prev_close)
     pct = limit_pct(symbol, asset_type)
-    digits = 3 if asset_type == "etf" else 2
-    return round(prev_close * (1 + pct), digits), round(prev_close * (1 - pct), digits)
+    return round(prev_close * (1 + pct), 2), round(prev_close * (1 - pct), 2)
 
 
 # ── 数量 (纯函数) ───────────────────────────────────────
@@ -397,11 +408,14 @@ def create_order(
     asset_type: str | None = None,
     ref_price: float | None = None,
     source: str = "manual",
+    valid_before_ms: int | None = None,
+    limit_price: float | None = None,
+    close_if_unfilled: bool = False,
 ) -> tuple[dict | None, str | None]:
     """创建订单并校验。qty 与 amount 二选一 (amount 按参考价折算百股)。
 
-    order_type: market(即时, 盘中钩子撮合) / next_open / close。
-    ETF 即时单自动转 next_open (盘中钩子只喂股票快照)。
+    order_type: market(即时, 盘中钩子撮合) / next_open / close / limit(股票当日限价卖出)。
+    股票和 ETF 的即时单都等本轮行情，回转交易资格只决定可卖数量。
     返回 (order, None) 或 (None, 错误信息)。
     """
     with PAPER_LOCK:
@@ -412,17 +426,33 @@ def create_order(
             return None, "账户已冻结, 拒绝新订单"
         if side not in ("buy", "sell"):
             return None, f"side 非法: {side!r}"
-        if order_type not in ("market", "next_open", "close"):
+        if order_type not in ("market", "next_open", "close", "limit"):
             return None, f"order_type 非法: {order_type!r}"
+        if valid_before_ms is not None and (
+            order_type != "market" or type(valid_before_ms) is not int
+            or valid_before_ms <= int(cn_now().timestamp() * 1000)
+        ):
+            return None, "即时单有效期无效或已过期"
         symbol = (symbol or "").strip()
         if not symbol:
             return None, "symbol 不能为空"
         if asset_type is None:
-            asset_type = "etf" if symbol.endswith((".SH", ".SZ")) and symbol.split(".")[0].startswith(("51", "56", "58", "15")) else "stock"
-
-        # ETF 即时单 → 次日开盘 (盘中钩子只喂股票快照)
-        if order_type == "market" and asset_type == "etf":
-            order_type = "next_open"
+            asset_type = "etf" if is_etf_symbol(symbol) else "stock"
+        if order_type == "limit":
+            if side != "sell" or asset_type != "stock":
+                return None, "仅支持股票限价卖出"
+            if (isinstance(limit_price, bool) or not _valid_price(limit_price)
+                    or round(limit_price, 2) != limit_price or not isinstance(close_if_unfilled, bool)):
+                return None, "限价须为精确到分的正数，收盘退出须为布尔值"
+            if _closed(cn_today()) or cn_now().time() >= _SESSION_CLOSE:
+                return None, "当日限价单仅在交易日收盘前受理"
+        elif limit_price is not None or close_if_unfilled:
+            return None, "仅限价单可设置限价和未成交收盘退出"
+        if asset_type == "etf" and side == "sell":
+            try:
+                _etf_open(data_dir, cn_today().isoformat(), account_id, symbol)
+            except ValueError as exc:
+                return None, str(exc)
 
         if qty is None and amount is None:
             return None, "qty 与 amount 必须提供一个"
@@ -433,7 +463,7 @@ def create_order(
             if qty <= 0:
                 return None, f"金额不足以买一手 (参考价 {ref_price})"
         qty = int(qty)
-        if qty <= 0 or qty % LOT_SIZE != 0:
+        if qty <= 0 or (qty % LOT_SIZE != 0 and not (asset_type == "etf" and side == "sell")):
             return None, f"数量必须是 {LOT_SIZE} 的整数倍"
 
         acc_cash = float(acc["cash"])
@@ -447,11 +477,13 @@ def create_order(
             if held is None:
                 return None, f"无 {symbol} 持仓, 不能卖出"
             available, pending_sell = held
+            if qty % LOT_SIZE and qty != available - pending_sell:
+                return None, "ETF 不足一手的余量应一次卖出"
             if qty > available:
-                return None, f"可卖数量不足 (T+1): 可卖 {available}, 请求数量 {qty}"
+                return None, f"可卖数量不足: 可卖 {available}, 请求数量 {qty}"
             if pending_sell + qty > available:
                 return None, (
-                    f"可卖数量不足 (T+1): 可卖 {available}, "
+                    f"可卖数量不足: 可卖 {available}, "
                     f"已有待成交卖出 {pending_sell}, 请求数量 {qty}"
                 )
 
@@ -481,6 +513,10 @@ def create_order(
             "fees": None,
             "reason": None,
         }
+        if valid_before_ms is not None:
+            order["valid_before_ms"] = valid_before_ms
+        if order_type == "limit":
+            order.update(limit_price=limit_price, close_if_unfilled=close_if_unfilled)
         save_order(data_dir, order, account_id)
         return order, None
 
@@ -550,17 +586,32 @@ def replay_positions(
 
     持仓结构: {symbol: {asset_type, qty, avg_cost, available_qty,
                         lots: [{date: 'YYYY-MM-DD', qty}]}}
-    corp_action 行: 数量乘 factor、成本除以 factor、日期归属保持原 buy_date。
+    corp_action 行按实际登记份额重放。旧版行仍按原 factor 重放。
     """
     acc = _read_account(data_dir, account_id)
     cash = float(acc["initial_cash"]) if acc else 0.0
     positions: dict[str, dict] = {}
-    for f in fills if fills is not None else load_fills(data_dir, account_id):
+    cash = _apply_fills(positions, cash, fills if fills is not None else load_fills(data_dir, account_id))
+    return positions, round(cash, 2)
+
+
+def _apply_fills(positions: dict[str, dict], cash: float, fills: list[dict]) -> float:
+    """逐笔更新同一份持仓，保留未取整的现金以便按交易日连续重放。"""
+    for f in fills:
         kind = f.get("kind", "fill")
         symbol = f["symbol"]
+        if kind == "dividend_payment":
+            cash += f["cash_delta"]
+            continue
         if kind == "corp_action":
             pos = positions.get(symbol)
             if pos is None:
+                continue
+            if "qty_after" in f:
+                if f["qty_after"] != f["qty_before"]:
+                    paper_etf.apportion(pos["lots"], f)
+                    pos["avg_cost"] = round(pos["avg_cost"] * pos["qty"] / f["qty_after"], 6)
+                    pos["available_qty"] = pos["qty"] = f["qty_after"]
                 continue
             factor = float(f["factor"])
             for lot in pos["lots"]:
@@ -601,23 +652,23 @@ def replay_positions(
             pos["qty"] = max(0, pos["qty"] - qty)
             if pos["qty"] == 0:
                 pos["avg_cost"] = 0.0
-        pos["available_qty"] = _available_of(pos)
-    return positions, round(cash, 2)
+        pos["available_qty"] = int(sum(lot["qty"] for lot in pos["lots"]))
+    return cash
 
 
 def sell_capacity(
     data_dir: Path, symbol: str, account_id: str = DEFAULT_ACCOUNT_ID,
 ) -> tuple[int, int] | None:
-    """(T+1 可卖数量, 同 symbol 已挂 pending 卖出合计); 无持仓返回 None。
+    """(当日可卖数量, 同 symbol 已挂 pending 卖出合计); 无持仓返回 None。
 
     可卖数量按当前交易日现算 (与 _fill_order / overview 同口径): 物化文件里的
-    available_qty 是上次重建时的 T+1 口径, 跨日后不会更新, 次日仍会是 0。
+    available_qty 是上次重建时的可卖数量, 跨日后不会更新, 次日仍会是 0。
     pending 卖出单占用可卖额度, 否则多张单各自通过校验、成交时逐张扣减会超额。
     """
     pos = load_positions(data_dir, account_id).get(symbol)
     if pos is None or pos["qty"] <= 0:
         return None
-    available = _available_of(pos, cn_today().isoformat())
+    available = _available_of(pos, cn_today().isoformat(), symbol, data_dir)
     pending_sell = sum(
         int(o["qty"]) for o in load_orders(data_dir, account_id)
         if o["status"] == "pending" and o["side"] == "sell" and o["symbol"] == symbol
@@ -625,11 +676,16 @@ def sell_capacity(
     return available, pending_sell
 
 
-def _available_of(pos: dict, today: str | None = None) -> int:
-    """T+1 可卖数量: buy_date < today 的批次之和。today 为空则全部可卖 (重建口径)。"""
-    if today is None:
-        return int(sum(lot["qty"] for lot in pos["lots"]))
-    return int(sum(lot["qty"] for lot in pos["lots"] if lot["date"] < today))
+def _sell_lag(pos: dict, symbol: str, day: str, data_dir: Path) -> int:
+    if pos.get("asset_type") != "etf":
+        return 1
+    return etf_rules(data_dir).resolve(symbol, _date.fromisoformat(day)).sell_lag_sessions
+
+
+def _available_of(pos: dict, today: str, symbol: str, data_dir: Path) -> int:
+    same_day = _sell_lag(pos, symbol, today, data_dir) == 0
+    return int(sum(lot["qty"] for lot in pos["lots"]
+                   if lot["date"] < today or (same_day and lot["date"] == today)))
 
 
 def _append_fill(data_dir: Path, fill: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
@@ -648,10 +704,12 @@ def _materialize(
     data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, fills: list[dict] | None = None,
 ) -> dict[str, dict]:
     """订单落盘后重放持仓，最后将现金和已处理的台账长度一起提交。调用方持锁。"""
+    if fills is None:
+        fills = load_fills(data_dir, account_id)
     positions, cash = replay_positions(data_dir, fills, account_id)
     today = cn_today().isoformat()
-    for pos in positions.values():
-        pos["available_qty"] = _available_of(pos, today)
+    for symbol, pos in positions.items():
+        pos["available_qty"] = _available_of(pos, today, symbol, data_dir)
     atomic_write_text(
         _root(data_dir, account_id) / "positions.json",
         json.dumps({"updated_at": _now_iso(), "positions": positions}, ensure_ascii=False, indent=2),
@@ -659,6 +717,7 @@ def _materialize(
     acc = _read_account(data_dir, account_id)
     if acc is not None:
         acc["cash"] = cash
+        acc["receivable"] = round(sum(map(paper_etf.receivable_delta, fills)), 2)
         acc["projected_fill_bytes"] = _ledger_size(data_dir, account_id)
         save_account(data_dir, acc, account_id)
     return positions
@@ -686,29 +745,82 @@ def rebuild_positions(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> d
 
 
 # ── 撮合 ────────────────────────────────────────────────
-def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:
+def _book_etf(data_dir, day, account_id, entries):
+    for entry in entries:
+        _append_fill(data_dir, {
+            "seq": int(datetime.now().timestamp() * 1000), "ts": _now_iso(),
+            "date": day, "order_id": None, "asset_type": "etf", "side": "corp_action", **entry,
+        }, account_id)
+    if entries:
+        _materialize(data_dir, account_id)
+    return len(entries)
+
+
+def _etf_open(data_dir, day, account_id, symbol=None):
+    """调用方持锁。登记日权益与除息日的买卖无关，包括除息日卖清的情形。"""
+    fills = load_fills(data_dir, account_id)
+    previous = [
+        f for f in fills if f.get("asset_type") == "etf" and f["date"] < day
+        and (symbol is None or f["symbol"] == symbol)
+    ]
+    if not previous:
+        return 0
+    positions, _ = replay_positions(data_dir, previous, account_id)
+    held = {s: p for s, p in positions.items() if p["qty"] > 0}
+    entries = paper_etf.opening_actions(data_dir, _date.fromisoformat(day), held, fills)
+    return _book_etf(data_dir, day, account_id, entries)
+
+
+def _fill_order(
+    data_dir: Path, order: dict, raw_price: float, day: str, account_id: str = DEFAULT_ACCOUNT_ID,
+    *, reference_price: float | None = None,
+) -> dict | None:
     """按指定 raw 价成交一笔订单 (费用/滑点/资金与持仓校验), 返回 fill 或 None。
 
     调用方持锁。涨跌停按账户 queue_limit_orders 开关: 关 → expired 留痕;
     开 → 转 next_open 排队次日重试 (计顺延, 超限过期)。资金/可卖不足直接过期。
     """
-    acc = get_account(data_dir, account_id)
     symbol, side, qty = order["symbol"], order["side"], int(order["qty"])
     asset_type = order.get("asset_type", "stock")
-    price = apply_slippage(raw_price, side, float(acc["slippage_bps"]))
+    if asset_type == "etf":
+        _etf_open(data_dir, day, account_id, symbol)
+    acc = get_account(data_dir, account_id)
+    if asset_type == "etf":
+        # 只在最终报价单位上舍入一次，避免 4 位小数中间价把半档以下的价格进位。
+        slip = Decimal(str(acc["slippage_bps"])) / 10000
+        price = tick_price(Decimal(str(raw_price)) * (1 + slip if side == "buy" else 1 - slip))
+    else:
+        price = apply_slippage(raw_price, side, float(acc["slippage_bps"]))
 
     # 涨跌停检查 (基于上一交易日 raw close; 无上日收盘则跳过检查 — 新股/数据缺失)
-    prev = _prev_close(data_dir, symbol, asset_type, day)
+    # 除权日优先使用同一份行情的交易参考价。
+    prev = reference_price if _valid_price(reference_price) else _prev_close(data_dir, symbol, asset_type, day)
+    if asset_type == "etf" and prev is not None and not _valid_price(reference_price):
+        for event in reversed(load_fills(data_dir, account_id)):
+            if "qty_after" in event and event["date"] == day and event["symbol"] == symbol:
+                prev = tick_price((Decimal(str(prev)) - Decimal(event["dividend_per_unit"]))
+                                  / Decimal(str(event["factor"])))
+                break
+        else:
+            # 除权日首次买入没有登记权益。因子仅换算涨跌停参考价，不改变持仓。
+            factor = _factor_on(data_dir, symbol, "etf", day)
+            if factor and math.isfinite(factor) and factor != 1:
+                prev = tick_price(Decimal(str(prev)) / Decimal(str(factor)))
     if prev is not None:
-        up, down = limit_prices(prev, symbol, asset_type)
+        up, down = limit_prices(prev, symbol, asset_type, day=_date.fromisoformat(day), data_dir=data_dir)
         if side == "buy" and price >= up:
             _queue_or_expire(data_dir, order, acc, f"触及涨停 {up} 买不进 (模拟)", account_id)
+            return None
+        if side == "buy" and order.get("valid_before_ms") is not None and raw_price <= down:
+            _expire(data_dir, order, "限时买入信号触及跌停", account_id)
             return None
         if side == "sell" and price <= down:
             _queue_or_expire(data_dir, order, acc, f"触及跌停 {down} 卖不出 (模拟)", account_id)
             return None
 
-    fee = buy_fee(qty, price, acc["commission_pct"]) if side == "buy" else sell_fee(qty, price, acc["commission_pct"], acc["stamp_tax_pct"])
+    stamp_tax = 0.0 if asset_type == "etf" else acc["stamp_tax_pct"]
+    fee = (buy_fee(qty, price, acc["commission_pct"]) if side == "buy"
+           else sell_fee(qty, price, acc["commission_pct"], stamp_tax))
     gross = qty * price
     if side == "buy":
         if gross + fee > float(acc["cash"]) + 1e-6:
@@ -729,9 +841,9 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
             return None
     if side == "sell":
         pos = load_positions(data_dir, account_id).get(symbol)
-        avail = _available_of(pos, day) if pos else 0
+        avail = _available_of(pos, day, symbol, data_dir) if pos else 0
         if pos is None or pos["qty"] < qty or avail < qty:
-            _expire(data_dir, order, f"可卖数量不足 (T+1): 可卖 {avail}", account_id)
+            _expire(data_dir, order, f"可卖数量不足: 可卖 {avail}", account_id)
             return None
         # 超卖防护 (撮合侧兜底): 只计入 created_at 早于本单的其他 pending 卖出 —
         # 先到先得, 早单优先成交; 剩余额度不足则本单拒 (而非成交出负持仓)。
@@ -758,6 +870,9 @@ def _fill_order(data_dir: Path, order: dict, raw_price: float, day: str, account
         "fee": fee,
         "kind": "fill",
     }
+    if order.get("valid_before_ms") is not None or order["order_type"] == "limit":
+        # 滑点前的实际撮合参考价可能与下单时的 ref_price 不同。
+        fill["raw_price"] = raw_price
     _append_fill(data_dir, fill, account_id)
     _complete_order(data_dir, order, fill, account_id)
     _materialize(data_dir, account_id)
@@ -800,7 +915,8 @@ def _expire(data_dir: Path, order: dict, reason: str, account_id: str = DEFAULT_
 def _queue_or_expire(data_dir: Path, order: dict, acc: dict, reason: str, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
     """涨跌停拒单处理: 排队开启 → 转 next_open 次日重试 (计顺延, 超限过期); 关 → 过期。"""
     postponed = int(order.get("postponed", 0))
-    if acc.get("queue_limit_orders"):
+    if (acc.get("queue_limit_orders") and order.get("valid_before_ms") is None
+            and order["order_type"] != "limit"):
         if postponed < MAX_POSTPONE_DAYS:
             order["order_type"] = "next_open"
             order["postponed"] = postponed + 1
@@ -842,99 +958,151 @@ def _fill_event(fill: dict, account_id: str) -> dict:
         "qty": fill["qty"],
         "price": fill["price"],
         "account_id": account_id,
-        "message": f"模拟盘{side_label}成交 {fill['qty']}股 @ {fill['price']:.2f}",
+        "message": f"模拟盘{side_label}成交 {fill['qty']}{'份' if fill.get('asset_type') == 'etf' else '股'} @ {fill['price']:.{3 if fill.get('asset_type') == 'etf' else 2}f}",
     }
 
 
-def evaluate_intraday(data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
-    """盘中钩子: 用最新快照价撮合 pending 即时单。返回本次成交事件列表。
+def expire_day_limits(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
+    """停机错过结算时，释放上一交易日限价单占用的可卖数量。"""
+    with PAPER_LOCK:
+        today = cn_today().isoformat()
+        for order in load_orders(data_dir, account_id):
+            if (order["status"] == "pending" and order["order_type"] == "limit"
+                    and order["created_at"][:10] < today):
+                _expire(data_dir, order, "当日限价委托已过期", account_id)
 
-    snapshot: {symbol: raw 最新价} (来自 enriched raw_close)。仅处理 market 单;
-    调用方 (quote_service) 已保证交易时段。ETF 不在快照内自然顺延。
+
+def _limit_sell_price(order: dict, last: float, bar: dict | None) -> float | None:
+    """只触及限价不能推定排队成交。盘中补挂不回看开盘和日内最高价。"""
+    limit = order["limit_price"]
+    placed = datetime.fromisoformat(order["created_at"]).astimezone(CN_TZ)
+    if bar and placed.time() < _time(9, 25):
+        if _valid_price(bar.get("open")) and round(bar["open"], 2) > limit:
+            return float(bar["open"])
+        if _valid_price(bar.get("high")):
+            last = max(last, bar["high"])
+    return limit if round(last, 2) > limit else None
+
+
+def evaluate_intraday(
+    data_dir: Path, snapshot: dict[str, float], account_id: str = DEFAULT_ACCOUNT_ID,
+    *, reference_prices: dict[str, float] | None = None, quote_times: dict[str, int] | None = None,
+    stock_bars: pl.DataFrame | None = None,
+) -> list[dict]:
+    """盘中钩子: 用最新快照撮合即时单与当日限价卖单。返回本次成交事件列表。
+
+    snapshot: {symbol: raw 最新价} (来自 enriched raw_close)。stock_bars 为同轮未复权股票行情。
+    调用方 (quote_service) 已保证交易时段。无快照的挂单保留到下一轮。
     事件由调用方广播 (SSE/语音/系统通知/留痕/Webhook), 域模块只产出不投递。
     """
     events: list[dict] = []
     with PAPER_LOCK:
         today = cn_today().isoformat()
+        key = data_dir, account_id
+        if quote_times and _ETF_OPEN_CHECKED.get(key) != today:
+            try:
+                _etf_open(data_dir, today, account_id)
+            except ValueError as exc:
+                logger.warning("模拟盘 %s 开盘权益待核实 %s", account_id, exc)
+            _ETF_OPEN_CHECKED[key] = today
         pending_orders = sorted(
-            (o for o in load_orders(data_dir, account_id) if o["status"] == "pending" and o["order_type"] == "market"),
+            (o for o in load_orders(data_dir, account_id)
+             if o["status"] == "pending" and o["order_type"] in ("market", "limit")),
             key=_order_sort_key,
         )
         for order in pending_orders:
+            stamp = (quote_times or {}).get(order["symbol"])
+            if order["order_type"] == "limit":
+                if order["created_at"][:10] < today:
+                    _expire(data_dir, order, "当日限价委托已过期", account_id)
+                    continue
+                now = cn_now()
+                if (not isinstance(stamp, int) or not 0 <= int(now.timestamp() * 1000) - stamp <= 90_000
+                        or stamp < now.replace(hour=9, minute=25, second=0, microsecond=0).timestamp() * 1000):
+                    continue
+            deadline = order.get("valid_before_ms")
+            if deadline is not None:
+                now_ms = int(cn_now().timestamp() * 1000)
+                if now_ms >= deadline:
+                    _expire(data_dir, order, "即时单信号有效期已过", account_id)
+                    continue
+                if not isinstance(stamp, int) or stamp > now_ms:
+                    continue
+            if stamp is not None and stamp < int(datetime.fromisoformat(order["created_at"]).timestamp() * 1000):
+                continue  # 下单前已经发生的行情不能回填成交
             price = snapshot.get(order["symbol"])
-            if price is None or price <= 0:
+            if price is None or not math.isfinite(price) or price <= 0:
                 continue  # 无快照顺延
-            fill = _fill_order(data_dir, order, float(price), today, account_id)
+            if order["order_type"] == "limit":
+                bar = None
+                if stock_bars is not None and {"symbol", "quote_ts", "open", "high"} <= set(stock_bars.columns):
+                    rows = stock_bars.filter(
+                        pl.col("symbol") == order["symbol"], pl.col("quote_ts") == stamp,
+                    )
+                    if rows.height == 1:
+                        bar = rows.row(0, named=True)
+                price = _limit_sell_price(order, price, bar)
+                if price is None:
+                    continue
+            try:
+                fill = _fill_order(data_dir, order, float(price), today, account_id,
+                                   reference_price=(reference_prices or {}).get(order["symbol"]))
+            except ValueError as exc:
+                if order.get("asset_type") != "etf":
+                    raise
+                logger.warning("模拟盘 %s 暂停撮合 %s，%s", account_id, order["symbol"], exc)
+                continue
             if fill is not None:
                 events.append(_fill_event(fill, account_id))
     return events
 
 
 # ── 行情读取 (结算用, 与账户无关) ───────────────────────
+def _valid_price(value: float | None) -> bool:
+    return isinstance(value, (float, int)) and math.isfinite(value) and value > 0
+
+
 def _daily_path(data_dir: Path, asset_type: str) -> Path:
     sub = "kline_etf_daily" if asset_type == "etf" else "kline_daily"
     return data_dir / sub
 
 
-def read_daily_bar(data_dir: Path, symbol: str, asset_type: str, day: str) -> dict | None:
-    """读某标的某日 raw OHLC (不复权); 无数据返回 None。"""
-    base = _daily_path(data_dir, asset_type)
-    if not base.exists():
-        return None
+def read_daily_bar(
+    data_dir: Path, symbol: str, asset_type: str, day: str, *, include_high: bool = False,
+) -> dict | None:
+    """读某标的当日未复权开收盘价，限价委托按需取最高价。无数据返回 None。"""
+    target = _date.fromisoformat(day)
     try:
-        df = (
-            scan_daily_parquet(parquet_glob(base))
-            .filter((pl.col("symbol") == symbol) & (pl.col("date") == _date.fromisoformat(day)))
-            .select(["open", "close"])
-            .collect()
-        )
-    except Exception as e:
+        bars = _daily_quotes(_daily_path(data_dir, asset_type), {symbol}, start=target, end=target)
+        if bars is None:
+            return None
+        df = bars.select(["open", "close", "high"] if include_high else ["open", "close"]).collect()
+    except (OSError, pl.exceptions.PolarsError, ValueError) as e:
         logger.warning("paper read_daily_bar failed %s %s: %s", symbol, day, e)
         return None
-    if df.is_empty():
+    if df.is_empty() or not _valid_price(df["open"][0]):
         return None
-    return {"open": float(df["open"][0]), "close": float(df["close"][0])}
+    return df.row(0, named=True)
 
 
 def _prev_close(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
-    """day 之前最近一个有数据的交易日 raw close (严格 < day, 按日期排序取最后)。"""
-    base = _daily_path(data_dir, asset_type)
-    if not base.exists():
-        return None
-    try:
-        df = (
-            scan_daily_parquet(parquet_glob(base))
-            .filter((pl.col("symbol") == symbol) & (pl.col("date") < _date.fromisoformat(day)))
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
-        )
-    except Exception as e:
-        logger.warning("paper prev_close failed %s: %s", symbol, e)
-        return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
+    """day 之前最近一个有效的交易日 raw close，不含当日。"""
+    before = _date.fromisoformat(day) - timedelta(days=1)
+    return latest_close_prices(data_dir, {symbol: asset_type}, as_of=before).get(symbol)
 
 
 def _index_close(data_dir: Path, day: str) -> float | None:
     """沪深300 当日 raw close (基准对比); 指数日K缺失返回 None。"""
-    base = data_dir / "kline_index_daily"
-    if not base.exists():
-        return None
+    target = _date.fromisoformat(day)
     try:
-        df = (
-            scan_daily_parquet(parquet_glob(base))
-            .filter((pl.col("symbol") == "000300.SH") & (pl.col("date") == _date.fromisoformat(day)))
-            .select("close")
-            .collect()
-        )
-    except Exception as e:
+        query = _daily_quotes(data_dir / "kline_index_daily", {"000300.SH"}, start=target, end=target)
+        if query is None:
+            return None
+        df = query.select("close").collect()
+    except (OSError, pl.exceptions.PolarsError, ValueError) as e:
         logger.warning("paper index close read failed: %s", e)
         return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
+    return None if df.is_empty() else float(df["close"][0])
 
 
 def _factor_on(data_dir: Path, symbol: str, asset_type: str, day: str) -> float | None:
@@ -981,26 +1149,54 @@ def _placed_after_price_time(order: dict, day: str) -> bool:
     return ts.time() >= price_time
 
 
-def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
-    """盘后管道阶段: 撮合顺延单 → 除权调整 → 定版净值。幂等 (重跑同日安全)。
+def _closed(day: _date) -> bool:
+    return day.weekday() >= 5 or day in announced_weekday_closures()
 
-    撮合顺序: close 单用 raw_close; next_open 单用 raw_open; 仍 pending 的
+
+def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
+    """盘后管道阶段: ETF 权益登记 → 撮合顺延单 → 股票除权与红利到账 → 定版净值。
+
+    当日限价单按可用成交区间核对，到期按委托指令退出或失效。
+    close 单用 raw_close; next_open 单用 raw_open; 仍 pending 的
     market 单 (当日无快照) 也按 raw_close 兜底成交 — 避免停牌外无限顺延。
     当日开盘后才下 / 排队的 next_open 单, 以及收盘后才下的 close / market 单,
     当日不成交也不计顺延, 留到下一交易日 (见 _placed_after_price_time)。
     """
     summary = {"filled": 0, "expired": 0, "corp_actions": 0, "nav": None, "account": account_id}
+    if _closed(_date.fromisoformat(day)):
+        return summary
     with PAPER_LOCK:
         acc = get_account(data_dir, account_id)
         if acc is None:
             return summary
+        summary["corp_actions"] += _etf_open(data_dir, day, account_id)
         pending_orders = sorted(
             (o for o in load_orders(data_dir, account_id) if o["status"] == "pending"),
             key=_order_sort_key,
         )
         for order in pending_orders:
-            bar = read_daily_bar(data_dir, order["symbol"], order.get("asset_type", "stock"), day)
+            if _placed_after_price_time(order, day):
+                continue  # 当日已无法成交，即使缺行情也不计顺延
+            if order.get("valid_before_ms") is not None:
+                _expire(data_dir, order, "即时单信号有效期已过", account_id)
+                summary["expired"] += 1
+                continue
+            is_limit = order["order_type"] == "limit"
+            if is_limit:
+                if order["created_at"][:10] > day:
+                    continue
+                bar = (read_daily_bar(data_dir, order["symbol"], "stock", day, include_high=True)
+                       if order["created_at"][:10] == day else None)
+            else:
+                bar = read_daily_bar(data_dir, order["symbol"], order.get("asset_type", "stock"), day)
             if bar is None:
+                if is_limit:
+                    _expire(data_dir, order, "当日限价委托无有效行情或已过期", account_id)
+                    summary["expired"] += 1
+                    continue
+                if order.get("missing_price_day") == day:
+                    continue
+                order["missing_price_day"] = day
                 order["postponed"] = int(order.get("postponed", 0)) + 1
                 if order["postponed"] > MAX_POSTPONE_DAYS:
                     order["status"] = "expired"
@@ -1010,10 +1206,16 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
                 else:
                     save_order(data_dir, order, account_id)
                 continue
-            if _placed_after_price_time(order, day):
-                continue  # 下单/排队时该价已打印, 留到下一交易日 (不计顺延)
-            # next_open 用开盘价; close 与 market 兜底用收盘价
-            raw = bar["open"] if order["order_type"] == "next_open" else bar["close"]
+            if is_limit:
+                raw = _limit_sell_price(order, bar["close"], bar)
+                if raw is None:
+                    if not order["close_if_unfilled"]:
+                        _expire(data_dir, order, "当日未穿过限价", account_id)
+                        summary["expired"] += 1
+                        continue
+                    raw = bar["close"]
+            else:
+                raw = bar["open"] if order["order_type"] == "next_open" else bar["close"]
             before = order["status"]
             if _fill_order(data_dir, order, raw, day, account_id) is not None:
                 summary["filled"] += 1
@@ -1028,7 +1230,7 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             if f.get("kind") == "corp_action"
         }
         for symbol, pos in positions.items():
-            if pos["qty"] <= 0:
+            if pos["qty"] <= 0 or pos.get("asset_type") == "etf":
                 continue
             factor = _factor_on(data_dir, symbol, pos.get("asset_type", "stock"), day)
             if factor is None or factor == 1.0 or (symbol, day) in applied:
@@ -1050,6 +1252,8 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
             summary["corp_actions"] += 1
         if summary["corp_actions"]:
             _materialize(data_dir, account_id)
+        payments = list(paper_etf.payments(load_fills(data_dir, account_id), day))
+        _book_etf(data_dir, day, account_id, payments)
 
         # 定版净值 (幂等: 重写当日行); 顺带记录沪深300 收盘作基准对比
         nav = daily_nav(data_dir, day, account_id=account_id)
@@ -1063,56 +1267,114 @@ def settle_day(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -
 
 
 # ── 净值与总览 ──────────────────────────────────────────
+def _daily_quotes(
+    base: Path, symbols: set[str] | None, *, start: _date, end: _date,
+) -> pl.LazyFrame | None:
+    """按标的与日期投影未复权日线，排除无效价格和未收盘快照。"""
+    from app.repository.daily_mixin import DailyQueryMixin
+
+    if not base.exists():
+        return None
+    files = DailyQueryMixin._date_partition_files(base, start, end)
+    if files == []:
+        return None
+    query = scan_daily_parquet(files or parquet_glob(base), glob=files is None)
+    if symbols is not None:
+        query = query.filter(pl.col("symbol").is_in(sorted(symbols)))
+    # quote_ts 为空是批量历史数据。实时分区只有收盘后的快照能用于结算。
+    ts = pl.from_epoch(pl.col("quote_ts"), time_unit="ms").dt.replace_time_zone("UTC").dt.convert_time_zone("Asia/Shanghai")
+    return query.filter(
+        pl.col("date").is_between(start, end),
+        pl.col("date").dt.weekday() <= 5,
+        ~pl.col("date").is_in(sorted(announced_weekday_closures())),
+        pl.col("close").is_finite() & (pl.col("close") > 0),
+        pl.col("quote_ts").is_null() | ((ts.dt.date() == pl.col("date")) & (ts.dt.time() >= _SESSION_CLOSE)),
+    )
+
+
+def has_settlement_prices(data_dir: Path, day: _date) -> bool:
+    """当日至少有一条收盘行情才启动结算，兼容只同步 ETF 的配置。"""
+    if _closed(day):
+        return False
+    for kind in ("stock", "etf"):
+        query = _daily_quotes(_daily_path(data_dir, kind), None, start=day, end=day)
+        if query is not None and not query.select("close").limit(1).collect().is_empty():
+            return True
+    return False
+
+
 def latest_close_prices(
     data_dir: Path,
     symbols: list[tuple[str, str]] | dict[str, str],
+    *,
+    as_of: _date | None = None,
+    dates: dict[str, str] | None = None,
 ) -> dict[str, float]:
-    """批量读取各标的最近一日 raw close (定版口径估值用)。
-
-    每类资产仅扫一次日K目录; 缺行情或收盘价非正的标的不入表 (调用方按成本价保守兜底)。
-    """
-    pairs = list(symbols.items()) if isinstance(symbols, dict) else list(symbols)
-    by_asset: dict[str, list[str]] = {}
-    for sym, asset_type in pairs:
-        if not sym:
-            continue
-        by_asset.setdefault(asset_type or "stock", []).append(sym)
+    """每类资产批量读取截至指定日期的最近有效收盘价。"""
+    by_asset: dict[str, set[str]] = {}
+    for sym, asset_type in dict(symbols).items():
+        if sym:
+            by_asset.setdefault(asset_type or "stock", set()).add(sym)
     out: dict[str, float] = {}
+    end = as_of or cn_today()
+    recent = end - timedelta(days=7)
     for asset_type, syms in by_asset.items():
-        base = _daily_path(data_dir, asset_type)
-        if not base.exists():
-            continue
-        uniq = sorted(set(syms))
-        try:
-            df = (
-                scan_daily_parquet(parquet_glob(base))
-                .filter(pl.col("symbol").is_in(uniq))
-                .select(["symbol", "date", "close"])
-                .sort(["symbol", "date"])
-                .group_by("symbol")
-                .agg(pl.col("close").drop_nulls().last().alias("close"))
-                .collect()
-            )
-        except (OSError, pl.exceptions.PolarsError, ValueError) as e:
-            logger.warning("paper latest_close_prices failed (%s): %s", asset_type, e)
-            continue
-        for row in df.iter_rows(named=True):
-            close = row.get("close")
-            if close is not None and float(close) > 0:
-                out[str(row["symbol"])] = float(close)
+        # 先只扫最近一周的分区，长期停牌或长假时再为缺价标的查更早的收盘价。
+        for start, until in ((recent, end), (_date.min, recent - timedelta(days=1))):
+            missing = syms - out.keys()
+            if not missing:
+                break
+            try:
+                query = _daily_quotes(_daily_path(data_dir, asset_type), missing, start=start, end=until)
+                if query is None:
+                    continue
+                df = query.select("date", "symbol", "close").sort("date").group_by("symbol").last().collect()
+            except (OSError, pl.exceptions.PolarsError, ValueError) as e:
+                logger.warning("paper latest_close_prices failed (%s): %s", asset_type, e)
+                continue
+            for row in df.iter_rows(named=True):
+                out[row["symbol"]] = float(row["close"])
+                if dates is not None:
+                    dates[row["symbol"]] = row["date"].isoformat()
     return out
 
 
-def latest_prices_from_daily(data_dir: Path, day: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict[str, float]:
-    """day 收盘后各持仓标的 raw_close (定版用)。"""
-    out: dict[str, float] = {}
-    for symbol, pos in load_positions(data_dir, account_id).items():
+def account_closes(
+    data_dir: Path, account_id: str, prices: dict[str, float], dates: dict[str, str], *, day: str | None = None,
+) -> dict[str, float]:
+    """已除权的股数不能乘除权前原价。过滤副本，避免影响其他账户的报价。"""
+    day = day or cn_today().isoformat()
+    if not any(d < day for d in dates.values()):
+        return prices
+    invalid = {
+        f["symbol"] for f in load_fills(data_dir, account_id)
+        if f.get("kind") == "corp_action" and dates.get(f["symbol"], day) < f["date"] <= day
+    }
+    return {s: v for s, v in prices.items() if s not in invalid} if invalid else prices
+
+
+def _nav_point(day: str, cash: float, positions: dict, prices: dict, price_dates: dict,
+               receivable: float = 0) -> dict:
+    mv = 0.0
+    estimates = []
+    at_cost = []
+    for symbol, pos in positions.items():
         if pos["qty"] <= 0:
             continue
-        bar = read_daily_bar(data_dir, symbol, pos.get("asset_type", "stock"), day)
-        if bar is not None:
-            out[symbol] = bar["close"]
-    return out
+        if symbol not in prices:
+            at_cost.append(symbol)
+        elif price_dates.get(symbol) != day:
+            estimates.append(symbol)
+        mv += pos["qty"] * prices.get(symbol, pos["avg_cost"])
+    cash, mv = round(cash, 2), round(mv, 2)
+    row = {"date": day, "cash": cash, "mv": mv, "nav": round(cash + mv + receivable, 2)}
+    if round(receivable, 2):
+        row["receivable"] = round(receivable, 2)
+    if estimates:
+        row["estimated_symbols"] = estimates
+    if at_cost:
+        row["cost_symbols"] = at_cost
+    return row
 
 
 def daily_nav(
@@ -1121,22 +1383,18 @@ def daily_nav(
     price_map: dict[str, float] | None = None,
     account_id: str = DEFAULT_ACCOUNT_ID,
 ) -> dict | None:
-    """某日定版净值 {date, cash, mv, nav}; 缺行情的持仓按成本计 (保守, 留痕调用方)。"""
+    """当日缺价沿用此前最近有效收盘价，完全无报价才按成本估算并标注。"""
     acc = get_account(data_dir, account_id)
     if acc is None:
         return None
     positions = load_positions(data_dir, account_id)
-    prices = price_map if price_map is not None else latest_prices_from_daily(data_dir, day, account_id)
-    missing = [s for s, p in positions.items() if p["qty"] > 0 and s not in prices]
-    if missing:
-        logger.warning("paper nav %s: 缺行情按成本计: %s", day, missing)
-    mv = 0.0
-    for symbol, pos in positions.items():
-        if pos["qty"] <= 0:
-            continue
-        price = prices.get(symbol, pos["avg_cost"])
-        mv += pos["qty"] * price
-    return {"date": day, "cash": round(float(acc["cash"]), 2), "mv": round(mv, 2), "nav": round(float(acc["cash"]) + mv, 2)}
+    held = {s: p.get("asset_type", "stock") for s, p in positions.items() if p["qty"] > 0}
+    prices = {s: v for s, v in (price_map or {}).items() if _valid_price(v)}
+    dates = dict.fromkeys(prices, day)
+    missing = {s: kind for s, kind in held.items() if s not in prices}
+    prices.update(latest_close_prices(data_dir, missing, as_of=_date.fromisoformat(day), dates=dates))
+    prices = account_closes(data_dir, account_id, prices, dates, day=day)
+    return _nav_point(day, float(acc["cash"]), positions, prices, dates, acc.get("receivable", 0))
 
 
 def _write_nav_line(data_dir: Path, day: str, nav: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
@@ -1155,16 +1413,124 @@ def _write_nav_line(data_dir: Path, day: str, nav: dict, account_id: str = DEFAU
 
 
 def load_nav(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
+    """旧版手动同步曾在休市日生成按成本估值的净值，不参与展示、统计或跟单。"""
     p = _nav_dir(data_dir, account_id) / "daily.jsonl"
     if not p.exists():
         return []
-    out: list[dict] = []
+    by_day: dict[str, dict] = {}
     for line in p.read_text(encoding="utf-8").splitlines():
         try:
-            out.append(json.loads(line))
-        except Exception:
+            row = json.loads(line)
+            day = _date.fromisoformat(row["date"])
+            if not _closed(day) and math.isfinite(row["nav"]) and row["nav"] >= 0:
+                by_day[day.isoformat()] = row
+        except (KeyError, ValueError, TypeError):
             continue
-    return out
+    return [by_day[d] for d in sorted(by_day)]
+
+
+def nav_histories(data_dir: Path, account_ids: list[str]) -> dict[str, list[dict]]:
+    """只读对账。限定在已有结算区间，各资产批量取一次行情，不改台账或历史文件。"""
+    histories = {aid: load_nav(data_dir, aid) for aid in account_ids}
+    nonempty = [rows for rows in histories.values() if rows]
+    if not nonempty:
+        return histories
+    start = min(rows[0]["date"] for rows in nonempty)
+    end = max(rows[-1]["date"] for rows in nonempty)
+    ledgers = {aid: load_fills(data_dir, aid) for aid, rows in histories.items() if rows}
+    symbols: dict[str, set[str]] = {"index": {"000300.SH"}}
+    for fills in ledgers.values():
+        for f in fills:
+            if f["date"] <= end and f.get("side") == "buy":
+                symbols.setdefault(f.get("asset_type", "stock"), set()).add(f["symbol"])
+
+    closes: dict[str, dict[str, float]] = {}
+    benchmark: dict[str, float] = {}
+    for kind, syms in symbols.items():
+        base = data_dir / "kline_index_daily" if kind == "index" else _daily_path(data_dir, kind)
+        try:
+            query = _daily_quotes(base, syms, start=_date.fromisoformat(start), end=_date.fromisoformat(end))
+            if query is None:
+                continue
+            for day, symbol, close in query.select("date", "symbol", "close").collect().iter_rows():
+                if kind == "index":
+                    benchmark[day.isoformat()] = close
+                else:
+                    closes.setdefault(day.isoformat(), {})[symbol] = close
+        except (OSError, pl.exceptions.PolarsError, ValueError) as e:
+            logger.warning("paper 对账缺少 %s 日线，保留原结算记录: %s", kind, e)
+
+    for aid, fills in ledgers.items():
+        rows = histories[aid]
+        for row in rows:
+            if row["date"] in benchmark:
+                row["benchmark_close"] = benchmark[row["date"]]
+            elif not _valid_price(row.get("benchmark_close")):
+                row.pop("benchmark_close", None)
+        acc = _read_account(data_dir, aid)
+        if acc and fills:
+            histories[aid] = _reconcile_nav(rows, fills, float(acc["initial_cash"]), closes, benchmark)
+    return histories
+
+
+def _reconcile_nav(rows: list[dict], fills: list[dict], cash: float,
+                   closes: dict[str, dict[str, float]], benchmark: dict[str, float]) -> list[dict]:
+    """只使用当日及以前成交。老台账不完整时不能用推算结果覆盖已有结算。"""
+    recorded = {r["date"]: r for r in rows}
+    fills = sorted(fills, key=lambda f: f["date"])
+    traded = {f["symbol"] for f in fills if f.get("side") == "buy"}
+    quotes = {d: {s: v for s, v in daily.items() if s in traded} for d, daily in closes.items()
+              if not traded.isdisjoint(daily)}
+    dates = sorted(recorded.keys() | benchmark.keys() | quotes.keys())
+    positions: dict[str, dict] = {}
+    prices: dict[str, float] = {}
+    price_dates: dict[str, str] = {}
+    result = []
+    receivable = 0.0
+    i = 0
+    for day in dates:
+        if day < rows[0]["date"] or day > rows[-1]["date"]:
+            continue
+        first = i
+        while i < len(fills) and fills[i]["date"] <= day:
+            receivable += paper_etf.receivable_delta(fills[i])
+            if fills[i].get("kind") == "corp_action":
+                # 不拿除权前的原价给除权后的股数估值。
+                prices.pop(fills[i]["symbol"], None)
+            i += 1
+        cash = _apply_fills(positions, cash, fills[first:i])
+        old = recorded.get(day)
+        if old and (not isinstance(old.get("cash"), (int, float)) or old["cash"] != round(cash, 2)):
+            return rows
+        today = quotes.get(day, {})
+        prices.update(today)
+        price_dates.update(dict.fromkeys(today, day))
+        point = _nav_point(day, cash, positions, prices, price_dates, receivable)
+        if point.get("cost_symbols"):
+            if old:
+                result.append(old)
+            continue
+        if old is None or point["nav"] != old["nav"]:
+            point["reconstructed"] = True
+        if day in benchmark:
+            point["benchmark_close"] = benchmark[day]
+        elif old and "benchmark_close" in old:
+            point["benchmark_close"] = old["benchmark_close"]
+        result.append(point)
+    return result
+
+
+def portfolio_totals(acc: dict, positions: dict, prices: dict[str, float]) -> dict:
+    """榜单与详情共享估值公式，汇总时无需加载每个账户的挂单。"""
+    cash = round(float(acc["cash"]), 2)
+    mv = round(sum(
+        p["qty"] * (prices[s] if _valid_price(prices.get(s)) else p["avg_cost"])
+        for s, p in positions.items() if p["qty"] > 0
+    ), 2)
+    receivable = acc.get("receivable", 0)
+    total = round(cash + mv + receivable, 2)
+    return {"cash": cash, "market_value": mv, "total": total, "total_pnl": round(total - acc["initial_cash"], 2),
+            **({"receivable": receivable} if receivable else {})}
 
 
 def overview(
@@ -1181,23 +1547,36 @@ def overview(
     positions = load_positions(data_dir, account_id)
     today = cn_today().isoformat()
     holdings = []
-    mv = 0.0
+    # 已实现按 FIFO 配对，未实现也用同一组剩余批次的总成本，避免每股先舍入。
+    _, open_lots = _fifo(load_fills(data_dir, account_id))
+    pending: dict[str, int] = {}
+    for order in load_orders(data_dir, account_id):
+        if order["status"] == "pending" and order["side"] == "sell":
+            sym = order["symbol"]
+            pending[sym] = pending.get(sym, 0) + int(order["qty"])
     for symbol, pos in sorted(positions.items()):
         if pos["qty"] <= 0:
             continue
         price = (price_map or {}).get(symbol)
-        last = price if price is not None else pos["avg_cost"]
-        mv += pos["qty"] * last
+        last = price if _valid_price(price) else pos["avg_cost"]
+        lots = open_lots.get(symbol, [])
+        cost = pos["qty"] * pos["avg_cost"]
+        if math.isclose(sum(lot["qty"] for lot in lots), pos["qty"], abs_tol=1e-6):
+            cost = sum(lot["cost"] for lot in lots)
+        value = pos["qty"] * last
+        income = sum(lot.get("income", 0) for lot in lots)
         holdings.append({
             "symbol": symbol,
             "asset_type": pos.get("asset_type", "stock"),
             "qty": pos["qty"],
-            "avg_cost": pos["avg_cost"],
+            "avg_cost": round(cost / pos["qty"], 6),
             "last_price": round(last, 4),
-            "market_value": round(pos["qty"] * last, 2),
-            "pnl": round(pos["qty"] * (last - pos["avg_cost"]), 2),
-            "pnl_pct": round((last / pos["avg_cost"] - 1) * 100, 2) if pos["avg_cost"] else 0.0,
-            "available_qty": _available_of(pos, today),
+            "at_cost": not _valid_price(price),
+            "market_value": round(value, 2),
+            "pnl": round(value + income - cost, 2),
+            "pnl_pct": round(((value + income) / cost - 1) * 100, 2) if cost else 0.0,
+            "sell_lag_sessions": _sell_lag(pos, symbol, today, data_dir),
+            "available_qty": max(0, _available_of(pos, today, symbol, data_dir) - pending.get(symbol, 0)),
         })
     return {
         "initialized": True,
@@ -1205,10 +1584,7 @@ def overview(
         "account_name": acc.get("name", account_id),
         "status": acc["status"],
         "queue_limit_orders": bool(acc.get("queue_limit_orders")),
-        "cash": round(float(acc["cash"]), 2),
-        "market_value": round(mv, 2),
-        "total": round(float(acc["cash"]) + mv, 2),
-        "total_pnl": round(float(acc["cash"]) + mv - float(acc["initial_cash"]), 2),
+        **portfolio_totals(acc, positions, price_map or {}),
         "initial_cash": float(acc["initial_cash"]),
         "estimating": (price_map is not None) if estimating is None else bool(estimating),
         "holdings": holdings,
@@ -1218,11 +1594,27 @@ def overview(
 # ── 回合统计 (FIFO) ─────────────────────────────────────
 def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
     """FIFO 配对的开→平回合: 入场价含买入费, 出场净额扣卖出费。"""
-    fills = [f for f in load_fills(data_dir, account_id) if f.get("kind", "fill") == "fill"]
+    return _fifo(load_fills(data_dir, account_id))[0]
+
+
+def _fifo(fills: list[dict]) -> tuple[list[dict], dict[str, list[dict]]]:
     lots: dict[str, list[dict]] = {}
     rounds: list[dict] = []
+    # 盘后才同步到的现金分红也归除息日开盘前的持有人，不能分给当日新买的批次。
+    if any(f.get("dividend") for f in fills):
+        fills = sorted(fills, key=lambda f: (f["date"], "qty_after" not in f))
     for f in fills:
         symbol = f["symbol"]
+        if f.get("kind") == "corp_action":
+            if "qty_after" in f:
+                paper_etf.apportion(lots.get(symbol, []), f)
+                continue
+            # 除权改变剩余批次股数，已付总成本不变，与持仓重放一致。
+            for lot in lots.get(symbol, []):
+                lot["qty"] = round(lot["qty"] * float(f["factor"]), 6)
+            continue
+        if f.get("kind", "fill") != "fill":
+            continue
         if f["side"] == "buy":
             lots.setdefault(symbol, []).append({
                 "date": f["date"], "qty": int(f["qty"]),
@@ -1230,13 +1622,16 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
             })
             continue
         remain = int(f["qty"])
-        proceeds_unit = float(f["price"]) - float(f.get("fee", 0)) / max(int(f["qty"]), 1)
+        proceeds = round(float(f["price"]) * remain - float(f.get("fee", 0)), 2)
         pool = lots.get(symbol, [])
         while remain > 0 and pool:
             lot = pool[0]
             take = min(lot["qty"], remain)
-            cost_part = lot["cost"] * take / lot["qty"]
-            pnl = proceeds_unit * take - cost_part
+            # 一笔卖单可跨若干批次。按分分配成本和净卖款，尾差留给剩余股数。
+            cost_part = round(lot["cost"] * take / lot["qty"], 2)
+            paid = round(proceeds * take / remain, 2)
+            income = round(lot.get("income", 0) * take / lot["qty"], 2)
+            pnl = paid + income - cost_part
             rounds.append({
                 "symbol": symbol,
                 "open_date": lot["date"],
@@ -1247,11 +1642,14 @@ def round_trips(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
                 "holding_days": _days_between(lot["date"], f["date"]),
             })
             lot["qty"] -= take
-            lot["cost"] -= cost_part
+            lot["cost"] = round(lot["cost"] - cost_part, 2)
+            if income:
+                lot["income"] = round(lot["income"] - income, 2)
+            proceeds = round(proceeds - paid, 2)
             if lot["qty"] <= 0:
                 pool.pop(0)
             remain -= take
-    return rounds
+    return rounds, lots
 
 
 def max_drawdown(nav_values: list[float]) -> float | None:
@@ -1259,7 +1657,7 @@ def max_drawdown(nav_values: list[float]) -> float | None:
     peak: float | None = None
     mdd: float | None = None
     for v in nav_values:
-        if v <= 0:
+        if v < 0 or not math.isfinite(v) or (peak is None and v == 0):
             continue
         peak = v if peak is None else max(peak, v)
         dd = (peak - v) / peak
@@ -1267,14 +1665,16 @@ def max_drawdown(nav_values: list[float]) -> float | None:
     return mdd
 
 
-def stats(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> dict:
+def stats(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, *, nav_rows: list[dict] | None = None) -> dict:
     """回合汇总: 胜率/盈亏比/平均持有天数/已实现盈亏/最大回撤(定版净值)。"""
     rounds = round_trips(data_dir, account_id)
     wins = [r for r in rounds if r["pnl"] > 0]
-    losses = [r for r in rounds if r["pnl"] <= 0]
+    losses = [r for r in rounds if r["pnl"] < 0]
     avg_win = sum(r["pnl"] for r in wins) / len(wins) if wins else 0.0
     avg_loss = abs(sum(r["pnl"] for r in losses) / len(losses)) if losses else 0.0
-    mdd = max_drawdown([n["nav"] for n in load_nav(data_dir, account_id)])
+    if nav_rows is None:
+        nav_rows = nav_histories(data_dir, [account_id])[account_id]
+    mdd = max_drawdown([n["nav"] for n in nav_rows])
     return {
         "rounds": len(rounds),
         "win_rate": round(len(wins) / len(rounds) * 100, 2) if rounds else 0.0,

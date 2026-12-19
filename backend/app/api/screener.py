@@ -623,8 +623,10 @@ def run_preset(req: PresetRequest, request: Request):
         if warnings:
             safe_data["warnings"] = warnings
         screener_work.assert_current(repo, engine, req.asset_type, identity)
-        _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data,
-                               validate=lambda: screener_work.assert_current(repo, engine, req.asset_type, identity))
+        # /cached 是股票日线缓存，按日期与策略 ID 合并，不能写入同策略的 ETF 结果。
+        if req.asset_type == "stock":
+            _update_cache_strategy(data_dir, str(as_of), req.strategy_id, safe_data,
+                                   validate=lambda: screener_work.assert_current(repo, engine, "stock", identity))
 
     return _result_with_ext(safe_data, ext_values)
 
@@ -967,7 +969,7 @@ def _run_all_progressive(
             elapsed_map[sid] = (time.perf_counter() - t0) * 1000
             # 逐策略增量落盘 (write_cache 同日按 sid 合并), 前端轮询即可逐个看到。
             # 分钟结果不落盘 (strategy_cache 为日线语义), 改经 handle 快照合入 summary
-            if timeframe == "1d":
+            if timeframe == "1d" and asset_type == "stock":
                 try:
                     strategy_cache.write_cache(
                         data_dir, str(as_of), {sid: payload},
@@ -983,7 +985,7 @@ def _run_all_progressive(
                     continue
             handle.complete(sid, {k: v for k, v in payload.items() if k != "rows"})
         # 收尾: 与旧版口径一致的整体重写 + 耗时落盘供下次排序 (分钟不落盘)
-        if all_results and timeframe == "1d":
+        if all_results and timeframe == "1d" and asset_type == "stock":
             screener_work.assert_current(repo, engine, asset_type, identity)
             with contextlib.suppress(Exception):
                 strategy_cache.write_cache(
@@ -1164,7 +1166,7 @@ def run_all(request: Request, body: Optional[dict] = None):
     logger.info("run_all: total took %.1fms (%d strategies)", elapsed, len(all_ids))
 
     # 写入策略缓存 (供页面秒加载); 分钟周期结果不落盘 (日线语义缓存)
-    if results and timeframe == "1d":
+    if results and timeframe == "1d" and asset_type == "stock":
         try:
             strategy_cache.write_cache(data_dir, str(as_of), results,
                                        validate=lambda: screener_work.assert_current(repo, engine, asset_type, identity),

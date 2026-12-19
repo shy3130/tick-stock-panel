@@ -972,7 +972,20 @@ export interface EtfSyncStatus {
   slots: number
 }
 
+export type EtfLimit = { ticks: number } | { price: number } | { signal: true }
+
+export interface EtfOrders {
+  buy?: EtfLimit | null
+  sell?: EtfLimit | null
+  queue?: 'off' | 'estimate' | 'depth'
+  participation_pct?: number
+  ahead_lots?: number
+  public_actions?: boolean
+}
+
 export interface StrategyDetail {
+  etf_orders?: EtfOrders
+  etf_exit_time?: string | null
   id: string
   name: string
   description: string
@@ -1381,6 +1394,7 @@ export interface PaperArenaSource {
 }
 
 export interface PaperHolding {
+  at_cost?: boolean
   symbol: string
   asset_type: string
   qty: number
@@ -1390,14 +1404,19 @@ export interface PaperHolding {
   pnl: number
   pnl_pct: number
   available_qty: number
+  sell_lag_sessions?: 0 | 1
 }
 
 export interface PaperNavItem {
   date: string
   cash: number
+  receivable?: number
   mv: number
   nav: number
   benchmark_close?: number
+  reconstructed?: boolean
+  estimated_symbols?: string[]
+  cost_symbols?: string[]
 }
 
 export interface PaperOverview {
@@ -1407,6 +1426,7 @@ export interface PaperOverview {
   status?: 'active' | 'frozen'
   queue_limit_orders?: boolean
   cash?: number
+  receivable?: number
   market_value?: number
   total?: number
   total_pnl?: number
@@ -1422,7 +1442,9 @@ export interface PaperOrder {
   asset_type: string
   side: 'buy' | 'sell'
   qty: number
-  order_type: 'market' | 'next_open' | 'close'
+  order_type: 'market' | 'next_open' | 'close' | 'limit'
+  limit_price?: number
+  close_if_unfilled?: boolean
   status: 'pending' | 'filled' | 'cancelled' | 'expired'
   ref_price?: number | null
   postponed: number
@@ -1462,9 +1484,13 @@ export interface PaperFill {
   qty?: number
   price?: number
   fee?: number
-  kind?: 'fill' | 'corp_action'
+  kind?: 'fill' | 'corp_action' | 'dividend_payment'
+  dividend?: number
+  payment_date?: string
+  cash_delta?: number
   factor?: number
   qty_before?: number
+  qty_after?: number
   cost_before?: number
 }
 
@@ -2033,6 +2059,7 @@ export interface ResearchCandidateCreate {
 // ===== Strategy Backtest =====
 export interface StrategyBacktestTrade {
   symbol: string
+  sell_lag_sessions?: 0 | 1
   name?: string
   entry_date: string
   entry_fill_time?: string
@@ -2040,7 +2067,25 @@ export interface StrategyBacktestTrade {
   entry_order_time?: string
   exit_signal_time?: string
   exit_fill_time?: string
-  exit_fills?: { date: string; time: string; price: number; shares: number; value: number }[]
+  entry_fills?: StrategyBacktestTrade['exit_fills']
+  entry_limit_price?: number | null
+  exit_limit_price?: number | null
+  exit_shares?: number
+  dividend_amount?: number
+  quantity_ratio?: number
+  exit_fills?: {
+    limit_price?: number | null
+    fee?: number
+    queue_ahead?: number | null
+    depth_at?: string | null
+    date: string
+    time: string
+    signal_date?: string
+    signal_time?: string
+    price: number
+    shares: number
+    value: number
+  }[]
   exit_date: string
   entry_price: number
   exit_price: number
@@ -2121,11 +2166,18 @@ export interface BacktestEvidence {
 
 export type BacktestPriceBasis = 'qfq' | 'hfq' | 'dynamic'
 
+export interface EtfOpenPosition extends Pick<StrategyBacktestTrade, 'symbol' | 'entry_fills' | 'exit_fills' | 'dividend_amount' | 'quantity_ratio'> {
+  remaining_shares: number
+  mark: number
+  last_sell_limit: number | null
+  queue_remaining: number | null
+}
+
 export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
-  stats: Record<string, any>
-  equity_curve: { date: string; value: number; cash?: number; positions?: number; exposure?: number }[]
+  stats: Record<string, any> & { etf_open_positions?: EtfOpenPosition[] }
+  equity_curve: { date: string; value: number; cash?: number; receivable?: number; positions?: number; exposure?: number }[]
   drawdown_curve: { date: string; value: number }[]
   benchmark_curve?: { date: string; value: number; close?: number; name?: string; symbol?: string }[]
   trades: StrategyBacktestTrade[]
@@ -5438,7 +5490,7 @@ export const api = {
     request<{ fills: PaperFill[] }>(accUrl('/api/paper/trades', account)),
 
   paperNav: (account?: string) =>
-    request<{ nav: Array<{ date: string; cash: number; mv: number; nav: number }> }>(accUrl('/api/paper/nav', account)),
+    request<{ nav: PaperNavItem[] }>(accUrl('/api/paper/nav', account)),
 
   paperStats: (account?: string) =>
     request<{ rounds: number; win_rate: number; profit_loss_ratio: number | null; avg_holding_days: number; realized_pnl: number; max_drawdown: number | null }>(accUrl('/api/paper/stats', account)),

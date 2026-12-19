@@ -189,3 +189,23 @@ def test_batch_summary_response_still_writes_full_cache(monkeypatch, tmp_path):
     # 渐进式增量写 + 收尾全量写都带 rows, 缓存口径不变
     assert written[0][2]["builtin_strategy"]["rows"] == []
     assert written[-1][2]["builtin_strategy"]["rows"] == []
+
+
+@pytest.mark.parametrize("mode", ["single", "summary", "full"])
+def test_etf_strategy_does_not_replace_stock_cache(monkeypatch, tmp_path, mode):
+    request = _api_request(tmp_path, _CapturingStrategyEngine())
+    _install_api_fakes(monkeypatch)
+    writes = []
+    monkeypatch.setattr(screener_api, "_update_cache_strategy", lambda *args, **kw: writes.append(args))
+    monkeypatch.setattr(screener_api.strategy_cache, "write_cache", lambda *args, **kw: writes.append(args))
+    if mode == "single":
+        payload = screener_api.run_preset(
+            screener_api.PresetRequest(strategy_id="builtin_strategy", asset_type="etf"), request,
+        )
+        assert payload["strategy"] == "builtin_strategy"
+    else:
+        payload = screener_api.run_all(request, body={
+            "asset_type": "etf", "strategy_ids": ["builtin_strategy"], "summary_only": mode == "summary",
+        })
+        assert "builtin_strategy" in payload["results"]
+    assert writes == []

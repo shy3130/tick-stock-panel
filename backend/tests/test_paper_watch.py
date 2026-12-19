@@ -170,3 +170,26 @@ def test_synthetic_rule_events_drive_paper_orders(tmp_path, paper_env, monkeypat
     assert order["status"] == "pending"  # next_open 次日开盘成交
     # 账户二无启用规则, 不会重复下单
     assert paper_auto.on_rule_events(tmp_path, events, account_id="acc2") == []
+
+
+def test_etf_strategy_events_use_etf_market_and_order(tmp_path, paper_env):
+    import polars as pl
+
+    symbol = "520000.SH"
+    strat = _FakeStrategyEngine([_result(()), _result((symbol,), (symbol,))])
+    strat.strategy.meta["asset_types"] = ["etf"]
+    engine = MonitorRuleEngine()
+    engine.set_strategy_engine(strat)
+    paper_watch.sync(tmp_path, engine, strat)
+    assert engine.has_asset_rules("etf")
+    assert not engine.has_asset_rules("stock")
+    quotes = _quotes().head(1).with_columns(pl.lit(symbol).alias("symbol"))
+    assert engine.evaluate(quotes, asset_type="etf") == []
+    events = engine.evaluate(quotes, asset_type="etf")
+    assert events and all(ev["asset_type"] == "etf" for ev in events)
+    assert not paper_auto.on_rule_events(tmp_path, [dict(ev, asset_type="index") for ev in events], account_id="acc1")
+    orders = paper_auto.on_rule_events(tmp_path, events, account_id="acc1")
+    assert len(orders) == 1 and orders[0]["asset_type"] == "etf"
+    strat.strategy.meta["asset_types"] = ["stock", "etf"]
+    paper_watch.sync(tmp_path, engine, strat)
+    assert engine.has_asset_rules("stock") and not engine.has_asset_rules("etf")

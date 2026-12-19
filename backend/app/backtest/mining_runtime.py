@@ -961,7 +961,7 @@ def _decode_runtime_request(
         profile=profile,  # type: ignore[arg-type]
         forward_horizon=forward_horizon,
         commission_pct=commission_pct,
-        stamp_tax_pct=stamp_tax_pct,
+        stamp_tax_pct=0.0 if asset_type == "etf" else stamp_tax_pct,
         slippage_bps=slippage_bps,
         correlation_threshold=correlation_threshold,
         max_finalists=max_finalists,

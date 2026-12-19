@@ -17,11 +17,11 @@ function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   return <div className="space-y-3 rounded-card border border-border bg-base/40 p-3 text-xs">
     <div className="flex flex-wrap items-center gap-2"><strong>{s.name}</strong><span className="text-muted">{s.source}</span><code className="text-[10px] text-muted">快照 {preview.revision.slice(0, 10)}</code></div>
     <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
-      <div><dt className="text-muted">买卖时序</dt><dd>收盘确认 → 次日开盘</dd></div>
-      <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · 敞口 {Math.round(s.max_exposure_pct * 100)}%</dd></div>
+      <div><dt className="text-muted">买卖时序</dt><dd>{s.timing_label || '收盘确认 → 次日开盘'}</dd></div>
+      <div><dt className="text-muted">仓位</dt><dd>最多 {s.max_positions} 仓 · {s.fixed_budget ? `每笔预算 ${s.fixed_budget.toLocaleString('zh-CN')} 元` : `敞口 ${Math.round(s.max_exposure_pct * 100)}%`}</dd></div>
       <div><dt className="text-muted">初始资金</dt><dd>{s.initial_capital.toLocaleString('zh-CN')} 元</dd></div>
       <div><dt className="text-muted">股票池</dt><dd>{s.symbols ? `${s.symbols.length} 只` : '全市场 A 股'}</dd></div>
-      <div className="col-span-2 break-words"><dt className="text-muted">买点 / 卖点</dt><dd>{s.overrides.entry_signals.join('、') || '策略候选入场'} / {s.overrides.exit_signals.join('、') || '无显式卖点，按风控退出'}</dd></div>
+      <div className="col-span-2 break-words"><dt className="text-muted">买点 / 卖点</dt><dd>{s.entry_label || s.overrides.entry_signals.join('、') || '策略候选入场'} / {s.exit_label || s.overrides.exit_signals.join('、') || '无显式卖点，按风控退出'}</dd></div>
       <div className="col-span-2"><dt className="text-muted">费用</dt><dd>佣金万 {(s.fees.commission_pct * 10000).toFixed(2)} · 印花税千 {(s.fees.stamp_tax_pct * 1000).toFixed(2)} · 滑点 {s.fees.slippage_bps} bps</dd></div>
     </dl>
     <details><summary className="cursor-pointer text-accent">完整参数、过滤、评分与风控</summary><pre className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-all text-[10px] text-secondary">{JSON.stringify({ params: s.params, overrides: s.overrides }, null, 2)}</pre></details>
@@ -57,7 +57,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
         <option value="candidate">已保存的回测候选</option><option value="strategy">当前策略配置</option><option value="report">回测结果 / 配置 JSON</option>
       </select></label>
       {kind === 'candidate' && <label className="block text-xs text-muted">回测候选<select aria-label="回测候选" className={input} value={id} disabled={busy || candidates.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">{candidates.isPending ? '加载中…' : '请选择回测候选'}</option>{candidates.data?.items.filter(c => c.kind === 'strategy').map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select>{!candidates.isPending && !candidates.isError && !candidates.data?.items.some(c => c.kind === 'strategy') && <span className="mt-1 block">暂无候选，可在回测完成后保存候选，或选择其他来源。</span>}{candidates.isError && <span role="alert" className="text-danger">{candidates.error.message}</span>}</label>}
-      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">请选择日线策略</option><StrategyOptions strategies={strategies.data?.presets ?? []} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}<span className="mt-1 block">冻结已保存调参，仓位默认最多 10 仓、敞口 100%；精确复用回测请选回测候选或结果。</span></label>}
+      {kind === 'strategy' && <label className="block text-xs text-muted">策略<select aria-label="策略" className={input} value={id} disabled={busy || strategies.isPending} onChange={e => { setId(e.target.value); reset() }}><option value="">请选择策略</option><StrategyOptions strategies={strategies.data?.presets ?? []} selected={[id]} /></select>{strategies.isError && <span role="alert" className="text-danger">{strategies.error.message}</span>}<span className="mt-1 block">支持日线独立策略和已接入模拟盘的本机分钟策略。绑定前请核对买卖时序和仓位。</span></label>}
       {kind === 'report' && <div className="space-y-2 text-xs"><label className="block text-muted">读取回测 JSON<input aria-label="读取回测 JSON" type="file" accept=".json,application/json" className={input} disabled={busy} onChange={async e => {
         const file = e.target.files?.[0]
         reset(); setReport(null)
@@ -66,7 +66,7 @@ function BindingDialog({ account, binding, onClose }: { account: string; binding
       }} /></label>{task?.result && !task.result.error && <button className={button} disabled={busy} onClick={() => { reset(); setReport(sourceFromReport(task.result)) }}>使用最近完成的回测结果</button>}{report && <div className="text-accent">已读取 {String(report.config?.strategy_id)}</div>}</div>}
       <button className={`${button} flex items-center gap-1 text-accent`} disabled={!source || busy} onClick={() => { if (source) { setPreview(null); previewM.mutate(source) } }}><FileInput className="h-3.5 w-3.5" />{previewM.isPending ? '核对中…' : '预览并核对参数'}</button>
       {preview && <SnapshotDetails preview={preview.value} />}
-      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">日线收盘确认、买卖次日开盘；保护性风控使用新鲜实时快照。仅支持当前可准确解释的配置，不支持项会在预览时说明。</p></>}
+      {preview && <><label className="flex items-start gap-2 text-[11px] leading-relaxed text-muted"><input type="checkbox" className="mt-0.5" checked={disableLegacy} disabled={busy} onChange={e => setDisableLegacy(e.target.checked)} />绑定时停用本账户的旧事件跟单规则，避免两套来源重复下单。</label><p className="text-[11px] text-muted">{preview.value.snapshot.timing_label || '日线收盘确认，买卖次日开盘。保护性风控使用新鲜实时快照。'}</p></>}
     </div>
     {(preview || error) && <div className="shrink-0 space-y-2 border-t border-border bg-surface px-5 py-3">
       {error && <div role="alert" className="rounded-btn bg-danger/10 p-2 text-xs text-danger">{error}</div>}
