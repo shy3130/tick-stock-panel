@@ -301,7 +301,7 @@ export function RpsRotationDialog({ onClose, kind = 'concept' }: Props) {
                 </div>
               ) : (
                 <div className="px-4 py-4 text-center text-[11px] text-muted/60">
-                  点击「生成分析」,AI 将从主线研判 / 新晋强势 / 退潮预警 / 机构vs游资 等角度分析最近 {days} 天的概念轮动
+                  点击「生成分析」会向所配 AI 服务发送近期行情和板块排名，用于分析最近 {days} 天的概念轮动和排名稳定性。
                 </div>
               )}
             </div>

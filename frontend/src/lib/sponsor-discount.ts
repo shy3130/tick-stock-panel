@@ -5,16 +5,11 @@
  * DeepSeek 各档模型折扣不同时显示 "3-6折"，相同时显示 "6折"。
  * 数据取不到时返回 null，调用方回退到不含具体数字的文案。
  *
- * 60s TTL + 单飞：设置页与助手抽屉共用同一份，不重复打上游。
+ * 60s TTL + 单飞：只在用户主动查询后缓存，不重复打上游。
  */
-import { useEffect, useState } from 'react'
 import { api, type SponsorModelItem } from '@/lib/api'
 
 const TTL_MS = 60_000
-
-/** 上游定价接口不可用时的兜底文案 (唯一来源, 其他地方不得再写死折数) */
-export const DEEPSEEK_FALLBACK_RANGE = '3-6折'
-export const MAX_DISCOUNT_FALLBACK_PCT = 80
 
 let cache: { at: number; items: SponsorModelItem[] } | null = null
 let inflight: Promise<SponsorModelItem[]> | null = null
@@ -37,19 +32,6 @@ export function loadSponsorModelItems(): Promise<SponsorModelItem[]> {
 export function resetSponsorModelCache(): void {
   cache = null
   inflight = null
-}
-
-/** React hook: 模型定价列表。缓存命中时同步返回, 否则加载后更新; 失败返回 null。 */
-export function useSponsorModelItems(): SponsorModelItem[] | null {
-  const [items, setItems] = useState<SponsorModelItem[] | null>(cache?.items ?? null)
-  useEffect(() => {
-    let alive = true
-    loadSponsorModelItems()
-      .then(v => { if (alive) setItems(v) })
-      .catch(() => { /* 取不到定价时由调用方回退为不含数字的文案 */ })
-    return () => { alive = false }
-  }, [])
-  return items
 }
 
 /** 折扣率 → 中文折数: 0.6 → "6折", 0.35 → "3.5折", 0.3 → "3折" */

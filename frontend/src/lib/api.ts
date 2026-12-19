@@ -3171,7 +3171,7 @@ export const api = {
     }),
   upgradeGuardDismiss: () => request<{ ok: boolean }>('/api/upgrade-guard/dismiss-report', { method: 'POST' }),
 
-  /** 赞助商(RunningHub)模型列表(后端代理, 规避其网关按 Origin 过滤) */
+  /** 按需读取服务商允许展示的模型目录 */
   sponsorModels: () =>
     request<{ models: string[]; items?: SponsorModelItem[] }>('/api/settings/ai/sponsor-models'),
 

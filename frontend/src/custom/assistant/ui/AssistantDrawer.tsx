@@ -53,6 +53,7 @@ import {
   useAssistantStore,
 } from '../store'
 import { AssistantMessageView } from './messages'
+import './AssistantDrawer.css'
 
 const EASE_SMOOTH: [number, number, number, number] = [0.16, 1, 0.3, 1]
 
@@ -248,10 +249,7 @@ function DrawerPanel({
   )
 }
 
-/** 助手赞助横幅: 嵌在抽屉标题行中间, 单行跑马灯横向滚动(悬停暂停),
- * 琥珀色高亮(深浅主题各取一档), 可点击跳转邀请链接。
- * 点 X 后一周(7 天)内不再显示 —— 时间戳持久化到 localStorage; DrawerPanel 随抽屉
- * 开合挂载/卸载, 每次点开对话框重新检查是否已到期, 到期后自动恢复。 */
+/** 只滚动链接文案，广告标识和关闭按钮固定。沿用原有的一周隐藏设置。 */
 function AssistantPromoBanner() {
   const [dismissed, setDismissed] = useState(() => {
     try {
@@ -264,22 +262,20 @@ function AssistantPromoBanner() {
     setDismissed(true)
     try { localStorage.setItem(PROMO_DISMISS_KEY, String(Date.now())) } catch { /* 存储不可用时仅本次关闭 */ }
   }
-  // 窗口(overflow-hidden)裁剪滚动内容, 礼包图标与 X 按钮在窗口外, 永不被文字盖住;
-  // 轨道 w-max 按内容撑宽, 份数为偶数时 translateX(-50%) 恰好位移整份文案宽度,
-  // 循环回跳视觉无缝。4 份保证极宽抽屉下窗口内也始终有内容。
   return (
-    <div className="group flex min-w-0 flex-1 items-center gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/15 py-1 pl-2 pr-1 dark:border-amber-400/25 dark:bg-amber-400/10">
-      <Gift className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+    <div className="assistant-promo flex min-w-0 flex-1 items-center gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/15 py-1 pl-2 pr-1 dark:border-amber-400/25 dark:bg-amber-400/10">
+      <span className="shrink-0 text-[11px] font-medium text-amber-800 dark:text-amber-300">广告</span>
+      <Gift aria-hidden="true" className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
       <a
         href={MODELFLARE_PROMO_URL}
         target="_blank"
-        rel="noreferrer"
+        rel="noopener noreferrer sponsored"
         title="前往 Modelflare 注册"
-        className="min-w-0 flex-1 overflow-hidden text-[10px] leading-relaxed text-secondary transition-colors hover:text-foreground"
+        className="min-w-0 flex-1 overflow-hidden text-[11px] text-secondary transition-colors hover:text-foreground"
       >
-        <div className="flex w-max animate-[assistant-promo-marquee_26s_linear_infinite] whitespace-nowrap motion-reduce:animate-none group-hover:[animation-play-state:paused] group-focus-within:[animation-play-state:paused]">
+        <span className="assistant-promo-track flex w-max min-w-[200%] whitespace-nowrap">
           {[0, 1, 2, 3].map(index => (
-            <span key={index} aria-hidden={index > 0} className="flex shrink-0 items-center gap-1 pr-8">
+            <span key={index} aria-hidden={index > 0} className="flex flex-auto items-center gap-1 pr-10">
               <strong className="font-medium text-amber-600 dark:text-amber-400">Modelflare</strong>
               <span>· 单笔充值满 US$20 解锁</span>
               <strong className="font-medium text-amber-600 dark:text-amber-400">GPT 0.015x</strong>
@@ -289,7 +285,7 @@ function AssistantPromoBanner() {
               <span>· 前往注册</span>
             </span>
           ))}
-        </div>
+        </span>
       </a>
       <button
         onClick={snooze}
@@ -318,12 +314,12 @@ function DrawerHeader({
   const [settingsOpen, setSettingsOpen] = useState(false)
 
   return (
-    <div className="relative flex h-14 shrink-0 items-center gap-2 border-b border-border px-4">
+    <div className="assistant-header relative flex min-h-14 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-4 py-2">
       <Sparkles className="h-4 w-4 shrink-0 text-accent" />
       <span className="shrink-0 text-sm font-semibold text-foreground">AI 助手</span>
       {status?.model && (
         <span
-          className="min-w-0 truncate rounded-btn bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted"
+          className="min-w-0 max-w-[min(30%,calc(100%_-_232px))] truncate rounded-btn bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted"
           title={`模型: ${status.model}\n供应商: ${status.provider ?? '-'}`}
         >
           {status.model}
@@ -381,7 +377,7 @@ function AssistantSettingsMenu({ onDone }: { onDone: () => void }) {
         <div className="min-w-0">
           <div className="text-xs font-medium text-foreground">动作工具免确认</div>
           <div className="mt-1 text-[11px] leading-relaxed text-muted">
-            打开后创建信号/策略、回测、加自选、数据补全不再逐次弹确认卡, 直接执行。
+            打开后创建信号或策略、回测、加自选、数据补全可直接执行。向 AI 发送自选、持仓提醒、信号、扩展表目录或记录仍需逐次确认。
           </div>
         </div>
         <button
@@ -793,7 +789,7 @@ function InputArea({ sending, blocked }: { sending: boolean; blocked: boolean })
       </div>
       <div className="mt-2 flex items-center justify-between gap-2 px-1">
         <p className="text-[10px] leading-relaxed text-muted">
-          回答基于本地数据, 不构成投资建议
+          消息和工具结果交给所选 AI 服务处理。AI 生成内容仅供研究，不构成投资建议。
         </p>
         <span className="shrink-0 text-[10px] text-muted/70">
           Enter 发送 · ⌘K 呼出 · 左缘拖拽调宽

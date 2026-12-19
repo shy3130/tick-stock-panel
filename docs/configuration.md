@@ -59,7 +59,11 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 用于工作台问答、策略生成、个股分析和复盘。可在「设置 → AI 设置」选择模型服务、测试连接并保存。API 模式填写地址、模型和所需 Key。Codex CLI 模式使用服务所在环境可执行且已登录的 CLI。
 
-**Modelflare** 是「自定义」后的第一个预设。选择后填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
+「自定义」固定在服务商列表首位。打开页面时默认选中已配置的服务商。未配置、已清空或使用列表外的服务商时，默认选中「自定义」。
+
+**ModelGo** 紧跟「自定义」。选中后自动填入 `https://api.modelgo.ai/v1` 和模型名 `deepseek-flash`，使用 Chat Completions。填写自己的 ModelGo API Key，测试连接后保存。可按账号权限更换模型。[ModelGo 接入指南](https://modelgo.ai/zh/docs/quickstart/quickstart)
+
+**Modelflare** 预设会填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 
 **OpenDesign Go** 作为可选预设提供 OpenAI Chat Completions 兼容接口，选择后自动预置 `https://amr-link.open-design.ai/v1` 与默认示例模型 `deepseek-v4.1-flash`（可按账号可用模型修改）。在 [OpenDesign Go](https://go.open-design.ai/) 订阅并参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key 后填入测试并保存即可。
 

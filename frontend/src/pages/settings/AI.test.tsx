@@ -11,7 +11,6 @@ const mocks = vi.hoisted(() => ({ settings: { data: {} as Partial<SettingsState>
 vi.mock('@/lib/useSharedQueries', () => ({ useSettings: () => mocks.settings }))
 vi.mock('@/lib/sponsor-discount', async importOriginal => ({
   ...await importOriginal<typeof import('@/lib/sponsor-discount')>(),
-  useSponsorModelItems: () => null,
 }))
 
 let root: Root
@@ -154,9 +153,9 @@ it('lists ModelGo immediately after Custom and ignores backend defaults when unc
   expect(baseUrl.value).toBe('https://api.modelgo.ai/v1')
   expect(keyInput.value).toBe('')
   expect(keyInput.placeholder).toBe('mgk_...')
-  expect(host.textContent).toContain('DeepSeek V4.1 Flash 1214')
-  expect(host.textContent).toContain('5 折')
-  expect(host.textContent).toContain('25 美元')
+  expect(host.textContent).toContain('注册优惠、适用模型和有效期以服务商活动页面为准')
+  expect(host.textContent).not.toContain('5 折')
+  expect(host.textContent).not.toContain('25 美元')
   expect(host.querySelector<HTMLAnchorElement>('a')?.href).toBe(
     'https://modelgo.ai/?utm_source=tick-stock-panel&utm_medium=sponsorship&utm_content=app&campaign_id=tick-stock-panel&ad_group_id=app',
   )
@@ -227,11 +226,11 @@ it('keeps Modelflare and RunningHub after ModelGo and tests Modelflare with its 
   expect(runningHub.getAttribute('aria-pressed')).toBe('true')
   await act(async () => modelflare.click())
 
-  expect(host.textContent).toContain('US$20 解锁 GPT 0.015x')
-  expect(host.textContent).toContain('US$50 解锁 Claude 0.1x')
-  expect(host.textContent).toContain('65% / 75% / 85%')
+  expect(host.textContent).toContain('充值条件、可用分组、缓存计价')
+  expect(host.textContent).not.toContain('US$50 解锁 Claude 0.1x')
+  expect(host.textContent).not.toContain('65% / 75% / 85%')
   expect(host.querySelector('code')?.textContent).toBe('f1cc942c2f674f568106bb244f0f1ac0')
-  expect(host.textContent).toContain('每位用户限用一次')
+  expect(host.textContent).toContain('使用条件以服务商页面为准')
   expect(host.querySelector('[aria-label="获取模型列表"]')).toBeNull()
   expect(host.querySelector<HTMLInputElement>('input[placeholder^="https://"]')?.value).toBe('https://modelflare.dev/v1')
   expect(host.querySelector<HTMLInputElement>('input[placeholder="gpt-5.6-sol"]')?.value).toBe('gpt-5.6-sol')
@@ -290,7 +289,7 @@ it('offers the x6.ai preset and keeps an existing Kimi configuration available u
   await act(async () => x6!.click())
 
   expect(baseUrl.value).toBe('https://api.x6.ai/v1')
-  expect(host.querySelector('a[href="https://console.x6.ai/register?code=tuSkEebA"]')?.textContent).toContain('8 折、9 折')
+  expect(host.querySelector('a[href="https://console.x6.ai/register?code=tuSkEebA"]')?.textContent).toContain('推广链接')
   await click('测试连接')
   expect(fetcher).not.toHaveBeenCalled()
 

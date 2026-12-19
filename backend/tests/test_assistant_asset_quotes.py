@@ -150,6 +150,7 @@ async def test_get_watchlist_merges_etf_and_index_prices(monkeypatch: pytest.Mon
     assert payload["ok"] is True
     rows = {r["symbol"]: r for r in payload["result"]["rows"]}
     assert rows["600519.SH"]["change_pct"] == 0.0123
+    assert "note" not in rows["510300.SH"]
     assert rows["510300.SH"]["close"] == 4.12
     assert rows["510300.SH"]["change_pct"] == 0.0098
     assert rows["000300.SH"]["change_pct"] == 0.0056

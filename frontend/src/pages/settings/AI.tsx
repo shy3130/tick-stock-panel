@@ -10,7 +10,7 @@ import { api, type SettingsState, type SponsorModelItem } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { copyText } from '@/lib/clipboard'
-import { DEEPSEEK_FALLBACK_RANGE, MAX_DISCOUNT_FALLBACK_PCT, bandDiscountLabel, discountRangeLabel, loadSponsorModelItems, maxDiscountPct, useSponsorModelItems } from '@/lib/sponsor-discount'
+import { bandDiscountLabel, loadSponsorModelItems } from '@/lib/sponsor-discount'
 import codexLogo from './ai-logos/codex.svg'
 import deepseekLogo from './ai-logos/deepseek.svg'
 import glmLogo from './ai-logos/glm.png'
@@ -135,23 +135,8 @@ function ModelflareCoupon({ code }: { code: string }) {
           ? <Check className="h-3 w-3 shrink-0 text-bear" />
           : <Copy className="h-3 w-3 shrink-0 text-amber-600/70 dark:text-amber-400/70" />}
       </button>
-      <span className="text-[11px] text-muted">{copied ? '已复制' : '每位用户限用一次'}</span>
+      <span className="text-[11px] text-muted">{copied ? '已复制' : '使用条件以服务商页面为准'}</span>
     </span>
-  )
-}
-
-/** RunningHub 预设描述: 折扣区间取自实时模型定价; 取不到时回退到集中的兜底文案。 */
-function RunningHubIntro() {
-  const items = useSponsorModelItems()
-  const range = (items && discountRangeLabel(items)) ?? DEEPSEEK_FALLBACK_RANGE
-  const maxPct = (items && maxDiscountPct(items)) ?? MAX_DISCOUNT_FALLBACK_PCT
-  return (
-    <>
-      本项目赞助商 · OpenAI 兼容中转，单一接口直连 400+ 主流大模型，<span className="font-medium text-amber-600 dark:text-amber-400">Claude、ChatGPT、Gemini</span> 等国际模型直连稳定不掉线。
-      <span className="font-medium text-amber-600 dark:text-amber-400">DeepSeek v4.1 Flash {range}</span>，
-      <span className="text-muted">全场最高</span><span className="font-medium text-amber-600 dark:text-amber-400">优惠 {maxPct}%</span>，
-      <span>邀请链接注册享</span><span className="font-medium text-amber-600 dark:text-amber-400">首充满减</span><span className="text-muted">(满减额度以官网邀请页为准)</span>。
-    </>
   )
 }
 
@@ -177,7 +162,7 @@ const PRESETS: AiPreset[] = [
       <>
         本项目赞助商 · 一个 ModelGo API Key 可调用 Claude、GPT、Gemini、DeepSeek 等模型，支持逐笔查账、预算和消费上限管理。
         <span className="mt-1 block">
-          注册后，<strong className="font-medium text-amber-600 dark:text-amber-400">DeepSeek V4.1 Flash 1214 享 5 折</strong>，首次充值最高可获 <strong className="font-medium text-amber-600 dark:text-amber-400">25 美元</strong>奖励。
+          注册优惠、适用模型和有效期以服务商活动页面为准。
         </span>
       </>
     ),
@@ -195,14 +180,13 @@ const PRESETS: AiPreset[] = [
       <>
         本项目赞助商 · OpenAI 兼容接口，支持 GPT、Claude、Gemini、Grok 等模型。请在支持目标模型的分组下创建 API Key。
         <span className="mt-1 block">
-          单笔充值满 US$20 解锁 <strong className="font-medium text-amber-600 dark:text-amber-400">GPT 0.015x</strong> 分组，满 US$50 解锁 <strong className="font-medium text-amber-600 dark:text-amber-400">Claude 0.1x</strong> 分组。
-          指定 OpenAI 分组提供 <strong className="font-medium text-amber-600 dark:text-amber-400">65% / 75% / 85%</strong> 每日缓存命中率保障。
+          充值条件、可用分组、缓存计价与优惠码有效期以服务商说明为准。
         </span>
         <ModelflareCoupon code="f1cc942c2f674f568106bb244f0f1ac0" />
       </>
     ),
   },
-  { label: 'RunningHub', logo: runningHubLogo, url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c', websiteLabel: 'www.runninghub.ai · 赞助', sponsor: true, modelCatalog: 'runninghub', description: <RunningHubIntro /> },
+  { label: 'RunningHub', logo: runningHubLogo, url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c', websiteLabel: 'www.runninghub.ai · 赞助', sponsor: true, modelCatalog: 'runninghub', description: '赞助商的模型中转服务。点击获取模型列表后才查询服务商目录，模型权限、折扣与实际费用以服务商结算为准。' },
   {
     label: 'x6.ai',
     logo: x6Logo,
@@ -210,7 +194,7 @@ const PRESETS: AiPreset[] = [
     model: 'openai/gpt-6.2-sol-discount',
     protocol: 'chat_completions',
     website: 'https://console.x6.ai/register?code=tuSkEebA',
-    websiteLabel: '专属链接注册 · 领 8 折、9 折优惠券',
+    websiteLabel: '推广链接 · 查看注册优惠及条件',
     sponsor: true,
     description: '合作伙伴 · 一个 API Key 通过 OpenAI 兼容接口接入 Claude、GPT、Gemini、Grok 等模型。请填写 x6.ai API Key，并按 Key 的可用范围选择模型。',
   },
@@ -521,15 +505,14 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     if (selectedPreset.custom) customDraft.current.protocol = value
   }
 
-  // 经后端代理拉取 RunningHub 的 /models 全量列表供下拉选择
-  // (浏览器直连会被 RunningHub 网关按 Origin 过滤, 只返回国产模型)
+  // 用户主动请求时，仅展示服务商为此次请求返回的模型。
   const fetchModelOptions = async () => {
     setModelsError('')
     setModelFilter('')
     setModelsOpen(true)
     setModelsLoading(true)
     try {
-      // 共享加载器自带 60s TTL 与并发合并, 与赞助商介绍条共用同一份数据
+      // 60 秒缓存及并发合并，避免重复请求。
       const items = await loadSponsorModelItems()
       setModelItems(items)
     } catch (error) {
@@ -899,7 +882,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
             <p className="text-[11px] leading-relaxed text-muted">
               {isCodexProvider
                 ? 'Codex CLI 会复用本机已登录账户, 分析上下文将发送给 OpenAI/Codex。'
-                : 'API Key 仅保存在本机项目文件, 不会上传到任何服务器。'}
+                : '密钥保存在工作台后端，调用时发送至配置的接口。模型服务及中转服务可能收到对话、行情和工具结果。请核对地址及数据授权，勿在对话中填写凭证。'}
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
