@@ -100,9 +100,12 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerSummaryForDate: (asOf: string, taskId?: string) => [...screenerCachedPrefix, 'summary', asOf, taskId ?? ''] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
-  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerSummaryForDate: (asOf: string, taskId?: string, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'summary', asOf, taskId ?? '', strategyIds] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', strategyIds, ...candleEventKey(events)] as const,
+  screenerCached: (asOf?: string, ext?: string, events = false, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', strategyIds, ...candleEventKey(events)] as const,
   screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
   screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */

@@ -289,6 +289,9 @@ export function ScreenerTable({
       case 'symbol': {
         const board = boardTag(r.symbol)
         const inWatchlist = watchlistSet.has(r.symbol)
+        // 合并结果的同一股票可能来自多个策略，阶段仅属于当前单策略的有效命中。
+        const stage = activeStrategy && !isExpired && typeof r.strategy_stage === 'string'
+          ? r.strategy_stage.trim() : ''
         return (
           <td key={col.id} className="px-4 py-2">
             <div className="flex items-center gap-2">
@@ -313,6 +316,11 @@ export function ScreenerTable({
                   </span>
                 )}
               </button>
+              {stage && (
+                <span className="shrink-0 rounded border border-accent/20 bg-accent/10 px-1.5 py-px text-[11px] font-medium leading-tight text-accent">
+                  {stage}
+                </span>
+              )}
               {isExpired ? (
                 <span className="shrink-0 inline-flex items-center px-1.5 py-px rounded text-[9px] font-medium leading-tight bg-red-500/10 text-red-400/60 border border-red-500/15">
                   失效

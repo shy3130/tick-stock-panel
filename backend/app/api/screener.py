@@ -395,14 +395,24 @@ def _rows_with_live_quotes(
     return merged
 
 
-def _cached_with_live_quotes(request: Request, include_events: bool = False, as_of: date | None = None) -> dict:
+def _cache_scope(strategy_ids: str | None) -> set[str] | None:
+    # 省略参数保留原有全量行为，显式空组不能回退到全部。
+    if strategy_ids is None:
+        return None
+    return {sid.strip() for sid in strategy_ids.split(",") if sid.strip()}
+
+
+def _cached_with_live_quotes(
+    request: Request, include_events: bool = False, as_of: date | None = None,
+    strategy_ids: str | None = None,
+) -> dict:
     """盘后缓存 + 监控实时结果 + 当前行情展示字段覆盖。
 
     与 `_cached_with_realtime` 的区别: 后者只覆盖「加入监控的策略」(每轮行情
     重算结果), 未加监控的策略仍显示计算时点价格。这里对所有策略只覆盖价格类
     展示字段, 行情轮询期间列表与详情保持一致。
     """
-    cached = _cached_with_realtime(request, as_of)
+    cached = _cached_with_realtime(request, as_of, _cache_scope(strategy_ids))
     results = cached.get("results") or {}
     ever_rows = cached.get("today_ever_rows")
     if not results and not ever_rows:
@@ -637,7 +647,9 @@ def _latest_run_date(svc: ScreenerService, timeframe: str) -> date | None:
     return svc.latest_date()
 
 
-def _cached_with_realtime(request: Request, as_of: date | None = None) -> dict:
+def _cached_with_realtime(
+    request: Request, as_of: date | None = None, scope: set[str] | None = None,
+) -> dict:
     """读取盘后缓存，并用监控引擎的实时结果覆盖同策略。"""
     data_dir = request.app.state.repo.store.data_dir
     from app.services.daily_health import assert_usable
@@ -646,7 +658,13 @@ def _cached_with_realtime(request: Request, as_of: date | None = None) -> dict:
     day = as_of.isoformat() if as_of else None
     if cached is None or (day and cached.get("as_of") != day):
         cached = {"as_of": day, "results": {}, "updated_at": None}
-    elif day:
+    elif scope is not None:
+        # 先裁剪再做逐行日期检查和行情覆盖，不改动仓库共享的缓存对象。
+        cached = dict(cached)
+        for key in ("results", "today_ever_rows", "today_ever_matched"):
+            if isinstance(cached.get(key), dict):
+                cached[key] = {sid: item for sid, item in cached[key].items() if sid in scope}
+    if day:
         cached = {**cached, "results": {
             sid: r for sid, r in (cached.get("results") or {}).items()
             if isinstance(r, dict) and r.get("as_of") == day
@@ -662,6 +680,8 @@ def _cached_with_realtime(request: Request, as_of: date | None = None) -> dict:
     monitor_engine = getattr(request.app.state, "monitor_engine", None)
     if monitor_engine is not None:
         realtime_results = monitor_engine.latest_strategy_results()
+        if scope is not None and realtime_results:
+            realtime_results = {sid: r for sid, r in realtime_results.items() if sid in scope}
         if day and realtime_results:
             realtime_results = {sid: r for sid, r in realtime_results.items() if r.get("as_of") == day}
         if realtime_results:
@@ -682,6 +702,7 @@ def get_cached(
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
     include_events: bool = False,
     as_of: date | None = None,
+    strategy_ids: str | None = None,
 ):
     """读取策略结果缓存, 并叠加监控引擎本轮实时算出的结果。
 
@@ -692,7 +713,7 @@ def get_cached(
     - 价格类展示字段统一用当前实时快照覆盖 (同日才覆盖), 避免列表显示扫描时刻
       价格、详情显示实时价格造成的"同一只票两个涨幅"。
     """
-    cached = _cached_with_live_quotes(request, include_events, as_of)
+    cached = _cached_with_live_quotes(request, include_events, as_of, strategy_ids)
 
     # 无任何数据 (盘后缓存空 + 无实时结果) → 返回空标记, 前端据此提示
     if not cached.get("results") and cached.get("as_of") is None:
@@ -716,12 +737,16 @@ def get_cached(
 
 
 @router.get("/cached-summary")
-def get_cached_summary(request: Request, task_id: str | None = None, as_of: date | None = None):
+def get_cached_summary(
+    request: Request, task_id: str | None = None, as_of: date | None = None,
+    strategy_ids: str | None = None,
+):
     """返回策略卡片所需的轻量摘要，不序列化股票明细。"""
     # Observe task completion before reading its published cache, so a result
     # committed during this request cannot stop polling with an older snapshot.
     task = strategy_run_queue.MANAGER.task_status(task_id) if task_id else None
-    cached = _cached_with_realtime(request, as_of)
+    scope = _cache_scope(strategy_ids)
+    cached = _cached_with_realtime(request, as_of, scope)
     results = cached.get("results") or {}
     summary = {
         sid: {
@@ -757,10 +782,12 @@ def get_cached_summary(request: Request, task_id: str | None = None, as_of: date
         if m.get("as_of") != cached_as_of:
             continue
         for sid, item in (m.get("results") or {}).items():
+            if scope is not None and sid not in scope:
+                continue
             previous = summary.get(sid) or {}
             if (item.get("computed_at") or 0) >= (previous.get("computed_at") or 0):
                 summary[sid] = item
-        minute_pending.extend(m.get("pending") or [])
+        minute_pending.extend(sid for sid in m.get("pending") or [] if scope is None or sid in scope)
 
     return {
         "as_of": cached_as_of,
@@ -779,13 +806,14 @@ def get_cached_result(
     ext_columns: Optional[str] = Query(None, description="逗号分隔: config_id.field_name"),
     include_events: bool = False,
     as_of: date | None = None,
+    strategy_ids: str | None = None,
 ):
     """按需返回单个策略的完整明细及其今日失效行。
 
     与 /cached 一致: 价格类展示字段用当前实时快照覆盖 (同日才覆盖), 保证
     详情里的涨跌幅与列表、以及个股详情弹窗同源。
     """
-    cached = _cached_with_live_quotes(request, include_events, as_of)
+    cached = _cached_with_live_quotes(request, include_events, as_of, strategy_ids)
     raw_result = (cached.get("results") or {}).get(strategy_id)
     if not isinstance(raw_result, dict):
         return {

@@ -219,7 +219,7 @@ export function SettingsSystemPanel() {
 
         <ToggleRow
           label="进入策略页自动运行策略"
-          desc="开启后进入策略页自动跑所有策略获取命中数; 关闭则需手动点击"
+          desc="开启后，进入策略页、切换日期或分组时，只自动计算当前分组和周期的策略。关闭后可手动点击策略卡片。"
           checked={screenerAutoRun}
           disabled={saving}
           onChange={(v) => save({ screener_auto_run: v })}

@@ -3035,11 +3035,12 @@ export interface LabReport {
 }
 
 // ===== API surface =====
-function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string): string {
+function listQuoteParams(extColumns?: string, includeEvents = false, asOf?: string, strategyIds?: string): string {
   const params = new URLSearchParams()
   if (extColumns) params.set('ext_columns', extColumns)
   if (includeEvents) params.set('include_events', 'true')
   if (asOf) params.set('as_of', asOf)
+  if (strategyIds !== undefined) params.set('strategy_ids', strategyIds)
   return params.size ? `?${params}` : ''
 }
 
@@ -4110,19 +4111,20 @@ export const api = {
     request<ScreenerRunAllSummary>(
       '/api/screener/run_all', { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS, body: JSON.stringify({ as_of: asOf ?? null, strategy_ids: strategyIds ?? null, asset_type: assetType, timeframe, summary_only: true, ensure }) },
     ),
-  screenerCachedSummary: (taskId?: string, asOf?: string) => {
+  screenerCachedSummary: (taskId?: string, asOf?: string, strategyIds?: string) => {
     const params = new URLSearchParams()
     if (taskId) params.set('task_id', taskId)
     if (asOf) params.set('as_of', asOf)
+    if (strategyIds !== undefined) params.set('strategy_ids', strategyIds)
     return request<ScreenerCachedSummary>(`/api/screener/cached-summary${params.size ? `?${params}` : ''}`)
   },
-  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false, asOf?: string) =>
+  screenerCachedResult: (strategyId: string, extColumns?: string, includeEvents = false, asOf?: string, strategyIds?: string) =>
     request<ScreenerCachedResult>(
-      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents, asOf)}`,
+      `/api/screener/cached-result/${encodeURIComponent(strategyId)}${listQuoteParams(extColumns, includeEvents, asOf, strategyIds)}`,
     ),
-  screenerCached: (extColumns?: string, includeEvents = false, asOf?: string) =>
+  screenerCached: (extColumns?: string, includeEvents = false, asOf?: string, strategyIds?: string) =>
     request<{ as_of: string | null; results: Record<string, { total: number; as_of: string; rows: any[] }>; today_ever_matched: Record<string, string[]> | null; today_ever_rows: Record<string, Record<string, any>> | null; updated_at: number | null }>(
-      `/api/screener/cached${listQuoteParams(extColumns, includeEvents, asOf)}`,
+      `/api/screener/cached${listQuoteParams(extColumns, includeEvents, asOf, strategyIds)}`,
     ),
   marketSnapshot: () =>
     request<{ as_of: string | null; rows: MarketSnapshotRow[] }>('/api/screener/market-snapshot'),
