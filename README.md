@@ -276,7 +276,7 @@ git fetch origin && git reset --hard origin/main
 
 </details>
 
-联系邮箱 shy3130@qq.com。[项目网站](https://tsp.shy313.com/)　 [LINUX DO 社区](https://linux.do)
+[问题反馈](https://github.com/shy3130/tick-stock-panel/issues)　 [LINUX DO 社区](https://linux.do)
 
 <a id="license"></a>
 <a id="-license"></a>
