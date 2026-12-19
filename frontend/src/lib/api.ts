@@ -1193,6 +1193,52 @@ export interface AbnormalIntradayPayload {
   rows?: AbnormalIntradayRow[]
 }
 
+// ===== 资金起量监控 (60 日高点附近温和放量, 口径见 docs/capital-entry-monitor.md) =====
+export type CapitalEntryStatus = 'watch' | 'confirmed' | 'vetoed'
+
+export interface CapitalEntryRow {
+  symbol: string
+  name: string
+  date: string | null
+  close: number | null
+  /** 当日涨跌幅 (小数制, 0.0366 = 3.66%) */
+  change_pct: number | null
+  /** 距 60 日收盘高点 (小数制, 0.02 = 2%) */
+  dist_60d_high: number | null
+  vol_ratio: number | null
+  amount_ratio: number | null
+  /** 收盘位置 (0~1) */
+  close_position: number | null
+  above_ma20: boolean
+  above_ma60: boolean
+  status: CapitalEntryStatus | null
+  status_label: string
+  score: number | null
+  flags: string[]
+  in_pool: boolean
+  /** v2 预留: 5 日主力净流入, 未接入时为 null */
+  main_net_inflow_5d: number | null
+}
+
+export interface CapitalEntryScan {
+  as_of: string | null
+  price_basis: 'daily_close'
+  criteria_version: number
+  data_note: string
+  counts: Partial<Record<CapitalEntryStatus, number>>
+  total: number
+  watch_pool: string[]
+  rows: CapitalEntryRow[]
+}
+
+export interface CapitalEntryHistory {
+  symbol: string
+  name: string
+  as_of: string | null
+  criteria_version: number
+  rows: CapitalEntryRow[]
+}
+
 export interface MonitorRule {
   id: string
   name: string
@@ -5310,6 +5356,30 @@ export const api = {
   /** 盘中异动: enriched 当日信号命中行 (涨停/炸板/翘板/跌停/新高/新低/放量) */
   abnormalIntraday: (limit = 500) =>
     request<AbnormalIntradayPayload>(`/api/abnormal/intraday?limit=${limit}`),
+
+  // ===== Capital Entry (资金起量监控) =====
+  capitalEntryScan: (opts: { status?: CapitalEntryStatus; poolOnly?: boolean; limit?: number } = {}) => {
+    const params = new URLSearchParams()
+    if (opts.status) params.set('status', opts.status)
+    if (opts.poolOnly) params.set('pool_only', 'true')
+    if (opts.limit) params.set('limit', String(opts.limit))
+    const query = params.toString()
+    return request<CapitalEntryScan>(`/api/capital-entry/scan${query ? `?${query}` : ''}`)
+  },
+
+  capitalEntryHistory: (symbol: string, days = 120) =>
+    request<CapitalEntryHistory>(
+      `/api/capital-entry/history/${encodeURIComponent(symbol)}?days=${days}`,
+    ),
+
+  capitalEntryWatchPool: () =>
+    request<{ symbols: string[] }>('/api/capital-entry/watch-pool'),
+
+  saveCapitalEntryWatchPool: (symbols: string[]) =>
+    request<{ symbols: string[] }>('/api/capital-entry/watch-pool', {
+      method: 'PUT',
+      body: JSON.stringify({ symbols }),
+    }),
 
   // ===== Monitor Rules (监控规则) =====
   monitorRulesList: () =>

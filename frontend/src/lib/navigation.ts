@@ -2,7 +2,7 @@ import type { ReactNode } from 'react'
 import { BarChart3, Tags } from 'lucide-react'
 import {
   IconDashboard, IconWatchlist, IconStrategy, IconFactors, IconBacktest,
-  IconIndices, IconData, type BrandIconProps,
+  IconIndices, IconData, IconMonitor, type BrandIconProps,
 } from '@/components/BrandIcons'
 import type { AnalysisMenu } from './api'
 import { getFrontendExtensionNavigation } from '@/extensions/registry'
@@ -16,6 +16,7 @@ export type NavigationEntry = {
 export const CORE_NAVIGATION: NavigationEntry[] = [
   { id: '/', label: '看板', icon: IconDashboard },
   { id: '/watchlist', label: '自选', icon: IconWatchlist },
+  { id: '/capital-entry', label: '资金起量', icon: IconMonitor },
   { id: '/screener', label: '策略', icon: IconStrategy },
   { id: '/factors', label: '因子', icon: IconFactors },
   { id: '/backtest', label: '回测', icon: IconBacktest },

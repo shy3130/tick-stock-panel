@@ -14,6 +14,7 @@ import {
 // framer-motion 等重库) → 大幅减小首屏 bundle。命名导出用 .then 映射为 default。
 // Layout / Onboarding / Auth 为应用外壳与入口, 保持同步加载。
 const Watchlist = lazy(() => import('./pages/Watchlist').then(m => ({ default: m.Watchlist })))
+const CapitalEntry = lazy(() => import('./pages/CapitalEntry').then(m => ({ default: m.CapitalEntry })))
 const Screener = lazy(() => import('./pages/Screener').then(m => ({ default: m.Screener })))
 const Backtest = lazy(() => import('./pages/Backtest').then(m => ({ default: m.Backtest })))
 const Factors = lazy(() => import('./pages/Factors').then(m => ({ default: m.Factors })))
@@ -36,6 +37,7 @@ const CORE_ROUTE_PATHS = new Set([
   '/analysis',
   '/analysis/:menuId',
   '/watchlist',
+  '/capital-entry',
   '/screener',
   '/backtest',
   '/factors',
@@ -131,6 +133,7 @@ export const router = createBrowserRouter([
       { path: 'analysis', element: <Navigate to="/settings?tab=pages&section=ext-pages" replace /> },
       { path: 'analysis/:menuId', element: <AnalysisDetail /> },
       { path: 'watchlist', element: <Watchlist /> },
+      { path: 'capital-entry', element: <CapitalEntry /> },
       { path: 'screener', element: <Screener /> },
       { path: 'backtest', element: <Backtest /> },
       { path: 'factors', element: <Factors /> },

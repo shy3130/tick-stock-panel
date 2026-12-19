@@ -73,6 +73,11 @@ export const QK = {
   abnormalOverview:     (minCloseness: number, limit: number) => ['abnormal-overview', minCloseness, limit] as const,
   // 盘中异动信号聚合 (异动监控「盘中」tab)
   abnormalIntraday:     (limit: number) => ['abnormal-intraday', limit] as const,
+  // 资金起量监控 (状态/监控池过滤进 key; 自动刷新靠 refetchInterval)
+  capitalEntryScan:     (status?: string, poolOnly = false) =>
+                          ['capital-entry', 'scan', status ?? 'all', poolOnly] as const,
+  capitalEntryHistory:  (symbol: string, days: number) => ['capital-entry', 'history', symbol, days] as const,
+  capitalEntryWatchPool: ['capital-entry', 'watch-pool'] as const,
   // 不用 watchlist- 前缀: 日K历史盘中几乎不变, 若被 SSE quotes_updated 高频失效
   // (expert 1s) 会导致全自选日K每秒重拉, staleTime 形同虚设。
   // 刷新点: staleTime 过期 + Watchlist 增删自选/改蜡烛天数时的手动失效;
