@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 import polars as pl
 
+from app import watchdog
 from app.data_providers.base import AssetType, ProviderRequestError
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.data_providers.minute_normalizer import (
@@ -42,6 +43,7 @@ from app.parquet import parquet_glob, scan_daily_parquet
 from app.repository import KlineRepository, replace_with_retry
 from app.repository.minute_mixin import MINUTE_KEYS, merge_minute_rows
 from app.services import minute_adjust, preferences
+from app.services.minute_coverage import MinuteAudit
 from app.services.shared_work import SharedWork, WorkBusyError
 from app.tickflow.client import get_client
 from app.tickflow.request_guard import (
@@ -860,8 +862,11 @@ def _merge_minute_partition(existing: pl.DataFrame, incoming: pl.DataFrame) -> p
     return merged.filter(~(repeated_key & touched).fill_null(False))
 
 
-def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False) -> int:
-    """按日期原子合并。普通同步返回写入分区行数，定日修补与旧分区迁移只统计新增。"""
+def _write_minute_partition(
+    df: pl.DataFrame, minute_dir: Path, *, missing_only: bool = False, audit: MinuteAudit | None = None,
+    buffered: pl.DataFrame | None = None,
+) -> int:
+    """按日期原子合并。普通同步返回本批写入的不同分钟键数，定日修补与旧分区迁移只统计新增。"""
     if df.is_empty():
         return 0
     keys = MINUTE_KEYS
@@ -872,7 +877,14 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only:
     written = 0
     for day_df in df.partition_by("_trade_date"):
         out = minute_dir / f"date={day_df['_trade_date'][0]}" / "part.parquet"
-        incoming = day_df.drop("_trade_date")
+        received = incoming = day_df.drop("_trade_date")
+        include_buffer = (
+            buffered is not None and not buffered.is_empty()
+            and buffered["datetime"][0].date() == day_df["_trade_date"][0]
+        )
+        if include_buffer:
+            incoming = pl.concat([buffered, received], how="diagonal_relaxed")
+        existing = None
         if missing_only:
             incoming = incoming.unique(subset=keys, keep="last")
         if out.exists():
@@ -891,7 +903,13 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir: Path, *, missing_only:
             merged = (incoming if missing_only else merge_minute_rows(pl.DataFrame(), incoming)).sort(keys)
         out.parent.mkdir(parents=True, exist_ok=True)
         _atomic_write_parquet(merged, out)
-        written += incoming.height if missing_only else merged.height
+        watchdog.minute_partition_committed()
+        if audit is not None:
+            if include_buffer:
+                # 盘中缓存在本地已可见，不算本轮返回或新增。
+                existing = pl.concat([existing, buffered], how="diagonal_relaxed") if existing is not None else buffered
+            audit.record(out, received, existing)
+        written += incoming.height if missing_only else received.n_unique(subset=keys)
     return written
 
 
@@ -1626,6 +1644,7 @@ def sync_and_persist_minute(
     date_range: tuple[date, date] | None = None,
     expected_source: MinuteSourceStamp | None = None,
     on_updated: Callable[[str], None] | None = None,
+    audit: MinuteAudit | None = None,
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -1657,7 +1676,7 @@ def sync_and_persist_minute(
                         group, repo, capset, days=days, on_chunk_done=on_chunk_done,
                         extend_backward=extend_backward, force_full_days=force_full_days,
                         asset_type=asset, repair_date=repair_date, date_range=date_range,
-                        expected_source=source_stamp, on_updated=on_updated,
+                        expected_source=source_stamp, on_updated=on_updated, audit=audit,
                     )
             return written
         asset_type = "stock"
@@ -1665,6 +1684,9 @@ def sync_and_persist_minute(
         raise ValueError("分钟落库同步仅支持股票和 ETF")
 
     minute_table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    minute_dir = repo.store.data_dir / minute_table
+    if audit is not None:
+        audit.folders.add(minute_dir)
     minute_provider = source_stamp.provider
     # 自定义源的能力和请求失败时都 fail-closed；共享能力集可能包含第三方源增补。
     _, fallback, resolve_err = _resolve_minute_provider(minute_provider)
@@ -1720,7 +1742,6 @@ def sync_and_persist_minute(
 
     # 原生流式源每帧立即写盘, 核心不再积累全量;旧源仍保留 get_minute 返回契约。
     # 全量攒内存曾导致 1 年全市场分钟 K OOM 卡死 (3 亿行 / 数十 GB)。
-    minute_dir = repo.store.data_dir / minute_table
     raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
     written = 0
     range_write_started = False
@@ -1733,11 +1754,17 @@ def sync_and_persist_minute(
 
     def _persist(seg_df: pl.DataFrame) -> None:
         nonlocal written, range_write_started
-        if date_range is not None:
+        if date_range is not None or (
+            repair_date is not None
+            and (asset_type == "etf" or {"open", "high", "low", "close"}.issubset(seg_df.columns))
+        ):
+            supplied = seg_df.height
             seg_df = _valid_reload_minutes(seg_df, symbols, start_time, end_time)
+            if audit is not None:
+                audit.rejected += supplied - seg_df.height
             if seg_df.is_empty():
                 return
-            if not range_write_started:
+            if date_range is not None and not range_write_started:
                 check_write_context()
                 range_write_started = True
                 # 新建日期分区前迁移旧布局，保留旧分区中未重拉的记录。
@@ -1749,22 +1776,22 @@ def sync_and_persist_minute(
             )
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
         # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
-        with repo._write_lock:
+        with repo._write_lock, watchdog.minute_writer(repo._write_lock):
             check_write_context()
             if repair_date is not None:
                 written += _write_minute_partition(seg_df, minute_dir, missing_only=True)
             else:
                 pending = getattr(repo, "_pending_stock_minutes", None) if asset_type == "stock" else None
-                if (pending is not None and not seg_df.is_empty() and seg_df.select(
+                flush_pending = pending is not None and not seg_df.is_empty() and seg_df.select(
                     (pl.col("datetime").dt.date() == pending.day).any(),
-                ).item()):
+                ).item()
+                kwargs = {"audit": audit} if audit is not None else {}
+                if flush_pending and pending.raw_basis == raw_basis:
                     # 先并入未写盘分钟，再让补拉结果覆盖相同的键，避免延迟写盘回滚补拉。
-                    if pending.raw_basis == raw_basis:
-                        seg_df = pl.concat([pending.bars, seg_df], how="diagonal_relaxed")
-                    written += _write_minute_partition(seg_df, minute_dir)
+                    kwargs["buffered"] = pending.bars
+                written += _write_minute_partition(seg_df, minute_dir, **kwargs)
+                if flush_pending:
                     repo.invalidate_live_minute_cache()
-                    return
-                written += _write_minute_partition(seg_df, minute_dir)
 
     segment_days = preferences.get_minute_sync_segment_days()
     try:
@@ -1806,16 +1833,23 @@ def _valid_reload_minutes(
         raise ProviderRequestError("分钟数据源缺少必要行情字段")
     timestamp = pl.col("datetime")
     time = timestamp.dt.time()
+    # 源在单位/复权换算后可能有浮点尾差。只修正极小的越界，不对价格取整。
+    tolerance = 1e-10
+    upper = pl.max_horizontal("open", "close")
+    lower = pl.min_horizontal("open", "close")
     return frame.filter(
         pl.col("symbol").is_in(symbols)
         & timestamp.is_between(start.replace(tzinfo=None), end.replace(tzinfo=None))
         & (timestamp == timestamp.dt.truncate("1m"))
         & (time.is_between(pl.time(9, 25), pl.time(11, 30)) | time.is_between(pl.time(13), pl.time(15)))
         & pl.all_horizontal(pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("open", "high", "low", "close"))
-        & (pl.col("high") >= pl.max_horizontal("open", "close", "low"))
-        & (pl.col("low") <= pl.min_horizontal("open", "close"))
+        & (pl.col("high") + tolerance >= pl.max_horizontal(upper, "low"))
+        & (pl.col("low") - tolerance <= lower)
         & pl.col("volume").is_finite()
         & (pl.col("volume") >= 0)
+    ).with_columns(
+        pl.max_horizontal("high", upper).alias("high"),
+        pl.min_horizontal("low", lower).alias("low"),
     ).select(
         *(column for column in CANONICAL_MINUTE_COLS if column in frame.columns and column != "amount"),
         pl.when(pl.col("amount").is_finite() & (pl.col("amount") >= 0)).then(pl.col("amount")).alias("amount")
@@ -1878,13 +1912,16 @@ def reload_minute_day(
     limit = resolve_limit(capset, Cap.KLINE_MINUTE_BATCH, default_batch=100, default_rpm=30,
                           default_rpm_when_unset=False)
     frames_by_table: dict[str, tuple[list[str], pl.DataFrame]] = {}
+    rejected = 0
 
     for index, (asset_type, symbols) in enumerate(groups.items()):
         table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
         frames: list[pl.DataFrame] = []
 
         def collect(frame: pl.DataFrame, *, selected=symbols, collected=frames) -> None:
+            nonlocal rejected
             valid = _valid_reload_minutes(frame, selected, start, end)
+            rejected += frame.height - valid.height
             if not valid.is_empty():
                 collected.append(valid)
 
@@ -1940,4 +1977,5 @@ def reload_minute_day(
     return {
         "minute_rows": added + updated, "minute_added": added, "minute_updated": updated,
         "minute_received": received, "minute_missing": missing,
+        **({"minute_rejected": rejected} if rejected else {}),
     }

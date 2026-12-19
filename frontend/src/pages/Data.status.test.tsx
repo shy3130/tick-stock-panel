@@ -84,6 +84,24 @@ async function renderPage() {
   return errors
 }
 
+it('只有 ETF 分钟时分开显示完整、部分和待核实天数', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.capabilities).mockResolvedValueOnce({
+    label: '测试分钟源',
+    capabilities: { 'kline.minute.batch': { batch: 50, rpm: 30, subscribe: null } },
+  })
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    ...busyStatus, stats_pending: false,
+    etf_minute: {
+      earliest_date: '2026-10-12', latest_date: '2026-10-14', trading_days: 3,
+      rows: 3072, symbols_covered: 13, full_days: 0, partial_days: 1, unknown_days: 2, checked_days: 1,
+    },
+  })
+  await renderPage()
+  expect(host.textContent).toContain('ETF · 有数据的天数')
+  expect(host.textContent).toContain('完整 0 日 · 部分 1 日 · 待核实 2 日')
+})
+
 it('storage 为 null 时不崩, 存储卡片降级为占位', async () => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)

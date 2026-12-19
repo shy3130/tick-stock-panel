@@ -253,6 +253,30 @@ def _anchor_ratios(last_close: pl.DataFrame, daily_close: dict[str, float]) -> p
     )
 
 
+def _partition_closing_anchors(
+    minute_df: pl.DataFrame, daily_close: dict[str, float],
+) -> tuple[pl.DataFrame, int]:
+    """仅对已有收盘分钟 (>= 14:59) 的已交易标的算换算比例; 返回 (anchors, incomplete_count)。
+
+    缺失收盘分钟的已交易标的 (如盘中半天分区或下载截断的 09:30 单根) 绝不用午盘/开盘价
+    除以全天收盘价充当除权比例, 避免把正常盘中涨跌误除进价格。
+    """
+    if "datetime" not in minute_df.columns or minute_df.is_empty():
+        return pl.DataFrame(schema={"symbol": pl.String, "_k": pl.Float64}), 0
+    summary = (
+        minute_df.sort("datetime")
+        .group_by("symbol")
+        .agg(
+            pl.col("datetime").max().alias("_end"),
+            pl.col("close").last().alias("_last"),
+        )
+    )
+    traded = summary.filter(pl.col("symbol").is_in(list(daily_close.keys())))
+    complete = traded.filter(pl.col("_end").dt.time() >= wall_time(14, 59))
+    incomplete_count = traded.height - complete.height
+    return _anchor_ratios(complete.select("symbol", "_last"), daily_close), incomplete_count
+
+
 def migrate_minute_to_raw(
     data_dir: Path | str,
     write_lock: threading.Lock | None = None,
@@ -260,18 +284,31 @@ def migrate_minute_to_raw(
 ) -> dict:
     """把 kline_minute / kline_etf_minute 全部分区换算为原始口径, 成功后创建基准标记。
 
-    换算法: 每 (symbol, 分区日) 的锚点 k = 最后一根分钟 close ÷ 日K原始 close;
+    换算法: 每 (symbol, 分区日) 仅在当日已有收盘分钟 (>= 14:59) 时,
+    取锚点 k = 最后一根分钟 close ÷ 日K原始 close;
     已是原始价的行 k≈1 不动, 前复权价除以 k 还原为原始价。amount 本就是原始值, 不动。
-    幂等: 已换算分区二次运行 k≈1 全程 no-op; 全部成功才写标记, 失败可续跑。
+    未收盘/残缺标的跳过不误除, 且不写标记; 幂等可续跑。
 
-    返回统计: partitions / converted_symbols / skipped_no_daily / failed / marked。
+    返回统计: partitions / converted_symbols / skipped_no_daily / skipped_incomplete /
+    incomplete_dates / failed / marked。
     """
     data_dir = Path(data_dir)
-    stats = {"partitions": 0, "converted_symbols": 0, "skipped_no_daily": 0, "failed": 0, "marked": False}
+    stats: dict = {
+        "partitions": 0,
+        "converted_symbols": 0,
+        "skipped_no_daily": 0,
+        "skipped_incomplete": 0,
+        "incomplete_dates": [],
+        "failed": 0,
+        "marked": False,
+    }
     if minute_basis_is_raw(data_dir):
         stats["marked"] = True
         return stats
 
+    from app.market_time import cn_today
+
+    today = cn_today()
     jobs: list[tuple[Path, Path]] = [
         (data_dir / "kline_minute", data_dir / "kline_daily"),
         (data_dir / "kline_etf_minute", data_dir / "kline_etf_daily"),
@@ -281,8 +318,14 @@ def migrate_minute_to_raw(
             continue
         partitions = sorted(p for p in minute_root.glob("date=*") if (p / "part.parquet").exists())
         for part_dir in partitions:
-            trade_day = date.fromisoformat(part_dir.name[5:])
+            day_str = part_dir.name[5:]
+            trade_day = date.fromisoformat(day_str)
             stats["partitions"] += 1
+            # 当日盘中/刚收盘行情不可能有未来除权事件 (ratio 恒为 1), 本身即原始价, 无需锚点换算。
+            if trade_day >= today:
+                if progress_cb is not None:
+                    progress_cb(stats)
+                continue
             try:
                 daily_close = _daily_close_lookup(daily_root, trade_day)
                 if not daily_close:
@@ -293,7 +336,11 @@ def migrate_minute_to_raw(
                 df = pl.read_parquet(part, glob=False)
                 if df.is_empty() or "close" not in df.columns:
                     continue
-                anchors = _partition_anchor_ratio(df, daily_close)
+                anchors, incomplete_count = _partition_closing_anchors(df, daily_close)
+                if incomplete_count > 0:
+                    stats["skipped_incomplete"] += 1
+                    if day_str not in stats["incomplete_dates"] and len(stats["incomplete_dates"]) < 20:
+                        stats["incomplete_dates"].append(day_str)
                 conv = anchors.filter((pl.col("_k") - 1.0).abs() > 1e-9)
                 if not conv.is_empty():
                     fixed = (
@@ -319,16 +366,17 @@ def migrate_minute_to_raw(
                 progress_cb(stats)
 
     if stats["failed"] == 0:
-        # 任一分区缺日K锚点即不下标记 (数据未真正收敛): 标记一旦存在本函数即短路,
-        # 被跳过的分区 (仍是拉取时前复权) 再也换算不到, 读取时却会被复权投影第二次。
-        # 空库 (无分区) 可直接切换。
-        if stats["skipped_no_daily"] > 0:
+        # 任一分区缺日K锚点或存在未收盘残缺标的即不下标记 (数据未真正收敛):
+        # 标记一旦存在本函数即短路, 被跳过的分区 (仍是拉取时前复权) 再也换算不到,
+        # 读取时却会被复权投影第二次。空库 (无分区) 可直接切换。
+        if stats["skipped_no_daily"] > 0 or stats["skipped_incomplete"] > 0:
             return stats
         mark_minute_basis_raw(data_dir)
         stats["marked"] = True
         logger.info(
-            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 跳过 %d",
-            stats["partitions"], stats["converted_symbols"], stats["skipped_no_daily"],
+            "分钟K已迁移为原始口径: %d 分区, 换算 %d symbol·日, 缺日K %d, 未收盘残缺 %d",
+            stats["partitions"], stats["converted_symbols"],
+            stats["skipped_no_daily"], stats["skipped_incomplete"],
         )
     return stats
 

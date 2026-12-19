@@ -210,10 +210,10 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
 
 # 表统计仍沿用 TTL + 写入事件失效; 请求只返回快照, 重统计由单个后台线程执行。
 _TABLE_TTLS = {
-    name: 120.0 if name == "minute" else 30.0
+    name: 120.0 if name in {"minute", "etf_minute"} else 30.0
     for name in (
         "daily", "enriched", "index_daily", "index_enriched", "index_instruments",
-        "etf_daily", "etf_enriched", "etf_instruments", "minute", "adj_factor",
+        "etf_daily", "etf_enriched", "etf_instruments", "minute", "etf_minute", "adj_factor",
         "instruments", "financials",
     )
 }
@@ -223,6 +223,8 @@ _status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 60.0, "last_runs": fl
 def invalidate_data_cache(table: str | None = None, *, discard_stale: bool = False) -> None:
     """写入后标记统计过期; 普通刷新保留旧快照, 清空数据时丢弃旧值。"""
     _status_cache.invalidate(table, discard_stale=discard_stale)
+    if table == "minute":
+        _status_cache.invalidate("etf_minute", discard_stale=discard_stale)
 
 
 def invalidate_storage_cache() -> None:
@@ -510,33 +512,32 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
         return None
 
 
-def _safe_aggregate_minute(repo) -> dict | None:
-    """kline_minute 统计 — 从分区目录名获取交易日数，跳过全表扫描。
+def _safe_aggregate_minute(repo, asset_type: Literal["stock", "etf"] = "stock") -> dict | None:
+    """只读日期和对应的覆盖摘要，不扫描全量分钟行情。"""
+    from app.services.minute_adjust import minute_basis_is_raw
+    from app.services.minute_coverage import summary
 
-    分钟 K 按 date=YYYY-MM-DD 分区存储，直接数目录即可，
-    无需 count(*) / count(DISTINCT ...) 等昂贵查询。
-    """
-    minute_dir = repo.store.data_dir / "kline_minute"
-    if not minute_dir.exists():
-        return None
-
-    # 从 date=YYYY-MM-DD 目录名提取交易日
-    dates: list[str] = []
-    for d in minute_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
-
+    minute_dir = repo.store.data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute")
+    dates = []
+    for part in minute_dir.glob("date=*/part.parquet"):
+        try:
+            dates.append(datetime.strptime(part.parent.name[5:], "%Y-%m-%d").date().isoformat())
+        except ValueError:
+            continue
     if not dates:
         return None
-
     dates.sort()
     return {
-        "rows": 0,  # 不再查询行数
+        **summary(minute_dir, dates),
         "earliest_date": dates[0],
         "latest_date": dates[-1],
-        "symbols_covered": 0,  # 不再查询标的数
-        "trading_days": len(dates),
+        "trading_days": len(dates),  # 兼容旧版，表示有分区的天数
+        "raw_basis": minute_basis_is_raw(repo.store.data_dir),
     }
+
+
+def _safe_aggregate_etf_minute(repo) -> dict | None:
+    return _safe_aggregate_minute(repo, "etf")
 
 
 def _safe_aggregate_financials(repo) -> dict | None:
@@ -626,6 +627,7 @@ def _compute_storage(data_dir: Path) -> dict:
         "etf_instruments": data_dir / "instruments_etf",
         "etf_adj_factor": data_dir / "adj_factor_etf",
         "minute": data_dir / "kline_minute",
+        "etf_minute": data_dir / "kline_etf_minute",
         "adj_factor": data_dir / "adj_factor",
         "instruments": data_dir / "instruments",
         "ext_data": data_dir / "ext_data",
@@ -712,6 +714,7 @@ async def status(request: Request) -> dict:
         "etf_enriched": _safe_aggregate_etf_enriched,
         "etf_instruments": _safe_aggregate_etf_instruments,
         "minute": _safe_aggregate_minute,
+        "etf_minute": _safe_aggregate_etf_minute,
         "adj_factor": _safe_aggregate_adj_factor,
         "instruments": _safe_aggregate_instruments,
         "financials": _safe_aggregate_financials,

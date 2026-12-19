@@ -677,7 +677,7 @@ def run_now(
     from app.services import preferences
     minute_on = preferences.get_minute_sync_enabled()
     minute_days = preferences.get_minute_sync_days()
-    written_minute = 0
+    minute_result = {"minute_rows": 0}
     # 门控口径与 api/kline._minute_allowed 一致: TickFlow 需 KLINE_MINUTE_BATCH
     # 能力; 自定义源声明 minute 数据集即放行 (resolver 异常按降级 TickFlow 处理)。
     _, minute_fallback, _minute_resolve_err = kline_sync._resolve_minute_provider(
@@ -693,14 +693,20 @@ def run_now(
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
-        written_minute = kline_sync.sync_and_persist_minute(
+        def _minute_check(index: int, total: int) -> None:
+            emit("sync_minute", 93, f"核对分钟覆盖 {index}/{total} 个分区", skip_log=True)
+
+        audit = kline_sync.MinuteAudit()
+        written = kline_sync.sync_and_persist_minute(
             minute_symbols, repo, capset, days=minute_days,
-            on_chunk_done=_minute_chunk_progress,
+            on_chunk_done=_minute_chunk_progress, audit=audit,
         )
-        minute_dir = repo.store.data_dir / "kline_minute"
-        minute_cover_days = len(list(minute_dir.glob("date=*"))) if minute_dir.exists() else 0
-        emit("sync_minute", 93, f"分钟K完成,覆盖 {minute_cover_days} 天")
-        logger.info("sync_minute: [%s ~ %s] done, %d days", minute_start, today, minute_cover_days)
+        minute_result = audit.finish(minute_symbols, None, _minute_check) if audit.folders else {"minute_rows": written}
+        msg = f"分钟 K 完成，新增或更新 {minute_result['minute_rows']} 根"
+        if minute_result.get("coverage_status") == "partial":
+            msg += "，覆盖不完整或缺少日线对照"
+        emit("sync_minute", 93, msg)
+        logger.info("sync_minute: [%s ~ %s] %s", minute_start, today, msg)
         _invalidate("minute")
     else:
         skipped.append("sync_minute")
@@ -836,7 +842,7 @@ def run_now(
         "etf_count": etf_count,
         "etf_daily_rows": written_etf_daily,
         "etf_adj_factor_symbols": etf_adj_symbols,
-        "minute_rows": written_minute,
+        **minute_result,
         "regime_days": regime_days,
         "mainline_rows": mainline_rows,
         "paper_settle": paper_summary,

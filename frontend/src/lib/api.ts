@@ -300,6 +300,7 @@ export interface MinuteGapRow {
   symbol: string
   date: string
   actual_bars: number
+  covered_bars?: number
   expected_bars: number
   missing_bars: number
   /** 现有数据的首/末分钟 (HH:MM), 用于显示"仅到 13:49" */
@@ -3412,8 +3413,9 @@ export const api = {
 
   /** 分钟数据缺口体检: 列出本地分区中分钟 K 不完整的 (标的, 交易日)。
    *  只发现不补齐 — 超出上游历史窗口的缺口补不回来, 前端据此标注。 */
-  minuteGaps: (params?: { symbols?: string[]; dates?: string[]; limit?: number }) => {
+  minuteGaps: (params?: { symbols?: string[]; dates?: string[]; limit?: number; asset_type?: 'stock' | 'etf' }) => {
     const q = new URLSearchParams()
+    if (params?.asset_type) q.set('asset_type', params.asset_type)
     if (params?.symbols?.length) q.set('symbols', params.symbols.join(','))
     if (params?.dates?.length) q.set('dates', params.dates.join(','))
     if (params?.limit) q.set('limit', String(params.limit))
@@ -3823,6 +3825,7 @@ export const api = {
       /** local_partial 时: 该交易日应有根数 / 实有根数 */
       expected?: number
       actual?: number
+      covered_bars?: number
       asset_type?: 'stock' | 'etf' | 'index'
       price_limit?: PriceLimitInfo | null
       prev_close?: number | null
@@ -3900,15 +3903,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ date, symbols }),
     }),
-  repairMinuteGaps: (targets: Pick<MinuteGapRow, 'symbol' | 'date'>[] | string[]) =>
+  repairMinuteGaps: (targets: Pick<MinuteGapRow, 'symbol' | 'date'>[] | string[], asset_type: 'stock' | 'etf' = 'stock') =>
     request<{ status: string; job_id: string }>('/api/kline/repair_minute_gaps', {
       method: 'POST',
-      body: JSON.stringify(typeof targets[0] === 'string' ? { symbols: targets } : { targets }),
+      body: JSON.stringify(typeof targets[0] === 'string' ? { symbols: targets, asset_type } : { targets, asset_type }),
     }),
-  clearMinute: () =>
+  clearMinute: (asset_type: 'stock' | 'etf' = 'stock') =>
     request<{ status: string; removed: number }>('/api/kline/clear_minute', {
       method: 'POST',
-      body: JSON.stringify({ confirm: true }),
+      body: JSON.stringify({ confirm: true, asset_type }),
+    }),
+  migrateMinuteToRaw: () =>
+    request<MinuteMigrateResult>('/api/kline/minute-migrate', {
+      method: 'POST',
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
     }),
   etfSyncStatus: () => request<EtfSyncStatus>('/api/data/etf-sync'),
   saveEtfSync: (config: EtfSyncConfig) => request<EtfSyncStatus>('/api/data/etf-sync', {
@@ -5735,7 +5743,14 @@ export interface PipelineJob {
     minute_added?: number
     minute_updated?: number
     minute_received?: number
+    minute_skipped?: number
+    minute_source_rows?: number
+    minute_rejected?: number
+    minute_requested?: number
+    distinct_days?: number
     symbols_missing?: number
+    coverage_status?: 'full' | 'partial'
+    coverage_by_day?: Array<{ date: string; asset_type: 'stock' | 'etf'; level: 'full' | 'partial' | 'unknown' | 'missing'; rows?: number; symbols?: number; complete_symbols?: number; expected_symbols?: number | null }>
     minute_missing?: number
     skipped_stages?: string[]
   } | null
@@ -5794,11 +5809,32 @@ interface DailySourceCoverage {
   missing_examples: string[]
 }
 
+interface MinuteStats extends TableStats {
+  raw_basis?: boolean
+  checked_days?: number
+  full_days?: number
+  partial_days?: number
+  unknown_days?: number
+  earliest_full?: string | null
+  latest_full?: string | null
+}
+
 interface InstrumentsStats {
   rows: number
   symbols_covered: number
   latest_as_of: string | null
   named: number
+}
+
+export interface MinuteMigrateResult {
+  status: string
+  partitions: number
+  converted_symbols: number
+  skipped_no_daily: number
+  skipped_incomplete: number
+  incomplete_dates?: string[]
+  failed: number
+  marked: boolean
 }
 
 export interface DataStatus {
@@ -5810,7 +5846,8 @@ export interface DataStatus {
   etf_daily: TableStats | null
   etf_enriched: TableStats | null
   etf_instruments: InstrumentsStats | null
-  minute: TableStats | null
+  minute: MinuteStats | null
+  etf_minute?: MinuteStats | null
   adj_factor: TableStats | null
   instruments: InstrumentsStats | null
   financials: { rows: number; tables: Record<string, { rows: number; symbols: number }> } | null
@@ -5833,6 +5870,8 @@ export interface DataStatus {
     etf_instruments_size_mb?: number
     etf_adj_factor_files?: number
     etf_adj_factor_size_mb?: number
+    etf_minute_files?: number
+    etf_minute_size_mb?: number
     minute_files: number
     minute_size_mb: number
     adj_factor_files: number

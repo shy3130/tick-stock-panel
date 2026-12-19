@@ -144,6 +144,7 @@ export const QK = {
   dataIntegrity:        ['data-integrity'] as const,
   /** 分钟数据缺口体检 (发现本地分区中不完整的 标的×交易日) */
   minuteGaps:           ['minute-gaps'] as const,
+  etfMinuteGaps:        ['minute-gaps', 'etf'] as const,
   pipelineJobs:         ['pipeline-jobs'] as const,
   pipelineJobsList:     (limit: number) => ['pipeline-jobs', limit] as const,
   pipelineJob:          (id: string) => ['pipeline-job', id] as const,

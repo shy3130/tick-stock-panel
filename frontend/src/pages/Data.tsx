@@ -333,8 +333,12 @@ export function Data() {
   // 修复期间) 统计为 null = 未知 → 按有数据对待, 不误禁"修复数据"; 非 busy
   // 的 null = 表确为空 (后端空表返回 null 而非 rows:0) → 显示首装引导。
   const statsPending = s?.stats_pending === true
-  const hasData = statsPending || !!(s?.instruments?.rows || s?.daily?.rows || s?.etf_daily?.rows)
+  const hasData = statsPending || !!(s?.instruments?.rows || s?.daily?.rows || s?.etf_daily?.rows || s?.etf_minute?.trading_days || s?.minute?.trading_days)
   const isNoKey = settings.data?.mode === 'none' && !routeProviderDisplay(matrix.data, 'daily')
+  const minuteStats = s?.minute ?? s?.etf_minute
+  const minuteLabel = minuteStats
+    ? `完整 ${minuteStats.full_days ?? 0} 日 · 部分 ${minuteStats.partial_days ?? 0} 日 · 待核实 ${minuteStats.unknown_days ?? minuteStats.trading_days} 日`
+    : undefined
   const indexOverviewStats = s ? {
     rows: 0,
     earliest_date: s.index_daily?.earliest_date ?? s.index_enriched?.earliest_date ?? null,
@@ -554,8 +558,8 @@ export function Data() {
         return (
           <StatCard
             title="分钟 K"
-            hint="全市场同步"
-            stats={s?.minute}
+            hint={minuteStats ? `${s?.minute ? '股票' : 'ETF'} · 有数据的天数` : '全市场同步'}
+            stats={minuteStats}
             loading={isLoading}
             active={activeCard === 'minute'}
             done={doneStages.has('minute')}
@@ -568,6 +572,7 @@ export function Data() {
             onShowFields={() => setSchemaTable('minute')}
             onSettings={hasData ? () => setOpenSettings(v => v === 'minute' ? null : 'minute') : undefined}
             settingsOpen={openSettings === 'minute'}
+            subLabel={minuteLabel}
           />
         )
       case 'financials': {
@@ -926,7 +931,11 @@ export function Data() {
                 { label: '日 K',     files: storage?.daily_files,       size: storage?.daily_size_mb },
                 { label: '除权因子', files: storage?.adj_factor_files,  size: storage?.adj_factor_size_mb },
                 { label: 'Enriched', files: storage?.enriched_files,    size: storage?.enriched_size_mb },
-                { label: '分钟 K',   files: storage?.minute_files,      size: storage?.minute_size_mb },
+                { label: '股票分钟 K', files: storage?.minute_files, size: storage?.minute_size_mb },
+                { label: 'ETF 日 K', files: storage?.etf_daily_files, size: storage?.etf_daily_size_mb },
+                { label: 'ETF 指标', files: storage?.etf_enriched_files, size: storage?.etf_enriched_size_mb },
+                { label: 'ETF 除权因子', files: storage?.etf_adj_factor_files, size: storage?.etf_adj_factor_size_mb },
+                { label: 'ETF 分钟 K', files: storage?.etf_minute_files, size: storage?.etf_minute_size_mb },
                 { label: '财务数据', files: storage?.financials_files,   size: storage?.financials_size_mb },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between text-[11px]">

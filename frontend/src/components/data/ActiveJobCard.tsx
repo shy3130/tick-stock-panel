@@ -155,6 +155,12 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
           pills.push({ label: job.result.requested_gaps != null ? '新增分钟K' : '分钟K', value: cell('sync_minute', `${job.result.minute_rows} 行`) })
         }
         if (job.result.minute_updated != null) pills.push({ label: '更新分钟', value: `${job.result.minute_updated} 根` })
+        if (job.result.minute_rejected) pills.push({ label: '无效或超出范围', value: `${job.result.minute_rejected} 条` })
+        if (job.result.minute_skipped != null) pills.push({ label: '跳过重复或未变', value: `${job.result.minute_skipped} 根` })
+        if (job.result.coverage_status) {
+          pills.push({ label: '返回标的', value: `${job.result.symbols_covered}/${job.result.minute_requested ?? job.result.universe_size} 只` })
+          pills.push({ label: '覆盖', value: job.result.coverage_status === 'full' ? '已核实' : '不完整或待核实' })
+        }
         if (job.result.minute_received != null) pills.push({ label: '上游有效分钟', value: `${job.result.minute_received} 根` })
         if (job.result.minute_missing != null) pills.push({ label: '预计仍缺', value: `${job.result.minute_missing} 根` })
         if (pills.length === 0) return null

@@ -1,6 +1,6 @@
 import { useState, useEffect, useId, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Loader2, Trash2, Download, Calendar, SlidersHorizontal, Activity, RefreshCw } from 'lucide-react'
+import { Loader2, Trash2, Download, Calendar, SlidersHorizontal, Activity, RefreshCw, Database } from 'lucide-react'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { cnToday } from '@/lib/kline'
@@ -20,6 +20,23 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
     queryKey: QK.preferences,
     queryFn: api.preferences,
   })
+  const dataStatus = useQuery({
+    queryKey: QK.dataStatus,
+    queryFn: () => api.dataStatus(),
+    enabled: typeof api.dataStatus === 'function',
+  })
+  const migrate = useMutation({
+    mutationFn: () => api.migrateMinuteToRaw(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: QK.dataStatus })
+      qc.invalidateQueries({ queryKey: QK.minuteGaps })
+    },
+  })
+  const [gapAsset, setGapAsset] = useState<'stock' | 'etf'>('stock')
+  const etfStats = dataStatus.data?.etf_minute
+  const minuteStats = dataStatus.data?.minute ?? etfStats
+  const hasMinuteData = (minuteStats?.trading_days ?? 0) > 0
+  const rawBasis = minuteStats?.raw_basis
   const update = useMutation({
     mutationFn: ({ enabled, days, segmentDays }: { enabled: boolean; days: number; segmentDays?: number }) =>
       api.updateMinuteSync(enabled, days, segmentDays),
@@ -59,8 +76,9 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
 
   // 清空分钟K数据 (二次确认)
   const [confirmClear, setConfirmClear] = useState(false)
+  const [clearAsset, setClearAsset] = useState<'stock' | 'etf'>('stock')
   const clearMutation = useMutation({
-    mutationFn: () => api.clearMinute(),
+    mutationFn: () => api.clearMinute(clearAsset),
     onSuccess: () => {
       setConfirmClear(false)
       qc.invalidateQueries({ queryKey: QK.dataStatus })
@@ -154,6 +172,15 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
         tabIndex={0}
         className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60 sm:p-5"
       >
+      {([['股票', dataStatus.data?.minute], ['ETF', etfStats]] as const).map(([asset, stats]) => stats && (
+        <div key={asset} className="space-y-1 text-xs leading-relaxed text-secondary">
+          <p>{asset} 分钟 K 覆盖 <span className="font-mono">{stats.earliest_date} 至 {stats.latest_date}</span>，有数据 {stats.trading_days} 日</p>
+          <p>完整 {stats.full_days ?? 0} 日 · 部分 {stats.partial_days ?? 0} 日 · 待核实 {stats.unknown_days ?? stats.trading_days} 日</p>
+          {stats.earliest_full && <p>完整日首尾 {stats.earliest_full} 和 {stats.latest_full}，中间可能有缺口。</p>}
+          {!!stats.checked_days && <p>已检查 {stats.checked_days} 日，合计 {stats.rows.toLocaleString()} 行，涉及 {stats.symbols_covered} 只。</p>}
+          <p className="text-muted">按同日有成交的日 K 标的核对上午、下午各 120 个分钟。缺少对照或尚未检查的日期不能认定完整。</p>
+        </div>
+      ))}
       {/* 区块 A: 自动同步 (盘后定时拉取的偏好设置) */}
       <div className="space-y-4 rounded-card border border-border bg-base/30 p-3 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -236,6 +263,57 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
       </div>
       </div>
 
+      {/* 区块 A2: 价格基准迁移 (旧版前复权 → 不复权原始价 + 读取时复权投影) */}
+      {hasMinuteData && rawBasis !== undefined && (
+        <div className="space-y-2.5 rounded-card border border-border bg-base/30 p-3 sm:p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Database className="h-3.5 w-3.5 text-secondary" aria-hidden="true" />
+              <span className="text-xs font-medium text-foreground">存储价格基准</span>
+              <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${rawBasis ? 'bg-accent/10 text-accent' : 'bg-warning/10 text-warning'}`}>
+                {rawBasis ? '原始价基准' : '旧版前复权'}
+              </span>
+            </div>
+            {!rawBasis && (
+              <button
+                type="button"
+                onClick={() => migrate.mutate()}
+                disabled={migrate.isPending || startingJob}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-btn border border-accent/40 bg-accent/10 px-3 text-xs font-medium text-foreground transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:opacity-40"
+              >
+                {migrate.isPending ? <Loader2 aria-hidden="true" className="h-3.5 w-3.5 animate-spin text-accent" /> : <RefreshCw aria-hidden="true" className="h-3.5 w-3.5 text-accent" />}
+                {migrate.isPending ? '迁移中…' : '迁为原始价'}
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] leading-relaxed text-muted">
+            {rawBasis
+              ? '本地分钟 K 已存不复权原始价，读取图表与回测时按复权因子自动实时投影，分红除权无需重拉。'
+              : '当前分钟 K 为旧版前复权存储；迁为原始价后读取时自动按需复权，并可直接兼容不复权历史分钟补录。建议在收盘并补齐日 K 与缺口后执行。'}
+          </p>
+          {migrate.isError && (
+            <p role="alert" className="rounded-btn border border-danger/30 bg-danger/5 px-3 py-2 text-xs text-foreground">
+              {migrate.error instanceof Error ? migrate.error.message : '迁移失败，请稍后重试。'}
+            </p>
+          )}
+          {migrate.isSuccess && migrate.data && (
+            <p role="status" className={`rounded-btn border px-3 py-2 text-xs leading-relaxed ${migrate.data.marked ? 'border-accent/30 bg-accent/5 text-foreground' : 'border-warning/30 bg-warning/5 text-foreground'}`}>
+              {migrate.data.marked
+                ? `已完成迁移：处理 ${migrate.data.partitions} 个分区，换算 ${migrate.data.converted_symbols} 条标的·日记录，后续将按原始价存储并自动复权。`
+                : `已处理 ${migrate.data.partitions} 个分区（换算 ${migrate.data.converted_symbols} 条），暂未打上原始基准标记：`
+                  + [
+                    migrate.data.skipped_no_daily > 0 ? `${migrate.data.skipped_no_daily} 个分区缺日K收盘锚点` : '',
+                    migrate.data.skipped_incomplete > 0
+                      ? `${migrate.data.skipped_incomplete} 个分区存在未收盘或残缺分钟${migrate.data.incomplete_dates?.length ? `（如 ${migrate.data.incomplete_dates.slice(0, 3).join('、')}）` : ''}`
+                      : '',
+                    migrate.data.failed > 0 ? `${migrate.data.failed} 个分区读写失败` : '',
+                  ].filter(Boolean).join('，')
+                  + '。补齐后再次点击即可幂等收敛。'}
+            </p>
+          )}
+        </div>
+      )}
+
       <form aria-labelledby={`${tabId}-reload-title`} className="space-y-3 border-y border-border/60 py-4"
         onSubmit={event => {
           event.preventDefault()
@@ -305,7 +383,7 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
         </button>
         </div>
         <div className="text-[11px] text-muted leading-relaxed">
-          A股标的 · 前复权价格 · 从本地最早数据向前叠加 ·{' '}
+          A股标的 · {rawBasis ? '原始价存储（读取时自动复权）' : '旧版前复权价格'} · 从本地最早数据向前叠加 ·{' '}
           均按上方「分段大小」分段拉取、每段即落盘
         </div>
         <form aria-labelledby={`${tabId}-range-title`} className="space-y-3 border-t border-border/60 pt-4"
@@ -315,7 +393,7 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
           }}>
           <div className="space-y-1">
             <h3 id={`${tabId}-range-title`} className="text-sm font-medium text-foreground">按日期范围拉取</h3>
-            <p className="text-xs leading-relaxed text-secondary">按全市场分钟同步标的池分段拉取，包含起止两天。可选同一天。</p>
+            <p className="text-xs leading-relaxed text-secondary">分段获取股票和自选中的 ETF，包含起止两天，可选同一天。</p>
           </div>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
             <label className="block min-w-0 text-xs text-secondary">
@@ -353,12 +431,23 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
         tabIndex={0}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/60 sm:p-5"
       >
-        <MinuteGapPanel hasCap={hasMinuteCap} onJobStart={onJobStart} onReload={selectReloadTarget} />
+        <div className="mb-3 flex gap-2" role="group" aria-label="体检资产">
+          {(['stock', 'etf'] as const).map(asset => (
+            <button
+              type="button" key={asset} aria-pressed={gapAsset === asset}
+              onClick={() => setGapAsset(asset)}
+              className="rounded-btn border border-border px-3 py-1.5 text-xs text-secondary aria-pressed:border-accent/60 aria-pressed:bg-accent/10 aria-pressed:text-accent"
+            >
+              {asset === 'stock' ? '股票体检' : 'ETF 体检'}
+            </button>
+          ))}
+        </div>
+        <MinuteGapPanel key={gapAsset} asset={gapAsset} hasCap={hasMinuteCap} onJobStart={onJobStart} onReload={selectReloadTarget} />
       </div>
       <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-base/20 px-4 py-3 sm:px-5">
       {/* 区块 C: 清空 (危险操作, 独立分隔) */}
       <button
-        onClick={() => setConfirmClear(true)}
+        onClick={() => { setClearAsset('stock'); clearMutation.reset(); setConfirmClear(true) }}
         disabled={clearMutation.isPending}
         title="清空分钟K数据"
         className="inline-flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-btn text-danger/80 text-[11px] font-medium hover:bg-danger/10 disabled:opacity-40 transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-danger/60"
@@ -375,9 +464,19 @@ export function MinuteSyncConfig({ hasCap, onJobStart, onClose }: { hasCap: bool
           <div className="absolute inset-0 bg-black/60 backdrop-blur-sm" onClick={() => !clearMutation.isPending && setConfirmClear(false)} />
           <div className="relative rounded-card border border-border bg-surface shadow-2xl mx-4 px-6 py-5 max-w-sm w-full space-y-4">
             <div className="text-sm text-foreground text-center font-medium">确认清空分钟K数据？</div>
-            <div className="text-[11px] text-muted text-center leading-relaxed">
-              此操作仅删除分钟K (kline_minute) 数据, <span className="text-foreground/80">不影响</span>日K、复权因子、指标等其他数据。清空后可重新获取。
+            <div className="flex justify-center gap-5 text-xs">
+              {(['stock', 'etf'] as const).map(asset => (
+                <label key={asset} className="flex items-center gap-1.5">
+                  <input type="radio" name="clear-minute" checked={clearAsset === asset}
+                    disabled={clearMutation.isPending} onChange={() => setClearAsset(asset)} />
+                  {asset === 'stock' ? '股票' : 'ETF'}
+                </label>
+              ))}
             </div>
+            <div className="text-xs text-muted text-center leading-relaxed">
+              仅删除{clearAsset === 'stock' ? '股票' : 'ETF'}分钟 K，保留其他资产、日 K 和复权因子。删除后需要重新获取。
+            </div>
+            {clearMutation.error && <p role="alert" className="text-xs text-danger">{clearMutation.error.message}</p>}
             <div className="flex items-center justify-center gap-3">
               <button onClick={() => setConfirmClear(false)} disabled={clearMutation.isPending}
                 className="px-4 py-1.5 rounded-btn bg-elevated text-secondary text-xs hover:bg-elevated/80 transition-colors duration-150">取消</button>

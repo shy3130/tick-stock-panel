@@ -302,3 +302,57 @@ def test_dated_job_rechecks_real_partitions_and_exposes_partial_source(repair_en
     ]
     report = env.client.get("/api/kline/minute-gaps").json()
     assert [(g["date"], g["first_time"]) for g in report["gaps"]] == [("2025-01-03", "13:01")]
+
+
+def test_etf_check_and_repair_fill_only_missing_minutes(repair_env, monkeypatch):
+    env = repair_env
+    root = env.repo.store.data_dir
+    repo = KlineRepository(DataStore(root))
+    env.client.app.state.repo = repo
+    env.client.app.state.capabilities = CapabilitySet()
+    sym = "518880.SH"
+    day = date(2026, 1, 6)
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [sym], "name": ["ETF"]}))
+    monkeypatch.setattr(kline, "cn_today", lambda: day + timedelta(days=1))
+    ticks = [datetime(2026, 1, 6, h, m) + timedelta(minutes=i) for h, m in [(9, 31), (13, 1)] for i in range(120)]
+    frames = pl.DataFrame({"symbol": sym, "datetime": ticks, "close": 2., "open": 2., "low": 2., "high": 2.,
+                           "volume": 10., "amount": 20.})
+    folder = root / "kline_etf_minute"
+    part = folder / f"date={day}" / "part.parquet"
+    daily = root / "kline_etf_daily" / part.parent.name / part.name
+    daily.parent.mkdir(parents=True)
+    frames.head(1).select("symbol", "volume", "amount").write_parquet(daily)
+    kline.kline_sync._write_minute_partition(frames.tail(239), folder)
+    stock = root / "kline_minute"
+    kline.kline_sync._write_minute_partition(frames.head(1).with_columns(pl.lit("600000.SH").alias("symbol")), stock)
+    original = (stock / part.parent.name / part.name).read_bytes()
+    calls = []
+
+    class Source:
+        def get_minute(self, symbols, *, asset_type, **_):
+            calls.append((symbols, asset_type))
+            return frames.with_columns(pl.lit(3.).alias("high"))
+
+    monkeypatch.setattr(kline.kline_sync, "sync_and_persist_minute", sync_and_persist_minute)
+    monkeypatch.setattr(kline.kline_sync, "_selected_minute_provider_name", lambda: "test")
+    monkeypatch.setattr(kline.kline_sync, "_resolve_minute_provider", lambda _: (Source(), False, None))
+    report = env.client.get("/api/kline/minute-gaps?asset_type=etf").json()
+    assert [(r["symbol"], r["missing_bars"]) for r in report["gaps"]] == [(sym, 1)]
+    query = {"symbol": sym, "date": str(day)}
+    single = env.client.get("/api/kline/minute", params=query).json()
+    assert (single["source"], single["covered_bars"]) == ("local_partial", 239)
+    res = env.client.post("/api/kline/repair_minute_gaps", json={
+        "asset_type": "etf", "targets": [{"symbol": sym, "date": str(day)}],
+    })
+    assert res.status_code == 200
+    job_id = res.json()["job_id"]
+    wait_for(lambda: env.store.get(job_id)["status"] in ("succeeded", "failed"))
+    job = env.store.get(job_id)
+    assert job["status"] == "succeeded", job.get("error")
+    assert job["result"]["remaining_gaps"] == 0 and job["result"]["minute_rows"] == 1
+    assert calls == [([sym], "etf")]
+    assert pl.read_parquet(part)["high"].to_list() == [3.] + [2.] * 239
+    assert (stock / part.parent.name / part.name).read_bytes() == original
+    assert env.client.get("/api/kline/minute-gaps?asset_type=etf").json()["gaps"] == []
+    assert env.client.get("/api/kline/minute", params=query).json()["source"] == "local"
+    repo.store.close()

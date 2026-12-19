@@ -59,3 +59,19 @@ def test_missing_dirs_contribute_zero(tmp_path):
     assert stats.get("financials_files", 0) == 0
     assert stats.get("financials_size_mb", 0.0) == 0.0
     assert stats["total_size_mb"] == 1.0
+
+
+def test_etf_minute_size_and_coverage_are_independent(tmp_path):
+    from types import SimpleNamespace
+
+    from app.api.data import _safe_aggregate_minute
+
+    _write_mb(tmp_path / "kline_etf_minute/date=2026-12-17/part.parquet", 1)
+    _write_mb(tmp_path / "kline_minute/date=2026-12-18/part.parquet", 2)
+    stats = _compute_storage(tmp_path)
+    assert stats["etf_minute_size_mb"] == 1
+    assert stats["minute_size_mb"] == 2
+    assert stats["total_size_mb"] == 3
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    assert _safe_aggregate_minute(repo, "etf")["earliest_date"] == "2026-12-17"
+    assert _safe_aggregate_minute(repo)["earliest_date"] == "2026-12-18"

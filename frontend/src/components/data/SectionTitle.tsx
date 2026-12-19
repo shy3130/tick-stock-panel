@@ -47,6 +47,7 @@ export function HistoryRow({ job, onClick }: { job: any; onClick: () => void }) 
           if (r.adj_factor_symbols != null && r.daily_days == null) parts.push(`除权因子 ${r.adj_factor_symbols}只`)
           if (r.enriched_days != null) parts.push(`enriched ${r.enriched_days}行`)
           if (r.minute_rows != null) parts.push(`分钟K ${r.minute_rows}行`)
+          if (r.coverage_status === 'partial') parts.push('覆盖不完整或待核实')
           if (r.asset_type !== 'etf' && r.earliest_after && r.earliest_before) {
             const a = String(r.earliest_after).slice(0, 10)
             const b = String(r.earliest_before).slice(0, 10)
