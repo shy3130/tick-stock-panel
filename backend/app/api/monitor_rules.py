@@ -146,12 +146,15 @@ def get_options(request: Request):
         load_all as load_csg,
     )
 
-    # 阈值字段 (带中文标签)。vwap_dev 是监控评估期注入的运行时列
-    # (enriched 持久层不产出), 标签单独补, 不伪装成指标列。
+    # 阈值字段 (带中文标签) = 公共白名单 ∪ 监控专属运行时列。
+    # vwap_dev 等只在监控行情评估期注入 (enriched 持久层不产出),
+    # 标签单独补, 不伪装成指标列; 自定义信号/叠加条件入口不放行。
+    from app.strategy.monitor_rules import MONITOR_ONLY_FIELDS
+
     runtime_field_labels = {"vwap_dev": "价均偏离(现价/当日VWAP-1, 小数)"}
     threshold_fields = [
         {"key": f, "label": ENRICHED_COLUMNS.get(f) or runtime_field_labels.get(f, f)}
-        for f in sorted(ALLOWED_FIELDS)
+        for f in sorted(set(ALLOWED_FIELDS) | set(MONITOR_ONLY_FIELDS))
     ]
     # 盘中信号列 (布尔, 用于 op=truth); 日线信号列已全部定义驱动 → custom_signals
     builtin_signals = [

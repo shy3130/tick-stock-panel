@@ -17,8 +17,8 @@ from __future__ import annotations
 import polars as pl
 
 from app.services.quote_service import QuoteService
-from app.strategy.monitor import MonitorRuleEngine
 from app.strategy import monitor_rules
+from app.strategy.monitor import MonitorRuleEngine
 
 
 def _rule(rid="edge_dev", **over):
@@ -128,6 +128,75 @@ def test_edge_symbol_dropped_from_snapshot_rearms_state():
     assert [e["symbol"] for e in events] == ["300418.SZ"]
 
 
+def test_edge_single_symbol_absence_then_return_fires_again():
+    """review #641 问题③: 单标的监控, 恢复报价后不得漏报。
+
+    仅监控 A (规则 symbols 只含 A), 四轮快照「A 未达标 → A 达标 → 仅有 B →
+    A 仍达标」, 告警数应为 [0,1,0,1]。旧实现在 scoped 为空时提前返回,
+    跳过了状态复位, 第 4 轮被旧 True 状态压掉 → [0,1,0,0]。
+    """
+    rule = _rule(symbols=["300418.SZ"])
+    eng = MonitorRuleEngine()
+    eng.set_rules([rule])
+    df_a = _df(dev_300418=0.01, dev_600206=0.01)
+    df_a_hit = _df(dev_300418=0.05, dev_600206=0.01)
+    df_only_b = _df(dev_600206=0.01).filter(pl.col("symbol") == "600206.SH")
+    assert _eval(eng, df_a) == []                       # 0: 未达标
+    assert len(_eval(eng, df_a_hit)) == 1               # 1: 达标触发
+    assert _eval(eng, df_only_b) == []                  # 0: A 缺席 (批次仍有效)
+    events = _eval(eng, df_a_hit)                       # 1: A 恢复且仍达标 → 再触发
+    assert [e["symbol"] for e in events] == ["300418.SZ"]
+    # 持续达标不复读
+    assert _eval(eng, df_a_hit) == []
+
+
+def test_edge_bad_template_falls_back_and_keeps_alerting():
+    """review #641 问题④: 模板写错 ({price.unit}) 不得丢告警。
+
+    未达标 → 达标 → 持续达标, 告警数应为 [0,1,0]。旧实现 format 抛
+    AttributeError (不在捕获清单) 且发生在状态已更新后 → 整条告警被吞。
+    """
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(message="现价 {price.unit} 偏离{vwap_dev:+.1%}")])
+    assert _eval(eng, _df(dev_300418=0.01)) == []
+    events = _eval(eng, _df(dev_300418=0.05))
+    assert len(events) == 1
+    # 属性访问占位符不可渲染 → 回退默认条件摘要文案 (无花括号原文)
+    assert "{" not in events[0]["message"]
+    assert "价均偏离>=0.035" in events[0]["message"]
+    assert _eval(eng, _df(dev_300418=0.06)) == []  # 持续满足不复读
+
+
+def test_edge_template_fallback_is_per_symbol():
+    """review #641 问题④: 同一轮里某标的渲染失败只影响该标的。"""
+    eng = MonitorRuleEngine()
+    # 条件与 vwap_dev 无关, 但 message 引用 {vwap_dev}: 300418 有值可渲染,
+    # 600206 值缺失 → 按条回退默认文案, 两只都照常告警
+    eng.set_rules([_rule(
+        conditions=[{"field": "close", "op": ">=", "value": 1}],
+        message="偏离{vwap_dev:+.1%}",
+    )])
+    assert _eval(eng, _df(dev_300418=0.01, dev_600206=0.01, close=[0.5, 0.5])) == []
+    events = _eval(eng, _df(dev_300418=0.04, dev_600206=None, close=[50.0, 50.0]))
+    assert sorted(e["symbol"] for e in events) == ["300418.SZ", "600206.SH"]
+    by_sym = {e["symbol"]: e for e in events}
+    assert "偏离+4.0%" in by_sym["300418.SZ"]["message"]
+    assert "{" not in by_sym["600206.SH"]["message"]  # 回退默认文案
+    assert "收盘价>=1" in by_sym["600206.SH"]["message"]
+
+
+def test_edge_price_uses_raw_close_when_present():
+    """review #641 问题①: 事件现价与占位符 {price} 用未复权 raw_close。"""
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(message="现价 {price} 偏离{vwap_dev:+.1%}")])
+    assert _eval(eng, _df(dev_300418=0.01)) == []
+    df = _df(dev_300418=0.04, close=[9.36, 41.5], raw_close=[10.40, 41.5])
+    events = _eval(eng, df)
+    assert len(events) == 1
+    assert events[0]["price"] == 10.40  # raw_close, 而非复权 9.36
+    assert "现价 10.4" in events[0]["message"]
+
+
 def test_edge_state_reset_on_rule_change():
     """规则条件变更 (签名变化) 后边沿状态清零, 重新走首轮观测。"""
     eng = MonitorRuleEngine()
@@ -139,6 +208,37 @@ def test_edge_state_reset_on_rule_change():
     assert _eval(eng, _df(dev_300418=0.05)) == []
     assert len(_eval(eng, _df(dev_300418=0.02))) == 0
     assert len(_eval(eng, _df(dev_300418=0.05))) == 1
+
+
+def test_edge_threshold_change_from_miss_to_hit_no_false_alert():
+    """review #641 问题②: 偏离持续 4%, 阈值从 5% 改到 3.5% 后首轮不得误报。
+
+    旧签名不含 conditions → set_rules 保留旧状态 (False); 新阈值下条件
+    已满足, 会被当成「回落再进入」误发 1 条。条件语义变化必须重置状态,
+    首轮只记录 → 0 条。
+    """
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(conditions=[{"field": "vwap_dev", "op": ">=", "value": 0.05}])])
+    # 偏离 4% < 阈值 5%: 未命中, 状态 False
+    assert _eval(eng, _df(dev_300418=0.04)) == []
+    # 阈值降到 3.5%: 条件语义变化 → 状态重置 → 首轮只记录, 不告警
+    eng.set_rules([_rule()])
+    assert _eval(eng, _df(dev_300418=0.04)) == []
+    # 之后回落再进入才正常触发
+    assert _eval(eng, _df(dev_300418=0.02)) == []
+    assert len(_eval(eng, _df(dev_300418=0.04))) == 1
+
+
+def test_edge_group_scope_change_resets_state():
+    """作用域绑定 (分组) 变化同样重置状态 (签名含 group_id)。"""
+    eng = MonitorRuleEngine()
+    base = _rule(scope="watchlist_group", group_id="g1", symbols=[])
+    eng.set_rules([base])
+    assert _eval(eng, _df(dev_300418=0.04)) == []
+    assert len(_eval(eng, _df(dev_300418=0.04))) == 0  # 持续满足不复读
+    eng.set_rules([dict(base, group_id="g2")])
+    # 分组变化 → 重置 → 首轮只记录
+    assert _eval(eng, _df(dev_300418=0.04)) == []
 
 
 def test_non_edge_rule_keeps_cooldown_semantics():
@@ -161,23 +261,48 @@ def test_uses_vwap_dev_detection():
 
 
 def test_inject_vwap_dev_formula_and_null_semantics():
-    """vwap_dev = close / (amount / (volume×100)) - 1; 量/额非正时为 null。"""
+    """vwap_dev = raw_close / (amount / (volume×100)) - 1; 量/额非正时为 null。"""
     df = pl.DataFrame({
         "symbol": ["A", "B", "C"],
         "close": [11.0, 20.0, 5.0],
+        "raw_close": [11.0, 20.0, 5.0],
         "volume": [1000.0, 0.0, 500.0],   # 手
         "amount": [1_000_000.0, 123.0, 0.0],  # 元
     })
     out = QuoteService._inject_vwap_dev(df)
     # A: VWAP = 1000000 / (1000×100) = 10 → dev = 0.1
-    assert out["vwap_dev"][0] == pl.DataFrame({"v": [out["vwap_dev"][0]]})["v"][0]  # 非 null
+    assert out["vwap_dev"][0] is not None
     assert abs(out["vwap_dev"][0] - 0.1) < 1e-9
     # B/C: 无有效量/额 → null, 绝不伪装成 0
     assert out["vwap_dev"][1] is None
     assert out["vwap_dev"][2] is None
-    # 缺 volume/amount 列: 原样返回 (规则安全降级)
+    # 缺 volume/amount/raw_close 列: 原样返回 (规则安全降级)
     df2 = pl.DataFrame({"symbol": ["A"], "close": [1.0]})
     assert QuoteService._inject_vwap_dev(df2).columns == ["symbol", "close"]
+    df3 = pl.DataFrame({"symbol": ["A"], "close": [1.0], "volume": [1.0], "amount": [100.0]})
+    assert QuoteService._inject_vwap_dev(df3).columns == ["symbol", "close", "volume", "amount"]
+
+
+def test_inject_vwap_dev_uses_raw_price_not_adjusted():
+    """review #641 问题①: 复权 close 对未复权成交均价会把偏离算反。
+
+    维护者复现场景: 原价 10.40, 成交 1000 手, 成交额 100 万元 (均价 10),
+    前复权因子 0.9 → 前复权 close 9.36。偏离应为 +4%; 用复权价会算出 -6.4%,
+    漏掉 ≥+3.5% 的高抛告警。
+    """
+    df = pl.DataFrame({
+        "symbol": ["A"],
+        "close": [9.36],          # 前复权 (10.40 × 0.9)
+        "raw_close": [10.40],     # 原价
+        "volume": [1000.0],       # 手
+        "amount": [1_000_000.0],  # 元 → VWAP 10
+    })
+    out = QuoteService._inject_vwap_dev(df)
+    assert out["vwap_dev"][0] is not None
+    assert abs(out["vwap_dev"][0] - 0.04) < 1e-9  # +4%, 而非 -6.4%
+    # raw_close 缺失 (null): 安全跳过 → null, 不用复权价兜底
+    df_null = df.with_columns(pl.lit(None, dtype=pl.Float64).alias("raw_close"))
+    assert QuoteService._inject_vwap_dev(df_null)["vwap_dev"][0] is None
 
 
 def test_monitor_rules_validation_edge_trigger():
@@ -199,9 +324,36 @@ def test_monitor_rules_validation_edge_trigger():
 def test_options_expose_vwap_dev_label():
     from app.api.monitor_rules import get_options  # noqa: F401 — 仅验证可导入; 标签断言见下
 
-    # 标签映射在 get_options 内部, 直接验证字段已进白名单 + 中文名存在
+    # vwap_dev 只在监控条件入口放行 (监控专属集), 不进公共白名单;
+    # 中文名存在于字段标签映射
     from app.strategy.custom_signals import ALLOWED_FIELDS
     from app.strategy.monitor import _SIGNAL_CN
+    from app.strategy.monitor_rules import MONITOR_ONLY_FIELDS
 
-    assert "vwap_dev" in ALLOWED_FIELDS
+    assert "vwap_dev" not in ALLOWED_FIELDS
+    assert "vwap_dev" in MONITOR_ONLY_FIELDS
     assert _SIGNAL_CN["vwap_dev"] == "价均偏离"
+
+
+def test_vwap_dev_rejected_outside_monitor_conditions():
+    """review #641 问题⑤: 日线信号与叠加条件入口拒绝 vwap_dev (运行期无该列)。"""
+    import pytest
+
+    from app.strategy import custom_signals
+
+    daily_sig = {
+        "id": "daily_vwap_dev", "name": "日线价均偏离", "kind": "both",
+        "timeframe": "daily", "enabled": True,
+        "conditions": [{"left": "vwap_dev", "op": ">", "right": "0.03",
+                        "leftDays": 0, "rightDays": 0}],
+    }
+    with pytest.raises(ValueError, match="白名单"):
+        custom_signals.validate(daily_sig)
+
+    with pytest.raises(ValueError, match="白名单"):
+        custom_signals.validate_overlay_conditions(
+            [{"left": "vwap_dev", "op": ">", "right": "0.03"}]
+        )
+
+    # 监控规则条件正常放行
+    monitor_rules.validate(_rule())

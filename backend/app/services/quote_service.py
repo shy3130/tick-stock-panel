@@ -1982,24 +1982,28 @@ class QuoteService:
 
     @staticmethod
     def _inject_vwap_dev(enriched_today: pl.DataFrame) -> pl.DataFrame:
-        """价均偏离运行时列: vwap_dev = 现价 / 当日累计VWAP - 1 (小数, 如 0.035=+3.5%)。
+        """价均偏离运行时列: vwap_dev = 原始现价 / 当日累计VWAP - 1 (小数, 如 0.035=+3.5%)。
 
-        VWAP 用实时快照的当日累计口径: 成交额 / (成交量×100) (量单位为手)。
+        VWAP 用实时快照的当日累计口径: 成交额 / (成交量×100) (量单位为手),
+        成交额/量均为未复权口径 —— 分子必须用 pipeline 保留的 raw_close
+        (前复权 close 在除权因子≠1 时会把偏离算反, 如原价 10.40/均价 10 应为
+        +4% 却算成 -6.4%)。raw_close 列缺失时安全跳过 (不注入, 规则 fail-closed)。
         仅监控评估期注入的临时列 (enriched 持久层不产出, 历史日线无此列);
         量/额缺失或为零 (停牌、无成交) 时为 null, 任何条件对 null 判 false,
-        绝不把数据不足伪装成 0。快照现价为当日不复权价, 与当日量额同口径。
+        绝不把数据不足伪装成 0。
         """
         try:
-            if "volume" not in enriched_today.columns or "amount" not in enriched_today.columns:
+            required = ("volume", "amount", "raw_close")
+            if not set(required).issubset(enriched_today.columns):
                 return enriched_today
             dev_expr = (
                 pl.when(
                     (pl.col("volume") > 0)
                     & (pl.col("amount") > 0)
-                    & pl.col("close").is_not_null()
-                    & (pl.col("close") > 0)
+                    & pl.col("raw_close").is_not_null()
+                    & (pl.col("raw_close") > 0)
                 ).then(
-                    pl.col("close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0
+                    pl.col("raw_close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0
                 )
                 .otherwise(None)
                 .cast(pl.Float64)

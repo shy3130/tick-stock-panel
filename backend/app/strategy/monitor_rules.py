@@ -44,6 +44,13 @@ ABNORMAL_DIRECTIONS = {"up", "down", "both"}
 ABNORMAL_WINDOWS = {"any", "3d", "10d", "30d"}
 # volume_delta 规则 (轮询放量): 阈值口径 (手数 / 成交额)
 VD_METRICS = {"volume", "amount"}
+# 监控规则条件专属字段: 仅监控行情评估期注入的运行时列 (公共白名单
+# ALLOWED_FIELDS 同时服务日线信号/叠加条件/策略筛选, 那些路径没有该列,
+# 引用会校验通过但运行期缺列 → 不进公共白名单, 只在这里放行)。
+MONITOR_ONLY_FIELDS = frozenset({
+    "vwap_dev",  # 价均偏离: 现价(raw_close)/当日累计VWAP - 1, 仅股票实时快照注入
+})
+
 # volume_delta 基础过滤默认值 (与策略 DEFAULT_BASIC_FILTER 核心子集对齐:
 # 价格 3-300 元, 总市值 >=10 亿, 当日成交额 >=2000 万, 剔除 ST)
 VD_BASIC_FILTER_DEFAULTS: dict = {
@@ -256,8 +263,8 @@ def validate(rule: dict) -> None:
                 if not _is_signal_field(field):
                     raise ValueError(f"第 {i+1} 个条件: op=truth 时 field 必须是信号列 (signal_/csg_ 前缀): {field!r}")
             elif op in OPS:
-                # 阈值比较: field 必须在白名单, 需要 value
-                if field not in ALLOWED_FIELDS:
+                # 阈值比较: field 必须在白名单 (公共列 ∪ 监控专属运行时列), 需要 value
+                if field not in ALLOWED_FIELDS and field not in MONITOR_ONLY_FIELDS:
                     raise ValueError(f"第 {i+1} 个条件: 阈值字段 {field!r} 不在白名单")
                 if not isinstance(c.get("value"), (int, float)):
                     raise ValueError(f"第 {i+1} 个条件: value 必须是数字")

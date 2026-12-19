@@ -445,6 +445,10 @@ class MonitorRuleEngine:
     # ── 规则管理 ───────────────────────────────────────
     @staticmethod
     def _rule_state_signature(rule: dict) -> tuple[Any, ...]:
+        # 条件语义 (conditions/logic) 与作用域绑定 (group_id) 必须进签名:
+        # 改阈值/换分组后旧边沿状态残留, 会让「未命中→命中」的语义变化被当成
+        # 持续命中 (漏报) 或反之在 set_rules 后首轮误报 (review #641 问题②)。
+        conditions = rule.get("conditions") or []
         return (
             rule.get("type"),
             rule.get("strategy_id"),
@@ -453,6 +457,7 @@ class MonitorRuleEngine:
             rule.get("asset_type", "stock"),
             rule.get("scope", "symbols"),
             tuple(sorted(str(symbol) for symbol in rule.get("symbols", []))),
+            rule.get("group_id"),
             rule.get("sector"),
             rule.get("sector_kind"),
             tuple(sorted(str(target.get("key")) for target in rule.get("sector_targets", []))),
@@ -464,6 +469,12 @@ class MonitorRuleEngine:
             rule.get("remind_date"),
             rule.get("lead_days"),
             rule.get("edge_trigger", False),
+            rule.get("logic", "and"),
+            tuple(
+                (str(c.get("field")), str(c.get("op")), c.get("value"))
+                for c in conditions
+                if isinstance(c, dict)
+            ),
         )
 
     def set_rules(self, rules: list[dict]) -> None:
@@ -1136,6 +1147,14 @@ class MonitorRuleEngine:
         # 1. 按 scope 过滤作用域
         scoped = self._apply_scope(df, rule)
         if scoped.is_empty():
+            # 走到这里说明行情批次本身有效 (df 非空, 整批不可用在 evaluate 入口拦截),
+            # 是规则标的在快照中缺席 (停牌/恢复中)。边沿规则需把缺席标的的状态
+            # 复位回 False —— 否则恢复报价后仍达阈值时, 旧 True 状态会压掉
+            # 本应触发的「再进入沿」(review #641 问题③: 期望 [0,1,0,1] 而非 [0,1,0,0])。
+            if rule.get("edge_trigger"):
+                for key, value in list(self._condition_edge_state.items()):
+                    if key[0] == rule["id"] and value:
+                        self._condition_edge_state[key] = False
             return []
 
         # 2. 根据 type 构建命中集
@@ -1228,18 +1247,39 @@ class MonitorRuleEngine:
     _MESSAGE_TOKEN_KEYS = ("symbol", "name", "price", "change_pct", "vwap_dev")
 
     @classmethod
+    def _template_uses_only_declared_tokens(cls, message: str) -> bool:
+        """模板只允许声明占位符与基础格式: 未知字段、属性/索引访问
+        (如 {price.unit})、非法模板一律判不可渲染 —— 由调用方回退默认文案
+        (review #641 问题④: 此前 format 抛 AttributeError 会吞掉整条告警)。
+        """
+        from string import Formatter
+
+        try:
+            parsed = list(Formatter().parse(message))
+        except ValueError:
+            return False
+        for _literal, field_name, _spec, _conversion in parsed:
+            # field_name 含 '.'/'[' 的属性/索引访问不会等于任何声明键, 统一拒绝
+            if field_name is not None and field_name not in cls._MESSAGE_TOKEN_KEYS:
+                return False
+        return True
+
+    @classmethod
     def _render_message(cls, message: str, values: dict[str, Any]) -> str:
         """渲染 message 中的 {symbol}/{name}/{price}/{change_pct}/{vwap_dev} 占位符。
 
-        值缺失 (None) 或格式非法时原样返回, 绝不抛错 —— message 是展示文案,
+        模板含未声明占位符/属性访问/非法格式, 或值缺失 (None)、格式化失败时
+        原样返回 (调用方据此回退默认文案), 绝不抛错 —— message 是展示文案,
         不能因占位符问题吞掉告警。
         """
         if not message or "{" not in message:
             return message
+        if not cls._template_uses_only_declared_tokens(message):
+            return message
         usable = {k: v for k, v in values.items() if k in cls._MESSAGE_TOKEN_KEYS and v is not None}
         try:
             return message.format(**usable)
-        except (KeyError, IndexError, ValueError):
+        except Exception:  # noqa: BLE001 — 任何格式化失败都回退, 不上抛
             return message
 
     def _evaluate_edge_rule(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
@@ -1270,12 +1310,18 @@ class MonitorRuleEngine:
             condition = sym in hit_rows
             state_key = (rule["id"], sym)
             previous = self._condition_edge_state.get(state_key)
-            self._condition_edge_state[state_key] = condition
             if previous is None or previous or not condition:
+                self._condition_edge_state[state_key] = condition
                 continue
 
+            # 进入沿: 事件构建成功后才落 True 状态 —— 构建途中任何异常都让
+            # 状态停在旧值, 下一轮重试告警而不是永久吞掉 (review #641 问题④)。
             row = hit_rows[sym]
-            price = row.get("close")
+            # 现价优先用未复权 raw_close: 与 vwap_dev 同口径, 前复权 close 在
+            # 除权因子≠1 时会把「现价」显示成复权价 (review #641 问题①)
+            price = row.get("raw_close")
+            if price is None:
+                price = row.get("close")
             pct = row.get("change_pct")
             name = row.get("name") or self._name_map.get(sym)
             hit_sigs = [
@@ -1288,7 +1334,8 @@ class MonitorRuleEngine:
                     "symbol": sym, "name": name, "price": price,
                     "change_pct": pct, "vwap_dev": row.get("vwap_dev"),
                 })
-                # 渲染结果与原文相同且原文含占位符 → 值缺失渲染失败, 走默认文案
+                # 渲染结果与原文相同且原文含占位符 → 模板不可渲染/值缺失,
+                # 按条回退默认文案 (不影响同轮其他标的)
                 message = "" if (rendered == message and "{" in message) else rendered
             if not message:
                 message = self._default_message(
@@ -1316,6 +1363,7 @@ class MonitorRuleEngine:
             if row.get("vwap_dev") is not None:
                 ev["vwap_dev"] = row["vwap_dev"]
             events.append(ev)
+            self._condition_edge_state[state_key] = condition
             if self._alert_handler:
                 try:
                     self._alert_handler(ev)
