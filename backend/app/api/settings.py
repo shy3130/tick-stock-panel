@@ -1861,7 +1861,7 @@ def test_webhook(req: WebhookTestIn) -> dict:
         secret = target.get("secret", "")
         target_name = target.get("name", "")
         test_body = body if target_name in ("", "飞书") else f"通道：{target_name}\n{body}"
-        # 诊断用途单次尝试: 失败即返回, 不等生产退避重试 (~17s)
+        # 诊断用途单次尝试: 失败即返回, 不等生产退避重试 (~56s)
         ok = webhook_adapter.send_feishu(url, title, test_body, secret, max_attempts=1)
     elif req.channel == "wecom":
         url = preferences.get_wecom_webhook_url()

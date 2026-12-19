@@ -1277,6 +1277,8 @@ export interface MonitorRule {
   conditions: MonitorCondition[]
   logic: 'and' | 'or'
   cooldown_seconds: number
+  /** 边沿触发 (signal/price/market): 条件从不满足→满足跳变时告警一次, 回落再进入才再发; 与冷却轮询复读互斥 */
+  edge_trigger?: boolean
   severity: 'info' | 'warn' | 'critical'
   message: string
   webhook_url?: string

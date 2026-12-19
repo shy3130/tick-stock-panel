@@ -81,7 +81,7 @@ def _body_with_quote(body: str, ev: dict) -> str:
 logger = logging.getLogger(__name__)
 
 # Webhook(飞书等)投递专用线程池 —— 与行情轮询线程隔离。
-# send_feishu 内置重试(最坏 ~3×5s 超时 + 退避), 若在 _poll_loop 上同步投递,
+# send_feishu 内置重试(最坏 ~4×5s 超时 + 1s/5s/30s 退避), 若在 _poll_loop 上同步投递,
 # webhook 慢/宕机会逐条累加, 拖垮整条实时行情+告警轮询。这里 fire-and-forget,
 # 失败由 webhook_adapter 记 WARNING(可见), 但绝不阻塞热路径。
 _WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-webhook")
@@ -1585,6 +1585,11 @@ class QuoteService:
                             eval_df = self._inject_sealed_vol(enriched_today, enriched_date)
                         if engine.has_rule_type("volume_delta"):
                             eval_df = self._inject_volume_delta(eval_df)
+                        # 价均偏离运行时列: 有规则引用才注入 (无规则时零成本跳过)。
+                        # getattr 防御: 测试/嵌入式场景的鸭子类型引擎可能未带该方法
+                        uses_vwap_dev = getattr(engine, "uses_vwap_dev", None)
+                        if callable(uses_vwap_dev) and uses_vwap_dev("stock"):
+                            eval_df = self._inject_vwap_dev(eval_df)
                         eval_df = self._inject_intraday_signals(eval_df, engine, "stock")
                         rule_events = engine.evaluate(eval_df, asset_type="stock", rule_types=rule_types)
                         if engine.consume_strategy_result_updates():
@@ -1998,6 +2003,45 @@ class QuoteService:
             return df.join(delta_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("快照差值注入失败 (volume_delta 规则将不触发): %s", e)
+            return enriched_today
+
+    @staticmethod
+    def _inject_vwap_dev(enriched_today: pl.DataFrame) -> pl.DataFrame:
+        """价均偏离运行时列: vwap_dev = 原始现价 / 当日累计VWAP - 1 (小数, 如 0.035=+3.5%)。
+
+        VWAP 用实时快照的当日累计口径: 成交额 / (成交量×100) (量单位为手),
+        成交额/量均为未复权口径 —— 分子必须用 pipeline 保留的 raw_close
+        (前复权 close 在除权因子≠1 时会把偏离算反, 如原价 10.40/均价 10 应为
+        +4% 却算成 -6.4%)。raw_close 列缺失时安全跳过 (不注入, 规则 fail-closed)。
+        仅监控评估期注入的临时列 (enriched 持久层不产出, 历史日线无此列);
+        量/额缺失或为零 (停牌、无成交) 时为 null, 任何条件对 null 判 false,
+        绝不把数据不足伪装成 0。
+        """
+        try:
+            required = ("volume", "amount", "raw_close")
+            if not set(required).issubset(enriched_today.columns):
+                return enriched_today
+            dev_expr = (
+                pl.when(
+                    (pl.col("volume") > 0)
+                    & (pl.col("amount") > 0)
+                    & pl.col("raw_close").is_not_null()
+                    & (pl.col("raw_close") > 0)
+                ).then(
+                    pl.col("raw_close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0
+                )
+                .otherwise(None)
+                .cast(pl.Float64)
+                .alias("vwap_dev")
+            )
+            df = (
+                enriched_today.drop("vwap_dev")
+                if "vwap_dev" in enriched_today.columns
+                else enriched_today
+            )
+            return df.with_columns(dev_expr)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("价均偏离列注入失败 (引用该字段的规则本轮不触发): %s", e)
             return enriched_today
 
     def _inject_sealed_vol(self, enriched_today: pl.DataFrame, enriched_date) -> pl.DataFrame:
