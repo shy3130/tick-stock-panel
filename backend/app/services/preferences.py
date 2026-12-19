@@ -1973,6 +1973,8 @@ _UI_PREFS_KEYS = (
     "bt_strategy_list_maxh",
     "nav_state",
     "nav_groups",
+    # 侧栏左下角指数日内分时展开状态 (tf-sidebar-index-intraday 的后端副本)
+    "sidebar_index_intraday",
     # AI 助手悬浮球显隐 (assistant.fab.enabled 的后端副本) — 同样受端口漂移影响
     "assistant_fab_enabled",
     # JSON 文本沿用标量契约，保存统一策略池的 ID 顺序与显式空选择。
