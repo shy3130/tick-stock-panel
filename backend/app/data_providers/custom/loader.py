@@ -527,7 +527,7 @@ def _sanitize_for_yaml(config: dict) -> dict:
 
     datasets_out: dict = {}
     for ds_name, ds_cfg in (config.get("datasets") or {}).items():
-        if ds_name not in {"daily", "adj_factor", "realtime", "minute", "depth5", "full_minute", "financial"}:
+        if ds_name not in {"daily", "adj_factor", "realtime", "minute", "depth5", "full_minute", "financial", "instruments"}:
             continue
         if not isinstance(ds_cfg, dict):
             continue
@@ -574,7 +574,10 @@ def _sanitize_dataset(ds_name: str, ds_cfg: dict) -> dict:
     field_map = {
         str(k): str(v)
         for k, v in (ds_cfg.get("field_map") or {}).items()
-        if str(k).strip() and str(v).strip()
+        # __pending_N 是前端映射编辑器的未完成草稿行: 非空键会被误保留成
+        # field_map "有映射", 使透传型数据集(instruments)在生产路径误走
+        # 映射分支返回空表 —— 持久化时必须剔除。
+        if str(k).strip() and str(v).strip() and not str(k).startswith("__pending_")
     }
     if field_map:
         out["field_map"] = field_map
