@@ -766,6 +766,9 @@ class StrategyEngine:
             resolved.update(saved)
         if params:
             resolved.update(params)
+        from app.strategy.field_units import validate_change_params
+
+        validate_change_params(strategy.meta, resolved)
         return resolved
 
     @staticmethod

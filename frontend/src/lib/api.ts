@@ -911,6 +911,7 @@ export interface PositionPolicySavePayload {
 }
 
 export interface StrategyParamDef {
+  unit?: string
   id: string
   label: string
   type: 'float' | 'int' | 'select' | 'bool' | 'string'

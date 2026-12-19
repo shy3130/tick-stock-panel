@@ -211,6 +211,10 @@ def _strategy_detail(
         "research_only": s.meta.get("research_only", False),
         "execution_backend": s.execution_backend,
         **({
+            "etf_orders": (overrides or {}).get("etf_orders", s.meta.get("etf_orders", {})),
+            "etf_exit_time": (overrides or {}).get("etf_exit_time", "14:50"),
+        } if s.execution_backend == "minute_filter" and "etf" in s.meta.get("asset_types", []) else {}),
+        **({
             "minute_entry": "next_minute_limit",
             "minute_position_limit": s.meta.get("minute_position_limit"),
             **({"minute_exit": s.meta["minute_exit"]} if s.meta.get("minute_exit") else {}),
@@ -497,6 +501,7 @@ def save_config(req: SaveConfigRequest, request: Request):
     data_dir = _data_dir(request)
 
     _validate_scoring_config(req.overrides)
+    _validate_change_params(strategy, req.overrides)
     _validate_overlay_filter(strategy, req.overrides)
     # 剥离与策略默认值相同的字段，只保存用户真正修改过的值
     overrides = _strip_defaults(req.strategy_id, req.overrides, engine)
@@ -519,6 +524,7 @@ def patch_config(req: SaveConfigRequest, request: Request):
     old_overlay = overrides.get("overlay_filter")
     overrides.update(req.overrides)
     _validate_scoring_config(overrides)
+    _validate_change_params(strategy, overrides)
     _validate_overlay_filter(strategy, overrides)
     strategy_config.save_override(
         data_dir,
@@ -541,6 +547,17 @@ def _overlay_changed(old, new) -> bool:
 # 叠加条件第一版只支持日线 polars_expr / matrix_native; composite 已有自身
 # 的叠加合并语义, minute 帧不带 enriched 列 (ext_*/因子列不可见)。
 _OVERLAY_UNSUPPORTED_BACKENDS = frozenset({"composite", "minute_filter"})
+
+
+def _validate_change_params(strategy, overrides: dict) -> None:
+    from app.strategy.field_units import validate_change_params
+
+    values = overrides.get("params")
+    if isinstance(values, dict):
+        try:
+            validate_change_params(strategy.meta, values)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
 
 def _validate_overlay_filter(strategy, overrides: dict) -> None:

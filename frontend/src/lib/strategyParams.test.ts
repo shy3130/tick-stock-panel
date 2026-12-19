@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { StrategyParamDef } from '@/lib/api'
-import { groupParams, isParamVisible, paramDisplayLabel, visibleParams } from '@/lib/strategyParams'
+import { changeUnitHint, groupParams, isParamVisible, paramDisplayLabel, visibleParams } from '@/lib/strategyParams'
 
 const p = (id: string, extra: Partial<StrategyParamDef> = {}): StrategyParamDef => ({
   id,
@@ -8,6 +8,13 @@ const p = (id: string, extra: Partial<StrategyParamDef> = {}): StrategyParamDef 
   type: 'float',
   default: 0,
   ...extra,
+})
+
+it('区分涨跌幅小数和显式百分数输入', () => {
+  expect(changeUnitHint(p('change_pct_min'), 1)).toContain('核对单位')
+  expect(changeUnitHint(p('change_pct_max'), 0.04)).toContain('0.04')
+  expect(changeUnitHint(p('min_change', { label: '最低涨幅%' }), 4)).toContain('输入 4 表示 4%')
+  expect(changeUnitHint(p('volume'), 4)).toBe('')
 })
 
 describe('isParamVisible', () => {

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
+import pytest
 
 from app.backtest.fundamentals import (
     FUNDAMENTAL_FACTOR_NAMES,
@@ -216,6 +217,31 @@ def test_snapshot_requires_announce_date(tmp_path: Path):
     assert load_fundamental_snapshot(tmp_path) is None
 
 
+def test_late_restatement_of_older_period_does_not_replace_current_metrics(tmp_path):
+    out = tmp_path / "financials" / "metrics"
+    out.mkdir(parents=True)
+    rows = pl.DataFrame({
+        "period_end": ["2025-12-31", "2025-12-31", "2026-03-31", "2025-12-31", "2025-12-31"],
+        "announce_date": ["20260320", "20260401", "20260410", "20260410", "20260412"],
+        "roe": [10.0, 11.0, 12.0, 13.0, 14.0],
+    }).with_columns(
+        pl.lit("600000.SH").alias("symbol"),
+        *[pl.lit(1.0).alias(k) for k in ("gross_margin", "net_margin", "revenue_yoy",
+                                        "net_income_yoy", "debt_to_asset_ratio", "bps")],
+    )
+    path = out / "part.parquet"
+    pl.concat([rows.reverse(), rows.head(1)]).write_parquet(path)
+    snapshot = load_fundamental_snapshot(tmp_path)
+    assert snapshot["roe"].to_list() == [10, 11, 12]
+    assert snapshot["announce_date"].to_list() == ["2026-03-20", "2026-04-01", "2026-04-10"]
+    panel = _daily_panel(date(2026, 4, 10), 4, ("600000.SH",))
+    daily = attach_fundamental_factors(panel, snapshot, ["roe_latest"])
+    assert daily["roe_latest"].to_list() == [11, 12, 12, 12]
+    pl.concat([rows, rows.head(1).with_columns(pl.lit(9.0).alias("roe"))]).write_parquet(path)
+    with pytest.raises(ValueError, match="公告版本冲突"):
+        load_fundamental_snapshot(tmp_path)
+
+
 def test_fundamental_factor_names_are_catalogued():
     from app.backtest.factor import FACTOR_COLUMNS
 
@@ -251,9 +277,9 @@ def test_financial_sync_merges_history(tmp_path: Path):
     row = merged2.filter(
         (pl.col("symbol") == "600000.SH") & (pl.col("period_end") == "2025-12-31")
     )
-    assert row.height == 1
-    assert row["roe"].item() == 9.5
-    assert merged2.height == 2  # 修正不增加行数
+    assert row["roe"].to_list() == [9.0, 9.5]
+    assert merged2.height == 3
+    assert fs._merge_report_history(merged2, revised).equals(merged2)
 
 
 def test_financial_sync_merge_unknown_announce_date_does_not_win():
@@ -283,7 +309,7 @@ def test_financial_sync_merge_unknown_announce_date_does_not_win():
     assert row["announce_date"] == "2026-02-01"
     assert row["roe"] == 9.5
 
-    # 旧帧整列缺失 (另一数据源不提供该字段) — 文档承诺"后写优先"
+    # 旧帧整列缺失，带公告日的记录仍优先
     old_missing = pl.DataFrame({
         "symbol": ["600000.SH"],
         "period_end": ["2025-12-31"],
