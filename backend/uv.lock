@@ -1136,14 +1136,14 @@ wheels = [
 
 [[package]]
 name = "polars"
-version = "1.44.1"
+version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "polars-runtime-32" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/26/73/258a1fe17bb2744a507199566ed712663144fdd0811b615b59a47dfa38d2/polars-1.44.1.tar.gz", hash = "sha256:ef3c89e9ebbbe8eb343c06873f1945683f8b6f97a1bdf001c60551c6c5e3cda1", size = 765660, upload-time = "2026-08-26T07:09:12.704Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a4/15/e8541eefc22fbc7ca89bcb5112298a153729f73cfbc0cf6a668e509f975c/polars-1.44.2.tar.gz", hash = "sha256:86c8e26b6c2de8c8d344bb910b74dfc47b118ac3fe0f19b44909467990a0b281", size = 766272, upload-time = "2026-09-09T07:42:08.859Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/3a/f1/59154659081930fbde291ea6225607956b500a71b0ce45d88217b7d32da2/polars-1.44.1-py3-none-any.whl", hash = "sha256:1fa62fc1c88fba77a68b28291b5aabdd69e5f38b34e59721a064ae3169b59bb5", size = 865208, upload-time = "2026-08-26T07:07:44.646Z" },
+    { url = "https://files.pythonhosted.org/packages/51/6d/3014112c7f717d1253223faa13b6db3ac3a64ed00ab2a3bc1b942bc9cdd4/polars-1.44.2-py3-none-any.whl", hash = "sha256:1bb331f17a40d9d931101533dcd33637b66edc61eb377b07020dac16a0f0377b", size = 865768, upload-time = "2026-09-09T07:40:12.053Z" },
 ]
 
 [package.optional-dependencies]
@@ -1153,34 +1153,34 @@ rtcompat = [
 
 [[package]]
 name = "polars-runtime-32"
-version = "1.44.1"
+version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/fd/b2/2a76415d047a45df05489f2334c91ff120a274cf655d4ca030c7f54a8743/polars_runtime_32-1.44.1.tar.gz", hash = "sha256:abd10a54ed1caff42228610fcba0f93251f9870bd7cffb0c78bc26f5e0718ce4", size = 3171156, upload-time = "2026-08-26T07:09:14.243Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d4/a1/a7eace6587b56f22cf2a21ab4d5e695db372dc23fd96accb68b1ec12660b/polars_runtime_32-1.44.2.tar.gz", hash = "sha256:b84842f7d621aaca7a52e165e19a24f89db45f8aa13744941430218419a14a67", size = 3172205, upload-time = "2026-09-09T07:42:10.851Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f1/93/ef9344dcec16757cf21027dc907ef989197e50742cfe4407f2e87edb0a7f/polars_runtime_32-1.44.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:1dfccb2b52aa50468a7d28e3e61c8338a13fb5bffc8646e388a649f5bdc6b463", size = 53962370, upload-time = "2026-08-26T07:07:47.21Z" },
-    { url = "https://files.pythonhosted.org/packages/10/da/38b32b7901af33f1fee2172ceaa39e9159825657920064298917392d78fa/polars_runtime_32-1.44.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:0580807dc3eed258f0db70bb65d905dd43f0135392119ec25308033ae24258fb", size = 48620468, upload-time = "2026-08-26T07:07:50.436Z" },
-    { url = "https://files.pythonhosted.org/packages/49/51/185af877d1d2236671493cf72bd3327a6046240eeea69c0696d1af2a5acb/polars_runtime_32-1.44.1-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:0627f9aa82cb869725235e5188f698862fd9ada0c8c1cf65c3dc5a49a4a0ec26", size = 52455947, upload-time = "2026-08-26T07:07:53.776Z" },
-    { url = "https://files.pythonhosted.org/packages/fc/0a/0858f60cb5a6f8f73ec4cdd73eccd9f748d66bfc23304c5c23fa3468094a/polars_runtime_32-1.44.1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:eea4283be8e60822d890dbda20588fe59b4172b508bd5ebf3471e531ca9f50d7", size = 58561262, upload-time = "2026-08-26T07:07:57.508Z" },
-    { url = "https://files.pythonhosted.org/packages/73/08/de4774b5612d7c8739f89ac01b601486b4f057b1da35a5b876bf9276fd95/polars_runtime_32-1.44.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:04e2c0f46e7a9906fffb1897f18f23b079b74f83c56b50060bace9e7b9b49b1a", size = 52636064, upload-time = "2026-08-26T07:08:06.337Z" },
-    { url = "https://files.pythonhosted.org/packages/98/ac/769c598dd106e2a6647798da3ed25ddeee67f2d12c04f5da316cb3da6360/polars_runtime_32-1.44.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:0956f0cae632d8fad3a04b4315bf2bb69b56d10c83c79a75c2c4c5a13b9ce5cc", size = 56447612, upload-time = "2026-08-26T07:08:12.36Z" },
-    { url = "https://files.pythonhosted.org/packages/b2/ee/98408296e15388020b6183323fdbe78ccab4f72c20d8e0d7092c062d3ad2/polars_runtime_32-1.44.1-cp310-abi3-win_amd64.whl", hash = "sha256:159334184e6fbb074c9f4692221ea19970a5e2bed2a479f9d7bdb00b7f3eedb9", size = 53702970, upload-time = "2026-08-26T07:08:15.398Z" },
-    { url = "https://files.pythonhosted.org/packages/e9/9d/8b17e075aac73c881a50b6c1f690d20df46db2f3bcabc99f600ecdee1290/polars_runtime_32-1.44.1-cp310-abi3-win_arm64.whl", hash = "sha256:3ba28d638d0513e0b4afbcdab5c0059a85021e5f81d62b5f793e7e23badb2cf7", size = 47281050, upload-time = "2026-08-26T07:08:18.43Z" },
+    { url = "https://files.pythonhosted.org/packages/99/5b/a5215f82c3dd443dc5d6911b0d3e937f97056e0ef7753f7e123422481a18/polars_runtime_32-1.44.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:1fd536720668ba203a16a20b08cd6b23057e407a0279cf36b2f35f879d6e3208", size = 48334014, upload-time = "2026-09-09T07:40:16.43Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/e0/f3dc93fce4b4e99370db6a89001a1b8d3c606e3560d0d91dda809d6c6324/polars_runtime_32-1.44.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:e0fd43720c8222ae39919c8ff891636d53b352706087120e62f83544dd3ff782", size = 43331099, upload-time = "2026-09-09T07:40:21.029Z" },
+    { url = "https://files.pythonhosted.org/packages/4e/4f/076626ce93ddd622203c4b27be2a96d034cf5b24110c52e96e6029f0ea33/polars_runtime_32-1.44.2-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:bbf9b45040291dc1c6c588c837019c33557bde25ec536562a9cca9e1f6dfcc45", size = 46590853, upload-time = "2026-09-09T07:40:24.934Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/24/ed9982657c446dd5491b089370eea196725673570cfc61f7225a9fdd7ef0/polars_runtime_32-1.44.2-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a1bafb441e99199a62c63bf1bbdc0ea09ee9776dbac2bf31452b5000fb1df2f7", size = 49912258, upload-time = "2026-09-09T07:40:29.238Z" },
+    { url = "https://files.pythonhosted.org/packages/71/42/5490ab360aa2406119825ad82203a5e2ff27a3a5893ca8e0b93c053a59a3/polars_runtime_32-1.44.2-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:10c0c695a418407617b5159db7d9a21074a733e4c6d61275b6762f25cb31ca99", size = 46737310, upload-time = "2026-09-09T07:40:33.143Z" },
+    { url = "https://files.pythonhosted.org/packages/06/8f/d741afb1dcd1848161189e017d27972e7e78556d8dce66b94d4235093706/polars_runtime_32-1.44.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:c4a09fb14aad711526346efc0cb2015c2fd0555ce4118b6524e5debbaea65ff5", size = 49887654, upload-time = "2026-09-09T07:40:37.455Z" },
+    { url = "https://files.pythonhosted.org/packages/ba/e7/c61c1c7eea37705920fe7c1302d1dd80d1165db2b928f0da3eae6d1ebb75/polars_runtime_32-1.44.2-cp310-abi3-win_amd64.whl", hash = "sha256:8598e7a20efba70bb74978c7df7af7c606ff4d79b9b48fdd808250b189bc9a13", size = 51297967, upload-time = "2026-09-09T07:40:41.993Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/a0/d0dd0d2ec95fa328dd47055905fae53ba3cd79f11c8973326ebe75a49e4c/polars_runtime_32-1.44.2-cp310-abi3-win_arm64.whl", hash = "sha256:d51040d3ab40157f6db3c62be59cab5b80fb3c8d158924769c4982a1c8eef730", size = 44303345, upload-time = "2026-09-09T07:40:47.081Z" },
 ]
 
 [[package]]
 name = "polars-runtime-compat"
-version = "1.44.1"
+version = "1.44.2"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ea/eb/014a395e15ab0e773be1dc723d42c70745fbecc3d60a583582a59d6171e1/polars_runtime_compat-1.44.1.tar.gz", hash = "sha256:e697fc01cdbe133b1cd928809258dfcdf99beb58c94f9a9b1e1c73451df307d4", size = 3171975, upload-time = "2026-08-26T07:09:17.338Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4a/2b/c5542fbc32f9a167cfc112ce7cb3e3c15dffbf733cddffb6859af502b047/polars_runtime_compat-1.44.2.tar.gz", hash = "sha256:0620bc7ca7e32237d7f394c072ba7be2541a400e072c456fb243773af40cf737", size = 3173588, upload-time = "2026-09-09T07:42:14.646Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c6/98/3cf9abdc7690a3edcf3dd196b5bb1ca6d23ff16186d02ad509bd6879306c/polars_runtime_compat-1.44.1-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:52a5d848a7849ff2e56229143b2d947bedb222cf75b9eefc5293c8a969ffc61f", size = 54097881, upload-time = "2026-08-26T07:08:46.78Z" },
-    { url = "https://files.pythonhosted.org/packages/b8/13/507a8e8067ed2ab72980de88c6cd92b3f27266f07930dd574a73cafb6046/polars_runtime_compat-1.44.1-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:72a4858931cc1aeff7d1273fb10b968568acc823163ea2a82ad4f25cd1e7d95b", size = 48468295, upload-time = "2026-08-26T07:08:49.823Z" },
-    { url = "https://files.pythonhosted.org/packages/3e/60/2617d27fba9625443037387d40711f87f78fdba2c4ee31ac0d635bcf2f73/polars_runtime_compat-1.44.1-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:2aa6c76bf01ca738da393bb9d42bbb1bb8de1aabfa74f158ac5dfa4ae183711c", size = 52315643, upload-time = "2026-08-26T07:08:53.487Z" },
-    { url = "https://files.pythonhosted.org/packages/a5/6e/2a27122bb50b9eb7efab575cac8f8bf87a4e7eb71e6b71ac2f25d2e09fe4/polars_runtime_compat-1.44.1-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:24d08f87e450b539f866237c5817687c428ba6fb5598698c09448f30b869711c", size = 58138913, upload-time = "2026-08-26T07:08:57.036Z" },
-    { url = "https://files.pythonhosted.org/packages/85/8c/6b6e5d4fc5e05a9128a1994e278e5bf1b552fdc3e5a4758bf82f8af01289/polars_runtime_compat-1.44.1-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:4e6c822a180197dbaa36749c158660c7489e91e3ea77b9a53d845bb3b127449f", size = 52472804, upload-time = "2026-08-26T07:09:00.067Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/d5/8586749338b86351f519d11e6eb2e4ab9cca4c0d9ad8fc14a3ecda579c81/polars_runtime_compat-1.44.1-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:4dfd82eb7093beec1534eebd83e7ee5964362042c8106f488189531930874173", size = 56054368, upload-time = "2026-08-26T07:09:03.161Z" },
-    { url = "https://files.pythonhosted.org/packages/d2/3f/4d44a299df1fc52b09686f1143359e2719ae2ccbb8b2ef8c2c262fb7ae8b/polars_runtime_compat-1.44.1-cp310-abi3-win_amd64.whl", hash = "sha256:ff0c676297151f357f999f42942ea716de96230bf4191677aadf88bb56a274fb", size = 53482786, upload-time = "2026-08-26T07:09:06.351Z" },
-    { url = "https://files.pythonhosted.org/packages/39/54/cb20b74fb0753d6429f4f01059fffc415bbadbc854ce61eb18c057bc3554/polars_runtime_compat-1.44.1-cp310-abi3-win_arm64.whl", hash = "sha256:b7ad6cbcd1738498218555ecced0b75e212d5af49e6a1fac51be58d1137999a8", size = 47152033, upload-time = "2026-08-26T07:09:09.916Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/a5/2dc4e90d7f796c962ee309ab5aefcb0f88fa0968c076571599c1beb3fec7/polars_runtime_compat-1.44.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:5768f5700351a3640bfcee80e513a3d74518ad2fe5c04565556f09db584e500f", size = 47891093, upload-time = "2026-09-09T07:41:30.628Z" },
+    { url = "https://files.pythonhosted.org/packages/26/14/4fb940d6b889b3bac5144fa2e71caa8d1b75bb9f923aaacca8d3281557f2/polars_runtime_compat-1.44.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:4279fd4df24f1ceb18d330b40cf56034edfaf3e1cf0b3300f763b2643b55a946", size = 43189407, upload-time = "2026-09-09T07:41:35.214Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/bc/a670e60b92a12514260c546549a5bb3f97d742d4240af18ec968b5cbd1a3/polars_runtime_compat-1.44.2-cp310-abi3-manylinux_2_17_aarch64.manylinux2014_aarch64.whl", hash = "sha256:943c2fc53b9e15aeb46aa10bf3802db740dc5af952ce025cdbf675353cffbb8c", size = 46504036, upload-time = "2026-09-09T07:41:40.845Z" },
+    { url = "https://files.pythonhosted.org/packages/68/33/328658982212eedb355fd19ec9c099b39d08fe3f28c471184772239a10ad/polars_runtime_compat-1.44.2-cp310-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:c742d9558f79981b1df0d7b63ff1b0ce53cef21688a18dc191c6d9e65a106943", size = 49531346, upload-time = "2026-09-09T07:41:46.292Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/ff/1f44f199d4436d7ba250355d5bdb3922ebb94561df8a987341dd470eb8d1/polars_runtime_compat-1.44.2-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:1e932df426fb9b4fe986178610a9f2fb948d4ce66bd5f3b29000b0d48da63caf", size = 46663994, upload-time = "2026-09-09T07:41:51.082Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/f0/6de27c7501210d537133bbde0ff07392254d0c2bad0df1d6e5c2ce446cd0/polars_runtime_compat-1.44.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:f5ace6115f09ad2d63c544e2ca90cbc7bb25525ffbd25fe248ef84202a170a74", size = 49499567, upload-time = "2026-09-09T07:41:56.471Z" },
+    { url = "https://files.pythonhosted.org/packages/57/24/677ed6cd7155f0a40e87f62d9675d55a6fb6ac8e337d58d8bca3f88386a3/polars_runtime_compat-1.44.2-cp310-abi3-win_amd64.whl", hash = "sha256:cc7d21970480e79b545e4bc1a9202af69e4a54767a793617c74be043594000e3", size = 51010851, upload-time = "2026-09-09T07:42:01.548Z" },
+    { url = "https://files.pythonhosted.org/packages/97/db/cc7035a808e07c4da6546c0097649fb0766a27eb66f7ad7d1366bca86b8c/polars_runtime_compat-1.44.2-cp310-abi3-win_arm64.whl", hash = "sha256:93ecaf4fbceebd044472ec42b701ad8a9081654db0bb43c321b7f4546465f777", size = 44208632, upload-time = "2026-09-09T07:42:06.089Z" },
 ]
 
 [[package]]
