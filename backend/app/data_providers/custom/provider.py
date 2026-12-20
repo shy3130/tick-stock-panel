@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+from tivelo_data._http_request import retry_after
 from tivelo_data.http import config as research_config
 from tivelo_data.http.client import DAILY_FIELDS, CheckedDailyClient
 
@@ -56,6 +57,45 @@ _REQUIRED = {
 _PCT_FRACTION_MAX = 0.31
 
 _PCT_COLUMNS = ("change_pct", "amplitude", "turnover_rate")
+
+# 429 限流退避: 上游(如 TdxSharp /api/adj_factor)过载时返回 429 + retry_after。
+# 单批最多按 retry_after 退避重试 N 次, 累计等待封顶, 仍失败交给上层隔离/汇总。
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+_RATE_LIMIT_DEFAULT_WAIT_S = 2.0
+_RATE_LIMIT_MIN_WAIT_S = 0.2
+_RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """429 响应给出建议等待秒数; 非 429 返回 None。
+
+    优先 Retry-After 头, 其次 JSON 响应体的 retry_after 字段(TdxSharp 只给 body),
+    都没有时用默认值; 避免旧行为 1s 硬重发把已过载的上游再次打满。
+    """
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 429:
+        return None
+    wait: float | None = None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw_header = headers.get("Retry-After")
+        if raw_header:
+            wait = retry_after(raw_header)
+    if wait is None:
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001 — 非 JSON 响应体
+            body = None
+        if isinstance(body, dict):
+            raw = body.get("retry_after")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+                wait = float(raw)
+            elif isinstance(raw, str):
+                wait = retry_after(raw)
+    if wait is None:
+        wait = _RATE_LIMIT_DEFAULT_WAIT_S
+    return min(max(wait, _RATE_LIMIT_MIN_WAIT_S), _RATE_LIMIT_MAX_SINGLE_WAIT_S)
 
 
 def _normalize_pct_units(
@@ -160,21 +200,40 @@ class GenericHTTPProvider(CheckedDailyClient):
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1,
         asset_type: str = "stock",
     ) -> list[dict]:
-        """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
+        """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
+
+        普通异常短退避(1s 起)最多重试 retries 次; 429 限流按 retry_after(响应头或
+        JSON body)退避, 独立配额: 最多 _RATE_LIMIT_MAX_RETRIES 次且累计等待不超过
+        _RATE_LIMIT_MAX_WAIT_S, 耗尽后照常抛出由上层隔离。
+        """
         scope = {cfg.asset_type_param: asset_type} if cfg.asset_type_param else None
-        last: Exception | None = None
-        for attempt in range(retries + 1):
+        ordinary = 0
+        rate_retries = 0
+        rate_waited = 0.0
+        while True:
             try:
                 return self._request_rows(
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time,
                     override_params=scope, override_body=scope,
                 )
             except Exception as e:  # noqa: BLE001
-                last = e
-                if attempt < retries:
-                    time.sleep(1.0 * (attempt + 1))
-        assert last is not None
-        raise last
+                wait = _rate_limit_wait(e)
+                if wait is not None:
+                    if (rate_retries >= _RATE_LIMIT_MAX_RETRIES
+                            or rate_waited + wait > _RATE_LIMIT_MAX_WAIT_S):
+                        raise
+                    rate_retries += 1
+                    rate_waited += wait
+                    logger.warning(
+                        "custom %s: 429 限流, 按 retry_after 等待 %.1fs 后重试(%d/%d)",
+                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES,
+                    )
+                    time.sleep(wait)
+                    continue
+                if ordinary >= retries:
+                    raise
+                ordinary += 1
+                time.sleep(1.0 * ordinary)
 
     def get_daily(
         self,
