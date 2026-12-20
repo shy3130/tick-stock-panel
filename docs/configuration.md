@@ -65,7 +65,7 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 **Modelflare** 预设会填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 
-**OpenDesign Go** 作为可选预设提供 OpenAI Chat Completions 兼容接口，选择后自动预置 `https://amr-link.open-design.ai/v1` 与默认示例模型 `deepseek-v4.1-flash`（可按账号可用模型修改）。在 [OpenDesign Go](https://go.open-design.ai/) 订阅并参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key 后填入测试并保存即可。
+**OpenDesign Go** 兼容 OpenAI Chat Completions。选择该预设后，系统会填入 `https://amr-link.open-design.ai/v1` 和示例模型 `deepseek-v4.1-flash`，可按账号权限更换模型。通过 [OpenDesign Go 合作伙伴专属链接](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a) 订阅后，参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key，填入后测试连接并保存。
 
 ```ini
 AI_PROVIDER=openai_compat              # openai_compat | ollama

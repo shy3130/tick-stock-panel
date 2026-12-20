@@ -55,6 +55,15 @@
   <strong><a href="https://console.x6.ai/register?code=tuSkEebA">专属链接注册，领 8 折、9 折优惠券&nbsp;→</a></strong>
 </p>
 
+<p id="opendesign-go" align="center">
+  <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="sponsored noopener noreferrer">
+    <img src="docs/sponsors/opendesign-go-logo.png" alt="OpenDesign Go" width="480">
+  </a><br>
+  <strong>合作伙伴 <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" rel="sponsored">OpenDesign Go</a></strong> · 用一个 API Key 调用 DeepSeek、Claude、GPT 等模型。<br>
+  在 TSP「设置 → AI 设置」中选择 OpenDesign Go，填入工作区 API Key 即可测试连接。<br>
+  <strong><a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" rel="sponsored">通过专属链接注册 OpenDesign Go&nbsp;→</a></strong>
+</p>
+
 ---
 
 <a id="project-scope"></a>
