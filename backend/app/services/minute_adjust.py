@@ -100,7 +100,7 @@ def _load_factor_frames(
         if positive_only:
             valid = fs.filter(pl.col("ex_factor").is_finite() & (pl.col("ex_factor") > 0))
             if valid.height != fs.height:
-                logger.warning("后复权忽略 %s 条非正或非有限除权因子", fs.height - valid.height)
+                logger.warning("复权忽略 %s 条非正或非有限除权因子", fs.height - valid.height)
             fs = valid
         fs = (
             fs.unique(subset=["symbol", "trade_date"])
@@ -125,7 +125,7 @@ def compute_ratio_pairs(
     """
     if asset_type == "index" or df.is_empty() or "datetime" not in df.columns:
         return pl.DataFrame(schema={"symbol": pl.String, "_d": pl.Date, "_ratio": pl.Float64})
-    fs, total = _load_factor_frames(Path(data_dir), asset_type)
+    fs, total = _load_factor_frames(Path(data_dir), asset_type, positive_only=True)
     pairs = df.select(pl.col("symbol"), pl.col("datetime").dt.date().alias("_d")).unique()
     if fs.is_empty():
         return pairs.with_columns(pl.lit(1.0).alias("_ratio"))
@@ -158,7 +158,7 @@ def apply_minute_adjustment(
     if not cols or "datetime" not in df.columns:
         return df
     pairs = compute_ratio_pairs(df, data_dir, asset_type)
-    if pairs.is_empty() or pairs["_ratio"].min() >= 1.0 - 1e-12:
+    if pairs.is_empty() or (pairs["_ratio"] - 1.0).abs().max() <= 1e-12:
         return df
     out = (
         df.with_columns(pl.col("datetime").dt.date().alias("_d"))

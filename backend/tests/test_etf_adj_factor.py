@@ -616,3 +616,338 @@ def test_etf_expansion_preserves_enriched_only_dates(etf_pipeline, monkeypatch):
     monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *_, **kw: bars.head(1))
     run_etf_history(repo, _capset(), start=BEFORE_SPLIT)
     assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])
+
+
+@pytest.mark.parametrize("raw_available", [True, False])
+def test_auto_repairs_stale_etf_even_with_same_factors_and_pull_off(etf_pipeline, monkeypatch, raw_available):
+    repo, bars, calls = etf_pipeline
+    monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: False)
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: pytest.fail("不应重新下载日K"))
+    if raw_available:
+        repo.append_etf_daily(bars)
+    stale = bars.with_columns(pl.col("close").alias("raw_close"))
+    repo.append_etf_enriched(stale)
+    repo.remember_prepared_daily("etf", stale)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    root = repo.store.data_dir
+    raw_before = {p: p.read_bytes() for p in (root / "kline_etf_daily").rglob("*.parquet")}
+    assert daily_pipeline._repair_etf_adjustments(repo, _capset()) == {"etf_repaired": 1}
+    assert calls[-1].date() == BEFORE_SPLIT
+    assert repo.get_prepared_daily("etf", [BANK]).is_empty()
+    frame = repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)
+    for field in ["open", "close", "high", "low"]:
+        assert frame[field].to_list() == pytest.approx([0.8885, 0.892])
+    assert frame["raw_close"].to_list() == pytest.approx([1.777, 0.892])
+    assert {p: p.read_bytes() for p in (root / "kline_etf_daily").rglob("*.parquet")} == raw_before
+    monkeypatch.setattr(repo, "append_etf_enriched", lambda *_: pytest.fail("已修复的价格不应再次改写"))
+    assert daily_pipeline._repair_etf_adjustments(repo, _capset()) == {"etf_repaired": 0}
+
+
+def test_manual_sync_uses_local_etfs_with_pull_off_even_after_interrupted_rebuild(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: False)
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars)
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise OSError("disk full")
+
+        patch.setattr(repo, "append_etf_enriched", interrupted)
+        with pytest.raises(OSError, match="disk full"):
+            daily_pipeline.run_adj_factor_sync(repo, _capset())
+    result = daily_pipeline.run_adj_factor_sync(repo, _capset())
+    assert result["adj_written"] == 0 and result["adj_factor_symbols"] == 1
+    assert [stamp.date() for stamp in calls] == [BEFORE_SPLIT] * 2
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+
+
+def test_scheduled_check_retries_busy_slot_and_refreshes_after_restoring_access(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars)
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
+    attempts = []
+
+    def track(fn, label):
+        attempts.append(label)
+        if len(attempts) == 1:
+            return False
+        fn(on_progress=None)
+        return True
+
+    monkeypatch.setattr(daily_pipeline, "_run_tracked", track)
+    monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: False)
+    for _ in range(3):
+        daily_pipeline._scheduled_etf_adjustment_repair(repo, CapabilitySet())
+    assert len(attempts) == 2 and not calls
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+    daily_pipeline._scheduled_etf_adjustment_repair(repo, _capset())
+    assert len(attempts) == 3 and len(calls) == 1
+
+
+def test_etf_bootstrap_saves_factors_and_empty_sync_cannot_undo_prices(etf_pipeline, monkeypatch):
+    from app.services import daily_bootstrap
+
+    repo, bars, _ = etf_pipeline
+    code = "510300.SH"
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [code], "name": ["沪深300ETF"]}))
+    bars = bars.with_columns(pl.lit(code).alias("symbol"))
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: bars)
+    klines = kline_sync.get_client().klines
+    monkeypatch.setattr(klines, "ex_factors", lambda *a, **kw: {code: [{"trade_date": SPLIT, "ex_factor": 1.1}]})
+    first = daily_bootstrap.ensure_history(repo, _capset(), code, "etf", BEFORE_SPLIT, LATEST)
+    minute = pl.DataFrame({"symbol": [code], "datetime": [datetime(2025, 7, 4, 15)], "close": [1.777]})
+    assert first["close"][0] == pytest.approx(1.777 / 1.1)
+    assert minute_adjust.apply_minute_adjustment(minute, repo.store.data_dir, "etf")["close"][0] == pytest.approx(1.777 / 1.1)
+    monkeypatch.setattr(klines, "ex_factors", lambda *a, **kw: {})
+    daily_pipeline.run_now(repo, _capset())
+    assert repo.get_etf_daily(code, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(1.777 / 1.1)
+
+
+def test_custom_partial_retries_only_missing_etfs_with_native_permission(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    other = pl.DataFrame({"symbol": [ETF], "trade_date": [SPLIT], "ex_factor": [1.1]})
+    monkeypatch.setattr(preferences, "get_adj_factor_provider", lambda: "custom")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr(custom, "get_provider", lambda *_: SimpleNamespace(get_adj_factors=lambda *a, **kw: other))
+    caps = CapabilitySet()
+    caps.grant(Cap.ADJ_FACTOR)
+    assert kline_sync.sync_adj_factor([ETF, BANK], repo, caps, asset_type="etf") == (1, [ETF])
+    assert not calls
+    assert kline_sync.sync_adj_factor(
+        [ETF, BANK], repo, _capset(), asset_type="etf",
+        start_time=datetime(2025, 7, 4, tzinfo=CN_TZ), end_time=daily_pipeline.cn_now(),
+    ) == (1, [BANK])
+    assert len(calls) == 1
+
+
+def test_expired_coverage_retries_an_older_missing_event(etf_pipeline, monkeypatch):
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars)
+    starts = []
+    first_day = datetime(2026, 12, 1, tzinfo=CN_TZ)
+
+    def partial(symbols, start_time, **kwargs):
+        starts.append(datetime.fromtimestamp(start_time / 1000, CN_TZ).date())
+        events = [{"trade_date": date(2026, 11, 29), "ex_factor": 1.03}]
+        if len(starts) > 1 and starts[-1] <= date(2026, 1, 5):
+            events.append({"trade_date": date(2026, 1, 5), "ex_factor": 1.02})
+        return {BANK: events}
+
+    monkeypatch.setattr(kline_sync.get_client().klines, "ex_factors", partial)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset(), first_day, first_day)
+    now = daily_pipeline.cn_now()
+    _, changed = index_sync.sync_etf_adj_factor([BANK], repo, _capset(), now, now)
+    assert starts == [BEFORE_SPLIT] * 2
+    assert changed == [BANK]
+
+
+def test_offline_cash_uses_confirmed_record_day_only(etf_pipeline, monkeypatch):
+    from app.services import etf_adjustment, etf_distributions
+
+    repo, bars, _ = etf_pipeline
+    code = "510300.SH"
+    repo.append_etf_daily(bars.with_columns(pl.lit(code).alias("symbol")))
+    event = {"record_date": BEFORE_SPLIT, "ex_date": SPLIT, "payment_date": LATEST, "dividend": "0.02"}
+    monkeypatch.setattr(etf_distributions, "cached_history", lambda *_: [event])
+    assert etf_adjustment.supplement_local(repo, [code], LATEST) == (1, [code])
+    factors = etf_adjustment.load_factors(repo.store.data_dir)
+    assert factors["ex_factor"].item() == pytest.approx(1.777 / 1.757)
+    assert etf_adjustment.supplement_local(repo, [code], LATEST) == (0, [])
+    event.update(ex_date=LATEST, record_date=LATEST)
+    assert etf_adjustment.supplement_local(repo, [code], LATEST) == (0, [])
+
+
+def test_minute_etf_consolidation_increases_historical_prices(tmp_path):
+    _write_factor(tmp_path, EX, 0.5)
+    minute = pl.DataFrame({
+        "symbol": [ETF] * 2, "datetime": [datetime(2026, 3, 2, 15), datetime(2026, 3, 3, 15)],
+        "close": [1.0, 2.01], "amount": [10.0, 20.1], "volume": [10, 10],
+    })
+    adjusted = minute_adjust.apply_minute_adjustment(minute, tmp_path, "etf")
+    assert adjusted["close"].to_list() == pytest.approx([2.0, 2.01])
+    assert adjusted["amount"].to_list() == pytest.approx([20.0, 20.1])
+    assert adjusted["volume"].to_list() == [10, 10]
+
+
+def test_upgrade_without_saved_factors_retains_old_adjustment_only_on_same_bars(etf_pipeline, monkeypatch):
+    from app.indicators.pipeline import recompute_daily_symbols
+
+    repo, bars, _ = etf_pipeline
+    code = "510300.SH"
+    bars = bars.with_columns(pl.lit(code).alias("symbol"))
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [code], "name": ["沪深300ETF"]}))
+    repo.append_etf_daily(bars.head(1))
+    old = bars.head(1).with_columns(
+        pl.col("close").alias("raw_close"),
+        *[pl.col(c) / 1.1 for c in ("open", "high", "low", "close")],
+    )
+    repo.append_etf_enriched(old)
+    monkeypatch.setattr(kline_sync.get_client().klines, "ex_factors", lambda *a, **kw: {})
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: bars)
+    daily_pipeline.run_now(repo, _capset())
+    assert repo.get_etf_daily(code, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([1.777 / 1.1, 0.892])
+    recompute_daily_symbols(repo, "etf", start=BEFORE_SPLIT, symbols=[code])
+    frame = repo.get_etf_daily(code, BEFORE_SPLIT, LATEST)
+    assert frame["open"].to_list() == pytest.approx([1.777 / 1.1, 0.892])
+    assert frame["raw_close"].to_list() == pytest.approx([1.777, 0.892])
+
+
+def test_legacy_index_directory_original_prices_migrate_without_touching_index(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
+    repo.append_index_daily(pl.concat([bars, bars.with_columns(pl.lit("000001.SH").alias("symbol"))]))
+    repo.append_index_enriched(bars)
+    root = repo.store.data_dir
+    initial = {p: p.read_bytes() for p in root.glob("kline_index_*/*/*.parquet")}
+    assert daily_pipeline._repair_etf_adjustments(repo, _capset()) == {"etf_repaired": 1}
+    assert calls[0].date() == BEFORE_SPLIT
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])
+    assert {p: p.read_bytes() for p in root.glob("kline_index_*/*/*.parquet")} == initial
+    assert pl.read_parquet(root / "kline_etf_enriched" / f"date={BEFORE_SPLIT}" / "part.parquet")["symbol"].to_list() == [BANK]
+
+
+def test_missing_data_provider_does_not_turn_unverified_gap_into_split(etf_pipeline, monkeypatch):
+    repo, bars, _ = etf_pipeline
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
+    code = "510300.SH"
+    bars = bars.with_columns(pl.lit(code).alias("symbol"))
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars)
+    result = daily_pipeline._repair_etf_adjustments(repo, CapabilitySet())
+    assert result["etf_repaired"] == 0
+    assert repo.get_etf_daily(code, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([1.777, 0.892])
+
+
+@pytest.mark.parametrize("factor", [0.0, -2.0, float("nan"), float("inf")])
+def test_invalid_etf_factors_never_replace_originals(etf_pipeline, monkeypatch, factor):
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
+    before = path.read_bytes()
+    monkeypatch.setattr(kline_sync.get_client().klines, "ex_factors",
+                        lambda *a, **kw: {BANK: [{"trade_date": SPLIT, "ex_factor": factor}]})
+    with pytest.raises(ProviderRequestError, match="无效"):
+        index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    assert path.read_bytes() == before
+
+
+def test_background_job_updates_open_daily_chart_and_notifies_only_once(etf_pipeline, tmp_path, monkeypatch):
+    from contextlib import nullcontext
+
+    from app.services import pipeline_jobs
+
+    repo, _, calls = etf_pipeline
+    bars = pl.concat([_bar(BEFORE_SPLIT, 1.777), _bar(SPLIT, 0.894)]).with_columns(pl.lit(BANK).alias("symbol"))
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars.with_columns(pl.col("close").alias("raw_close")))
+    jobs = pipeline_jobs.JobStore(store_dir=tmp_path / "jobs")
+    monkeypatch.setattr(pipeline_jobs, "job_store", jobs)
+    monkeypatch.setattr(preferences, "get_pipeline_pull_etf", lambda: False)
+    app = FastAPI()
+    app.state.repo = repo
+    app.state.capabilities = _capset()
+    events = []
+    app.state.quote_service = SimpleNamespace(
+        paused=nullcontext, notify_data_updated=events.append,
+        notify_daily_integrity_updated=lambda assets, data_changed: events.append((assets, data_changed)),
+    )
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: app.state)
+    app.include_router(kline.router)
+    params = {"symbol": BANK, "start_date": str(BEFORE_SPLIT), "end_date": str(SPLIT)}
+    with TestClient(app) as client:
+        def daily(compact):
+            response = client.get("/api/kline/daily", params={**params, "compact": compact})
+            assert response.status_code == 200
+            return response.json()["rows"]
+
+        assert daily(True)[0]["close"] == 1.777
+        for _ in range(2):
+            daily_pipeline._scheduled_etf_adjustment_repair(repo, CapabilitySet())
+        assert len(calls) == len(jobs.list_recent()) == 1
+        assert jobs.list_recent()[0]["status"] == "succeeded"
+        assert events == ["minute", (["etf"], True), "daily"]
+        for compact in (True, False):
+            rows = daily(compact)
+            assert [row["raw_close"] for row in rows] == pytest.approx([1.777, 0.894])
+            assert [row["close"] for row in rows] == pytest.approx([0.8885, 0.894])
+
+
+def test_etf_parallel_single_merges_keep_batch_coverage(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "adj_factor_etf" / "all.parquet"
+    metadata = {"etf_scope": "existing", "etf_from": "2025-01-01", "etf_through": "2026-12-15"}
+
+    def merge(code, meta=None):
+        row = pl.DataFrame({"symbol": [code], "trade_date": [SPLIT], "ex_factor": [2.0]})
+        return kline_sync._merge_adj_factor_store(path, row, metadata=meta)
+
+    merge(BANK, metadata)
+    extra = ["510300.SH", ETF, "510050.SH", "510500.SH"]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert list(pool.map(merge, extra)) == [(1, [code]) for code in extra]
+    stored = pl.read_parquet(path)
+    assert sorted(stored["symbol"]) == sorted([BANK, *extra])
+    assert pl.read_parquet_metadata(path).items() >= metadata.items()
+
+
+def test_interrupted_etf_reprice_resumes_on_pipeline_day_without_bars(etf_pipeline, monkeypatch):
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    monkeypatch.setattr(kline_sync, "sync_daily_batch", lambda *a, **kw: pl.DataFrame())
+    result = daily_pipeline.run_now(repo, _capset())
+    assert result["etf_daily_rows"] == result["etf_adj_factor_symbols"] == 0
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"].to_list() == pytest.approx([0.8885, 0.892])
+
+
+def test_partial_provider_failure_repairs_from_local_but_retries_online(etf_pipeline, monkeypatch):
+    repo, bars, calls = etf_pipeline
+    repo.append_etf_daily(bars)
+    repo.append_etf_enriched(bars)
+    monkeypatch.setattr(daily_pipeline, "_get_app_state", lambda: None)
+
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(kline_sync.get_client().klines, "ex_factors", offline)
+        with pytest.raises(ProviderRequestError, match="获取失败"):
+            daily_pipeline._repair_etf_adjustments(repo, _capset())
+    assert repo.get_etf_daily(BANK, BEFORE_SPLIT, LATEST)["close"][0] == pytest.approx(0.8885)
+    assert daily_pipeline._repair_etf_adjustments(repo, _capset()) == {"etf_repaired": 0}
+    assert calls[-1].date() == BEFORE_SPLIT
+
+
+def test_etf_same_date_conflict_is_rejected_before_publish(tmp_path):
+    path = tmp_path / "adj_factor_etf" / "all.parquet"
+    conflicting = pl.DataFrame({"symbol": [BANK, BANK], "trade_date": [SPLIT, SPLIT], "ex_factor": [2.0, 3.0]})
+    with pytest.raises(ProviderRequestError, match="冲突"):
+        kline_sync._merge_adj_factor_store(path, conflicting)
+    assert not path.exists()
+    identical = conflicting.with_columns(pl.lit(2.0).alias("ex_factor"))
+    assert kline_sync._merge_adj_factor_store(path, identical) == (1, [BANK])
+
+
+def test_etf_repair_rejects_linked_history_destination(etf_pipeline, tmp_path, monkeypatch):
+    from app.services import etf_adjustment
+
+    repo, bars, _ = etf_pipeline
+    repo.append_etf_daily(bars)
+    index_sync.sync_etf_adj_factor([BANK], repo, _capset())
+    elsewhere = tmp_path / "other"
+    elsewhere.mkdir()
+    link = tmp_path / "kline_etf_enriched" / f"date={BEFORE_SPLIT}"
+    link.parent.mkdir(exist_ok=True)
+    try:
+        link.symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("当前平台不允许创建目录链接")
+    with pytest.raises(ValueError, match="链接"):
+        etf_adjustment.reconcile(repo, [BANK])
+    assert not list(elsewhere.iterdir())

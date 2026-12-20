@@ -12,6 +12,7 @@ import hashlib
 import json
 import logging
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -686,7 +687,45 @@ def _align_adj_factor_frame(df: pl.DataFrame) -> pl.DataFrame:
     return df.select(["symbol", "trade_date", "ex_factor", *ADJ_DETAIL_COLS])
 
 
+_factor_write_lock = threading.Lock()
+
+
 def _merge_adj_factor_store(
+    out: Path, new_data: pl.DataFrame, *, metadata: dict[str, str] | None = None,
+    missing_only: bool = False,
+) -> tuple[int, list[str]]:
+    if new_data.is_empty():
+        return 0, []
+    if out.parent.name != "adj_factor_etf":
+        return _write_merged_factors(out, new_data, metadata=metadata)
+    new_data = _align_adj_factor_frame(new_data)
+    keys = ["symbol", "trade_date"]
+    invalid = (
+        pl.col("trade_date").is_null() | pl.col("symbol").is_null()
+        | ~pl.col("ex_factor").is_finite() | (pl.col("ex_factor") <= 0)
+    )
+    if new_data.filter(invalid.fill_null(True)).height:
+        raise ProviderRequestError("ETF 除权因子无效，已保留原数据")
+    if new_data.group_by(keys).agg(pl.col("ex_factor").n_unique()).filter(pl.col("ex_factor") > 1).height:
+        raise ProviderRequestError("ETF 同日除权因子冲突，已保留原数据")
+    new_data = new_data.unique(subset=keys, keep="last")
+    # 单只按需补齐可并发。只串行化小因子表的读改写，不持锁取数或扫描日K。
+    with _factor_write_lock:
+        if out.is_symlink() or out.parent.is_symlink():
+            raise ValueError("ETF 因子路径不能是符号链接")
+        if out.exists():
+            # 单只或离线补齐不能覆盖整批的增量范围，也不能替整批推进进度。
+            if metadata is None:
+                metadata = {k: v for k, v in pl.read_parquet_metadata(out).items() if k.startswith("etf_")}
+            if missing_only:
+                stored = pl.read_parquet(out, columns=keys, glob=False).with_columns(pl.col("trade_date").cast(pl.Date))
+                new_data = new_data.join(stored, on=keys, how="anti")
+        if new_data.is_empty():
+            return 0, []
+        return _write_merged_factors(out, new_data, metadata=metadata)
+
+
+def _write_merged_factors(
     out: Path, new_data: pl.DataFrame, *, metadata: dict[str, str] | None = None,
 ) -> tuple[int, list[str]]:
     """合并写入 adj_factor 的 all.parquet, 返回 (新增行数, 因子发生变化的 symbol 列表)。
@@ -705,6 +744,8 @@ def _merge_adj_factor_store(
         _atomic_write_parquet(new_data.sort(["symbol", "trade_date"]), out, metadata=metadata)
         return new_data.height, sorted(new_data["symbol"].unique().to_list())
     existing = pl.read_parquet(out, glob=False)
+    if out.parent.name == "adj_factor_etf":
+        existing = existing.with_columns(pl.col("trade_date").cast(pl.Date), pl.col("ex_factor").cast(pl.Float64))
     before = existing.height
     # ex_factor 变化判定 (明细回填不算): 与存量按 (symbol, trade_date) 对齐,
     # 旧值缺失 (新事件) 或值差超容差即视为变化。
@@ -741,6 +782,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
         return 0, []
 
     provider_name = preferences.get_adj_factor_provider()
+    partial = pl.DataFrame()
     if provider_name != "tickflow":
         from app.data_providers import custom as custom_sources
         if custom_sources.provider_has_dataset(provider_name, "adj_factor"):
@@ -765,14 +807,19 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
             else:
                 if asset_type == "etf" and not new_data["symbol"].is_in(symbols).all():
                     raise ProviderRequestError("除权因子源返回了未请求的 ETF 标的")
-                factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
-                added, affected = _merge_adj_factor_store(
-                    repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,
-                )
-                return added, affected
+                missing = sorted(set(symbols) - set(new_data["symbol"])) if asset_type == "etf" else []
+                if not missing or not capset.has_native(Cap.ADJ_FACTOR):
+                    factor_dir = "adj_factor_etf" if asset_type == "etf" else "adj_factor"
+                    return _merge_adj_factor_store(
+                        repo.store.data_dir / factor_dir / "all.parquet", new_data, metadata=metadata,
+                    )
+                # 部分返回与整批为空同样处理。兜底失败时整批不发布。
+                partial, symbols = new_data, missing
         # 自定义源未配置 adj_factor → 回退 TickFlow
 
-    if not capset.has(Cap.ADJ_FACTOR):
+    if not capset.has(Cap.ADJ_FACTOR) or (
+        asset_type == "etf" and provider_name != "tickflow" and not capset.has_native(Cap.ADJ_FACTOR)
+    ):
         _log_cap_unavailable("adj_factor", "除权因子同步")
         return 0, []
 
@@ -793,7 +840,7 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
         sdk_kwargs["end_time"] = _datetime_to_ms(end_time)
 
     chunks = chunked(symbols, limit.batch)
-    all_dfs: list[pl.DataFrame] = []
+    all_dfs: list[pl.DataFrame] = [partial] if not partial.is_empty() else []
     failed_syms: list[str] = []
 
     for i, chunk in enumerate(chunks):
@@ -802,6 +849,8 @@ def sync_adj_factor(symbols: list[str], repo: KlineRepository,
             raw = _sdk_call_with_deadline(lambda chunk=chunk: tf.klines.ex_factors(chunk, **sdk_kwargs))
             normalized = _normalize_adj_factor(raw)
             if not normalized.is_empty():
+                if asset_type == "etf" and not normalized["symbol"].is_in(chunk).all():
+                    raise ProviderRequestError("除权因子源返回了未请求的 ETF 标的")
                 all_dfs.append(normalized)
             logger.debug("adj_factor chunk %d/%d: %d symbols", i + 1, len(chunks), len(chunk))
         except SDKCallTimeoutError as e:
@@ -1528,7 +1577,9 @@ def fetch_adj_factor_single(
             )
             if not frame.is_empty() or asset_type != "etf":
                 return frame
-    if capset is not None and not capset.has(Cap.ADJ_FACTOR):
+    if capset is not None and (not capset.has(Cap.ADJ_FACTOR) or (
+        asset_type == "etf" and provider_name != "tickflow" and not capset.has_native(Cap.ADJ_FACTOR)
+    )):
         return pl.DataFrame()
     tf = get_client()
     try:

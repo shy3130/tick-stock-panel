@@ -7,9 +7,9 @@ from datetime import date, datetime, time, timedelta
 import polars as pl
 
 from app.indicators.pipeline import compute_enriched
-from app.market_time import CN_TZ
+from app.market_time import CN_TZ, cn_today
 from app.parquet import parquet_glob
-from app.services import kline_sync
+from app.services import etf_adjustment, kline_sync
 from app.services.data_integrity import invalid_daily_rows
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError, shared_heavy_job_limiter
 from app.services.shared_work import SharedWork, WorkBusyError
@@ -69,6 +69,19 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     factors = pl.DataFrame()
     if asset_type != "index":
         factors = kline_sync.fetch_adj_factor_single(symbol, asset_type=asset_type, capset=capset, strict=True)
+    root = repo.store.data_dir
+    if asset_type == "etf":
+        if source != kline_sync.preferences.data_source_stamp():
+            raise WorkBusyError("数据源配置已变化，请重新补齐")
+        if not factors.is_empty():
+            if not factors["symbol"].eq(symbol).all():
+                raise kline_sync.ProviderRequestError("除权因子源返回了未请求的 ETF 标的")
+            kline_sync._merge_adj_factor_store(root / "adj_factor_etf" / "all.parquet", factors)
+        etf_adjustment.supplement_local(repo, [symbol], cn_today(), raw)
+        factors = etf_adjustment.load_factors(root)
+        if not factors.is_empty():
+            factors = factors.filter(pl.col("symbol") == symbol)
+            repo.refresh_view("adj_factor_etf", parquet_glob(root / "adj_factor_etf"))
     instruments = repo.get_instruments() if asset_type == "stock" else None
     enriched = compute_enriched(raw, factors=factors, instruments=instruments)
     if enriched.is_empty():
@@ -80,7 +93,6 @@ def _ensure_history(repo, capset, symbol: str, asset_type: str, start: date, end
     daily_table = {"stock": "kline_daily", "etf": "kline_etf_daily", "index": "kline_index_daily"}[asset_type]
     enriched_table = {"stock": "kline_enriched", "etf": "kline_etf_enriched", "index": "kline_index_enriched"}[asset_type]
     enriched_folder = "kline_daily_enriched" if asset_type == "stock" else enriched_table
-    root = repo.store.data_dir
     repo.refresh_view(daily_table, parquet_glob(root / daily_table))
     repo.refresh_view(enriched_table, parquet_glob(root / enriched_folder))
     repo.remember_prepared_daily(asset_type, enriched)

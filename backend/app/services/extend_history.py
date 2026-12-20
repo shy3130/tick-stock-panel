@@ -233,7 +233,7 @@ def run_etf_history(
     from app.indicators.pipeline import recompute_daily_symbols
     from app.market_time import CN_TZ, cn_now
     from app.repository import enriched_partition_dates
-    from app.services import data_integrity, index_sync, preferences
+    from app.services import data_integrity, etf_adjustment, index_sync, preferences
     from app.services.screener import ScreenerService
 
     emit = on_progress or _noop
@@ -313,6 +313,7 @@ def run_etf_history(
             raise ValueError("指定区间没有返回 ETF 日K，请检查数据源的 ETF 支持及历史范围")
         # 早期事件会改变现有价格。重算整段，覆盖上次中断后已入库但尚未发布的因子。
         emit("sync_etf", 75, "重算 ETF 复权日K和指标")
+        etf_adjustment.supplement_local(repo, symbols, today)
         recompute_daily_symbols(
             repo, "etf", start=ETF_HISTORY_START, symbols=symbols, preserve_missing=True,
             on_batch_done=progress("重算 ETF", 75, 24),
