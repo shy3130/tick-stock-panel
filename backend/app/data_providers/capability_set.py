@@ -41,6 +41,11 @@ class CapabilitySet:
 
     def __init__(self, caps: dict[Cap, CapabilityLimits] | None = None) -> None:
         self._caps: dict[Cap, CapabilityLimits] = dict(caps or {})
+        self._native = frozenset(self._caps)
+
+    def has_native(self, cap: Cap) -> bool:
+        """仅探测时的原生能力。插件补授不能授权向原生服务发出兜底请求。"""
+        return cap in self._native
 
     def has(self, cap: Cap) -> bool:
         return cap in self._caps

@@ -65,7 +65,7 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 **Modelflare** 预设会填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 
-**OpenDesign Go** 作为可选预设提供 OpenAI Chat Completions 兼容接口，选择后自动预置 `https://amr-link.open-design.ai/v1` 与默认示例模型 `deepseek-v4.1-flash`（可按账号可用模型修改）。在 [OpenDesign Go](https://go.open-design.ai/) 订阅并参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key 后填入测试并保存即可。
+**OpenDesign Go** 兼容 OpenAI Chat Completions。选择该预设后，系统会填入 `https://amr-link.open-design.ai/v1` 和示例模型 `deepseek-v4.1-flash`，可按账号权限更换模型。通过 [OpenDesign Go 合作伙伴专属链接](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a) 订阅后，参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key，填入后测试连接并保存。
 
 ```ini
 AI_PROVIDER=openai_compat              # openai_compat | ollama
@@ -120,7 +120,11 @@ DATA_DIR=./data       # Parquet / DuckDB 数据存储目录
 - **指定起点** 从选定日期更新至今天。同一标的同一天的数据按本次返回值更新，适合补充已有日期范围内的新标的。
 - **全部历史** 从 1990-01-01 请求至今天。实际覆盖取决于当前 ETF 列表、上市日、数据源和权限。列表为空时先获取标的。已退市且不在列表中的 ETF 不会自动加入。
 
-任务先暂存日 K，检查返回的标的和行情，再按本地完整历史补除权因子、重算复权价格和指标。没有可用因子源时只能使用本地已有因子。取数阶段失败或取消时不会写入新日 K。写入或重算阶段中断时可用「指定起点」重跑原区间。任务记录会显示实际最早日期、交易日数和本次返回的标的数。
+任务先暂存日 K，检查返回的标的和行情，再按本地完整历史补除权因子、重算复权价格和指标。取数阶段失败或取消时不会写入新日 K。写入或重算阶段中断时可用「指定起点」重跑原区间。任务记录会显示实际最早日期、交易日数和本次返回的标的数。
+
+升级后，后台会自动核对已有 ETF 历史。即使关闭 ETF 自动下载，核对任务和「全历史同步除权因子」也会检查本地已有的 ETF。核对任务通过当前因子源查询除权事件，不重新下载日 K。任务会比对原始价和前复权价，只更新需要修复的图表记录。上次只写入因子就中断时，重试也能修复旧价格。
+
+在线因子缺失时，程序会保留已有因子，并尝试用已核实的拆分公告和本地已同步的分红折算明细补齐。现金分红需要登记日原始收盘价。若缺少可靠依据，程序保留原有价格，不根据价格跳空猜测折算比例。
 
 盘后自动同步首次仍默认请求最近 365 个自然日。指数和 ETF 分开执行，任一阶段失败会在日志中标明。分钟 K 同步池包含股票及自选中的 ETF。**分钟 K → 同步与获取** 中可查看 ETF 分钟覆盖范围，清空时只删除选中的一种资产，默认选中股票。
 

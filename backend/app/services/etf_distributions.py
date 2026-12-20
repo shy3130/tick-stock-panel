@@ -22,6 +22,18 @@ _write_lock = Lock()
 _SSE = "https://www.sse.com.cn/disclosure/fund/announcement/c/new/"
 # 除权日、完整比例、持有人尾数规则、公告。停牌或上市前折算另用因子核实生效日。
 _NOTICES = {
+    ("512800.SH", "2025-07-04"): (
+        "2025-07-07",
+        "2",
+        None,
+        _SSE + "2025-07-07/512800_20250707_PJ9L.pdf",
+    ),
+    ("588200.SH", "2026-07-20"): (
+        "2026-07-21",
+        "3",
+        None,
+        "https://money.finance.sina.com.cn/fund/go.php/vAkFundInfo_JJGKXX/q/5387435.phtml",
+    ),
     ("512760.SH", "2026-03-26"): (
         "2026-03-27",
         "2",
@@ -352,6 +364,16 @@ def _announced_splits(symbol, until):
     for (code, stamp), (effective, ratio, _, _) in _NOTICES.items():
         if code == symbol and effective and date.fromisoformat(effective) <= until:
             yield dict(record_date=date.fromisoformat(stamp), quantity_ratio=ratio)
+
+
+def local_price_events(root, symbol, until):
+    """只用已缓存明细和有明确除权日的公告，不触发联网或改变分红设置。"""
+    cached = _keyed(symbol, cached_history(root, symbol) or [])
+    notices = _keyed(symbol, _announced_splits(symbol, until))
+    for row in _merge(symbol, cached, notices).values():
+        day = row.get("ex_date")
+        if day and day <= until and not row.get("unconfirmed"):
+            yield row
 
 
 def history_for_run(root, symbol, public, until):

@@ -10,7 +10,7 @@ import gc
 import hashlib
 import logging
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,7 +23,7 @@ from app.indicators.pipeline import compute_enriched
 from app.market_time import CN_TZ, cn_now
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.repository import KlineRepository
-from app.services import kline_sync, preferences
+from app.services import etf_adjustment, kline_sync, preferences
 from app.tickflow.client import get_client
 
 logger = logging.getLogger(__name__)
@@ -463,11 +463,7 @@ def sync_and_persist_index_daily(
 
 
 def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
-    factor_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
-    if not factor_path.exists():
-        return pl.DataFrame()
-    # 文件损坏不能当作无除权事件，否则会把已复权的历史覆盖为原价。
-    return pl.read_parquet(factor_path, glob=False)
+    return etf_adjustment.load_factors(repo.store.data_dir)
 
 
 def etf_adj_factor_window_start(
@@ -515,7 +511,11 @@ def sync_etf_adj_factor(
     root = repo.store.data_dir
     end_time = end_time or cn_now()
     earliest = start_time.date() if start_time else end_time.date()
-    for table in ("kline_etf_daily", "kline_etf_enriched"):
+    tables = ["kline_etf_daily", "kline_etf_enriched"]
+    if start_time is None:
+        # 手动核对与升级补查也覆盖尚未从指数目录分出的 ETF。
+        tables.extend(("kline_index_daily", "kline_index_enriched"))
+    for table in tables:
         for part in (root / table).glob("date=*"):
             try:
                 day = date.fromisoformat(part.name[5:])
@@ -525,15 +525,22 @@ def sync_etf_adj_factor(
                 earliest = day
     # 范围与因子同文件原子发布。切换数据源或标的池后不能沿用旧范围。
     provider = preferences.get_adj_factor_provider()
-    scope = hashlib.sha256("\n".join([provider, *sorted(symbols)]).encode()).hexdigest()
+    scope = hashlib.sha256("\n".join([
+        "v2", provider, str(capset.has_native(Cap.ADJ_FACTOR)), *sorted(symbols),
+    ]).encode()).hexdigest()
     history_start = datetime.combine(earliest, datetime.min.time(), CN_TZ)
     start = history_start
-    if start_time:
-        window = etf_adj_factor_window_start(
-            root / "adj_factor_etf" / "all.parquet", history_start, scope=scope,
-        )
-        start = min(window, datetime.combine(start_time.date(), datetime.min.time(), CN_TZ))
-    return kline_sync.sync_adj_factor(
+    path = root / "adj_factor_etf" / "all.parquet"
+    last_full = date.min
+    if start_time and path.exists():
+        meta = pl.read_parquet_metadata(path)
+        with suppress(KeyError, ValueError):
+            last_full = date.fromisoformat(meta["etf_full"])
+        # 稀疏结果无法区分“没有事件”和“源漏报”。定期从头核对，不让 15 天增量窗口永久遮住旧事件。
+        if timedelta(0) <= end_time.date() - last_full < timedelta(days=7):
+            window = etf_adj_factor_window_start(path, history_start, scope=scope)
+            start = min(window, datetime.combine(start_time.date(), datetime.min.time(), CN_TZ))
+    added, changed = kline_sync.sync_adj_factor(
         symbols,
         repo,
         capset,
@@ -545,8 +552,11 @@ def sync_etf_adj_factor(
             "etf_scope": scope,
             "etf_from": earliest.isoformat(),
             "etf_through": end_time.date().isoformat(),
+            "etf_full": (end_time.date() if start == history_start else last_full).isoformat(),
         },
     )
+    local_added, local_changed = etf_adjustment.supplement_local(repo, symbols, end_time.date())
+    return added + local_added, sorted(set(changed).union(local_changed))
 
 
 def _publish_etf_history(
@@ -561,23 +571,15 @@ def _publish_etf_history(
     if not factors.is_empty():
         factors = factors.filter(pl.col("symbol").is_in(symbols))
     # ETF 不套用个股涨跌停、连板和股本规则。
-    repo.append_etf_enriched(compute_enriched(hist, factors=factors, instruments=None))
+    enriched = compute_enriched(hist, factors=factors, instruments=None)
+    repo.append_etf_enriched(etf_adjustment.retain_adjusted_prices(repo.store.data_dir, enriched, factors))
 
 
 def recompute_etf_history(
     repo: KlineRepository, symbols: list[str], on_chunk_done: Callable[[int, int], None] | None = None,
 ) -> None:
     """仅因子变化、没有新行情时，用本地原始日K分批重算。"""
-    if not symbols:
-        return
-    factors = _load_etf_factors(repo)
-    chunks = chunked(symbols, preferences.get_index_daily_batch_size())
-    for i, chunk in enumerate(chunks, 1):
-        _publish_etf_history(repo, chunk, factors)
-        if on_chunk_done:
-            on_chunk_done(i, len(chunks))
-    repo.invalidate_enriched_asset("etf")
-    repo.refresh_index_views()
+    etf_adjustment.reconcile(repo, symbols, on_chunk_done)
 
 
 def sync_and_persist_etf_daily(
@@ -613,6 +615,7 @@ def sync_and_persist_etf_daily(
 
     factors = _load_etf_factors(repo)
     pending = set(affected_symbols or ()).intersection(symbols)
+    prices_changed = bool(pending)
 
     # 按所有批次中最新的日期做下次增量起点。先暂存整轮，避免部分成功后漏补失败批次。
     folder = repo.store.data_dir / "kline_etf_daily"
@@ -650,10 +653,17 @@ def sync_and_persist_etf_daily(
     with _daily_staging(repo.store.data_dir, "etf") as (paths, stage):
         try:
             rows = fetch(stage)
+            # 上次可能在因子发布后、日K重算前退出。即使今天停牌，也需核对价格。
+            pending.update(symbols)
             for i, path in enumerate(paths, 1):
                 raw = pl.read_parquet(path, glob=False)
                 frame_symbols = raw["symbol"].unique().to_list()
                 repo.append_etf_daily(raw)
+                # 本批可能刚补到分红登记日的原始收盘价。
+                _, local_changed = etf_adjustment.supplement_local(repo, frame_symbols, end_time.date(), raw)
+                if local_changed:
+                    prices_changed = True
+                    factors = _load_etf_factors(repo)
                 _publish_etf_history(repo, frame_symbols, factors, raw)
                 pending.difference_update(frame_symbols)
                 if on_chunk_done:
@@ -662,10 +672,9 @@ def sync_and_persist_etf_daily(
             # 因子先于日K拉取，失败、停牌或缺行情时也要重算已变更标的，避免下次增量漏掉。
             if pending:
                 recompute_etf_history(repo, sorted(pending), on_chunk_done)
-            else:
-                if affected_symbols:
-                    repo.invalidate_enriched_asset("etf")
-                repo.refresh_index_views()
+            if prices_changed:
+                repo.invalidate_enriched_asset("etf")
+            repo.refresh_index_views()
         if coverage and coverage.get("received"):
             since = end_time.date() - _GAP_LOOKBACK if retry_gaps else start_time.date()
             _report_daily_gaps(coverage, _daily_gaps(folder, symbols, since, end_time.date()))

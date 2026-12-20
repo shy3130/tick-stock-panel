@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from datetime import date as _date
@@ -27,7 +28,7 @@ from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob
 from app.repository import KlineRepository
-from app.services import index_sync, instrument_sync, kline_sync
+from app.services import etf_adjustment, index_sync, instrument_sync, kline_sync
 from app.services import preferences as _prefs
 from app.tickflow.pools import get_pool
 
@@ -639,6 +640,10 @@ def run_now(
                     etf_adj_symbols = len(affected_etfs)
                     _invalidate("storage")
                     emit("sync_etf", 89, f"ETF 除权因子完成,{etf_adj_symbols} 只")
+                elif etf_symbols:
+                    _, affected_etfs = etf_adjustment.supplement_local(repo, etf_symbols, today)
+                    etf_adj_symbols = len(affected_etfs)
+                    emit("sync_etf", 89, "无可用在线因子源，使用本地因子和已核实的 ETF 公告")
 
                 def _etf_chunk(cur: int, tot: int) -> None:
                     emit("sync_etf", 89, f"ETF 日K批次 {cur}/{tot}",
@@ -893,7 +898,7 @@ def run_adj_factor_sync(
     """独立同步除权因子(数据页单独按钮)。
 
     与盘后管道 Step 1.5 的差异: 管道只拉日K范围或 15 天兜底窗口;
-    这里按本地日K起点拉取个股及已启用的 ETF 历史 —— 用于切换数据源后的因子修复、
+    这里按本地日K起点拉取个股及本地已有的 ETF 历史 —— 用于切换数据源后的因子修复、
     以及事件明细列扩表后的存量回填 (明细回填不改变 ex_factor,
     sync_adj_factor 的变化判定不会因此触发 enriched 重算)。
 
@@ -916,10 +921,10 @@ def run_adj_factor_sync(
 
     emit("resolve_universe", 5, "解析标的池…")
     universe = _resolve_universe(capset, repo)
-    etfs: set[str] = set()
-    if _prefs.get_pipeline_pull_etf() and any((repo.store.data_dir / "kline_etf_daily").glob("date=*")):
-        etfs = repo.get_etf_symbol_set()
-        universe = [symbol for symbol in universe if symbol not in etfs]
+    etfs = etf_adjustment.local_symbols(repo)
+    if etfs:
+        etf_set = set(etfs)
+        universe = [symbol for symbol in universe if symbol not in etf_set]
     emit("resolve_universe", 10, f"标的池规模:{len(universe) + len(etfs)} 只")
 
     def _adj_chunk_progress(cur: int, tot: int) -> None:
@@ -978,13 +983,15 @@ def run_adj_factor_sync(
         written_adj += added
         _refresh_single_view(repo, "adj_factor_etf")
         _invalidate("storage")
-        if changed:
-            def _etf_recompute(cur: int, tot: int) -> None:
-                emit("compute_enriched", 98, f"ETF 前复权重算 {cur}/{tot}", skip_log=cur < tot)
 
-            affected.extend(changed)
-            index_sync.recompute_etf_history(repo, changed, _etf_recompute)
+        def _etf_recompute(cur: int, tot: int) -> None:
+            emit("compute_enriched", 98, f"ETF 前复权核对 {cur}/{tot}", skip_log=cur < tot)
+
+        repaired = etf_adjustment.reconcile(repo, etfs, _etf_recompute)
+        affected.extend(sorted(set(changed).union(repaired)))
+        if repaired:
             _invalidate("etf_enriched")
+            emit("compute_enriched", 99, f"已修复 {len(repaired)} 只 ETF 的历史价格")
 
     emit("done", 100, "完成")
     return {
@@ -1374,6 +1381,69 @@ def _register_review_job(scheduler, repo, hour: int, minute: int) -> None:
     )
 
 
+def _repair_etf_adjustments(repo: KlineRepository, capset: CapabilitySet, on_progress=None) -> dict:
+    """升级或恢复权限后核对本地历史，不下载 ETF 日K，不改变自动拉取偏好。"""
+    emit = on_progress or _noop
+    emit("sync_adj", 2, "检查本地 ETF 历史")
+    symbols = etf_adjustment.local_symbols(repo)
+    if not symbols:
+        return {"etf_repaired": 0}
+    now = cn_now()
+    qs = getattr(_get_app_state(), "quote_service", None)
+    request_error = None
+    try:
+        if capset.has(Cap.ADJ_FACTOR) or _prefs.get_adj_factor_provider() != "tickflow":
+            _, changed = index_sync.sync_etf_adj_factor(
+                symbols, repo, capset, end_time=now,
+                on_chunk_done=lambda i, n: emit("sync_adj", 5 + int(40 * i / n), f"核对 ETF 除权因子 {i}/{n}"),
+            )
+        else:
+            emit("sync_adj", 15, "无在线除权因子权限，使用本地因子和已核实的 ETF 公告")
+            _, changed = etf_adjustment.supplement_local(repo, symbols, now.date())
+    except kline_sync.ProviderRequestError as exc:
+        # 离线时也修复有凭据的旧数据，但不能把本次联网核对记为成功。
+        request_error = exc
+        _, changed = etf_adjustment.supplement_local(repo, symbols, now.date())
+    if (repo.store.data_dir / "adj_factor_etf" / "all.parquet").is_file():
+        _refresh_single_view(repo, "adj_factor_etf")
+        _invalidate("storage")
+    else:
+        emit("sync_adj", 45, "未取得 ETF 除权因子，保留历史价格。请核对数据源是否支持 ETF")
+    if changed and qs:
+        qs.notify_data_updated("minute")
+    with qs.paused() if qs else contextlib.nullcontext():
+        repaired = etf_adjustment.reconcile(
+            repo, symbols,
+            lambda i, n: emit("compute_enriched", 50 + int(49 * i / n), f"检查 ETF 前复权 {i}/{n}"),
+        )
+    if repaired:
+        _invalidate("etf_enriched")
+        if qs:
+            qs.notify_daily_integrity_updated(["etf"], data_changed=True)
+            qs.notify_data_updated("daily")
+    if request_error:
+        raise request_error
+    emit("done", 100, f"已核对 {len(symbols)} 只 ETF，修复 {len(repaired)} 只")
+    return {"etf_repaired": len(repaired)}
+
+
+def _scheduled_etf_adjustment_repair(repo: KlineRepository, capset: CapabilitySet) -> None:
+    from app.services.fs_utils import atomic_write_text
+
+    if not etf_adjustment.has_history(repo):
+        return
+    live = getattr(_get_app_state(), "capabilities", None) or capset
+    marker = repo.store.data_dir / "adj_factor_etf" / ".history-check"
+    repo._validate_repair_path(marker)
+    # 只记录成功核对。任务槽繁忙、失败或切换因子源后，下次调度重新尝试。
+    stamp = f"1 {cn_today()} {_prefs.get_adj_factor_provider()} {live.has_native(Cap.ADJ_FACTOR)}"
+    if marker.is_file() and marker.read_bytes() == stamp.encode():
+        return
+    if _run_tracked(lambda on_progress: _repair_etf_adjustments(repo, live, on_progress), "ETF 历史前复权核对"):
+        marker.parent.mkdir(exist_ok=True)
+        atomic_write_text(marker, stamp)
+
+
 def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOScheduler:
     """启动调度器。
 
@@ -1393,6 +1463,11 @@ def start_scheduler(repo: KlineRepository, capset: CapabilitySet) -> AsyncIOSche
 
     # 错过盘前任务时启动后补核对。网络请求在调度器线程执行，不阻塞启动或盘后管道。
     now = cn_now()
+    scheduler.add_job(
+        _scheduled_etf_adjustment_repair, args=[repo, capset], id="etf_adjustment_repair",
+        trigger=IntervalTrigger(hours=1), max_instances=1, coalesce=True, misfire_grace_time=600,
+        next_run_time=now + timedelta(seconds=15), replace_existing=True,
+    )
     catch_up = now.weekday() < 5 and (now.hour, now.minute) >= (9, 5)
     scheduler.add_job(
         scheduled_etf_rule_sync,

@@ -1,4 +1,6 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter } from 'react-router-dom'
@@ -309,7 +311,9 @@ it('offers the x6.ai preset and keeps an existing Kimi configuration available u
   })
 })
 
-it('offers the OpenDesign Go preset with prefilled Chat Completions endpoint and default model', async () => {
+const openDesignPartnerUrl = 'https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a'
+
+it('keeps OpenDesign Go attribution on the partner link and off the API endpoint', async () => {
   const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ ok: true, model: 'deepseek-v4.1-flash' })))
   vi.stubGlobal('fetch', fetcher)
   await setup()
@@ -322,7 +326,10 @@ it('offers the OpenDesign Go preset with prefilled Chat Completions endpoint and
 
   expect(host.querySelector<HTMLInputElement>('input[placeholder^="https://"]')?.value).toBe('https://amr-link.open-design.ai/v1')
   expect(host.querySelector<HTMLInputElement>('input[placeholder="gpt-5.6-sol"]')?.value).toBe('deepseek-v4.1-flash')
-  expect(host.querySelector('a[href="https://go.open-design.ai/"]')?.textContent).toContain('go.open-design.ai')
+  const partnerLink = host.querySelector<HTMLAnchorElement>('a[href^="https://go.open-design.ai/"]')
+  expect(partnerLink?.href).toBe(openDesignPartnerUrl)
+  expect(partnerLink?.textContent).toContain('OpenDesign Go')
+  expect(openDesign?.textContent).toContain('合作伙伴')
   expect([...host.querySelectorAll('button[aria-pressed="true"]')].some(
     button => button.textContent === 'Chat Completions',
   )).toBe(true)
@@ -341,4 +348,15 @@ it('offers the OpenDesign Go preset with prefilled Chat Completions endpoint and
     provider: 'openai_compat', protocol: 'chat_completions', base_url: 'https://amr-link.open-design.ai/v1',
     model: 'deepseek-v4.1-flash', api_key: 'test-opendesign-key',
   })
+})
+
+it('uses the same OpenDesign Go partner URL for the README logo, name, call to action and setup guide', () => {
+  const repo = resolve(import.meta.dirname, '../../../..')
+  const readme = readFileSync(resolve(repo, 'README.md'), 'utf8')
+  const guide = readFileSync(resolve(repo, 'docs/configuration.md'), 'utf8')
+  const doc = new DOMParser().parseFromString(readme, 'text/html')
+  const links = doc.querySelectorAll<HTMLAnchorElement>('#opendesign-go a')
+  expect(links).toHaveLength(3)
+  for (const link of links) expect(link.href).toBe(openDesignPartnerUrl)
+  expect(guide).toContain(`](${openDesignPartnerUrl})`)
 })

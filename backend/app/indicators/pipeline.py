@@ -1534,7 +1534,12 @@ def recompute_daily_symbols(
     selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
-    factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
+    if asset_type == "etf":
+        from app.services import etf_adjustment
+
+        factors = etf_adjustment.load_factors(root)
+    else:
+        factors = _load_factors(root / "adj_factor" / "all.parquet") if asset_type != "index" else pl.DataFrame()
     instruments = repo.get_instruments_asset("stock") if asset_type == "stock" else pl.DataFrame()
     shares = load_share_history(root) if asset_type == "stock" else pl.DataFrame()
     batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
@@ -1566,6 +1571,8 @@ def recompute_daily_symbols(
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
+            if asset_type == "etf":
+                output = etf_adjustment.retain_adjusted_prices(root, output, factors)
             written += repo.replace_enriched_rows(
                 asset_type, output, start=start, symbols=batch, publication=publication, preserve_missing=preserve_missing,
             )
