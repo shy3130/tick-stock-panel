@@ -139,8 +139,8 @@ async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: stri
   return (stock: Pick<Props, 'symbol' | 'name'>) => act(async () => render(stock))
 }
 
-function button(label: string) {
-  const match = [...host.querySelectorAll('button')].find(el =>
+function button(label: string, container: ParentNode = host) {
+  const match = [...container.querySelectorAll('button')].find(el =>
     el.textContent?.trim() === label || el.title === label || el.getAttribute('aria-label') === label)
   if (!match) throw new Error(`找不到按钮 ${label}`)
   return match
@@ -288,6 +288,38 @@ it('个股详情的日 K 首屏保持 60 根，半年和一年只控制加载区
   expect(panel().querySelector('[data-end]')!.textContent).toBe(initial)
   expect(button('半年').getAttribute('aria-pressed')).toBe('true')
   expect(visibleBars()).toBe('60')
+})
+
+it('日 K 自定义区间翻月和选日时保持打开，点击外部或按 Esc 可关闭', async () => {
+  vi.spyOn(await import('@/lib/useQuoteClock'), 'useQuoteClock').mockReturnValue(Date.parse('2026-11-20T04:00:00Z'))
+  await setup()
+  const range = button('自定义日期区间')
+  const mouseDown = (target: HTMLElement) => {
+    act(() => { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+  }
+  const clickCalendar = (label: string) => {
+    // 日历挂在 body 上，单独调用 click() 会跳过关闭菜单的 mousedown。
+    const target = button(label, document.body)
+    mouseDown(target)
+    act(() => target.click())
+    expect(range.getAttribute('aria-expanded')).toBe('true')
+  }
+
+  click('自定义日期区间')
+  click('2026-05-20')
+  clickCalendar('上个月')
+  clickCalendar('16')
+  expect(panel().textContent).toContain(`${first.symbol} 2026-04-16`)
+  mouseDown(quoteBar())
+  expect(range.getAttribute('aria-expanded')).toBe('false')
+
+  click('自定义日期区间')
+  click('2026-11-20')
+  clickCalendar('17')
+  expect(panel().querySelector('[data-end]')?.getAttribute('data-end')).toBe('2026-11-17')
+  expect(panel().textContent).toContain(`${first.symbol} 2026-04-16`)
+  act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  expect(range.getAttribute('aria-expanded')).toBe('false')
 })
 
 it('首尾循环预加载相邻两只，保存关闭后仍能切股，重新打开设置保留选择', async () => {

@@ -175,7 +175,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   const [latestPrice, setLatestPrice] = useState<number | null>(null)
 
   const periodMenuRef = useRef<HTMLDivElement>(null)
-  const rangeMenuRef = useRef<HTMLDivElement>(null)
+  const rangeMenuMouseDown = useRef<MouseEvent | null>(null)
 
   const clock = useQuoteClock()
   const today = cnToday(new Date(clock))
@@ -351,9 +351,10 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
       if (periodMenuOpen && periodMenuRef.current && !periodMenuRef.current.contains(target)) {
         setPeriodMenuOpen(false)
       }
-      if (rangeMenuOpen && rangeMenuRef.current && !rangeMenuRef.current.contains(target)) {
+      if (rangeMenuOpen && rangeMenuMouseDown.current !== e) {
         setRangeMenuOpen(false)
       }
+      rangeMenuMouseDown.current = null
     }
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
@@ -673,7 +674,13 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   }, [activeSpec, isDailyPlus, rangePresets, today, dateRange])
 
   const rangeControl = isDailyPlus ? (
-    <div ref={rangeMenuRef} className="relative flex flex-wrap items-center gap-1">
+    <div
+      className="relative flex flex-wrap items-center gap-1"
+      onMouseDownCapture={event => {
+        // 日历通过 Portal 挂在 body 下，沿 React 组件树捕获才能识别区间内的按下事件。
+        if (rangeMenuOpen) rangeMenuMouseDown.current = event.nativeEvent
+      }}
+    >
       <div className="inline-flex items-center rounded border border-border/60 bg-base/60 p-0.5">
         {rangePresets.map(p => {
           const isActive = matchedPreset?.months === p.months
