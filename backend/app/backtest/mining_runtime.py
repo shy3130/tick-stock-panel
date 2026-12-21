@@ -1,4 +1,8 @@
-"""Production mining runtime executed only inside a spawned worker."""
+"""Production mining runtime executed only inside a spawned worker.
+
+标签 (y) 口径统一定义在 ``app.backtest.labels``: y = 未来 h 个交易日收盘到收盘
+简单收益 (h ∈ {1, 3, 5}), 同一个 h 同时作为候选回测的持有期。
+"""
 from __future__ import annotations
 
 import itertools
@@ -27,6 +31,7 @@ from app.backtest.fundamentals import (
     attach_fundamental_factors,
     load_fundamental_snapshot,
 )
+from app.backtest.labels import DAILY_FORWARD_HORIZONS, LabelSpec
 from app.backtest.mining import (
     MAX_FINALISTS,
     CandidateEvaluation,
@@ -696,6 +701,9 @@ def run_mining_runtime(
         "data_as_of": request.end.isoformat(),
         "algorithm_version": MINING_ALGORITHM_VERSION,
         "methodology_version": FACTOR_METHODOLOGY_VERSION,
+        # y 的口径随 run 落盘: 相同因子/区间但不同 horizon 的结果不可混淆。
+        "forward_horizon": request.forward_horizon,
+        "forward_label": LabelSpec(horizon=request.forward_horizon).canonical_key(),
         "refinement": refinement_summary,
         "proxy_trials_used": result.proxy_trials_used,
         "trials_used": result.trials_used + max(0, evaluator.backtest_count - result.trials_used),
@@ -725,7 +733,11 @@ else:
         target_column: str = "_next_return",
         assume_unique_symbol_date: bool = False,
     ) -> pl.DataFrame:
-        """Materialize exactly one global-axis forward label and its endpoint date."""
+        """Materialize exactly one global-axis forward label and its endpoint date.
+
+        与 ``app.backtest.labels`` 同一口径 (收盘到收盘简单收益, 全局交易日轴),
+        这里只保留挖掘需要的单列 Float32 与目标日期列。
+        """
         if horizon <= 0:
             raise ValueError("forward horizon must be positive")
         names = tuple(str(name) for name in factor_names)
@@ -880,7 +892,7 @@ def _decode_runtime_request(
         raise ValueError(f"unsupported mining profile: {profile}")
     validation = validation_config_for_profile(profile)
     forward_horizon = int(request.get("forward_horizon") or 5)
-    if forward_horizon not in {1, 3, 5}:
+    if forward_horizon not in DAILY_FORWARD_HORIZONS:
         raise ValueError("forward_horizon must be 1, 3, or 5 trading days")
     if validation.purge_bars < forward_horizon:
         raise ValueError("validation purge must cover the forward horizon")

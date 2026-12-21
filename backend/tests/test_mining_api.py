@@ -191,6 +191,8 @@ def _successful_run(store: MiningRunStore, run_id: str = "result-run"):
         "data_as_of": "2026-01-09",
         "methodology_version": "factor_v2",
         "algorithm_version": "mining-v1",
+        "forward_horizon": 5,
+        "forward_label": "simple:h5:daily",
         "panel_scans": 1,
         "matrix_bytes": 4096,
         "phase_ms": {"panel": 1.0, "total": 123.4},
@@ -254,6 +256,44 @@ def test_start_accepts_iso_dates_and_persists_json_safe_request(tmp_path):
             "start": "2022/08/15",
         },
     ).status_code == 422
+
+
+def test_start_forward_horizon_defaults_persists_and_is_strict(tmp_path):
+    client, store = _client(tmp_path)
+    base = {"factor_names": ["turnover_rate"], "budget_profile": "exploratory"}
+
+    defaulted = client.post("/api/backtest/mining/runs", json=base)
+    assert defaulted.status_code == 200
+    default_body = defaulted.json()
+    assert default_body["request"]["forward_horizon"] == 5
+    assert store.get(default_body["run_id"])["request"]["forward_horizon"] == 5
+
+    explicit = client.post(
+        "/api/backtest/mining/runs",
+        json={**base, "forward_horizon": 3},
+    )
+    assert explicit.status_code == 200
+    assert store.get(explicit.json()["run_id"])["request"]["forward_horizon"] == 3
+
+    assert client.post(
+        "/api/backtest/mining/runs",
+        json={**base, "forward_horizon": 2},
+    ).status_code == 422
+    assert client.post(
+        "/api/backtest/mining/runs",
+        json={**base, "forward_horizon": "5"},
+    ).status_code == 422
+
+
+def test_auto_start_request_forward_horizon_defaults_and_validates():
+    from pydantic import ValidationError
+
+    from app.api.mining import MiningAutoStartRequest
+
+    assert MiningAutoStartRequest().forward_horizon == 5
+    assert MiningAutoStartRequest(forward_horizon=1).forward_horizon == 1
+    with pytest.raises(ValidationError):
+        MiningAutoStartRequest(forward_horizon=2)
 
 
 @pytest.mark.parametrize(
@@ -372,6 +412,8 @@ def test_result_reconstructs_artifacts_without_exposing_definition(tmp_path):
     assert response.status_code == 200
     body = response.json()
     assert body["summary"]["peak_rss_bytes"] == 1000
+    assert body["summary"]["forward_horizon"] == 5
+    assert body["summary"]["forward_label"] == "simple:h5:daily"
     assert body["correlation"]["matrix"] == [[1.0]]
     assert body["candidates"][0]["factor_names"] == ["turnover_rate"]
     assert "definition_json" not in body["candidates"][0]
@@ -380,6 +422,7 @@ def test_result_reconstructs_artifacts_without_exposing_definition(tmp_path):
     assert body["request_summary"] == {
         "asset_type": "stock",
         "budget_profile": "exploratory",
+        "forward_horizon": 5,
         "start": None,
         "end": None,
         "factor_count": 1,
