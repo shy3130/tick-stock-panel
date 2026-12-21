@@ -32,20 +32,6 @@
   <strong>感谢 <a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">ModelGo</a> 赞助本项目！</strong> ModelGo 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和最新的图片、语音、视频多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 <strong><a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">注册即享 DeepSeek V4.1 Flash 1214 最新版 5 折，首次充值最高还可享 25 美元奖励&nbsp;→</a></strong>
 </p>
 
-<p align="center">
-  <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/modelflare_banner_zh.png?v=1" alt="Modelflare — 低成本接入 GPT、Claude、Gemini、Grok 及 40+ 图片/视频模型" width="100%">
-  </a><br>
-  <strong>感谢 <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC">Modelflare</a> 赞助本项目！</strong> 由美国 Havenbyte LLC 运营，满血稳定不掺水，低成本接入 GPT、Claude、Gemini、Grok 及 40+ 图片/视频模型。指定 OpenAI 分组提供 65% / 75% / 85% 每日缓存命中率保障。单笔充值 US$20 解锁 GPT 0.015x，US$50 解锁 Claude 0.1x。支持大陆正规商务合作。<strong><a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC">专属链接注册&nbsp;→</a></strong>
-</p>
-
-<p align="center">
-  <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&inviteCode=edt5wh7c" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/runninghub-banner-v8.svg?v=2" alt="RunningHub API — 一个 API Key 直连 400+ 主流大模型" width="100%">
-  </a><br>
-  <strong>本项目由赞助商 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c">RunningHub</a> 提供支持</strong> · 一个 API Key 直连 400+ 主流大模型 · <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c">立即免费测试&nbsp;→</a></strong>
-</p>
-
 <p id="x6-ai" align="center">
   <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
     <img src="docs/sponsors/x6-ai-banner-zh.png" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
@@ -55,14 +41,32 @@
   <strong><a href="https://console.x6.ai/register?code=tuSkEebA">专属链接注册，领 8 折、9 折优惠券&nbsp;→</a></strong>
 </p>
 
-<p id="opendesign-go" align="center">
-  <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="sponsored noopener noreferrer">
-    <img src="docs/sponsors/opendesign-go-logo.png" alt="OpenDesign Go" width="480">
-  </a><br>
-  <strong>合作伙伴 <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" rel="sponsored">OpenDesign Go</a></strong> · 用一个 API Key 调用 DeepSeek、Claude、GPT 等模型。<br>
-  在 TSP「设置 → AI 设置」中选择 OpenDesign Go，填入工作区 API Key 即可测试连接。<br>
-  <strong><a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" rel="sponsored">通过专属链接注册 OpenDesign Go&nbsp;→</a></strong>
-</p>
+<table width="100%" aria-label="合作伙伴与服务简介">
+  <tr id="modelflare">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/modelflare-logo.svg" alt="Modelflare" width="178">
+      </a>
+    </td>
+    <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
+  </tr>
+  <tr id="runninghub">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/runninghub-logo.svg" alt="RunningHub" width="161">
+      </a>
+    </td>
+    <td>一个 API&nbsp;Key 直连 400+ 主流大模型，覆盖 8,000+ 个版本。平台提供 322 款视频生成与处理模型，国内站 Seedance&nbsp;2.5 在线工具会员价低至 0.15&nbsp;元/秒。</td>
+  </tr>
+  <tr id="opendesign-go">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/opendesign-go-logo.svg" alt="OpenDesign Go" width="178">
+      </a>
+    </td>
+    <td>首次按月订阅 Go，首月 US$8，续费 US$10/月。按 DeepSeek V4.1 Flash&nbsp;Eco 计算，团队每月共享额度最高折合 US$220，相当于首月费用的 27.5&nbsp;倍。</td>
+  </tr>
+</table>
 
 ---
 
@@ -320,13 +324,12 @@ git fetch origin && git reset --hard origin/main
 
 TSP 工作台采用 [MIT 许可](./LICENSE)。分发副本或实质部分须保留原版权声明和许可文本。贡献请遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 的 DCO 和贡献再许可条款。
 
-**Tivelo 和 Tivelo Pro 均不提供商业授权。** 个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资获利不影响这项许可。个人自用许可不涵盖代客理财、企业经营或对外收费服务。
+**Tivelo 不提供商业授权。** 个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资获利不影响这项许可。个人自用许可不涵盖代客理财、企业经营或对外收费服务。
 
 - **Tivelo** 自有实现采用 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)。许可原文允许的其他用途和已授予的 MIT 权利继续有效。具体范围见各组件的 LICENSE、LICENSE-MIT 和 [NOTICE](./packages/tivelo-data/NOTICE)。
-- **Tivelo Pro** 为闭源扩展，仅限个人自用。个人可免费申请[本机使用凭证](./docs/engine-platform/extensions-and-releases.md#安装和升级-tivelo-pro)。不得对外分发扩展或共享凭证。具体条款见签名包内的 `payload/license.json`。
 
 TSP 的 MIT 许可不覆盖另行授权的组件。应用内可在「设置 → 关于 → 查看许可」核对说明。
 
-本项目面向学习与量化研究，回测结果不代表未来收益，不构成投资建议。工作台许可不包含第三方行情或公告的采集、复制和再分发权。使用前请按用途核对来源条款，向外部 AI、Webhook 或其他用户发送数据前还需核对传输权限。详见 [ETF 联网与本地归档](./docs/configuration.md#五档与分红自动同步)。
+本项目面向学习与量化研究，回测结果不代表未来收益，不构成投资建议。
 
-数据服务入口包括 [TickFlow（推广链接）](https://tickflow.org/auth/register?ref=V3KDKGXPEA) · [fuyao](https://fuyao.aicubes.cn/docs/api-reference/)
+使用或集成第三方数据源时，请遵守相应数据源的服务协议。
