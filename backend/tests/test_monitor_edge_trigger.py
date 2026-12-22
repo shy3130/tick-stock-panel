@@ -357,3 +357,91 @@ def test_vwap_dev_rejected_outside_monitor_conditions():
 
     # 监控规则条件正常放行
     monitor_rules.validate(_rule())
+
+
+# ══ review #641 第二轮: 默认冷却模式 (edge_trigger=false) 现价口径与占位符渲染 ══
+
+
+def _eval_normal(eng, df):
+    return eng.evaluate(df, asset_type="stock", reset_strategy_results=False)
+
+
+def test_normal_mode_price_uses_raw_close():
+    """问题①: 默认冷却模式现价统一取原价 raw_close (与边沿模式一致)。
+
+    原价 10.40、前复权 9.36: 事件 price 与默认文案「现价」均显示 10.4。
+    """
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(edge_trigger=False, message="")])
+    df = _df(dev_300418=0.05, close=[9.36, 41.5], raw_close=[10.40, 41.5])
+    events = _eval_normal(eng, df)
+    assert len(events) == 1
+    assert events[0]["price"] == 10.40
+    assert "现价 10.4" in events[0]["message"]
+
+
+def test_normal_mode_default_message_without_rule_message():
+    """默认文案: message 留空 → 条件摘要 + 现价/涨跌幅尾部。"""
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(edge_trigger=False, message="")])
+    events = _eval_normal(eng, _df(dev_300418=0.05))
+    assert len(events) == 1
+    assert "价均偏离>=0.035" in events[0]["message"]
+    assert "现价 35.05" in events[0]["message"]
+
+
+def test_normal_mode_template_renders_tokens():
+    """问题②: 默认冷却模式的 rule.message 同样渲染占位符。"""
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(
+        edge_trigger=False,
+        message="现价 {price} 偏离{vwap_dev:+.1%}｜冲高偏离+3.5%，看反抽力度决定高抛/反T",
+    )])
+    events = _eval_normal(eng, _df(dev_300418=0.0438))
+    assert len(events) == 1
+    assert "现价 35.05 偏离+4.4%" in events[0]["message"]
+    assert "看反抽力度决定高抛/反T" in events[0]["message"]
+
+
+def test_normal_mode_bad_template_falls_back_to_default():
+    """问题②: 错误模板 ({price.unit}) 在默认模式下按条回退默认文案, 不丢告警。"""
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(edge_trigger=False, message="现价 {price.unit}")])
+    events = _eval_normal(eng, _df(dev_300418=0.05))
+    assert len(events) == 1
+    assert "{" not in events[0]["message"]
+    assert "价均偏离>=0.035" in events[0]["message"]
+
+
+def test_normal_mode_template_fallback_is_per_symbol():
+    """问题②: 同一轮某标的占位符值缺失只影响该标的 (默认模式)。"""
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(
+        edge_trigger=False,
+        conditions=[{"field": "close", "op": ">=", "value": 1}],
+        message="偏离{vwap_dev:+.1%}",
+    )])
+    events = _eval_normal(eng, _df(dev_300418=0.04, dev_600206=None))
+    assert sorted(e["symbol"] for e in events) == ["300418.SZ", "600206.SH"]
+    by_sym = {e["symbol"]: e for e in events}
+    assert "偏离+4.0%" in by_sym["300418.SZ"]["message"]
+    assert "{" not in by_sym["600206.SH"]["message"]
+    assert "收盘价>=1" in by_sym["600206.SH"]["message"]
+
+
+def test_normal_mode_cooldown_suppresses_repeat():
+    """冷却期内不重复推送; 电平持续满足只在冷却窗口外再次触发。"""
+    import time as _time
+
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(edge_trigger=False, cooldown_seconds=60)])
+    df = _df(dev_300418=0.05)
+    assert len(_eval_normal(eng, df)) == 1          # 首轮触发
+    assert _eval_normal(eng, df) == []               # 冷却 60s 内不重复
+    # 时间推进越过冷却窗口后, 电平仍满足 → 再次触发
+    real_now = _time.time
+    try:
+        _time.time = lambda: real_now() + 61
+        assert len(_eval_normal(eng, df)) == 1
+    finally:
+        _time.time = real_now

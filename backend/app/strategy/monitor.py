@@ -1164,7 +1164,8 @@ class MonitorRuleEngine:
         rtype = rule.get("type", "signal")
         if rtype == "strategy":
             # 策略类型: 跑策略, 同时产出所选的信号和结果池变更事件
-            hit_rows = self._match_strategy(scoped, rule)
+            # (末位补 None 对齐条件行的 7 元组, 策略事件无 vwap_dev)
+            hit_rows = [(*row, None) for row in self._match_strategy(scoped, rule)]
         elif rtype == "ladder":
             # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message)
             return self._evaluate_ladder(scoped, rule, now)
@@ -1177,9 +1178,9 @@ class MonitorRuleEngine:
             # 一次性事件 —— 电平持续满足只在进入沿告警。
             return self._evaluate_edge_rule(scoped, rule, now)
         else:
-            # signal / price / market: 通用条件匹配
-            for sym, name, price, pct, hit_sigs in self._match_conditions(scoped, rule):
-                hit_rows.append((rtype, sym, name, price, pct, hit_sigs))
+            # signal / price / market: 通用条件匹配 (尾部附带 vwap_dev 供占位符渲染)
+            for sym, name, price, pct, hit_sigs, vwap_dev in self._match_conditions(scoped, rule):
+                hit_rows.append((rtype, sym, name, price, pct, hit_sigs, vwap_dev))
 
         if not hit_rows:
             return []
@@ -1190,7 +1191,7 @@ class MonitorRuleEngine:
         source = rtype
 
         events: list[dict] = []
-        for ev_type, sym, name, price, pct, hit_sigs in hit_rows:
+        for ev_type, sym, name, price, pct, hit_sigs, vwap_dev in hit_rows:
             # cooldown 键包含事件类型, 同股不同策略事件互不压制。
             is_batch = sym == "_batch"
             key_symbol = f"_{ev_type}_batch" if is_batch else sym
@@ -1205,11 +1206,10 @@ class MonitorRuleEngine:
                 message = name.message if isinstance(name, _StrategyBatch) else name
             else:
                 resolved_name = name if name else self._name_map.get(sym)
-                message = rule.get("message", "") or self._default_message(
+                # 占位符渲染与边沿模式共用同一实现 (review #641 第二轮问题②)
+                message = self._render_rule_message(
                     rule, ev_type=ev_type, sym=sym, name=resolved_name,
-                    pct=pct, price=price,
-                    conditions=list(rule.get("conditions", [])) if rule.get("type") != "strategy" else None,
-                    signals=hit_sigs,
+                    price=price, pct=pct, hit_sigs=hit_sigs, vwap_dev=vwap_dev,
                 )
 
             ev = {
@@ -1282,6 +1282,31 @@ class MonitorRuleEngine:
         except Exception:  # noqa: BLE001 — 任何格式化失败都回退, 不上抛
             return message
 
+    def _render_rule_message(
+        self, rule: dict, *, ev_type: str, sym: str, name: str | None,
+        price, pct, hit_sigs: list[str], vwap_dev=None,
+    ) -> str:
+        """条件类规则的告警文案: rule.message 占位符渲染, 不可渲染或为空时回退默认文案。
+
+        边沿与默认冷却两模式共用同一实现, 保证同规则两种模式的文案能力一致
+        (review #641 第二轮问题②)。渲染失败按条回退, 不影响同轮其他标的。
+        """
+        message = rule.get("message", "")
+        if message:
+            rendered = self._render_message(message, {
+                "symbol": sym, "name": name, "price": price,
+                "change_pct": pct, "vwap_dev": vwap_dev,
+            })
+            # 渲染结果与原文相同且原文含占位符 → 模板不可渲染/值缺失, 走默认文案
+            if rendered != message or "{" not in message:
+                return rendered
+        return self._default_message(
+            rule, ev_type=ev_type, sym=sym, name=name or "",
+            pct=pct, price=price,
+            conditions=list(rule.get("conditions", [])) if rule.get("type") != "strategy" else None,
+            signals=hit_sigs,
+        )
+
     def _evaluate_edge_rule(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
         """边沿式条件评估 (edge_trigger=true 的 signal/price/market 规则)。
 
@@ -1328,20 +1353,11 @@ class MonitorRuleEngine:
                 c["field"] for c in conditions
                 if c.get("op") == "truth" and row.get(c["field"])
             ]
-            message = rule.get("message", "")
-            if message:
-                rendered = self._render_message(message, {
-                    "symbol": sym, "name": name, "price": price,
-                    "change_pct": pct, "vwap_dev": row.get("vwap_dev"),
-                })
-                # 渲染结果与原文相同且原文含占位符 → 模板不可渲染/值缺失,
-                # 按条回退默认文案 (不影响同轮其他标的)
-                message = "" if (rendered == message and "{" in message) else rendered
-            if not message:
-                message = self._default_message(
-                    rule, ev_type=rtype, sym=sym, name=name or "",
-                    pct=pct, price=price, conditions=conditions, signals=hit_sigs,
-                )
+            # 占位符渲染与默认冷却模式共用同一实现 (含按条回退默认文案)
+            message = self._render_rule_message(
+                rule, ev_type=rtype, sym=sym, name=name,
+                price=price, pct=pct, hit_sigs=hit_sigs, vwap_dev=row.get("vwap_dev"),
+            )
             ev = {
                 "ts": int(now * 1000),
                 "rule_id": rule["id"],
@@ -1696,8 +1712,8 @@ class MonitorRuleEngine:
     @staticmethod
     def _match_conditions(
         df: pl.DataFrame, rule: dict,
-    ) -> list[tuple[str, Any, Any, Any, list[str]]]:
-        """按 conditions + logic 匹配,返回命中行 [(symbol,name,price,pct,signals)]。"""
+    ) -> list[tuple[str, Any, Any, Any, list[str], Any]]:
+        """按 conditions + logic 匹配,返回命中行 [(symbol,name,price,pct,signals,vwap_dev)]。"""
         conditions = rule.get("conditions", [])
         logic = rule.get("logic", "and")
         if not conditions:
@@ -1707,14 +1723,18 @@ class MonitorRuleEngine:
         for row in hit_df.iter_rows(named=True):
             sym = row.get("symbol", "")
             name = row.get("name")
-            price = row.get("close")
+            # 现价统一取未复权 raw_close, 与边沿模式/价均偏离同口径
+            # (前复权 close 在除权因子≠1 时显示成复权价); 缺失回退 close
+            price = row.get("raw_close")
+            if price is None:
+                price = row.get("close")
             pct = row.get("change_pct")
             # 收集命中的信号列名 (仅 op=truth 且为真的)
             hit_sigs = [
                 c["field"] for c in conditions
                 if c.get("op") == "truth" and row.get(c["field"])
             ]
-            results.append((sym, name, price, pct, hit_sigs))
+            results.append((sym, name, price, pct, hit_sigs, row.get("vwap_dev")))
         return results
 
     @staticmethod
