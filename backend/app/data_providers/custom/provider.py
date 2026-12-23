@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -646,14 +647,14 @@ class GenericHTTPProvider(CheckedDailyClient):
     def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
         # depth5: tdxapi 嵌套挂单量是 JSON int 形态(double 最短表示去掉 .0),
         # 与价格 float 同数组混合, 泛型推断的 List/Int64 builder 冲突 →
-        # depth5 走显式 schema 特化构造(strict=False 容忍类型偏差)
+        # depth5 走显式 schema 特化构造
         if rows and isinstance(rows[0], dict) and "asks" in rows[0]:
             # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
             # 会因取不到 symbol 而被丢弃。
             rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
             wanted = (
                 "symbol", "asks", "bids", "ask_prices", "ask_volumes",
-                "bid_prices", "bid_volumes", "timestamp",
+                "bid_prices", "bid_volumes", "timestamp", "datetime",
             )
             mapped: list[dict] = []
             for r in rows:
@@ -661,11 +662,22 @@ class GenericHTTPProvider(CheckedDailyClient):
                 mapped.append({k: item.get(k) for k in wanted})
             for r in mapped:
                 for k in ("asks", "bids"):
-                    v = r.get(k)
-                    if isinstance(v, list):
-                        r[k] = [[float(x[0]), float(x[1])] for x in v
-                                if isinstance(x, (list, tuple)) and len(x) >= 2]
-            df = pl.DataFrame(mapped, schema={
+                    # 按档位规整: 价/量缺失或非法一律保留占位 None, 不抛错也不
+                    # 丢档 (一只股票卖一量为 null 不得让整批一起失败)。
+                    r[k] = _normalize_depth_levels(r.get(k))
+            # 逐列显式 dtype: timestamp 浮点、datetime 字符串各自成列, 任一列
+            # 类型不合规也不会报废整批 (评审 2026-12-22 P2)。
+            df = pl.DataFrame({
+                "symbol": [_depth_symbol(r.get("symbol")) for r in mapped],
+                "asks": [r.get("asks") for r in mapped],
+                "bids": [r.get("bids") for r in mapped],
+                "ask_prices": [_depth_numbers(r.get("ask_prices")) for r in mapped],
+                "ask_volumes": [_depth_numbers(r.get("ask_volumes")) for r in mapped],
+                "bid_prices": [_depth_numbers(r.get("bid_prices")) for r in mapped],
+                "bid_volumes": [_depth_numbers(r.get("bid_volumes")) for r in mapped],
+                "timestamp": [_depth_number(r.get("timestamp")) for r in mapped],
+                "datetime": [_depth_datetime(r.get("datetime")) for r in mapped],
+            }, schema={
                 "symbol": pl.Utf8,
                 "asks": pl.List(pl.List(pl.Float64)),
                 "bids": pl.List(pl.List(pl.Float64)),
@@ -674,23 +686,72 @@ class GenericHTTPProvider(CheckedDailyClient):
                 "bid_prices": pl.List(pl.Float64),
                 "bid_volumes": pl.List(pl.Float64),
                 "timestamp": pl.Float64,
+                "datetime": pl.Utf8,
             }, strict=False)
             return df
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
 
-def _normalize_depth_levels(value: Any) -> list[list[float]]:
+def _depth_number(value: Any) -> float | None:
+    """挂单价格/量: 缺失或非法返回 None, 数值原样保留 (含小数)。
+
+    缺失量不得写成 0, 真实 0 保持 0.0; 空串、NaN/inf、非数值一律按未知处理。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    return number if math.isfinite(number) else None
+
+
+def _depth_numbers(value: Any) -> list[float | None] | None:
+    """并列数值列 (ask_prices/ask_volumes): 缺失保持 None, 不塞 0 不截断。"""
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [_depth_number(item) for item in value]
+
+
+def _depth_symbol(value: Any) -> str | None:
+    """symbol 统一成字符串, 缺失保持 None (None 不能变 "None")。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _depth_datetime(value: Any) -> str | None:
+    """datetime 作为字符串透传 (源给字符串或 epoch 都保留可读形式)。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    return str(value)
+
+
+def _normalize_depth_levels(value: Any) -> list[list[float | None]]:
+    """把 [[价, 量], ...] 规整为同序档位, 缺失/非法分量保留占位 None。
+
+    档位顺序与个数严格保持: 卖一量为 null 不能把卖二顶到卖一, 缺失量不写成 0
+    (真实 0 保持 0.0, 小数 125.5 不截断)。非二元组的条目无法占位, 仍然丢弃。
+    """
     if not isinstance(value, (list, tuple)):
         return []
-    levels: list[list[float]] = []
+    levels: list[list[float | None]] = []
     for item in value:
         if not isinstance(item, (list, tuple)) or len(item) < 2:
             continue
-        try:
-            levels.append([float(item[0]), float(item[1])])
-        except (TypeError, ValueError):
-            continue
+        levels.append([_depth_number(item[0]), _depth_number(item[1])])
     return levels
 
 

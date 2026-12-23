@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import httpx
 import polars as pl
-import pytest
 from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
 
 from app.data_providers.custom.provider import GenericHTTPProvider
@@ -131,3 +130,118 @@ def _cn_today():
     from app.market_time import cn_today
 
     return cn_today()
+
+
+def _cn_today():
+    from app.market_time import cn_today
+
+    return cn_today()
+
+
+# ---------- 缺失/非法档位 (评审 2026-12-22 P2) ----------
+
+def test_null_ask_volume_keeps_level_and_whole_batch():
+    """评审原样本: 一只股票卖一量为 null, 不得整批丢失, 也不得把卖二顶到卖一。"""
+    payload = [
+        {"code": "600000.SH", "asks": [[10.01, None]], "bids": [[9.98, 300]],
+         "timestamp": 1764820800000},
+        {"code": "000001.SZ", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+         "timestamp": 1764820800000},
+    ]
+    provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
+                          "timestamp": "timestamp"}, payload)
+    books = provider.get_depth_batch(["600000.SH", "000001.SZ"])
+
+    assert set(books) == {"600000.SH", "000001.SZ"}
+    assert books["600000.SH"]["asks"] == [[10.01, None]]
+    assert books["600000.SH"]["ask_volumes"] == [None]   # 量未知, 不写成 0
+    assert books["600000.SH"]["bid_volumes"] == [300.0]
+    assert books["000001.SZ"]["ask_volumes"] == [100.0]  # 同批正常股不受影响
+
+
+def test_missing_price_keeps_placeholder_and_level_order():
+    """价缺失保留该档位占位: 卖二不得顶到卖一, 真实 0 也不丢档。"""
+    payload = [{
+        "code": "600000.SH", "asks": [[None, 300], [10.02, 400]],
+        "bids": [[9.98, 0], [9.97, 250]], "timestamp": 1764820800000,
+    }]
+    provider = _provider({"code": "symbol"}, payload)
+    asks = provider.get_depth_batch(["600000.SH"])["600000.SH"]
+
+    assert asks["asks"] == [[None, 300.0], [10.02, 400.0]]
+    assert asks["ask_volumes"] == [300.0, 400.0]
+    assert asks["bid_volumes"] == [0.0, 250.0]
+
+
+def test_invalid_level_value_is_unknown_not_zero():
+    """非法值(非数值字符串/空串)按未知处理, 数值字符串照常识别。"""
+    payload = [{
+        "code": "600000.SH", "asks": [["abc", 300], [10.02, ""]],
+        "bids": [[9.98, "125.5"]], "timestamp": 1764820800000,
+    }]
+    provider = _provider({"code": "symbol"}, payload)
+    book = provider.get_depth_batch(["600000.SH"])["600000.SH"]
+
+    assert book["asks"] == [[None, 300.0], [10.02, None]]
+    assert book["ask_volumes"] == [300.0, None]
+    assert book["bid_volumes"] == [125.5]
+
+
+# ---------- datetime 透传 (评审 2026-12-22 P2) ----------
+
+def test_datetime_survives_field_mapping():
+    """映射后 timestamp 与 datetime 都要透传, 不能只保留 timestamp。"""
+    payload = [{
+        "code": "600000.SH", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+        "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11",
+    }]
+    provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
+                          "timestamp": "timestamp", "datetime": "datetime"}, payload)
+    book = provider.get_depth_batch(["600000.SH"])["600000.SH"]
+
+    assert book["datetime"] == "2026-11-12 14:32:11"
+    assert book["timestamp"] == 1764820800000.0
+
+
+def test_string_timestamp_does_not_break_batch():
+    """timestamp 是数值字符串时也不能报废整批 (逐列 dtype, 不共用一个推断)。"""
+    payload = [{
+        "code": "600000.SH", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+        "timestamp": "1764820800000", "datetime": "2026-11-12 14:32:11",
+    }]
+    provider = _provider({"code": "symbol", "timestamp": "timestamp",
+                          "datetime": "datetime"}, payload)
+    book = provider.get_depth_batch(["600000.SH"])["600000.SH"]
+
+    assert book["timestamp"] == 1764820800000.0
+    assert book["datetime"] == "2026-11-12 14:32:11"
+
+
+# ---------- 全链路: 模拟 HTTP → get_depth_batch → DepthService → parquet ----------
+
+def test_depth_http_to_service_and_parquet_keeps_null_zero_and_fraction(tmp_path):
+    payload = [
+        {"code": "600000.SH", "asks": [[10.01, None], [10.02, 500]],
+         "bids": [[9.98, 0], [9.97, 300]], "timestamp": 1764820800000,
+         "datetime": "2026-11-12 14:32:11"},
+        {"code": "000001.SZ", "asks": [[10.01, 100]], "bids": [[9.99, 125.5]],
+         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+    ]
+    provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
+                          "timestamp": "timestamp", "datetime": "datetime"}, payload)
+
+    depth_data = provider.get_depth_batch(["600000.SH", "000001.SZ"])
+    assert set(depth_data) == {"600000.SH", "000001.SZ"}
+    assert depth_data["600000.SH"]["datetime"] == "2026-11-12 14:32:11"
+
+    service = _service(tmp_path)
+    service._seal_locked(depth_data, ["600000.SH"], ["000001.SZ"], _cn_today(), persist=True)
+
+    persisted = _persisted(tmp_path)
+    assert set(persisted) == {"600000.SH", "000001.SZ"}
+    assert persisted["600000.SH"]["ask1_vol"] is None   # 缺失量落盘为 null
+    assert persisted["600000.SH"]["bid1_vol"] == 0.0    # 真实 0 保持 0
+    assert persisted["000001.SZ"]["ask1_vol"] == 100.0
+    assert persisted["000001.SZ"]["bid1_vol"] == 125.5  # 小数不截断
+    # 卖一量未知 → 封单状态待确认(None), 不能误判成「未封」(False)
+    assert service._sealed_cache["600000.SH"]["sealed_up"] is None
