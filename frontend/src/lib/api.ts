@@ -3171,6 +3171,36 @@ export const api = {
     }),
   upgradeGuardDismiss: () => request<{ ok: boolean }>('/api/upgrade-guard/dismiss-report', { method: 'POST' }),
 
+  // 数据存储目录管理
+  dataDirStatus: () => request<DataDirStatus>('/api/settings/data-dir'),
+  dataDirPreflight: (payload: {
+    target_dir: string
+    mode: DataDirChangeMode
+    auto_append_subdir?: boolean
+  }) =>
+    request<DataDirPreflightResult>('/api/settings/data-dir/preflight', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 60_000,
+    }),
+  dataDirApply: (payload: {
+    target_dir: string
+    mode: DataDirChangeMode
+    auto_append_subdir?: boolean
+    confirmed_warnings?: string[]
+  }) =>
+    request<DataDirApplyResult>('/api/settings/data-dir/apply', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  dataDirCleanupPrevious: (action: 'delete' | 'dismiss', ticket: string) =>
+    request<DataDirCleanupResult>('/api/settings/data-dir/cleanup-previous', {
+      method: 'POST',
+      body: JSON.stringify({ action, ticket }),
+      // 大目录清理需对旧备份逐文件校验并删除，耗时可能超过默认 30s，避免前端提前中止而后端仍在执行。
+      timeoutMs: action === 'delete' ? null : 30_000,
+    }),
+
   /** 按需读取服务商允许展示的模型目录 */
   sponsorModels: () =>
     request<{ models: string[]; items?: SponsorModelItem[] }>('/api/settings/ai/sponsor-models'),
@@ -6174,4 +6204,81 @@ export interface AnalysisMenu {
   created_at?: string | null
   updated_at?: string | null
   builtin?: boolean
+}
+
+export type DataDirChangeMode = 'migrate' | 'rebind'
+
+export interface DataDirIssue {
+  code: string
+  message: string
+}
+
+export interface DataDirStatus {
+  data_dir: string
+  deployment_mode: 'desktop' | 'source' | 'docker'
+  source: 'env' | 'dotenv' | 'desktop_config' | 'default'
+  pinned: boolean
+  env_overridden: boolean
+  can_modify_in_ui: boolean
+  can_auto_migrate: boolean
+  default_data_dir: string
+  env_file?: string | null
+  bootstrap_config_path?: string | null
+  previous_data_dir?: string | null
+  previous_cleanup_pending: boolean
+  cleanup_ticket?: string | null
+  previous_dir_stats?: { bytes: number; files: number } | null
+  pending_migration?: {
+    id: string
+    mode: DataDirChangeMode
+    source: string
+    target: string
+    created_at: string
+    state: string
+  } | null
+  source_stats: { bytes: number; files: number }
+  disk_stats: { free_bytes: number | null; total_bytes: number | null }
+}
+
+export interface DataDirPreflightResult {
+  ok: boolean
+  mode: DataDirChangeMode
+  source_dir?: string
+  requested_target: string
+  resolved_target: string
+  auto_appended_subdir: boolean
+  errors: DataDirIssue[]
+  warnings: DataDirIssue[]
+  source_stats?: { bytes: number; files: number }
+  target_info?: {
+    exists: boolean
+    is_empty: boolean
+    has_tsp_signature: boolean
+    matched_entries: string[]
+    entry_count: number
+  }
+  disk_stats?: {
+    target_free_bytes: number | null
+    target_total_bytes: number | null
+    required_bytes: number | null
+    same_device: boolean | null
+  }
+  active_tasks: { kind: string; label: string; detail: string }[]
+}
+
+export interface DataDirApplyResult {
+  ok: boolean
+  action: 'migrate' | 'rebind' | 'dotenv_updated'
+  migration_id?: string
+  target: string
+  restarting: boolean
+  message: string
+}
+
+export interface DataDirCleanupResult {
+  ok: boolean
+  action: 'deleted' | 'dismissed' | 'partial' | 'noop' | 'already_missing'
+  previous_data_dir?: string | null
+  remaining_errors?: string[]
+  message?: string
 }

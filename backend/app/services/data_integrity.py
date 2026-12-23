@@ -38,6 +38,7 @@ from tivelo_data.legacy.daily_validation import (
 )
 
 from app.market_time import CN_TZ, cn_today
+from app.parquet import partition_parquet_files
 
 logger = logging.getLogger(__name__)
 
@@ -110,7 +111,7 @@ def _partition_problem(
     """有界逐文件检查, 读取错误不能与「权威历史没有 quote_ts」混为一谈。"""
     import pyarrow.parquet as pq
 
-    paths = sorted(part.glob("*.parquet"))
+    paths = partition_parquet_files(part)
     if not paths:
         return "corrupt", "日期目录内没有日K文件", (), ()
     bad: list[str] = []
@@ -164,7 +165,7 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
     import pyarrow.parquet as pq
 
     candidates: list[int | None] = []
-    files = sorted(part_dir.glob("*.parquet"))
+    files = partition_parquet_files(part_dir)
     if not files:
         return None
     for path in files:
@@ -232,7 +233,7 @@ def _partition_snapshot_defects(
     suspicious_symbols: set[str] = set()  # 窗口内实时行的 symbol (含零成交)
     active_symbols: set[str] = set()  # 窗口内且有成交的实时行 symbol
 
-    for path in sorted(part_dir.glob("*.parquet")):
+    for path in partition_parquet_files(part_dir):
         try:
             schema = pl.scan_parquet(path, glob=False).collect_schema()
             if "quote_ts" not in schema:

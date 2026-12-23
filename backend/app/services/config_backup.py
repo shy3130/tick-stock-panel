@@ -281,7 +281,9 @@ def _collect_backup_files(data_dir: Path) -> list[Path]:
 
     def _glob(directory: Path, pattern: str) -> None:
         if directory.is_dir():
-            out.extend(sorted(directory.glob(pattern)))
+            out.extend(
+                p for p in sorted(directory.glob(pattern)) if not p.name.startswith("._")
+            )
 
     for sub in _STRATEGY_SOURCES:
         _glob(data_dir / "strategies" / sub, "*.py")
@@ -301,7 +303,7 @@ def _collect_backup_files(data_dir: Path) -> list[Path]:
     _glob(data_dir / "analysis_menus", "*.json")
     if (data_dir / "sound_packs").is_dir():
         for f in sorted((data_dir / "sound_packs").iterdir()):
-            if f.is_file() and f.suffix.lower() in _SOUND_PACK_EXTS:
+            if f.is_file() and not f.name.startswith("._") and f.suffix.lower() in _SOUND_PACK_EXTS:
                 out.append(f)
     ext_base = data_dir / "ext_data"
     if ext_base.is_dir():

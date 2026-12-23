@@ -323,7 +323,7 @@ class StrategyEngine:
             if not d.exists():
                 continue
             for f in sorted(d.glob("*.py")):
-                if f.name.startswith("_"):
+                if f.name.startswith(("_", ".")):
                     continue
                 try:
                     s = self._load_file(f)

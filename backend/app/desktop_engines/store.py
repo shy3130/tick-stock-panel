@@ -15,6 +15,8 @@ from pydantic import Field, TypeAdapter, model_validator
 from tivelo_contracts.base import Contract, Digest, canonical_bytes, parse_json
 from tivelo_contracts.signatures import MAX_ENVELOPE, decode_base64url, verify_envelope
 
+from app.services.fs_utils import link_or_create_exclusive
+
 from .bundle import ENGINES, Wheel, digest, load_bundle, read_limited, version_tree, wheel_files
 
 
@@ -63,7 +65,7 @@ def publish_file(path, payload):
                 stream.flush()
                 os.fsync(stream.fileno())
             with suppress(FileExistsError):
-                os.link(staged, path)
+                link_or_create_exclusive(staged, path)
     if path.is_symlink() or not path.is_file() or read_limited(path) != payload:
         raise ValueError("已有引擎制品与预期不同")
 
