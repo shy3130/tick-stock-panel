@@ -24,7 +24,7 @@ def _carry_forward_dividend_cols(incoming: pl.DataFrame, existing: pl.DataFrame)
     have = [c for c in DIVIDEND_FACTOR_COLS if c in incoming.columns and c in existing.columns]
     if not have:
         return incoming
-    lookup = existing.select(["symbol"] + have).unique(subset=["symbol"], keep="last")
+    lookup = existing.select(["symbol", *have]).unique(subset=["symbol"], keep="last")
     incoming = incoming.join(lookup, on="symbol", how="left", suffix="_carry")
     for c in have:
         incoming = incoming.with_columns(
