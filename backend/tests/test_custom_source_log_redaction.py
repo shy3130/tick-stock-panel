@@ -59,9 +59,11 @@ def test_http_failure_raises_redacted_exception(caplog):
     """异常文本仍能定位数据源与状态码, 但不含密钥原值。"""
     client = _client(lambda request: httpx.Response(403, json={"detail": "forbidden"}))
 
-    with caplog.at_level(logging.DEBUG):
-        with pytest.raises(httpx.HTTPStatusError) as excinfo:
-            client._request_rows(client._dataset("daily"), symbols=["000001.SZ"])
+    with (
+        caplog.at_level(logging.DEBUG),
+        pytest.raises(httpx.HTTPStatusError) as excinfo,
+    ):
+        client._request_rows(client._dataset("daily"), symbols=["000001.SZ"])
 
     blob = str(excinfo.value) + caplog.text
     assert SECRET not in blob

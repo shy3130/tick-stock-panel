@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 from pathlib import Path
@@ -909,8 +910,8 @@ def get_data_source(name: str) -> dict:
 
 def _source_file_rev(name: str) -> str:
     """数据源 yaml 内容哈希 (sha256 前 16 位), 用于编辑保存的乐观并发校验。"""
-    import hashlib
     from app.data_providers import custom as custom_sources
+
     path = custom_sources.data_sources_dir() / f"{name.lower()}.yaml"
     if not path.is_file():
         return ""
