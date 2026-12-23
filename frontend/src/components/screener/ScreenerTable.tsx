@@ -267,6 +267,7 @@ export function ScreenerTable({
             <ExtSparkChart
               points={sparkPoints}
               kind={sparkKind as 'bar' | 'line'}
+              barConfig={col.extDisplay}
               width={col.extDisplay?.chartWidth || 150}
               height={col.extDisplay?.chartHeight || 80}
             />

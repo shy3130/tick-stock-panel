@@ -4,7 +4,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { ExtSparkChart } from './ExtSparkChart'
 
-// 回归 (2026-10-27 用户反馈): 主力净流入列 (日内多盘柱状图) 渲染成
+// 回归 (2026-10-27 用户反馈): 日内多盘扩展列的柱状图渲染成
 // 「10 根等高满柱 / 塌成基线虚线」 — 同日多行同值时 min-max 归一化分母退化:
 // 全等负值走 min<0 分支画满柱, 全等正值柱高 max(1,0)=1px。
 // 契约: 全等值序列必须回退数值文本, 不画伪趋势。
@@ -56,12 +56,39 @@ it('值有变化的柱状图正常渲染且柱高不等 (归一化保留差异)'
   expect(new Set(heights).size).toBe(3)
 })
 
-it('跨零柱状图: 正负值都以 0 轴为基线, 最后一根高亮', () => {
+it('扩展柱状图默认正红负绿，零值没有高度，最后一根高亮', () => {
   render({ points: [['d1', -5], ['d2', 3], ['d3', 0]], kind: 'bar', width: 120, height: 40 })
   const rects = [...host.querySelectorAll('svg rect')]
   expect(rects.length).toBe(3)
   expect(rects[2].getAttribute('opacity')).toBe('1')
-  expect(rects[0].getAttribute('opacity')).toBe('0.55')
+  expect(rects[2].getAttribute('height')).toBe('0')
+  expect(rects[0].getAttribute('fill')).toBe('#2D9B65')
+  expect(rects[1].getAttribute('fill')).toBe('#C74040')
+})
+
+it('显式单色保留主题色和末柱高亮', () => {
+  render({ kind: 'bar', barConfig: { barColorMode: 'single' }, points: [['d1', -5], ['d2', 3]] })
+  const rects = [...host.querySelectorAll('svg rect')]
+  expect(rects.map(r => r.getAttribute('fill'))).toEqual(['currentColor', 'currentColor'])
+  expect(rects.map(r => r.getAttribute('opacity'))).toEqual(['0.55', '1'])
+})
+
+it('按每根柱的正负分色，正值回落仍用正色，零值不画柱，末柱高亮', () => {
+  render({
+    kind: 'bar', barConfig: { barColors: { positive: '#ff8800', negative: '#1188ff' } },
+    points: [['d1', 8], ['d2', 3], ['d3', 0], ['d4', NaN], ['d5', -4], ['d6', -2]],
+  })
+  const bars = [...host.querySelectorAll('svg rect')]
+  expect(bars.map(r => r.getAttribute('fill'))).toEqual(['#ff8800', '#ff8800', 'currentColor', '#1188ff', '#1188ff'])
+  expect(bars[2].getAttribute('height')).toBe('0')
+  expect(Number(bars[3].getAttribute('opacity'))).toBeLessThan(1)
+  expect(bars[4].getAttribute('opacity')).toBe('1')
+})
+
+it('切换到折线图后不应用柱状图颜色', () => {
+  render({ kind: 'line', barConfig: { barColors: { positive: '#ff8800', negative: '#1188ff' } }, points: [['d1', 3], ['d2', -1]] })
+  expect(host.querySelector('polyline')?.getAttribute('stroke')).toBe('currentColor')
+  expect(host.querySelector('rect')).toBeNull()
 })
 
 it('全正柱状图从零起算, 不把最小的正值压成基线', () => {

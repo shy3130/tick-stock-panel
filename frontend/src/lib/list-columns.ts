@@ -10,8 +10,14 @@ export type ColumnSource =
   | { type: 'ext'; configId: string; fieldName: string; fieldLabel?: string; fieldType?: string }
   | { type: 'computed'; key: string }
 
-/** 扩展列字符串值渲染配置 */
-export interface ExtColumnDisplayConfig {
+/** 扩展数据柱状图默认按原始值正负分色，与文字显示规则独立。 */
+export interface ExtBarConfig {
+  barColorMode?: 'sign' | 'single'
+  barColors?: { positive: string; negative: string }
+}
+
+/** 扩展列显示配置 */
+export interface ExtColumnDisplayConfig extends ExtBarConfig {
   /** 显示模式: tag=分隔为标签, text=纯文本 */
   displayMode: 'tag' | 'text'
   /** 自定义分隔符，留空使用默认 [、,，;；-] */
@@ -43,6 +49,20 @@ export interface ExtColumnDisplayConfig {
   chartHeight?: number
   /** 日级粒度 (近N日) 迷你图的窗口天数, 默认 10 */
   chartDays?: number
+}
+
+// 与列表日 K 和分时图同色。
+const DEFAULT_BAR_COLORS = { positive: '#C74040', negative: '#2D9B65' }
+
+export function resolveExtBarColors(cfg?: ExtBarConfig) {
+  if (cfg?.barColorMode === 'single') return
+  if (!cfg?.barColors) return DEFAULT_BAR_COLORS
+  const hex = (value: unknown, fallback: string) =>
+    typeof value === 'string' && /^#[0-9a-f]{6}$/i.test(value) ? value : fallback
+  return {
+    positive: hex(cfg.barColors.positive, DEFAULT_BAR_COLORS.positive),
+    negative: hex(cfg.barColors.negative, DEFAULT_BAR_COLORS.negative),
+  }
 }
 
 /** 正/负/零三类值的符号模板。{n} 代表数值绝对值 (小数位由 decimals 控制)。

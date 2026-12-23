@@ -7,12 +7,14 @@
  * 柱状图从零起算, 折线图按自身值域缩放。
  */
 import { useId } from 'react'
+import { resolveExtBarColors, type ExtBarConfig } from '@/lib/list-columns'
 
 export type ExtSparkKind = 'line' | 'bar'
 
-export function ExtSparkChart({ points, kind, width = 110, height = 36 }: {
+export function ExtSparkChart({ points, kind, width = 110, height = 36, barConfig }: {
   points: [string, number][]
   kind: ExtSparkKind
+  barConfig?: ExtBarConfig
   width?: number
   height?: number
 }) {
@@ -29,6 +31,7 @@ export function ExtSparkChart({ points, kind, width = 110, height = 36 }: {
   const domainMin = kind === 'bar' ? Math.min(0, min) : min
   const domainMax = kind === 'bar' ? Math.max(0, max) : max
   const span = domainMax - domainMin
+  const barColors = kind === 'bar' ? resolveExtBarColors(barConfig) : undefined
   const pad = 2
   const h = height - pad * 2
   const x = (i: number) => (i / (finitePoints.length - 1)) * (width - pad * 2) + pad
@@ -64,11 +67,14 @@ export function ExtSparkChart({ points, kind, width = 110, height = 36 }: {
           const barW = Math.min(step, Math.max(0.5, step - 0.8))
           const top = Math.min(y(p[1]), y(0))
           const bottom = Math.max(y(p[1]), y(0))
+          const fill = barColors && p[1] !== 0
+            ? barColors[p[1] > 0 ? 'positive' : 'negative']
+            : 'currentColor'
           return (
             <rect
               key={i} x={pad + i * step + (step - barW) / 2} y={top}
               width={barW} height={bottom - top}
-              fill="currentColor" opacity={i === finitePoints.length - 1 ? 1 : 0.55} rx="0.5"
+              fill={fill} opacity={i === finitePoints.length - 1 ? 1 : barColors ? 0.8 : 0.55} rx="0.5"
             />
           )
         })
