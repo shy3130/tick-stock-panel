@@ -216,7 +216,8 @@ class GenericHTTPProvider(CheckedDailyClient):
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time,
                     override_params=scope, override_body=scope,
                 )
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
+                # 每条路径都 raise 或退避后重试, 不会吞掉异常 —— 无需 BLE001 豁免
                 wait = _rate_limit_wait(e)
                 if wait is not None:
                     if (rate_retries >= _RATE_LIMIT_MAX_RETRIES
@@ -394,29 +395,47 @@ class GenericHTTPProvider(CheckedDailyClient):
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
-    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
-        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+    def _instrument_frame(self, asset_type: str = "stock") -> pl.DataFrame:
+        """instruments 数据集的全表取数与规整: 请求 → 映射/透传 → 股票过滤。
 
-        与试拉 (test_dataset) 共用同一套 field_map 与股票筛选, 避免「试拉看到
-        映射后的列、正式同步拿到原始行」的不一致:
-        - YAML 声明了 field_map → 走 _mapped_frame 映射成标准列名
-        - 未声明 field_map → 源行原样返回 (要求本身就是 symbol/name/... + ext 形态)
-        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源。
+        试拉 (``test_dataset``) 与正式同步 (``get_instruments``) 共用这一条路径:
+        - 都不带 symbols 过滤参数(维表是全表接口, 带 symbols 会只拿到 1 行);
+        - 都走同一 field_map: 声明了映射就映射成标准列名, 没声明则行结构原样
+          透传(instruments 按设计不强制 field_map);
+        - 都做同一个 asset_type 过滤(把 ETF/指数行挡在维表之外)。
+        因此试拉看到的行数/列/内容就是同步落库的规模(评审 2026-12-22 P2)。
         """
         if "instruments" not in self.config.datasets:
             raise LookupError("数据源未声明 instruments 数据集")
         cfg = self._dataset("instruments")
+        # symbols=[] → 请求不带代码过滤参数, 与生产同步的全表口径一致
         rows = self._request_rows_retry(cfg, symbols=[])
         if not rows:
-            return None
-        if cfg.field_map:
-            items = self._mapped_frame(cfg, rows).to_dicts()
-        else:
-            items = rows
-        if asset_type and items:
-            typed = [r for r in items if (r.get("type") or "stock") == asset_type]
-            items = typed
-        return items or None
+            return pl.DataFrame()
+        df = (
+            self._mapped_frame(cfg, rows)
+            if cfg.field_map
+            else pl.DataFrame(rows, infer_schema_length=None)
+        )
+        if not asset_type or df.is_empty() or "type" not in df.columns:
+            # 没有 type 列时全部按股票看待(与 _flatten_instruments 的缺省口径一致)
+            return df
+        kind = pl.col("type").cast(pl.Utf8)
+        normalized = (
+            pl.when(kind.is_null() | (kind.str.strip_chars() == ""))
+            .then(pl.lit("stock"))
+            .otherwise(kind.str.strip_chars())
+        )
+        return df.filter(normalized == asset_type)
+
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源;
+        没有有效行时返回 None, 同样让调用方继续尝试下一个源。
+        """
+        df = self._instrument_frame(asset_type)
+        return df.to_dicts() if not df.is_empty() else None
 
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
@@ -565,6 +584,17 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         cfg = self._dataset(dataset)
+        if dataset == "instruments":
+            # 维表是全表接口: 试拉走与正式同步完全相同的路径(不带 symbols 过滤
+            # 参数、同一 field_map 与股票过滤), 保证试拉行数/内容 = 落库规模。
+            df = self._instrument_frame()
+            return {
+                "provider": self.name,
+                "dataset": dataset,
+                "rows": df.height,
+                "columns": df.columns,
+                "preview": df.head(5).to_dicts() if not df.is_empty() else [],
+            }
         test_symbols = symbols or ["000001.SZ"]
         end_time = datetime.now()
         start_time = end_time - timedelta(days=7)
