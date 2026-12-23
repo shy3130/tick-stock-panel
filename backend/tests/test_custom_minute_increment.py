@@ -10,6 +10,7 @@ import httpx
 import pytest
 from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
 
+from app.data_providers.custom import loader
 from app.data_providers.custom.provider import GenericHTTPProvider
 from app.services import kline_sync
 
@@ -17,6 +18,7 @@ MINUTE_FIELD_MAP = {
     "symbol": "symbol", "datetime": "datetime",
     "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume",
 }
+INSTRUMENT_FIELD_MAP = {"code": "symbol", "name": "name", "exchange": "exchange"}
 
 
 def _config(*, with_instruments: bool) -> CustomSourceConfig:
@@ -36,6 +38,31 @@ def _config(*, with_instruments: bool) -> CustomSourceConfig:
             field_map={"code": "symbol", "name": "name", "exchange": "exchange"},
         )
     return CustomSourceConfig(name="tdxapi", display_name="自建行情", datasets=datasets)
+
+
+def _config_payload(*, with_instruments: bool) -> dict:
+    """保存前的前端提交体 (与设置页 save_config 收到的 dict 同形)。"""
+    datasets: dict = {
+        "full_minute": {
+            "url": "https://quote.example/api/minute",
+            "response_path": "data",
+            "batch": 100,
+            "rpm": 6000,
+            "field_map": dict(MINUTE_FIELD_MAP),
+        },
+    }
+    if with_instruments:
+        datasets["instruments"] = {
+            "url": "https://quote.example/api/instruments",
+            "response_path": "data",
+            "field_map": dict(INSTRUMENT_FIELD_MAP),
+        }
+    return {
+        "name": "tdxapi",
+        "display_name": "自建行情",
+        "auth": {"type": "none"},
+        "datasets": datasets,
+    }
 
 
 def _minute_rows(symbols: list[str], bars: int) -> list[dict]:
@@ -122,3 +149,53 @@ def test_kline_sync_uses_latest_when_supported():
     assert result is not None
     df, requests = result
     assert df.height == 3 and requests == 1
+
+
+def _increment_handler(request: httpx.Request) -> httpx.Response:
+    """instruments 回 1 只股票, full_minute 按 count 回 3 根。"""
+    if "instruments" in str(request.url):
+        return httpx.Response(200, json={"data": [
+            {"code": "600000.SH", "name": "浦发", "exchange": "SH"},
+        ]})
+    return httpx.Response(200, json={"data": _minute_rows(["600000.SH"], 3)})
+
+
+def test_saved_config_keeps_instruments_and_increment_returns_three_bars(tmp_path, monkeypatch):
+    """上游 2026-12-22 [P1]: 配置读写不得丢 instruments 数据集。
+
+    走真实保存/重载链路 (save_config → YAML → load_config): 重载后 instruments
+    仍在、源声称支持稳态增量, 增量轮按 count=3 取回 3 根。
+    """
+    monkeypatch.setattr(loader, "data_sources_dir", lambda: tmp_path)
+
+    path = loader.save_config("tdxapi", _config_payload(with_instruments=True))
+    reloaded = loader.load_config(path)
+
+    assert "full_minute" in reloaded.datasets
+    assert "instruments" in reloaded.datasets
+    provider = GenericHTTPProvider(reloaded)
+    provider._client = httpx.Client(transport=httpx.MockTransport(_increment_handler))
+    assert provider.supports_intraday_latest() is True
+
+    result = kline_sync.fetch_intraday_custom_latest(provider, "tdxapi", count=3)
+    assert result is not None
+    df, requests = result
+    assert df.height == 3 and requests == 1
+    assert df["symbol"].to_list() == ["600000.SH"] * 3
+
+
+def test_saved_config_without_instruments_stays_on_repair_round(tmp_path, monkeypatch):
+    """只配 full_minute 的旧源: 保存/重载后仍不声称增量, 调用方走修复轮。"""
+    monkeypatch.setattr(loader, "data_sources_dir", lambda: tmp_path)
+
+    path = loader.save_config("tdxapi", _config_payload(with_instruments=False))
+    reloaded = loader.load_config(path)
+
+    assert "full_minute" in reloaded.datasets
+    assert "instruments" not in reloaded.datasets
+    provider = GenericHTTPProvider(reloaded)
+    provider._client = httpx.Client(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"data": []})),
+    )
+    assert provider.supports_intraday_latest() is False
+    assert kline_sync.fetch_intraday_custom_latest(provider, "tdxapi", count=3) is None
