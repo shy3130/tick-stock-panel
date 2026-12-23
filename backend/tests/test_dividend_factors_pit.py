@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -225,3 +226,59 @@ def test_dividend_yield_falls_back_to_close_without_raw_close(tmp_path):
 
     assert dv.apply_dividend_factors(tmp_path) == 1
     assert _row(tmp_path, "2026-03-31")["dividend_yield"] == 3.0
+
+
+# ---------- 新旧分区混杂: 标准读取 18 列 + 下游扫描容错 (评审 2026-12-22 P1) ----------
+
+def _write_legacy_partition(tmp_path: Path, as_of: str, close: float = 10.0) -> Path:
+    """写一个旧版 15 列 enriched 分区 (分红因子并入标准 schema 之前写下的样子)。"""
+    part = tmp_path / "kline_daily_enriched" / f"date={as_of}" / "part.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": [SYMBOL],
+        "date": [datetime.date.fromisoformat(as_of)],
+        "open": [close], "high": [close * 1.05], "low": [close * 0.98], "close": [close],
+        "volume": [1000.0], "amount": [close * 1000.0],
+        "raw_close": [close], "raw_high": [close * 1.05], "raw_low": [close * 0.98],
+        "turnover_rate": [1.0],
+        "consecutive_limit_ups": pl.Series([0], dtype=pl.UInt32),
+        "consecutive_limit_downs": pl.Series([0], dtype=pl.UInt32),
+        "quote_ts": [1783560600000],
+    }).write_parquet(part)
+    return part
+
+
+def test_mixed_legacy_and_patched_partitions_read_18_cols_and_compute_batch(tmp_path):
+    """旧 15 列分区 + 回填补列后的 18 列分区混放。
+
+    验收: 标准读取列集恒为 18 列 (旧分区新列 null, 补列分区因子值可见),
+    regime_builder._compute_batch 全目录扫描不报 schema 冲突、不丢新列。
+    """
+    from app.parquet import ENRICHED_STORAGE_SCHEMA, parquet_glob, scan_enriched_parquet
+    from app.services import regime_builder
+
+    # 03-31 才发生分红 → 03-30 的近 12 个月窗口内无事件, 保持旧 15 列 (跳过)
+    _write_adj_factors(tmp_path, [("2026-03-31", 0.30, 1.0)])
+    enriched_dir = tmp_path / "kline_daily_enriched"
+    _write_legacy_partition(tmp_path, "2026-03-30")
+    _write_legacy_partition(tmp_path, "2026-03-31")
+
+    result = dv.backfill_dividend_factors(tmp_path)
+    assert result["updated"] == 1
+    assert result["skipped"] == 1
+    assert len(pl.read_parquet(enriched_dir / "date=2026-03-30" / "part.parquet").columns) == 15
+    assert len(pl.read_parquet(enriched_dir / "date=2026-03-31" / "part.parquet").columns) == 18
+
+    mixed = scan_enriched_parquet(parquet_glob(enriched_dir)).sort("date").collect()
+    assert mixed.columns == list(ENRICHED_STORAGE_SCHEMA)
+    assert mixed["dividend_yield"].to_list() == [None, 3.0]
+
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    batch = regime_builder._compute_batch(
+        repo, enriched_dir, None, None,
+        datetime.date(2026, 3, 30), datetime.date(2026, 3, 31), 40,
+    )
+    assert batch.height == 2
+    assert "dividend_yield" in batch.columns
+    patched = batch.filter(pl.col("date") == datetime.date(2026, 3, 31))
+    assert patched["dividend_yield"][0] == 3.0

@@ -22,7 +22,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_today
-from app.parquet import parquet_glob
+from app.parquet import parquet_glob, scan_enriched_parquet
 from app.services.fs_utils import atomic_write_parquet
 from app.services.rps_rotation import _load_concept_map_df
 
@@ -163,10 +163,10 @@ def compute_mainline_range(repo, data_dir: Path, start: date, end: date,
             return pl.DataFrame()
 
     limit_rows = (
-        # extra_columns='ignore': dividend_factors 会给最新分区追加 3 个财务列,
-        # 全目录扫描的 schema 推断自首个文件, 不容错会每日报 schema 冲突 (#daily_pipeline)
-        pl.scan_parquet(parquet_glob(enriched_dir),
-                        extra_columns="ignore", missing_columns="insert")
+        # 绑标准 18 列 schema 扫描 (scan_enriched_parquet): 分红因子并入 schema 前
+        # 写下的 15 列旧分区与已补列的 18 列新分区混放时, 按首个文件推 schema 会
+        # 报 extra column 冲突或按文件排序丢列 (评审 2026-12-22 P1)
+        scan_enriched_parquet(parquet_glob(enriched_dir))
         .select(["date", "symbol", "consecutive_limit_ups", "amount"])
         .filter(
             (pl.col("date") >= start) & (pl.col("date") <= end)

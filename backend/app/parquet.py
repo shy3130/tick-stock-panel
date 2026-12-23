@@ -112,3 +112,12 @@ def scan_enriched_parquet(source: Any, **kwargs: Any) -> pl.LazyFrame:
     kwargs.setdefault("schema", ENRICHED_STORAGE_SCHEMA)
     kwargs.setdefault("cast_options", pl.ScanCastOptions(integer_cast="allow-float"))
     return scan_parquet_compat(source, **kwargs)
+
+
+def read_enriched_parquet(source: Any, **kwargs: Any) -> pl.DataFrame:
+    """读 enriched 分区文件, 列集恒为标准 18 列 (分红因子并入前写下的旧 15 列
+    分区由 missing_columns='insert' 自动补 null), 供 repository 等单分区直读点
+    使用: 新旧分区混杂时既不会缺列, 也不会因额外列报 schema 冲突。
+    """
+    kwargs.setdefault("glob", False)
+    return scan_enriched_parquet(source, **kwargs).collect()
