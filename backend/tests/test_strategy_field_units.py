@@ -40,6 +40,51 @@ def test_valid_rate_inputs_and_percent_defaults():
         StrategyEngine.resolve_params(strategy, params={"change_pct_min": 4})
 
 
+@pytest.mark.parametrize("example", ["3%", "3％", "百分之三"])
+def test_decimal_label_examples_in_ai_validation_and_saved_overrides(example):
+    from app.api.strategy import StrategyCodeValidateRequest, _prepare_strategy_code
+
+    meta = {"id": "custom_ratio", "name": "涨幅区间", "params": [
+        {"id": "change_pct_min", "label": f"涨幅下限（小数，0.03 表示 {example}）", "default": 0.03},
+        {"id": "change_pct_max", "label": "涨幅上限（小数，0.06 表示 6%）", "default": 0.06},
+    ]}
+    code = (
+        f"import polars as pl\nMETA = {meta!r}\n"
+        "def filter(df, params):\n"
+        "    low = params.get('change_pct_min', 0.03)\n"
+        "    high = params.get('change_pct_max', 0.06)\n"
+        "    return pl.col('change_pct').is_between(low, high) & (pl.col('turnover_rate') >= 5)\n"
+    )
+    result = AIStrategyGenerator().validate_code(code)
+    assert result["valid"], result["error"]
+    prepared = _prepare_strategy_code(StrategyCodeValidateRequest(code=code))
+    assert prepared["code"] == code
+    strategy = SimpleNamespace(meta=prepared["meta"])
+    assert StrategyEngine.resolve_params(strategy) == {"change_pct_min": 0.03, "change_pct_max": 0.06}
+    with pytest.raises(HTTPException, match="change_pct_min"):
+        _validate_change_params(strategy, {"params": {"change_pct_min": 3}})
+    with pytest.raises(ValueError, match="change_pct_max"):
+        StrategyEngine.resolve_params(strategy, params={"change_pct_max": 6})
+
+
+@pytest.mark.parametrize(("unit", "label", "ratio"), [
+    ("ratio", "涨幅（%）", True),
+    ("decimal", "涨幅（百分数）", True),
+    ("percent", "涨幅（小数示例）", False),
+    (None, "涨幅（%，可保留两位小数）", False),
+    (None, "涨幅（保留两位小数，单位为%）", False),
+])
+def test_explicit_unit_precedes_label_and_precision_is_not_a_unit(unit, label, ratio):
+    meta = {"params": [{"id": "change_pct_min", "label": label, "unit": unit, "default": 0.5}]}
+    code = 'def filter(df, params):\n    return pl.col("change_pct") > params["change_pct_min"]'
+    if ratio:
+        validate_comparisons(code, meta)
+    else:
+        with pytest.raises(ValueError, match="单位不一致"):
+            validate_comparisons(code, meta)
+        validate_comparisons(code + " / 100", meta)
+
+
 @pytest.mark.parametrize("expr", [
     'pl.col("change_pct").mul(100).gt(0.04)',
     'pl.col("change_pct").mul(other=pl.lit(100)).round(2).gt(other=0.04)',

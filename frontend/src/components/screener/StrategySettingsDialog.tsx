@@ -248,23 +248,25 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
     )
   }
 
-
+  const unitHint = changeUnitHint(def, value)
   return (
     <div className="flex items-center gap-2">
       <span className={PARAM_LABEL_CLS} title={def.label}>{def.label}</span>
-      <input
-        type="number"
-        value={value ?? def.default}
-        onChange={e => onChange(def.id, e.target.value === '' ? def.default : Number(e.target.value))}
-        step={def.step ?? 0.1}
-        min={def.min}
-        max={def.max}
-        className={`${FIELD_INPUT_CLS} w-24 px-2 text-center`}
-      />
-      {changeUnitHint(def, value) && <span className="block text-[11px] text-secondary">{changeUnitHint(def, value)}</span>}
-      {def.min != null && def.max != null && (
-        <span className="whitespace-nowrap text-[10px] text-muted/60">{def.min}~{def.max}</span>
-      )}
+      <div className={unitHint ? 'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5' : 'contents'}>
+        <input
+          type="number"
+          value={value ?? def.default}
+          onChange={e => onChange(def.id, e.target.value === '' ? def.default : Number(e.target.value))}
+          step={def.step ?? 0.1}
+          min={def.min}
+          max={def.max}
+          className={`${FIELD_INPUT_CLS} w-24 px-2 text-center`}
+        />
+        {unitHint && <span className="text-[11px] text-secondary">{unitHint}</span>}
+        {def.min != null && def.max != null && (
+          <span className="whitespace-nowrap text-[10px] text-muted/60">{def.min}~{def.max}</span>
+        )}
+      </div>
     </div>
   )
 })

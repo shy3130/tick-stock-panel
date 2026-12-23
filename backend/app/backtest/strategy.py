@@ -74,6 +74,7 @@ from app.indicators.pipeline import (
 from app.services.engine_jobs.daily_snapshot import DailySnapshotRef
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
+    MA_BIAS_FACTORS,
     effective_scoring,
     effective_scoring_directions,
     materialize_scoring_columns,
@@ -255,6 +256,9 @@ class StrategyDependencyResolver:
         required_features.update(_basic_filter_dependencies(basic_filter))
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
+        bias_fields = MA_BIAS_FACTORS.intersection(required_features)
+        if bias_fields:
+            required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
             feature
             for feature in required_features
@@ -311,7 +315,7 @@ class StrategyDependencyResolver:
         )
         return ResolvedFeaturePlan(
             base_columns=base_columns,
-            intermediate_columns=frozenset(),
+            intermediate_columns=bias_fields,
             indicator_columns=indicator_columns,
             signal_columns=plan.required_signals,
             matrix_columns=frozenset(matrix_columns),
@@ -2184,6 +2188,9 @@ class StrategyBacktestService:
                 if evidence is not None:
                     evidence.record_frame("post_auction_order_inputs", opening_orders)
             else:
+                # 传递本次参数解析出的虚拟列，逐日和批量过滤共享同一计划，不修改缓存的策略。
+                if feature_plan.intermediate_columns:
+                    s = replace(s, required_features=s.required_features | feature_plan.intermediate_columns)
                 try:
                     panel, candidate_mask, entry_mask, raw_exit_mask = self._evaluate_panel_decisions(
                         panel, s, params, overrides, basic_filter, entry_signals, exit_signals,
@@ -3077,6 +3084,14 @@ class StrategyBacktestService:
                 candidate_filter=self._build_candidate_filter_mask,
                 factor_snapshot=factor_snapshot,
             )
+        # 与选股一致，允许策略在过滤阶段直接读取评分或排序用的均线乖离率。
+        # 仅提前算逐行因子，归一化评分仍只在筛选通过的候选集上进行。
+        scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
+        fields = {name for name, weight in scoring.items() if weight}
+        fields.add(strategy.meta.get("order_by"))
+        temporary = MA_BIAS_FACTORS.intersection(fields).difference(panel.columns)
+        if temporary:
+            panel = materialize_scoring_columns(panel, temporary)
         basic_mask = None
         if basic_filter and basic_filter.get("enabled", True):
             expr = StrategyEngine._basic_filter_expr(panel, basic_filter)
@@ -3093,6 +3108,8 @@ class StrategyBacktestService:
         panel = self._apply_score(
             panel, strategy, overrides, universe_mask=candidate, factor_snapshot=factor_snapshot,
         )
+        if temporary:
+            panel = panel.drop(temporary, strict=False)
         entry = self._build_entry_mask_from_candidate(panel, candidate, strategy, entry_signals)
         exits = self._build_signal_mask(panel, exit_signals, "_exit")
         return panel, candidate, entry, exits
@@ -3122,6 +3139,8 @@ class StrategyBacktestService:
 
         keys = ["symbol", "date"]
         try:
+            if bias_fields := s.required_features & MA_BIAS_FACTORS:
+                panel = materialize_scoring_columns(panel, bias_fields)
             candidates = s.filter_history_fn(panel, params) if s.filter_history_fn else panel
             if basic_mask is not None:
                 if candidates is panel:
@@ -3135,7 +3154,7 @@ class StrategyBacktestService:
                 elif s.filter_fn:
                     # Plugins may read the DataFrame eagerly. Pass the same daily snapshot as scan.
                     daily_keys = [
-                        day.filter(s.filter_fn(day, params)).select(keys)
+                        StrategyEngine._apply_daily_filter(day, s.filter_fn, params).select(keys)
                         for _, day in candidates.group_by("date", maintain_order=True)
                     ]
                     candidates = pl.concat(daily_keys)

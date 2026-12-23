@@ -17,6 +17,18 @@ it('区分涨跌幅小数和显式百分数输入', () => {
   expect(changeUnitHint(p('volume'), 4)).toBe('')
 })
 
+it('区分小数单位、百分比例子和显示精度', () => {
+  for (const example of ['3%', '3％', '百分之三']) {
+    const def = p('change_pct_min', { label: `涨幅下限（小数，0.03 表示 ${example}）` })
+    expect(changeUnitHint(def, 0.03)).toBe('输入 0.04 表示 4%')
+    expect(changeUnitHint(def, 3)).toContain('核对单位')
+  }
+  const pct = p('change_pct_max', { label: '涨幅（保留两位小数，单位为%）' })
+  expect(changeUnitHint(pct, 0.5)).toBe('输入 4 表示 4%')
+  expect(changeUnitHint({ ...pct, unit: 'ratio' }, 0.04)).toBe('输入 0.04 表示 4%')
+  expect(changeUnitHint({ ...pct, unit: 'percent', label: '涨幅（小数示例）' }, 4)).toBe('输入 4 表示 4%')
+})
+
 describe('isParamVisible', () => {
   it('无 visible_if 恒显示', () => {
     expect(isParamVisible(p('a'), {})).toBe(true)

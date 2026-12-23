@@ -32,6 +32,13 @@ SCORING_DIRECTIONS = frozenset({SCORING_DIRECTION_HIGH, SCORING_DIRECTION_LOW})
 # 本常量为兼容别名, 键集合与历史版本逐项一致 (见 tests/test_factor_registry.py 快照测试)。
 VIRTUAL_SCORING_DEPENDENCIES: dict[str, frozenset[str]] = dict(_registry_virtual_dependencies())
 
+# 均线已由指标管线计算，乖离率只依赖同一行的值，可以在日截面筛选前按需计算。
+# 需要滚动窗口的评分因子不能在拆分或过滤后的截面上现算。
+MA_BIAS_FACTORS = frozenset(
+    name for name in VIRTUAL_SCORING_DEPENDENCIES
+    if name.startswith(("ma", "ema")) and name.endswith("_bias")
+)
+
 _ROLLING_SCORING_WARMUP: dict[str, int] = dict(_registry_scoring_warmups())
 
 

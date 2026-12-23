@@ -2,17 +2,27 @@
 
 import ast
 import math
+import re
 from itertools import pairwise
+
+
+def _parameter_unit(item: dict) -> str | None:
+    """先看声明，再看标签的第一个单位。“保留两位小数”只描述精度。"""
+    unit = str(item.get("unit", "")).strip().lower()
+    if unit in ("ratio", "decimal"):
+        return "ratio"
+    if unit in ("percent", "percentage", "%", "％"):
+        return "percent"
+    marker = re.search(r"[%％]|百分|(?<!位)小数(?!点)", str(item.get("label", "")))
+    if marker:
+        return "ratio" if marker[0] == "小数" else "percent"
+    return None
 
 
 def ratio_parameter(item: dict) -> bool:
     """显式百分数输入沿用旧策略的 /100 换算。"""
-    if item.get("unit") in ("ratio", "decimal"):
-        return True
-    label = str(item.get("label", ""))
-    return item.get("id") in ("change_pct_min", "change_pct_max") and not any(
-        marker in label for marker in ("%", "％", "百分")
-    )
+    unit = _parameter_unit(item)
+    return unit == "ratio" or (unit is None and item.get("id") in ("change_pct_min", "change_pct_max"))
 
 
 def validate_change_params(meta: dict, values: dict) -> None:
@@ -114,9 +124,7 @@ def validate_comparisons(code: str, meta: dict) -> None:
             if isinstance(key, str) and key in params:
                 item = params[key]
                 raw = item.get("default", fallback)
-                percent = not ratio_parameter(item) and any(
-                    label in str(item.get("label", "")) for label in ("%", "％", "百分")
-                )
+                percent = _parameter_unit(item) == "percent"
                 if type(raw) in (int, float):
                     return ("percent" if percent else "number"), abs(raw)
             return "number" if fallback is not None else None, fallback

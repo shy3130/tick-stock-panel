@@ -190,6 +190,7 @@ def infer_features_from_sources(sources) -> frozenset[str] | None:
     其余 fail-closed 契约与单函数版一致。
     """
     from app.indicators.pipeline import ENRICHED_STORAGE_COLS, INDICATOR_COLUMNS
+    from app.strategy.scoring import MA_BIAS_FACTORS
 
     try:
         names, uninferable = _collect_from_sources(sources)
@@ -201,5 +202,6 @@ def infer_features_from_sources(sources) -> frozenset[str] | None:
         # 收集不到列引用 (如 df["x"] 下标风格) 同样不可证明。
         return None
     known = set(ENRICHED_STORAGE_COLS) | set(INDICATOR_COLUMNS) | {"name", "total_shares", "float_shares"}
+    known.update(MA_BIAS_FACTORS)
     features = frozenset(n for n in names if n in known and not n.startswith("_"))
     return features or None
