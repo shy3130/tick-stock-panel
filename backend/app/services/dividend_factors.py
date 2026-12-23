@@ -133,17 +133,35 @@ def _partition_date(path: Path) -> datetime.date | None:
 
 
 def _attach_columns(df: pl.DataFrame, metrics: pl.DataFrame, eps: pl.DataFrame) -> pl.DataFrame:
-    """把分红因子 3 列并进行情分区 DataFrame (apply 与 backfill 共用, 防逻辑漂移)。"""
+    """把分红因子 3 列并进行情分区 DataFrame (apply 与 backfill 共用, 防逻辑漂移)。
+
+    股息率分母用**不复权** raw_close: _psd_ltm 是 adj_factor 的原始每股现金分红
+    (除权日的股份口径), 而 close 是前复权价 —— _apply_adj_factor 会用**后续**
+    除权事件摊薄历史价, 分红金额却不变, 于是未来除权会凭空抬高过去的股息率
+    (评审 2026-12-22 P1: 2026-06-15 的 2:1 除权让 2026-03-31 的 0.30/10=3%
+    变成 0.30/5=6%)。raw_close 与原始分红天然同口径; 旧分区无 raw_close 或
+    raw_close ≤0 时回退 close, 保证仍能算出值。
+    """
     if not eps.is_empty():
         metrics = metrics.join(eps.select(["symbol", "basic_eps"]), on="symbol", how="left")
     else:
         metrics = metrics.with_columns(pl.lit(None, dtype=pl.Float64).alias("basic_eps"))
 
+    price = (
+        pl.when(pl.col("raw_close").is_not_null() & (pl.col("raw_close") > 0))
+        .then(pl.col("raw_close"))
+        .otherwise(pl.col("close"))
+        if "raw_close" in df.columns
+        else pl.col("close")
+    )
     drop_cols = [c for c in ("dividend_yield", "dividend_count", "payout_ratio", "_psd_ltm", "_div_count", "basic_eps") if c in df.columns]
     if drop_cols:
         df = df.drop(drop_cols)
     return df.join(metrics, on="symbol", how="left").with_columns([
-        (pl.col("_psd_ltm") / pl.col("close") * 100).round(2).alias("dividend_yield"),
+        pl.when(price > 0)
+          .then((pl.col("_psd_ltm") / price * 100).round(2))
+          .otherwise(None)
+          .alias("dividend_yield"),
         pl.col("_div_count").fill_null(0).cast(pl.Int64).alias("dividend_count"),
         pl.when(pl.col("basic_eps") > 0)
           .then((pl.col("_psd_ltm") / pl.col("basic_eps") * 100).round(2))

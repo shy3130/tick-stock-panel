@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import datetime
 from pathlib import Path
 
 import polars as pl
@@ -146,3 +147,81 @@ def test_backfill_interrupted_then_rerun_recovers_idempotently(tmp_path):
     # 再跑一次结果完全一致 (幂等)
     dv.backfill_dividend_factors(tmp_path)
     assert _row(tmp_path, "2026-07-01")["dividend_yield"] == 9.0
+
+
+# ---------- 股息率口径: 未来除权不得改变过去股息率 (评审 2026-12-22 P1) ----------
+
+def _write_adj_factors(tmp_path: Path, events: list[tuple[str, float, float]]) -> None:
+    """按 (交易日, 每股现金分红, ex_factor) 重写 adj_factor/all.parquet。"""
+    (tmp_path / "adj_factor").mkdir(parents=True, exist_ok=True)
+    pl.DataFrame({
+        "symbol": [SYMBOL] * len(events),
+        "trade_date": [e[0] for e in events],
+        "dividend": [e[1] for e in events],
+        "ex_factor": [e[2] for e in events],
+    }).with_columns(pl.col("trade_date").str.to_date()).write_parquet(
+        tmp_path / "adj_factor" / "all.parquet"
+    )
+
+
+def _write_pipeline_enriched(tmp_path: Path, as_of: str = "2026-03-31") -> None:
+    """走真实复权链路 (pipeline.compute_enriched) 写一个 enriched 分区。"""
+    from app.indicators import pipeline
+
+    raw = pl.DataFrame({
+        "symbol": [SYMBOL],
+        "date": [datetime.date.fromisoformat(as_of)],
+        "open": [10.0], "high": [10.5], "low": [9.8], "close": [10.0],
+        "volume": [1000.0], "amount": [10000.0],
+    })
+    factors = pl.read_parquet(tmp_path / "adj_factor" / "all.parquet")
+    enriched = pipeline._select_storage_cols(pipeline.compute_enriched(raw, factors))
+    part = tmp_path / "kline_daily_enriched" / f"date={as_of}"
+    part.mkdir(parents=True, exist_ok=True)
+    enriched.write_parquet(part / "part.parquet")
+
+
+def test_future_ex_rights_does_not_change_past_dividend_yield(tmp_path):
+    """2026-03-31 的 0.30 元分红 / 10 元原始收盘 = 3%。
+
+    再追加 2026-06-15 的 2:1 除权 (现金 0) 后重新复权: close 变 5 但股息率
+    必须仍是 3% —— 旧实现用前复权 close 作分母, 会变成 6%。
+    """
+    _write_adj_factors(tmp_path, [("2025-09-01", 0.30, 1.0)])
+    _write_pipeline_enriched(tmp_path)
+    assert dv.backfill_dividend_factors(tmp_path)["updated"] == 1
+
+    row = _row(tmp_path, "2026-03-31")
+    assert row["raw_close"] == 10.0 and row["close"] == 10.0
+    assert row["dividend_yield"] == 3.0
+
+    # 追加未来除权事件 → 重新复权 + 重新回填
+    _write_adj_factors(tmp_path, [("2025-09-01", 0.30, 1.0), ("2026-06-15", 0.0, 2.0)])
+    _write_pipeline_enriched(tmp_path)
+    assert dv.backfill_dividend_factors(tmp_path)["updated"] == 1
+
+    row = _row(tmp_path, "2026-03-31")
+    assert row["close"] == 5.0        # 前复权价被后续除权摊薄
+    assert row["raw_close"] == 10.0   # 不复权价不变
+    assert row["dividend_yield"] == 3.0
+
+
+def test_dividend_yield_and_payout_with_raw_close(tmp_path):
+    """正向: 已发生分红 + 已公告年报在 raw_close 口径下给出股息率与支付率。"""
+    _write_inputs(tmp_path)
+    _write_pipeline_enriched(tmp_path, as_of="2026-07-01")
+
+    assert dv.backfill_dividend_factors(tmp_path)["updated"] == 1
+    row = _row(tmp_path, "2026-07-01")
+    assert row["dividend_count"] == 2
+    assert row["dividend_yield"] == 9.0    # (0.3 + 0.6) / raw_close 10 * 100
+    assert row["payout_ratio"] == 90.0     # 0.9 / 2025 年报 EPS 1.0 * 100
+
+
+def test_dividend_yield_falls_back_to_close_without_raw_close(tmp_path):
+    """旧分区没有 raw_close 列时仍能算股息率 (回退 close, 不报错)。"""
+    _write_inputs(tmp_path)
+    _write_enriched(tmp_path, "2026-03-31")   # 只有 symbol + close
+
+    assert dv.apply_dividend_factors(tmp_path) == 1
+    assert _row(tmp_path, "2026-03-31")["dividend_yield"] == 3.0
