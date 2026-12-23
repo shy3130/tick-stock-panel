@@ -11,7 +11,7 @@
       <stop stop-color="#ccff00"/><stop offset="1" stop-color="#efffa7"/>
     </linearGradient>
   </defs>
-  <rect width="1200" height="300" rx="18" fill="url(#background)"/>
+  <rect width="1200" height="300" fill="url(#background)"/>
   <g font-family="Arial, 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" fill="#fff">
     <g transform="translate(46 28) scale(.084)">
       <path d="M500.284 601.829H101.416C45.4054 601.829 0 556.414 0 500.392V101.438C0 45.4151 45.4054 0 101.416 0H500.284C556.295 0 601.7 45.4151 601.7 101.438V500.392C601.637 556.478 556.231 601.829 500.284 601.829Z" fill="url(#mark)"/>

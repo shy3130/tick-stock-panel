@@ -42,12 +42,12 @@
   <strong>本项目由 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">RunningHub</a> 赞助。</strong>支持国际版权限，随用随充、按量计费，无需绑定套餐。<br>
   通过工作流 API 和 AI 应用，你可以在线编写剧本、生成分镜，再把分镜做成视频。<br>
   据 RunningHub 介绍，平台已服务数千家企业，个人月活用户达 <strong>700&nbsp;万</strong>。<br>
-  <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格</a></strong> · 申请折扣或免费测试，请联系 <a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>
+  <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格&nbsp;→</a></strong>
 </p>
 
 <p id="x6-ai" align="center">
   <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/x6-ai-banner-zh.png" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
+    <img src="docs/sponsors/x6-ai-banner-zh.svg" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
   </a><br>
   <strong>合作伙伴 x6.ai</strong> · 一个 Key 直连 Claude、GPT、Gemini、Grok 及国产主流模型等 100+ 模型，缓存命中率保底 91%。<br>
   专用客户端一键下载登录，免配置。会员 US$5/月起，支持支付宝、Visa 和万事达卡。<br>
