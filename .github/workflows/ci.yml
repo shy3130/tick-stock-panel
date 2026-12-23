@@ -75,6 +75,7 @@ jobs:
           uv sync --locked --python 3.12
           uv pip check
           uv run --no-sync python -I -c "import tsp_mcp_server.server"
+          uv run --no-sync python -m unittest discover -s tests
 
   frontend:
     runs-on: ubuntu-latest

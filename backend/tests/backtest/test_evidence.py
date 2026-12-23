@@ -384,6 +384,104 @@ def test_trade_timing_checks_future_dates_and_next_open_but_respects_minute_entr
     assert audit_trade_timing([trade], {"exit_fill": "open_t+1"}, "matrix_native")["status"] == "passed"
 
 
+def test_trade_timing_validates_multi_stage_minute_exit_fills_per_leg():
+    cfg = {"minute_exit": "staged_minute_exit", "exit_fill": "open_t+1"}
+    base_trade = {
+        "symbol": "000001.SZ",
+        "entry_signal_date": "2024-01-05",
+        "entry_date": "2024-01-05 09:44",
+        "entry_signal_time": "09:41",
+        "entry_order_time": "09:43",
+        "entry_fill_time": "09:44",
+        "exit_reason": "signal",
+        "exit_signal_date": "2024-01-10",
+        "exit_date": "2024-01-10 09:32",
+        "exit_signal_time": "09:30",
+        "exit_fill_time": "09:32",
+        "exit_fills": [
+            {
+                "date": "2024-01-08",
+                "time": "09:37",
+                "signal_date": "2024-01-08",
+                "signal_time": "09:35",
+            },
+            {
+                "date": "2024-01-10",
+                "time": "09:32",
+                "signal_date": "2024-01-10",
+                "signal_time": "09:30",
+            },
+        ],
+    }
+
+    def status(**changes):
+        return audit_trade_timing([{**base_trade, **changes}], cfg, "minute_filter")["status"]
+
+    # 两段独立卖出信号分别满足因果顺序且均晚于买入日，核对通过。
+    assert status() == "passed"
+    # 同一卖出信号拆两笔成交且携带逐笔信号时间时也通过。
+    assert status(
+        exit_signal_date="2024-01-08",
+        exit_date="2024-01-08 09:38",
+        exit_signal_time="09:35",
+        exit_fill_time="09:38",
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:36", "signal_date": "2024-01-08", "signal_time": "09:35"},
+            {"date": "2024-01-08", "time": "09:38", "signal_date": "2024-01-08", "signal_time": "09:35"},
+        ],
+    ) == "passed"
+    # 未提供逐笔信号时间时，仍按原有单信号规则拦截早于顶层信号时间的成交。
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:37"},
+            {"date": "2024-01-10", "time": "09:32"},
+        ]
+    ) == "failed"
+    # 任意一笔成交不晚于该笔自身信号时间 -> 失败。
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:35", "signal_date": "2024-01-08", "signal_time": "09:35"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-10", "signal_time": "09:30"},
+        ]
+    ) == "failed"
+    # 首笔信号或成交落在买入当日（违反 T+1） -> 失败。
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:37", "signal_date": "2024-01-05", "signal_time": "14:50"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-10", "signal_time": "09:30"},
+        ]
+    ) == "failed"
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-05", "time": "14:55", "signal_date": "2024-01-05", "signal_time": "14:50"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-10", "signal_time": "09:30"},
+        ]
+    ) == "failed"
+    # 末笔信号与顶层 exit_signal_date/time 不一致 -> 失败。
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:37", "signal_date": "2024-01-08", "signal_time": "09:35"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-10", "signal_time": "09:31"},
+        ]
+    ) == "failed"
+    # 逐笔信号字段缺漏 -> 失败。
+    assert status(
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:37"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-10", "signal_time": "09:30"},
+        ]
+    ) == "failed"
+    # 后一笔信号早于前一笔信号 -> 失败。
+    assert status(
+        exit_signal_date="2024-01-08",
+        exit_signal_time="09:34",
+        exit_fills=[
+            {"date": "2024-01-08", "time": "09:37", "signal_date": "2024-01-08", "signal_time": "09:35"},
+            {"date": "2024-01-10", "time": "09:32", "signal_date": "2024-01-08", "signal_time": "09:34"},
+        ],
+    ) == "failed"
+
+
 def test_unknown_strategy_keeps_legacy_error_contract(service_factory):
     from dataclasses import replace
 

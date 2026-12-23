@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { buildExtColumnsParam, serializeColumns, type ColumnConfig } from '@/lib/list-columns'
+import { buildExtColumnsParam, mergeColumns, refreshExtColumns, resolveExtBarColors, serializeColumns, type ColumnConfig } from '@/lib/list-columns'
 import { ListColumnCustomizerInner } from './ListColumnCustomizerInner'
 
 let root: Root | undefined
@@ -139,6 +139,7 @@ it('没有时间列时禁用日内选项, 按日仍然可选', async () => {
 it('快照表不提供不存在的历史序列选项', async () => {
   await render({ mode: 'snapshot', timeField: null })
   expect(host.querySelector('select[aria-label="显示周期"]')).toBeNull()
+  expect(host.querySelector('select[aria-label="柱状图配色"]')).toBeNull()
 })
 
 // 显示规则 (表达式 / 着色 / 小数位 / 正号): 每个数值列都能配, 存在列配置里而不是写死在代码里
@@ -151,6 +152,46 @@ async function type(selector: string, value: string) {
     input!.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
+
+it('扩展数据柱状图可按列配置正负色，改名、切换周期或形态后仍保留配色', async () => {
+  await render({ granularity: 'daily', initial: [column(), column('ratio')] })
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="柱状图配色"]')?.value).toBe('sign')
+  const preview = () => [...host.querySelectorAll('[aria-label="柱状图配色预览"] rect')].map(r => r.getAttribute('fill'))
+  expect(preview()).toEqual(expect.arrayContaining(['#C74040', '#2D9B65']))
+  await type('input[aria-label="正值颜色"]', '#ff8800')
+  await type('input[aria-label="负值颜色"]', '#1188ff')
+  expect(preview()).toEqual(expect.arrayContaining(['#ff8800', '#1188ff']))
+  const saved = mergeColumns(JSON.parse(JSON.stringify(serializeColumns(columns))), [])
+  const [renamed] = refreshExtColumns(saved, [{ id: 'flow', columns: [{ name: 'net', label: '偏差值' }] }])
+  expect(renamed.label).toBe('偏差值')
+  expect(renamed.extDisplay).toMatchObject({ chartDays: 5, barColorMode: 'sign' })
+  expect(resolveExtBarColors(renamed.extDisplay)).toEqual({ positive: '#ff8800', negative: '#1188ff' })
+  expect(columns[1]).toEqual(column('ratio'))
+  await select('显示周期', 'intraday')
+  await select('展示形态', 'line')
+  expect(host.querySelector('input[type="color"]')).toBeNull()
+  await select('展示形态', 'bar')
+  expect(preview()).toEqual(expect.arrayContaining(['#ff8800', '#1188ff']))
+  await act(async () => { [...host.querySelectorAll('button')].find(b => b.textContent === '恢复红绿')!.click() })
+  expect(preview()).toEqual(expect.arrayContaining(['#C74040', '#2D9B65']))
+  expect(columns[0].extDisplay).toMatchObject({ chartDays: 5, snapshotRender: 'bar', seriesGranularity: 'intraday' })
+  expect(buildExtColumnsParam(columns)).toBe('flow.net@09:20:00,flow.ratio@09:20:00')
+})
+
+it('扩展柱状图可在正负分色和单色间切换，不影响文字着色规则', async () => {
+  await render()
+  expect(host.querySelectorAll('input[type="color"]')).toHaveLength(2)
+  await select('着色', 'invert')
+  await type('input[aria-label="正值颜色"]', '#ff8800')
+  await select('柱状图配色', 'single')
+  expect(host.querySelector('input[type="color"]')).toBeNull()
+  expect(columns[0].extDisplay?.barColorMode).toBe('single')
+  expect(columns[0].displayRule).toEqual({ color: 'invert' })
+  await select('柱状图配色', 'sign')
+  expect(host.querySelector<HTMLInputElement>('input[aria-label="正值颜色"]')?.value).toBe('#ff8800')
+  await select('展示形态', 'text')
+  expect(host.querySelector('select[aria-label="柱状图配色"]')).toBeNull()
+})
 
 it('扩展数值列可配显示规则: 原值 −16 经 -x 变 +16 并按正负着色, 预览同步', async () => {
   await render()

@@ -7,6 +7,7 @@ import { Play, FlaskConical, Clock, Loader2, Square, Search, Plus, X, SlidersHor
 import {
   api,
   type BacktestPriceBasis,
+  type EtfOrders,
   type StrategyBacktestResult,
   type ResearchCandidate,
   type StrategyBacktestTrade,
@@ -17,10 +18,11 @@ import {
   REGIME_STATE_LABELS,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { EtfOrderSettings, validEtfOrders } from './components/EtfOrderSettings'
 import { PRO_DYNAMIC_PRICE_PROVIDER, type DailySnapshotRef, type DailySnapshotScope } from '@/lib/engineJobTypes'
 import { STRATEGY_SOURCE_BADGE_CLASSES, STRATEGY_SOURCE_LABELS } from '@/lib/strategyLibrary'
 import { StrategyPicker } from '@/components/StrategyPicker'
-import { groupParams, visibleParams } from '@/lib/strategyParams'
+import { changeUnitHint, groupParams, visibleParams } from '@/lib/strategyParams'
 import { storage } from '@/lib/storage'
 import { fmtPct, fmtPrice, priceColorClass } from '@/lib/format'
 import { boardTag } from '@/lib/board'
@@ -404,6 +406,7 @@ function ExitReasonBadge({ reason, signalId, signalNames }: { reason: string; si
     take_profit: { label: '止盈', cls: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' },
     trailing_stop: { label: '移损', cls: 'bg-orange-500/10 text-orange-400 border-orange-500/30' },
     trailing_take_profit: { label: '回撤止盈', cls: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30' },
+    etf_timed: { label: '定时离场', cls: 'bg-sky-400/10 text-sky-400 border-sky-400/30' },
     max_hold: { label: '超期', cls: 'bg-amber-400/10 text-amber-400 border-amber-400/30' },
     pending_exit: { label: '待卖', cls: 'bg-orange-400/10 text-orange-400 border-orange-400/30' },
     end: { label: '期末', cls: 'bg-secondary/10 text-secondary border-border' },
@@ -440,7 +443,8 @@ function fmtScore(v: number | null | undefined): string {
 
 function DailyTradeChip({ trade, side, strategyName, onClick, signalNames, active }: { trade: StrategyBacktestTrade; side: 'buy' | 'sell'; strategyName?: string; onClick?: () => void; signalNames?: Record<string, string>; active?: boolean }) {
   const isBuy = side === 'buy'
-  const tag = boardTag(trade.symbol)
+  const tag = trade.sell_lag_sessions == null ? boardTag(trade.symbol) : `T+${trade.sell_lag_sessions}`
+  const lots = !isBuy && trade.exit_shares != null ? trade.exit_shares / 100 : trade.lots
   const price = isBuy ? trade.entry_price : trade.exit_price
   const amount = isBuy ? trade.entry_value : trade.exit_value
   const pnlColor = priceColorClass(trade.pnl_amount ?? trade.pnl_pct)
@@ -466,13 +470,13 @@ function DailyTradeChip({ trade, side, strategyName, onClick, signalNames, activ
         <span className="min-w-0 truncate">
           <span className="font-mono">{trade.symbol}</span>
           <span className="mx-1">·</span>
-          <span className="num">{fmtLots(trade.lots)}手</span>
+          <span className="num">{fmtLots(lots)}手</span>
         </span>
         {isBuy ? (
-          <span className="num shrink-0 text-secondary">{fmtPrice(price)}</span>
+          <span className="num shrink-0 text-secondary">{fmtPrice(price, trade.sell_lag_sessions != null ? 3 : 2)}</span>
         ) : (
           <span className="flex shrink-0 items-center gap-1.5">
-            <span className="num text-secondary">{fmtPrice(price)}</span>
+            <span className="num text-secondary">{fmtPrice(price, trade.sell_lag_sessions != null ? 3 : 2)}</span>
             <ExitReasonBadge reason={trade.exit_reason} signalId={trade.exit_signal_id} signalNames={signalNames} />
           </span>
         )}
@@ -517,6 +521,8 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
   const date = raw.slice(0, 10)
   const minuteTime = raw.length > 10 ? raw.slice(11, 16) : ''
   const signalDate = String(isBuy ? trade.entry_signal_date ?? '' : trade.exit_signal_date ?? '').slice(0, 10)
+  const fills = isBuy ? trade.entry_fills : trade.exit_fills
+  const limit = isBuy ? trade.entry_limit_price : trade.exit_limit_price
   const price = isBuy ? trade.entry_price : trade.exit_price
   const amount = isBuy ? trade.entry_value : trade.exit_value
   const signalId = isBuy ? trade.entry_signal_id : trade.exit_signal_id
@@ -540,17 +546,24 @@ function TradeLegCell({ trade, side, signalNames }: { trade: StrategyBacktestTra
         </span>
       </div>
       <div className="mt-0.5 flex items-center justify-between gap-2">
-        <span className="num text-foreground">{fmtPrice(price)}</span>
+        <span className="num text-foreground">{fmtPrice(price, trade.sell_lag_sessions != null ? 3 : 2)}</span>
         <span className="num font-medium text-foreground">{fmtMoney(amount)}</span>
       </div>
       {signalLabel && (
         <div className="mt-0.5 text-[10px] text-accent/80 truncate" title={signalLabel}>{signalLabel}</div>
       )}
-      {!isBuy && trade.exit_fills && trade.exit_fills.length > 1 && (
+      {limit != null && <div className="mt-0.5 text-[10px] text-secondary">限价 {fmtPrice(limit, 3)}</div>}
+      {!isBuy && !!trade.dividend_amount && <div className="text-[10px] text-secondary">含红利 {fmtMoney(trade.dividend_amount)}</div>}
+      {!isBuy && trade.exit_shares != null && trade.exit_shares !== trade.shares && (
+        <div className="text-[10px] text-secondary">折算后卖出 {trade.exit_shares} 份</div>
+      )}
+      {fills && (fills.length > 1 || fills[0]?.queue_ahead != null) && (
         <details className="mt-1 text-[10px] text-secondary" onClick={e => e.stopPropagation()}>
-          <summary className="cursor-pointer text-accent">分 {trade.exit_fills.length} 笔卖出</summary>
-          {trade.exit_fills.map(f => <div className="num whitespace-nowrap" key={f.date + f.time}>
-            {f.date.slice(5)} {f.time} · {f.shares} 股 × {fmtPrice(f.price)}
+          <summary className="cursor-pointer text-accent">分 {fills.length} 笔{isBuy ? '买入' : '卖出'}</summary>
+          {fills.map(f => <div className="num whitespace-nowrap" key={f.date + f.time}>
+            {f.date.slice(5)} {f.time} · {f.shares} {trade.sell_lag_sessions != null ? '份' : '股'} × {fmtPrice(f.price, trade.sell_lag_sessions != null ? 3 : 2)}
+            {f.limit_price != null && <div>限价 {fmtPrice(f.limit_price, 3)}{f.queue_ahead != null && ` · 前方 ${f.queue_ahead} 份`}</div>}
+            {f.depth_at && <div>盘口 {f.depth_at.slice(11)}</div>}
           </div>)}
         </details>
       )}
@@ -815,6 +828,7 @@ const StrategyParamInput = memo(function StrategyParamInput({ param, value, onCh
   return (
     <label className="block">
       <span className="mb-1 block text-[11px] text-secondary">{param.label}</span>
+      {changeUnitHint(param, value) && <span className="block text-[11px] text-secondary">{changeUnitHint(param, value)}</span>}
       <NumberField
         value={value == null || value === '' ? null : Number(value)}
         min={param.min}
@@ -833,7 +847,7 @@ function StockPoolPicker({ value, onChange, assetType = 'stock' }: { value: stri
   const [open, setOpen] = useState(false)
   const [symbolNames, setSymbolNames] = useState<Record<string, string>>({})
   const ref = useRef<HTMLDivElement>(null)
-  const searchAssetTypes = assetType === 'etf' ? 'stock,etf' : 'stock'
+  const searchAssetTypes = assetType
   const search = useQuery({
     queryKey: QK.instrumentSearch(query, searchAssetTypes),
     queryFn: () => api.instrumentSearch(query, 20, searchAssetTypes),
@@ -847,7 +861,10 @@ function StockPoolPicker({ value, onChange, assetType = 'stock' }: { value: stri
     queryFn: () => api.watchlistList(),
     staleTime: 30_000,
   })
-  const watchlistEntries = watchlist.data?.symbols ?? []
+  const watchlistEntries = useMemo(
+    () => (watchlist.data?.symbols ?? []).filter(item => (item.asset_type ?? 'stock') === assetType),
+    [watchlist.data, assetType],
+  )
   const watchlistCounts = useMemo(() => {
     // 多组并存: 一股计入每个所属分组
     const counts: Record<string, number> = { ungrouped: 0 }
@@ -913,7 +930,7 @@ function StockPoolPicker({ value, onChange, assetType = 'stock' }: { value: stri
             value={query}
             onChange={e => { setQuery(e.target.value); setOpen(true) }}
             onFocus={() => { if (query.trim()) setOpen(true) }}
-            placeholder="搜索股票名称/代码添加股票池"
+            placeholder={assetType === 'etf' ? '搜索 ETF 名称或代码' : '搜索股票名称/代码添加股票池'}
             className="w-full rounded-input border border-border bg-surface py-1.5 pl-8 pr-2.5 text-xs focus:border-accent focus:outline-none"
           />
           {open && results.length > 0 && (
@@ -1003,6 +1020,10 @@ function readPriceBasis(value: unknown): BacktestPriceBasis {
 
 const priceBasisLabels: Record<BacktestPriceBasis, string> = {
   qfq: '前复权', hfq: '后复权', dynamic: '动态复权',
+}
+
+function minuteExpiryLabel(days: number | null, fill: 'open_t+1' | 'close_t') {
+  return (days === 1 ? '买入次日' : '到期日') + (fill === 'open_t+1' ? '开盘' : '收盘')
 }
 
 export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput }: {
@@ -1117,7 +1138,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       setExitFill(exit)
     }
     if (cfg.commission_pct != null) setFees(String(Math.round(Number(cfg.commission_pct) * 10000)))
-    if (cfg.stamp_tax_pct != null) setStampTax(String(Number(cfg.stamp_tax_pct) * 1000))
+    if (cfg.asset_type !== 'etf' && cfg.stamp_tax_pct != null) setStampTax(String(Number(cfg.stamp_tax_pct) * 1000))
     if (cfg.slippage_bps != null) setSlippage(String(cfg.slippage_bps))
     if (cfg.max_positions != null) setMaxPositions(String(cfg.max_positions))
     if (cfg.max_exposure_pct != null) setMaxExposure(String(Math.round(Number(cfg.max_exposure_pct) * 100)))
@@ -1211,6 +1232,26 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
   const activeTask = useBacktestTask()
   const backtestTask = activeTask?.snapshotId === snapshotInput?.ref.snapshot_id ? activeTask : null
+  const assetSwitch = (
+    <div role="group" aria-label="回测资产" className="inline-flex overflow-hidden rounded-btn border border-border">
+      {(['stock', 'etf'] as const).map(t => (
+        <button key={t} type="button" aria-pressed={assetType === t}
+          disabled={!!backtestTask?.isPending}
+          onClick={() => {
+            if (assetType === t) return
+            setAssetType(t)
+            setSettingsOpen(false)
+            setSelectedStrategy(null)
+            setSymbols('')
+            setCandidateFilterVersion(undefined)
+            if (t === 'etf' && priceBasis === 'dynamic') setPriceBasis('qfq')
+          }}
+          className="px-3 py-1 text-xs text-muted hover:text-foreground aria-pressed:bg-accent/10 aria-pressed:text-accent disabled:opacity-50">
+          {t === 'stock' ? '股票' : 'ETF'}
+        </button>
+      ))}
+    </div>
+  )
   const isPending = backtestTask?.isPending ?? false
   const saveCandidate = useMutation({
     mutationFn: () => {
@@ -1228,11 +1269,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const backtestDataStatus = assetType === 'etf'
     ? dataStatus.data?.etf_enriched
     : dataStatus.data?.enriched
-  const earliestDate = backtestDataStatus?.earliest_date ?? null
+  const dailyEarliest = backtestDataStatus?.earliest_date ?? null
   // 预热/同步/修复期间统计为 null 是未知态 (stats_pending 契约, 同 Dashboard.isDataStatusPending),
   // 不得误判成"缺数据"禁用回测 — 等真实统计就绪再判
   const statsPending = dataStatus.data?.stats_pending === true || dataStatus.data?.indicators_ready === false
-  const backtestDataUnavailable = !snapshotInput && dataStatus.isSuccess && !statsPending && !earliestDate
+  const backtestDataUnavailable = !snapshotInput && dataStatus.isSuccess && !statsPending && !dailyEarliest
   const backtestDataLabel = assetType === 'etf' ? 'ETF 指标数据' : '股票指标数据'
 
   const resetConfigFromDetail = (detail: StrategyDetail) => {
@@ -1339,12 +1380,38 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   }, [backtestTask])
 
   const isMinuteStrategy = strategyDetail.data?.execution_backend === 'minute_filter'
-  const isMinuteLimit = isMinuteStrategy && strategyDetail.data?.minute_entry === 'next_minute_limit'
+  const isEtfMinute = isMinuteStrategy && assetType === 'etf'
+  // 分钟策略用对应资产的分钟覆盖范围，不能拿股票起点推断 ETF 可用日期。
+  const { data: minuteDataStatus } = useQuery({
+    queryKey: QK.dataStatus,
+    queryFn: api.dataStatus,
+    enabled: isMinuteStrategy,
+    staleTime: 60_000,
+  })
+  // 分钟回测窗口守卫: 开始日期早于本地分钟K起点会被后端拒绝, 前置警示
+  const minuteCoverage = isEtfMinute ? minuteDataStatus?.etf_minute : minuteDataStatus?.minute
+  const minuteEarliest = minuteCoverage?.earliest_date
+  const minuteStartMismatch = isMinuteStrategy && !!start && !!minuteEarliest && start < minuteEarliest
+  const earliestDate = isEtfMinute ? minuteEarliest ?? null : dailyEarliest
+
+  const etfNextMinute = isEtfMinute && strategyDetail.data?.minute_entry === 'next_minute_limit'
+  // 联网补查仅对本次运行生效，不能从策略、历史结果或本地草稿继承。
+  const [queryEtfActions, setQueryEtfActions] = useState(false)
+  useEffect(() => setQueryEtfActions(false), [assetType, selectedStrategy])
+  const configuredOrders: EtfOrders = { ...(overrides.etf_orders ?? strategyDetail.data?.etf_orders) }
+  delete configuredOrders.public_actions
+  const etfOrders = etfNextMinute && !configuredOrders.buy ? { ...configuredOrders, buy: { ticks: 0 } } : configuredOrders
+  const etfTimedExit = (overrides.etf_exit_time === undefined ? strategyDetail.data?.etf_exit_time : overrides.etf_exit_time) !== null
+  const etfExitTime = String(etfTimedExit ? overrides.etf_exit_time ?? strategyDetail.data?.etf_exit_time ?? '14:50' : '14:50')
+  const etfClockValid = !isEtfMinute || (etfExitTime >= '09:30' && etfExitTime <= '11:30')
+    || (etfExitTime >= '13:00' && etfExitTime <= '14:55')
+  const isMinuteLimit = isMinuteStrategy && !isEtfMinute && strategyDetail.data?.minute_entry === 'next_minute_limit'
   const maxHoldDays = overrides.max_hold_days ?? (isMinuteLimit ? strategyDetail.data?.max_hold_days : null)
   const expiryOpen = maxHoldDays == null ? '到期日开盘' : `T+${maxHoldDays} 开盘`
   const earlySealExit = strategyDetail.data?.exit_on_entry_seal && maxHoldDays > 1
   const hasMinuteExit = isMinuteLimit && !!strategyDetail.data?.minute_exit
   const minuteDisplay = strategyDetail.data?.minute_display
+  const minuteExpiry = minuteExpiryLabel(maxHoldDays, exitFill === 'open_t+1' ? 'open_t+1' : 'close_t')
   const selectedTerm = minuteDisplay?.options?.find(option => option.days === maxHoldDays)
   const preset = minuteDisplay?.preset
   const signalNames = { ...minuteDisplay?.signals, ...customSignalNames }
@@ -1354,7 +1421,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     : earlySealExit
     ? `当天封板则 T+1 开盘退出，未封板则 ${expiryOpen}退出。`
     : `${expiryOpen}退出。`
-  const minuteEntry = isMinuteLimit ? '下一分钟限价' : '信号分钟收盘'
+  const minuteEntry = isEtfMinute ? (etfOrders.buy ? etfNextMinute ? '下一分钟限价' : '当日限价' : '下一有成交分钟开盘') : isMinuteLimit ? '下一分钟限价' : '信号分钟收盘'
   const isPostAuction = strategyDetail.data?.entry_execution === 'post_auction'
   const requestedEntryFill = isPostAuction ? 'open_t' : entryFill
   const requestedExitFill = isPostAuction || isMinuteLimit ? 'open_t+1' : exitFill
@@ -1371,7 +1438,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     stocks: entryFilters.stocks,
   }
   const hasExtensionFilters = activeEntryFilters.market.length > 0 || activeEntryFilters.stocks.length > 0
-  const filterProblem = hasMinuteExit && useBuiltinMarketFilter
+  const filterProblem = isEtfMinute && useBuiltinMarketFilter
+    ? 'ETF 分钟策略不支持市场过滤，请关闭市场过滤。'
+    : hasMinuteExit && useBuiltinMarketFilter
     ? '该动态卖点策略不叠加市场过滤，请关闭市场过滤。'
     : marketFilterSource === 'extension' && !activeEntryFilters.market.length
     ? '请添加市场级条件，或关闭市场过滤。'
@@ -1383,7 +1452,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     && (lastFilterConfig?.asset_type ?? 'stock') === assetType
     && lastFilterConfig?.snapshot?.snapshot_id === snapshotInput?.ref.snapshot_id
     ? lastFilterConfig?.filter_data_version as string | undefined : undefined
-  const canRun = !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
+  const useEtfPolicy = isEtfMinute && simMode === 'position' && positionSizing === 'policy'
+  const canRun = etfClockValid && (!isEtfMinute || validEtfOrders(etfOrders)) && !(useEtfPolicy && !positionPolicyId) && !(isEtfMinute && minuteStartMismatch) && !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
     && (!snapshotInput || (!!strategyDetail.data && !isMinuteStrategy && !isPostAuction))
   const handleRun = (force = false, useLatest = false) => {
     if (!canRun || !selectedStrategy) return
@@ -1402,17 +1472,17 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       entry_fill: requestedEntryFill,
       exit_fill: requestedExitFill,
       commission_pct: Number(fees) / 10000,
-      stamp_tax_pct: Number(stampTax) / 1000,
+      stamp_tax_pct: assetType === 'etf' ? 0 : Number(stampTax) / 1000,
       slippage_bps: Number(slippage),
       max_positions: Number(maxPositions),
       max_exposure_pct: Number(maxExposure) / 100,
       initial_capital: Number(initialCapital),
-      position_sizing: (isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing,
-      ...(!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && positionPolicyId
+      position_sizing: (isPostAuction || hasMinuteExit || (isEtfMinute && simMode === 'full')) && positionSizing === 'policy' ? 'equal' : positionSizing,
+      ...(!isPostAuction && !hasMinuteExit && (!isEtfMinute || useEtfPolicy) && positionSizing === 'policy' && positionPolicyId
         ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams }
         : {}),
       params: strategyParams,
-      overrides: requestOverrides,
+      overrides: isEtfMinute ? { ...requestOverrides, etf_orders: queryEtfActions ? { ...etfOrders, public_actions: true } : etfOrders, etf_exit_time: etfTimedExit ? etfExitTime : null } : requestOverrides,
       mode: simMode,
       holding_days: Number(holdingDays) || 5,
       minute_fill: !dynamicMode && !isMinuteStrategy && !isPostAuction && highGranularity,
@@ -1428,6 +1498,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       audit_future_leak: auditFutureLeak,
       force,
     })
+    setQueryEtfActions(false)
   }
 
   // 环境数据缺口识别: fail-closed 报错文案中提取缺失首日, 供"一键补算并重跑"。
@@ -1515,18 +1586,41 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
     const ddMap = new Map((result.drawdown_curve ?? []).map(r => [r.date, r.value]))
     const benchMap = new Map((result.benchmark_curve ?? []).map(r => [r.date, r.close ?? r.value]))
-    lines.push('', '# 净值曲线', 'date,equity,cash,positions,exposure,drawdown,benchmark')
+    const etf = result.config?.minute_exit === 'etf_intraday'
+    lines.push('', '# 净值曲线', 'date,equity,cash,positions,exposure,drawdown,benchmark' + (etf ? ',receivable' : ''))
     for (const r of result.equity_curve ?? []) {
       lines.push([r.date, num(r.value), num(r.cash), num(r.positions), num(r.exposure),
-        num(ddMap.get(r.date)), num(benchMap.get(r.date))].join(','))
+        num(ddMap.get(r.date)), num(benchMap.get(r.date)), ...(etf ? [num(r.receivable)] : [])].join(','))
     }
 
     lines.push('', '# 交易明细',
-      'symbol,name,entry_date,entry_price,exit_date,exit_price,pnl_pct,duration,exit_reason,shares,entry_value,exit_value,pnl_amount')
+      'symbol,name,entry_date,entry_price,exit_date,exit_price,pnl_pct,duration,exit_reason,shares,entry_value,exit_value,pnl_amount'
+      + (etf ? ',entry_limit_price,exit_limit_price,exit_shares,dividend_amount,quantity_ratio' : ''))
     for (const t of result.trades ?? []) {
       lines.push([t.symbol, t.name ?? '', t.entry_date, num(t.entry_price), t.exit_date,
         num(t.exit_price), num(t.pnl_pct), num(t.duration), t.exit_reason ?? '',
-        num(t.shares), num(t.entry_value), num(t.exit_value), num(t.pnl_amount)].map(csvEsc).join(','))
+        num(t.shares), num(t.entry_value), num(t.exit_value), num(t.pnl_amount),
+        ...(etf ? [num(t.entry_limit_price), num(t.exit_limit_price), num(t.exit_shares), num(t.dividend_amount), num(t.quantity_ratio)] : []),
+      ].map(csvEsc).join(','))
+    }
+    if (etf) {
+      lines.push('', '# ETF 分笔成交', 'symbol,side,date,time,shares,price,fee,limit_price,queue_ahead,depth_at')
+      const pending = result.stats?.etf_open_positions ?? []
+      for (const t of [...(result.trades ?? []), ...pending]) {
+        for (const side of ['entry', 'exit'] as const) {
+          for (const f of t[`${side}_fills`] ?? []) {
+            lines.push([t.symbol, side, f.date, f.time, num(f.shares), num(f.price), num(f.fee), num(f.limit_price),
+              num(f.queue_ahead), f.depth_at ?? ''].map(csvEsc).join(','))
+          }
+        }
+      }
+      if (pending.length) {
+        lines.push('', '# ETF 期末持仓', 'symbol,remaining_shares,mark,last_sell_limit,queue_remaining,dividend_amount,quantity_ratio')
+        for (const p of pending) {
+          lines.push([p.symbol, num(p.remaining_shares), num(p.mark), num(p.last_sell_limit), num(p.queue_remaining),
+            num(p.dividend_amount), num(p.quantity_ratio)].map(csvEsc).join(','))
+        }
+      }
     }
 
     lines.push('', '# 分标的统计', 'symbol,n_trades,total_return,win_rate,best,worst')
@@ -1728,17 +1822,6 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const minuteTriggerSignals = detail?.minute_exit_trigger_supported_signals ?? []
   const unsupportedMinuteExitSignals = effectiveExitSignals.filter(signal => !minuteTriggerSignals.includes(signal))
   const minuteExitTriggerSupported = effectiveExitSignals.length > 0 && unsupportedMinuteExitSignals.length === 0
-  // 分钟策略: 入场在盘中触发分钟成交, 日线专属的成交口径选项不适用
-  const { data: minuteDataStatus } = useQuery({
-    queryKey: QK.dataStatus,
-    queryFn: api.dataStatus,
-    enabled: isMinuteStrategy,
-    staleTime: 60_000,
-  })
-  // 分钟回测窗口守卫: 开始日期早于本地分钟K起点会被后端拒绝, 前置警示
-  const minuteEarliest = minuteDataStatus?.minute?.earliest_date
-  const minuteStartMismatch = isMinuteStrategy && !!minuteEarliest && start < minuteEarliest
-
   useEffect(() => {
     if (highGranularity && minuteExitTriggerSupported && !isMinuteStrategy) return
     if (exitFill === 'signal_next_minute') setExitFill('close_t')
@@ -1918,7 +2001,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
         <div>
           <div className="mb-1.5 flex items-center justify-between">
-            <label className="text-xs font-medium text-secondary">选择策略</label>
+            {snapshotInput ? <span className="text-xs font-medium text-secondary">选择策略</span> : assetSwitch}
             {/* 分钟K成交 — 日线策略专属 (分钟策略入场天然按触发分钟成交) */}
             {!snapshotInput && !dynamicMode && !isMinuteStrategy && !isPostAuction && (
             <div className="flex items-center gap-1">
@@ -1964,7 +2047,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <Clock className="mt-px h-3 w-3 shrink-0 text-sky-400" />
               <div className="text-[10px] leading-snug text-sky-400/90">
                 <span className="font-medium">分钟策略回测</span>
-                {isMinuteLimit ? (
+                {isEtfMinute ? (
+                  <span> 信号后从下一分钟开始撮合。T+0 基金可在买入当天止盈止损或定时卖出，T+1 基金最早下一交易日卖出。未成交的卖单顺延，期末持仓只估值。</span>
+                ) : isMinuteLimit ? (
                   <>
                     {hasMinuteExit
                       ? ` 信号结束后${Number(strategyParams.wait_minutes ?? 1) === 1 ? '等一整分钟' : '立即挂单'}，只核验下一分钟限价成交。`
@@ -1982,17 +2067,50 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       </span>
                     )}
                   </>
-                ) : ' 逐日回放分钟 K，信号分钟收盘价买入。日线条件按前一交易日收盘数据评估。'}
-                {minuteDataStatus?.minute?.earliest_date
-                  ? ` 本地分钟K ${minuteDataStatus.minute.earliest_date} ~ ${minuteDataStatus.minute.latest_date}（${minuteDataStatus.minute.trading_days} 个交易日）。${hasMinuteExit ? '持仓日缺分钟数据时停止回测。' : '缺分区的日子自动跳过。'}`
-                  : ' 本地暂无分钟K数据，请先在数据页拉取。'}
+                ) : (
+                  <>
+                    {' '}按信号分钟收盘价买入，到期按{minuteExpiry}价卖出。日线条件按前一交易日收盘数据评估。
+                    {minuteDisplay?.summary && (
+                      <span className="mt-1 block text-warning">
+                        {minuteDisplay.summary}本次回测按页面设置执行。
+                      </span>
+                    )}
+                  </>
+                )}
+                {minuteCoverage?.earliest_date
+                  ? ` 本地${isEtfMinute ? ' ETF ' : ''}分钟K ${minuteCoverage.earliest_date} ~ ${minuteCoverage.latest_date}（${minuteCoverage.trading_days} 个交易日）。${hasMinuteExit ? '持仓日缺分钟数据时停止回测。' : '缺分区的日子自动跳过。'}`
+                  : isEtfMinute ? ' 本地暂无 ETF 分钟K，请先在数据页同步。' : ' 本地暂无分钟K数据，请先在数据页拉取。'}
+                {isEtfMinute && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                    <label className="inline-flex items-center gap-1">
+                      <input type="checkbox" checked={etfTimedExit}
+                        onChange={e => updateOverride('etf_exit_time', e.target.checked ? '14:50' : null)} />
+                      T+0 定时离场
+                    </label>
+                    <input type="time" disabled={!etfTimedExit} min="09:30" max="14:55" aria-label="T+0 离场信号时间"
+                      value={etfExitTime} onChange={e => updateOverride('etf_exit_time', e.target.value)}
+                      className="rounded-btn border border-border bg-base px-2 py-1 text-foreground" />
+                    <span className={etfClockValid ? 'text-secondary' : 'text-danger'}>
+                      {!etfTimedExit ? '仅按风控或持仓期限卖出。' : etfClockValid ? '到时停止开新 T+0 仓。' : '可选 09:30–11:30 或 13:00–14:55'}
+                    </span>
+                  </div>
+                )}
                 {minuteStartMismatch && (
                   <span className="mt-0.5 block text-amber-400">
-                    当前开始日期 {start} 早于分钟数据起点 {minuteEarliest}，运行会被拒绝 — 请把开始日期调整到 {minuteEarliest} 之后，或先用「扩展分钟K历史」拉取。
+                    当前开始日期 {start} 早于分钟数据起点 {minuteEarliest}。
+                    {isEtfMinute ? (
+                      <button type="button" className="ml-1 underline" onClick={() => setStart(minuteEarliest)}>
+                        从 {minuteEarliest} 开始
+                      </button>
+                    ) : '请调整开始日期，或先用「扩展分钟K历史」拉取。'}
                   </span>
                 )}
               </div>
             </div>
+          )}
+          {isEtfMinute && (
+            <EtfOrderSettings value={etfOrders} nextMinute={etfNextMinute} onChange={orders => updateOverride('etf_orders', orders)}
+              queryActions={queryEtfActions} onQueryActions={setQueryEtfActions} />
           )}
           {/* 分钟K开启时的提示条 */}
           {!snapshotInput && !dynamicMode && highGranularity && hasMinuteBatch && !isMinuteStrategy && !isPostAuction && (
@@ -2165,14 +2283,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             <div>
               <div className="mb-1 flex items-center gap-1">
                 <label className="text-[11px] text-secondary">建仓口径</label>
-                {!isMinuteLimit && <FillRuleHint />}
+                {!isMinuteLimit && !isEtfMinute && <FillRuleHint />}
               </div>
               {isPostAuction ? (
                 <div className={`${INPUT_CLS} text-secondary`} title="09:26 生成限价单，按连续竞价第一分钟开盘价检验成交">
                   09:30 连续竞价限价
                 </div>
               ) : isMinuteStrategy ? (
-                <div className={`${INPUT_CLS} flex items-center gap-1.5`} title={isMinuteLimit ? '信号结束后挂限价，仅下一分钟有效' : '信号在盘中触发分钟成交，无次日开盘口径'}>
+                <div className={`${INPUT_CLS} flex items-center gap-1.5`} title={isEtfMinute ? (etfOrders.buy ? '信号后根据限价与排队设置撮合' : '入场信号后，按当日下一根有成交量的连续竞价分钟开盘价撮合') : isMinuteLimit ? '信号结束后挂限价，仅下一分钟有效' : '信号在盘中触发分钟成交，无次日开盘口径'}>
                   <Clock className="h-3 w-3 shrink-0 text-sky-400" />
                   <span className="truncate text-secondary">{minuteEntry}</span>
                 </div>
@@ -2185,7 +2303,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               )}
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-secondary">清仓口径</label>
+              <label className="mb-1 block text-[11px] text-secondary">{isEtfMinute ? (etfTimedExit ? 'T+1 到期退出' : '到期退出') : '清仓口径'}</label>
               {isPostAuction ? (
                 <div className={`${INPUT_CLS} text-secondary`}>到期日开盘</div>
               ) : isMinuteLimit ? (
@@ -2198,8 +2316,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   onChange={e => setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')}
                   className={INPUT_CLS}
                 >
-                  <option value="close_t">信号日收盘（推荐）</option>
-                  <option value="open_t+1">次日开盘</option>
+                  <option value="close_t">{isEtfMinute ? `到期日 ${etfExitTime} 触发` : isMinuteStrategy ? minuteExpiryLabel(maxHoldDays, 'close_t') : '信号日收盘（推荐）'}</option>
+                  <option value="open_t+1">{isEtfMinute ? '到期日开盘' : isMinuteStrategy ? minuteExpiryLabel(maxHoldDays, 'open_t+1') : '次日开盘'}</option>
                   {!dynamicMode && highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
                     <option value="signal_next_minute">信号触发卖出 BETA</option>
                   )}
@@ -2262,6 +2380,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             </div>
             {!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && (
               <div className="space-y-2 rounded-input border border-border/70 bg-base/40 p-2">
+                {useEtfPolicy && <p className="text-[11px] text-secondary">每批信号独立分配可用预算，挂单占用资金和名额。{!positionPolicyId && '请选择仓位策略。'}</p>}
                 <select
                   value={positionPolicyId}
                   onChange={e => setPositionPolicyId(e.target.value)}
@@ -2309,7 +2428,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               >
                 <span>交易费率</span>
                 <span className="flex items-center gap-1 font-mono text-[10px] text-muted">
-                  佣{fees}‱ · 税{stampTax}‰ · 滑{slippage}‱
+                  佣{fees}‱ · 税{assetType === 'etf' ? 0 : stampTax}‰ · 滑{slippage}‱
                   <ChevronDown className={`h-3 w-3 transition-transform ${feeSettingsOpen ? 'rotate-180' : ''}`} />
                 </span>
               </button>
@@ -2321,7 +2440,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                   </div>
                   <div>
                     <label className="mb-1 block text-[10px] font-medium text-secondary">印花税 ‰</label>
-                    <input type="number" min={0} value={stampTax} onChange={e => setStampTax(e.target.value)} className={INPUT_CLS} />
+                    <input type="number" min={0} disabled={assetType === 'etf'} value={assetType === 'etf' ? '0' : stampTax} onChange={e => setStampTax(e.target.value)} className={INPUT_CLS} />
                   </div>
                   <div>
                     <label className="mb-1 block text-[10px] font-medium text-secondary">滑点 ‱</label>
@@ -2638,7 +2757,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                           <span key={sig} className="rounded border border-bull/25 bg-bull/10 px-1.5 py-0.5 text-[11px] text-bull">
                             {cnSignal(sig, signalNames)}
                           </span>
-                        )) : <span className="text-secondary">{hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : '默认条件'}</span>}
+                        )) : <span className="text-secondary">{isEtfMinute ? '分钟策略信号' : hasMinuteExit ? minuteDisplay?.entry_label ?? '策略买点' : '默认条件'}</span>}
                       </div>
                     </div>
                     <div className="flex items-start gap-2">
@@ -2650,6 +2769,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                           </span>
                         )) : <span className="text-secondary">{hasMinuteExit
                           ? selectedTerm?.rule ?? minuteExit
+                          : isEtfMinute && etfTimedExit ? `T+0 ${etfExitTime} 定时离场，也可提前触发风控`
                           : '仅按风控/持仓上限退出'}</span>}
                       </div>
                     </div>
@@ -2692,7 +2812,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       <dd className="mt-0.5 text-foreground">
                         {isPostAuction ? '09:30 连续竞价限价' : isMinuteStrategy ? minuteEntry : entryFill === 'open_t' ? '当日开盘' : entryFill === 'close_t' ? '信号日收盘' : '次日开盘'}
                         {' / '}
-                        {isPostAuction ? '到期日开盘' : isMinuteLimit ? minuteExit : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
+                        {isPostAuction ? '到期日开盘' : isEtfMinute ? (etfTimedExit ? `T+0 ${etfExitTime} 触发` : '风控或到期退出') : isMinuteLimit ? minuteExit : isMinuteStrategy ? minuteExpiry : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
                       </dd>
                     </div>
                   </dl>
@@ -2775,11 +2895,36 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             跨除权收益按本地因子计算，因子按除权生效日重建。
           </p>
         )}
-        {result?.config?.minute_exit && (
+        {result?.config?.minute_exit === 'etf_intraday' ? (
+          <p className="text-xs leading-5 text-secondary">
+            ETF 分钟回测 · 当天买卖 {result.stats?.same_day_trades ?? 0} 笔 · 期末未平仓 {result.stats?.pending_exit_positions ?? 0} 笔。
+            交易记录使用未复权成交价，未平仓不计入胜率。
+            {!!result.stats?.etf_orders?.buy && ` 买单失效 ${result.stats.execution?.buy_limit_expired ?? 0} 笔。`}
+            {result.stats?.etf_orders?.queue === 'depth' && ' 按盘中五档模拟排队。'}
+            {result.stats?.etf_orders?.queue === 'estimate' && ' 按分钟量估算排队。'}
+            {!!result.stats?.pending_shares && ` 期末还持有 ${result.stats.pending_shares.toLocaleString()} 份。`}
+            {!!result.stats?.execution?.queue_wait_minutes && ` 触价后仍需排队的委托累计等待 ${result.stats.execution.queue_wait_minutes} 分钟。`}
+            {!!result.stats?.execution?.position_policy_fallback && ` 仓位策略异常，${result.stats.execution.position_policy_fallback} 批已回退等权。`}
+            {!!result.stats?.etf_actions?.length && ` 分红已到账 ${fmtMoney(result.stats.dividend_paid)} 元，待到账 ${fmtMoney(result.stats.dividend_receivable)} 元，份额折算 ${result.stats.etf_actions.filter((a: { quantity_ratio: number }) => a.quantity_ratio !== 1).length} 次。`}
+            {!!result.stats?.execution?.missing_holding_minutes && ` 有 ${result.stats.execution.missing_holding_minutes} 笔持仓日缺有效分钟行情，未模拟当日卖出。`}
+          </p>
+        ) : result?.config?.minute_exit && (
           <p className="text-xs leading-5 text-secondary">
             动态卖点按信号和实际模拟成交分开记录。{result.config?.strategy_id === strategyDetail.data?.id && minuteDisplay?.timing_note}
             {!!result.stats?.open_positions?.length && ` 期末仍有 ${result.stats.open_positions.length} 笔持仓，仅按收盘估值，未计入平仓胜率。`}
           </p>
+        )}
+        {!!result?.stats?.etf_open_positions?.length && (
+          <details className="text-xs leading-5 text-secondary">
+            <summary className="cursor-pointer text-accent">查看 ETF 期末持仓</summary>
+            {result.stats.etf_open_positions.map((p, index) => (
+              <div className="num" key={p.symbol + index}>
+                {p.symbol} · 持有 {p.remaining_shares.toLocaleString()} 份 · 估值单价 {fmtPrice(p.mark, 3)}
+                {p.last_sell_limit != null && ` · 最后卖出限价 ${fmtPrice(p.last_sell_limit, 3)}`}
+                {p.queue_remaining != null && ` · 前方剩余 ${p.queue_remaining.toLocaleString()} 份`}
+              </div>
+            ))}
+          </details>
         )}
         {result?.stats?.opening_orders?.covered_trading_days != null && (
           <p className="text-xs leading-5 text-secondary">
@@ -2887,6 +3032,12 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       </span>
                     )}
                     <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-secondary">{resultPriceBasisLabel}</span>
+                    {result.strategy_info.execution_backend === 'minute_filter' && !result.config?.minute_exit
+                      && (result.config?.exit_fill === 'close_t' || result.config?.exit_fill === 'open_t+1') && (
+                      <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] text-secondary">
+                        {minuteExpiryLabel(result.strategy_info.max_hold_days, result.config.exit_fill)}卖出
+                      </span>
+                    )}
                     {result.stats.full_kind === 'candidate_execution' && (
                       <span className="rounded border border-accent/30 bg-accent/10 px-1.5 py-px text-[10px] text-accent">全量独立执行</span>
                     )}
@@ -3014,7 +3165,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 ))}
                 {Number(selectionStats?.entry_trigger_filtered ?? 0) > 0 && (
                   <span className="ml-auto rounded border border-amber-400/25 bg-amber-400/10 px-2 py-0.5 text-amber-400">
-                    {result.config?.minute_exit ? '限价未成交' : '入场触发器过滤'} {Number(selectionStats?.entry_trigger_filtered)} 个
+                    {result.config?.minute_exit === 'etf_intraday' ? '分钟信号过滤' : result.config?.minute_exit ? '限价未成交' : '入场触发器过滤'} {Number(selectionStats?.entry_trigger_filtered)} 个
                   </span>
                 )}
               </div>
@@ -3211,7 +3362,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                               <div className="num text-foreground">{fmtPct(t.position_pct, 2)}</div>
                               <div className="mt-0.5 text-[11px] text-muted">
                                 <span className="num">{fmtLots(t.lots)}</span> 手
-                                <span className="ml-1 num">{fmtShares(t.shares)}</span> 股
+                                <span className="ml-1 num">{fmtShares(t.shares)}</span> {t.sell_lag_sessions != null ? '份' : '股'}
                               </div>
                             </td>
                             <td className={`px-4 py-2.5 text-right num ${priceColorClass(t.pnl_amount ?? t.pnl_pct)}`}>
@@ -3219,7 +3370,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                               <div className="mt-0.5 text-[11px]">{fmtPct(t.pnl_pct)}</div>
                             </td>
                             <td className="px-4 py-2.5 text-right num text-secondary">
-                              <div>{t.duration} 天</div>
+                              <div>{t.sell_lag_sessions === 0 && t.duration === 0 ? '日内' : `${t.duration} 天`}</div>
                               {!!t.blocked_exit_days && <div className="mt-0.5 text-[11px] text-amber-400">阻塞 {t.blocked_exit_days} 天</div>}
                             </td>
                             <td className="px-4 py-2.5"><ExitReasonBadge reason={t.exit_reason} signalId={t.exit_signal_id} signalNames={signalNames} /></td>
@@ -3619,8 +3770,12 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <div className="rounded-btn border border-accent/25 bg-accent/5 px-3 py-2.5 text-[11px] leading-5 text-secondary">
                   <div className="font-medium text-foreground">触发 / 成交 / 仓位关系</div>
                   <div className="mt-1">触发器决定什么时候产生买卖信号；评分只在多个买点同时出现时排序。</div>
-                  {isMinuteLimit ? (
+                  {isEtfMinute ? (
+                    <div>按买入日的规则判断可卖时间。盘中风控使用分钟收盘价，触发后等待下一有效分钟成交。定时止盈的观察时间为 {etfExitTime}。</div>
+                  ) : isMinuteLimit ? (
                     <div>买入日为 T，持仓按交易日计算。{minuteExitHint}</div>
+                  ) : isMinuteStrategy ? (
+                    <div>按信号分钟收盘价买入。持仓按交易日计算，到期按{minuteExpiry}价卖出。</div>
                   ) : (
                     <div>成交口径可分别设置建仓/清仓：默认建仓次日开盘（避免未来函数）、清仓当日收盘（持仓中可盘中/收盘卖）。</div>
                   )}
@@ -3704,6 +3859,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                         onChange={n => updateOverride('max_hold_days', n == null ? null : Math.round(n))}
                         className={INPUT_CLS}
                       />
+                      {isEtfMinute && <span className="mt-1 block text-[10px] text-muted">
+                        清空时，仓位模拟按 1 个交易日，全量模拟按兜底上限。T+0 可提前离场。
+                      </span>}
                       {isMinuteLimit && <span className="mt-1 block text-[10px] text-muted">
                         {detail.max_hold_days == null
                           ? '清空后恢复策略默认值。'
@@ -3717,8 +3875,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                         onChange={e => updateOverride('take_profit_mode', e.target.value === 'close' ? 'close' : 'intraday')}
                         className={INPUT_CLS}
                       >
-                        <option value="intraday">盘中触及即卖</option>
-                        <option value="close">15:00 收盘确认再卖</option>
+                        <option value="intraday">{isEtfMinute ? '每分钟收盘确认' : '盘中触及即卖'}</option>
+                        <option value="close">{isEtfMinute ? `${etfExitTime} 确认` : '15:00 收盘确认再卖'}</option>
                       </select>
                     </label>
                     <label className="flex items-center gap-2 self-end pb-1.5 sm:col-span-2 cursor-pointer">
@@ -3729,14 +3887,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                         className="h-3.5 w-3.5 rounded border-border accent-accent cursor-pointer"
                       />
                       <span className="text-[11px] text-secondary">涨停锁仓不卖</span>
-                      <span className="text-[10px] text-muted">封死涨停日跳过固定止盈，收盘出场模式下到期日封板顺延</span>
+                      <span className="text-[10px] text-muted">{isEtfMinute ? '卖出遇涨停，顺延至可成交分钟' : '封死涨停日跳过固定止盈，收盘出场模式下到期日封板顺延'}</span>
                     </label>
                   </div>
                   )}
                 </ConfigSection>
 
                 {/* matrix/composite 的触发器由策略公式/子策略决定, 不可覆盖 */}
-                {!matrixStrategy && !compositeStrategy && !hasMinuteExit && (
+                {!matrixStrategy && !compositeStrategy && !hasMinuteExit && !isEtfMinute && (
                   <>
                     <ConfigSection
                       title="入场触发器"
@@ -3770,23 +3928,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <ConfigSection title="回测范围">
                   <div className="flex items-center gap-2">
                     <span className="text-[11px] text-muted">资产类型</span>
-                    <div className="inline-flex h-8 rounded-btn border border-border overflow-hidden">
-                      {(['stock', 'etf'] as const).map(t => (
-                        <button
-                          key={t}
-                          type="button"
-                          onClick={() => { setAssetType(t); setSelectedStrategy(null); setSymbols(''); setCandidateFilterVersion(undefined) }}
-                          className={`h-full px-3 text-xs font-medium transition-colors cursor-pointer
-                            ${assetType === t ? 'bg-accent/10 text-accent' : 'text-muted hover:text-foreground'}`}
-                        >
-                          {t === 'stock' ? '股票' : 'ETF'}
-                        </button>
-                      ))}
-                    </div>
-                    <span className="text-[11px] text-muted/70">ETF 仅技术类策略,读 ETF enriched</span>
+                    {assetSwitch}
+                    <span className="text-[11px] text-muted">切换后需重新选择策略和标的</span>
                   </div>
                   <StockPoolPicker value={symbols} onChange={setSymbols} assetType={assetType} />
-                  <div className="text-[11px] leading-5 text-muted">需要单票调试或自选池回测时再限定股票池；默认由基础过滤、策略条件与买卖触发器在全市场筛选。</div>
+                  <div className="text-[11px] leading-5 text-muted">留空时在当前资产的全部标的中筛选。可搜索代码或从自选分组导入。</div>
                 </ConfigSection>
               </div>}
               </div>

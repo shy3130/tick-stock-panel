@@ -328,4 +328,9 @@ async def execute_tool(
             return {"ok": False, "error": f"未知工具: {name}"}
         return {"ok": True, "result": result}
     except Exception as exc:  # noqa: BLE001 — 工具执行错误统一回填给 LLM, 不打断循环
-        return {"ok": False, "error": str(exc) or type(exc).__name__}
+        from app.services.diagnostics import sensitive_diagnostic
+
+        message = str(exc) or type(exc).__name__
+        if sensitive_diagnostic(message):
+            message = "工具执行失败，已隐藏敏感详情"
+        return {"ok": False, "error": message}

@@ -39,6 +39,63 @@ def test_create_rejects_unknown_scope(tmp_path: Path):
         api_tokens.create_token(tmp_path, "x", ["admin"])
 
 
+def test_local_mcp_token_through_real_gateway(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.api import settings as settings_api
+    from app.bootstrap import middleware
+    from app.services import auth
+
+    monkeypatch.setattr(middleware, "settings", SimpleNamespace(data_dir=tmp_path))
+    monkeypatch.setattr(auth, "is_configured", lambda: False)
+    app = FastAPI()
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    app.include_router(settings_api.router)
+    app.middleware("http")(middleware.auth_middleware)
+
+    @app.get("/api/kline/daily")
+    @app.get("/api/alerts")
+    @app.post("/api/events/ticket")
+    def ok():
+        return {"ok": True}
+
+    def connect(peer, base="http://127.0.0.1:3018"):
+        return TestClient(app, base_url=base, client=(peer, 50000))
+
+    local = connect("127.0.0.1")
+    create = "/api/settings/api-tokens"
+    body = {"name": "test", "scopes": ["read:market"]}
+    original = local.post(create, json=body).json()["plaintext"]
+    issued = local.post(create, json={**body, "local_mcp": True}).json()
+    token = issued["plaintext"]
+    assert token.startswith("tspmcp_") and original.startswith("tsp_")
+    assert issued["token"]["local_mcp"] is True
+    assert token not in (tmp_path / "user_data/api_tokens.json").read_text()
+    assert [t["local_mcp"] for t in local.get(create).json()["tokens"]] == [False, True]
+
+    path = "/api/kline/daily"
+    headers = {"Authorization": f"Bearer {token}"}
+    for setting in ("1", "0"):
+        monkeypatch.setenv("API_TOKEN_LOCAL_ONLY", setting)
+        for peer in ("192.168.1.9", "10.0.0.1", "fc00::1", "203.0.113.4", "unknown"):
+            other = connect(peer)
+            assert other.get(path, headers=headers).status_code == 403
+            assert other.get(path, headers={**headers, "X-Forwarded-For": "127.0.0.1"}).status_code == 403
+        for header in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "X-Real-IP", "Via"):
+            assert local.get(path, headers={**headers, header: "127.0.0.1"}).status_code == 403
+        assert connect("127.0.0.1", "http://panel.example").get(path, headers=headers).status_code == 403
+        normal = {"Authorization": f"Bearer {original}"}
+        assert connect("192.168.1.9").get(path, headers=normal).status_code == 200
+    assert local.get(create).json()["tokens"][1]["last_used_at"] is None
+    # 改成普通前缀也不能复用本机令牌。
+    renamed = {"Authorization": "Bearer " + token.replace("tspmcp_", "tsp_")}
+    assert connect("192.168.1.9").get(path, headers=renamed).status_code == 401
+    assert local.get(path, headers=headers).status_code == 200
+    assert connect("::1").get(path, headers={**headers, "Host": "[::1]:3018"}).status_code == 200
+    assert local.get("/api/alerts", headers=headers).status_code == 403
+    assert local.post("/api/events/ticket", headers=headers).status_code == 403
+    assert local.delete(f"{create}/{issued['token']['id']}").status_code == 200
+    assert local.get(path, headers=headers).status_code == 401
+
+
 def test_verify_wrong_or_malformed_token(tmp_path: Path):
     _, plaintext = api_tokens.create_token(tmp_path, "t", ["read:market"])
     # 追加字符构造"哈希必不同"的伪 Token — 若替换末位字符, 原值恰好以该字符结尾时会撞上真 Token (1/16 概率)

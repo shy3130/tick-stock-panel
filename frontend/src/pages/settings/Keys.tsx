@@ -106,7 +106,7 @@ export function TickFlowKeySection({ right }: { right?: React.ReactNode }) {
           tickflow.org
           <ExternalLink className="h-3 w-3 self-center" />
         </a>{' '}
-        注册获取。API Key 存放为本地文件,不会上传任何第三方,请妥善保管。
+        注册获取（推广链接）。密钥保存在工作台后端，请求行情时会发给对应服务商进行鉴权。请妥善保管，勿对外分享。
       </p>
 
       {/* 当前状态 */}

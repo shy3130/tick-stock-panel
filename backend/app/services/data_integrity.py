@@ -38,6 +38,7 @@ from tivelo_data.legacy.daily_validation import (
 )
 
 from app.market_time import CN_TZ, cn_today
+from app.parquet import partition_parquet_files
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,14 @@ class IntegrityIssue:
     files: tuple[str, ...] = ()
 
 
+class HistoricalDataError(ValueError):
+    """重算时已定位、复检并登记到日K状态的历史异常。"""
+
+    def __init__(self, message: str, issues: list[IntegrityIssue]):
+        super().__init__(message)
+        self.issues = issues
+
+
 def active_daily_tables() -> tuple[str, ...]:
     """自动检查只覆盖当前实际启用的资产族, 显式自检可另选范围。"""
     from app.services import preferences
@@ -88,6 +97,16 @@ def _invalid_daily_reason(frame: pl.DataFrame, day: date) -> str:
     return "；".join(label for label, found in flags.items() if found)
 
 
+def _partition_day_from_path(path: Path) -> date | None:
+    name = path.parent.name
+    if not name.startswith("date="):
+        return None
+    try:
+        return date.fromisoformat(name.removeprefix("date="))
+    except ValueError:
+        return None
+
+
 def inspect_invalid_history(root: Path, table: str, files: list[Path], invalid: pl.DataFrame) -> list[IntegrityIssue]:
     """只在重算发现坏行后定位源分区; 行内日期损坏时仍按真实分区修补。"""
     from app.parquet import scan_daily_parquet
@@ -98,10 +117,27 @@ def inspect_invalid_history(root: Path, table: str, files: list[Path], invalid: 
               on=["symbol", "date"], how="semi", nulls_equal=True)
         .select("__integrity_file").unique().collect(engine="streaming")["__integrity_file"]
     )
-    days = sorted({date.fromisoformat(Path(path).parent.name.removeprefix("date=")) for path in paths})
+    days = sorted({day for path in paths if (day := _partition_day_from_path(Path(path))) is not None})
     # 与显式自检一致: 当天仍在更新, 不能登记成尚无法修补的历史问题。
     today = cn_today()
     return [issue for day in days if day < today and (issue := inspect_daily_partition(root, table, day)) is not None]
+
+
+def inspect_unreadable_history(root: Path, table: str, files: list[Path]) -> list[IntegrityIssue]:
+    """仅在整批读取失败时逐文件定位，复检未确认的问题不能推断为行情损坏。"""
+    from app.parquet import scan_daily_parquet
+
+    today = cn_today()
+    failed = set()
+    for path in files:
+        day = _partition_day_from_path(path)
+        if day is None or day >= today or day in failed:
+            continue
+        try:
+            scan_daily_parquet(path, glob=False).collect()
+        except (OSError, pl.exceptions.PolarsError):
+            failed.add(day)
+    return [issue for day in sorted(failed) if (issue := inspect_daily_partition(root, table, day)) is not None]
 
 
 def _partition_problem(
@@ -110,7 +146,7 @@ def _partition_problem(
     """有界逐文件检查, 读取错误不能与「权威历史没有 quote_ts」混为一谈。"""
     import pyarrow.parquet as pq
 
-    paths = sorted(part.glob("*.parquet"))
+    paths = partition_parquet_files(part)
     if not paths:
         return "corrupt", "日期目录内没有日K文件", (), ()
     bad: list[str] = []
@@ -164,7 +200,7 @@ def _quote_ts_max_ms(part_dir: Path) -> int | None:
     import pyarrow.parquet as pq
 
     candidates: list[int | None] = []
-    files = sorted(part_dir.glob("*.parquet"))
+    files = partition_parquet_files(part_dir)
     if not files:
         return None
     for path in files:
@@ -232,7 +268,7 @@ def _partition_snapshot_defects(
     suspicious_symbols: set[str] = set()  # 窗口内实时行的 symbol (含零成交)
     active_symbols: set[str] = set()  # 窗口内且有成交的实时行 symbol
 
-    for path in sorted(part_dir.glob("*.parquet")):
+    for path in partition_parquet_files(part_dir):
         try:
             schema = pl.scan_parquet(path, glob=False).collect_schema()
             if "quote_ts" not in schema:

@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Loader2, RefreshCw } from 'lucide-react'
-import { api, type MinuteKlineSession } from '@/lib/api'
+import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { mergeMinuteRows } from '@/lib/minuteBatchIncremental'
+import { mergeMinuteSessions, minuteSource } from '@/lib/previewChartData'
 import { klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import { toast } from '@/components/Toast'
 import type { ChartRenderer } from '@/lib/chart-types'
@@ -55,31 +55,10 @@ export function StockMultiDayIntradayChart({
     refetchInterval: minuteRefetchInterval(asOf ? undefined : refetchIntervalMs),
   })
 
-  const sessions = useMemo(() => {
-    const byDate = new Map<string, MinuteKlineSession>()
-    for (const session of history.data?.sessions ?? []) {
-      if (!asOf || session.date <= asOf) byDate.set(session.date, session)
-    }
-
-    const latestDate = latest.data?.date
-    const latestRows = latest.data?.rows ?? []
-    if (latestDate && (!asOf || latestDate === asOf) && latestRows.length > 0) {
-      const existing = byDate.get(latestDate)
-      // 补齐落盘后，短缓存/延迟响应中的实时序列可能比本地历史尾部更旧。
-      const existingTail = existing?.rows.at(-1)?.datetime
-      if (!existingTail || existingTail <= latestRows.at(-1)!.datetime) {
-        byDate.set(latestDate, {
-          date: latestDate,
-          prev_close: latest.data?.prev_close ?? existing?.prev_close ?? null,
-          rows: existing ? mergeMinuteRows(existing.rows, latestRows) : latestRows,
-        })
-      }
-    }
-
-    return Array.from(byDate.values())
-      .sort((left, right) => left.date.localeCompare(right.date))
-      .slice(-days)
-  }, [days, asOf, history.data?.sessions, latest.data])
+  const sessions = useMemo(
+    () => mergeMinuteSessions(history.data?.sessions, latest.data, days, asOf),
+    [days, asOf, history.data?.sessions, latest.data],
+  )
 
   const syncMinute = useMutation({
     mutationFn: () => api.syncMinuteSingle(symbol, days),
@@ -229,7 +208,7 @@ export function StockMultiDayIntradayChart({
       )}
       <Suspense fallback={<div className="text-xs text-muted py-4">正在加载图表…</div>}>
       <Chart
-        {...(customChart ? { indicatorRevision: `${history.dataUpdatedAt}:${latest.dataUpdatedAt}` } : {})}
+        {...(customChart ? { indicatorSource: minuteSource(history.data?.sessions, history.dataUpdatedAt, latest.data, latest.dataUpdatedAt, days, asOf) } : {})}
         assetType={history.data?.asset_type ?? latest.data?.asset_type}
         {...(renderer === 'lightweight' ? {
           priceLimit: sessions.length === 1 && sessions[0].date === latest.data?.date ? latest.data?.price_limit ?? undefined : undefined,

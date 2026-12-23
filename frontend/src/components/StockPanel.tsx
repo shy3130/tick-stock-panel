@@ -1,20 +1,22 @@
 import { useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useIsPresent } from 'framer-motion'
 import { X } from 'lucide-react'
-import { api, type KlineRow, type MinuteKlineSession } from '@/lib/api'
+import { api, type KlineRow } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
-import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval, DEFAULT_INTRADAY_DAYS, cnToday } from '@/lib/kline'
+import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval, cnToday } from '@/lib/kline'
 import type { ChartPeriodSpec } from '@/lib/kline-periods'
 import { resampleDailyBars, sliceDailyRowsWithWarmup, type ResampledDailyRow } from '@/lib/kline-resample'
 import { resampleMinuteSessions } from '@/lib/minute-resample'
-import { mergeMinuteRows } from '@/lib/minuteBatchIncremental'
+import { dailyWindow, dailySource, mergeMinuteSessions, minuteSource } from '@/lib/previewChartData'
 import { useQuoteSubscription } from '@/lib/useQuoteSubscription'
 import { StockInfoBar } from '@/components/StockInfoBar'
 import { StockInfoBarCustomizer } from '@/components/StockInfoBarCustomizer'
 import { StockDailyKChart, getDefaultRange, toOHLC } from '@/components/StockDailyKChart'
 import { StockIntradayChart } from '@/components/StockIntradayChart'
-import { financialMetricsQueryOptions, useFinancialMetrics, useFinancialShares } from '@/lib/useFinancials'
+import { useFinancialMetrics, useFinancialShares } from '@/lib/useFinancials'
 import { useCapabilities, useCapabilityMatrix } from '@/lib/useSharedQueries'
+import { stockPreviewTasks, type PreviewPrefetch } from '@/lib/stockPreviewPrefetch'
 import { scheduleNeighborPrefetch } from '@/lib/neighborPrefetch'
 import type { ChartMarker, ChartPriceLine, ChartRange, ChartRenderer, DailyMarkerStyle, OHLC } from '@/lib/chart-types'
 import { dailyChartHeight } from '@/lib/chart-layout'
@@ -80,10 +82,9 @@ interface Props {
   refetchIntervalMs?: number
   /** 只渲染信息条, 隐藏图表 (用于分时 tab 共享信息条) */
   infoBarOnly?: boolean
-  /** 邻近预取目标 (切股导航的左右邻股): 提前拉取其日K/财务/分时缓存, 切换瞬间免 loading */
+  /** 常驻报价条统一调度邻股行情和可见图表指标。 */
   prefetchSymbols?: string[]
-  /** 多日分时周期 (分时 tab 使用): 预取邻股 klineMinuteRange 时用同一 days, 保证 queryKey 命中 */
-  intradayDays?: number
+  prefetchView?: PreviewPrefetch
   /** 日K/分时并排时日K图占宽 (默认 1:1; 弹窗内图表信息栏较宽需更多空间时传 flex-[1.4] 之类) */
   dailyKlineFlex?: string
   /** 初始可见蜡烛根数 (默认 60); 'all' = 初始适配显示全部数据 (用于全区间回放) */
@@ -163,7 +164,7 @@ export function StockPanel({
   refetchIntervalMs,
   infoBarOnly = false,
   prefetchSymbols,
-  intradayDays = DEFAULT_INTRADAY_DAYS,
+  prefetchView,
   dailyKlineFlex = 'flex-1',
   visibleBars,
   addedDate,
@@ -201,11 +202,22 @@ export function StockPanel({
   const hasFinancialCap = !!caps?.capabilities?.['financial']
   const minuteCap = matrix?.capabilities?.find(c => c.id === 'minute')
   const minuteUsable = minuteCap ? !!minuteCap.usable : true
-  const hasFinanceField = useMemo(
-    () => fields.some(f => f.visible && f.source.type === 'builtin'
-      && ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy'].includes(f.source.key)),
-    [fields],
-  )
+  // 合成列可以引用已隐藏的字段，取数仍受原有能力和日期限制。
+  const infoKeys = useMemo(() => {
+    const keys = new Set<string>()
+    for (const f of fields) {
+      if (!f.visible) continue
+      if (f.source.type === 'builtin') keys.add(f.source.key)
+      if (f.source.type === 'computed') {
+        for (const { source } of f.computedConfig?.parts ?? []) {
+          if (source.type === 'builtin') keys.add(source.key)
+        }
+      }
+    }
+    return keys
+  }, [fields])
+  const hasFinanceField = ['eps', 'bps', 'roe', 'pe_ttm', 'pb', 'gross_margin', 'net_margin', 'debt_ratio', 'revenue_yoy', 'net_income_yoy']
+    .some(key => infoKeys.has(key))
   const financials = useFinancialMetrics(!hideInfoBar && hasFinanceField && hasFinancialCap ? symbol : undefined)
 
   const defaultDateRange = getDefaultRange()
@@ -214,8 +226,8 @@ export function StockPanel({
   const today = cnToday()
   const historicalStrategy = !!strategyDate && strategyDate < today
   const historicalQuote = !!strategyDate && rangeEnd < today
-  const needsShareHistory = !hideInfoBar && historicalQuote && hasFinancialCap && fields.some(field => field.visible
-    && field.source.type === 'builtin' && ['market_cap', 'float_market_cap', 'turnover'].includes(field.source.key))
+  const needsShareHistory = !hideInfoBar && historicalQuote && hasFinancialCap
+    && ['market_cap', 'float_market_cap', 'turnover'].some(key => infoKeys.has(key))
   const shares = useFinancialShares(needsShareHistory ? symbol : undefined)
   const dateRange = useMemo(() => ({ start: rangeStart, end: rangeEnd }), [rangeStart, rangeEnd])
   useQuoteSubscription(symbol, !hideInfoBar && rangeEnd >= today)
@@ -233,10 +245,7 @@ export function StockPanel({
     enabled: !!symbol && (!isMinutePeriod || legacyIntraday),
   })
   const sourceRows = kline.data?.rows ?? EMPTY_ROWS
-  const rawRows = useMemo(() => queryRange.start === rangeStart && queryRange.end === rangeEnd
-    ? sourceRows
-    : sourceRows.filter(row => rangeStart <= row.date.slice(0, 10) && row.date.slice(0, 10) <= rangeEnd),
-  [sourceRows, queryRange.start, queryRange.end, rangeStart, rangeEnd])
+  const rawRows = useMemo(() => dailyWindow(sourceRows, queryRange, dateRange), [sourceRows, queryRange, dateRange])
   // OHLC 视图用于日期选中/昨收价推导 (与图表侧同口径)
   const rows = useMemo(() => toOHLC(rawRows), [rawRows])
   const stockInfo = kline.data?.stock_info
@@ -280,27 +289,10 @@ export function StockPanel({
     },
   })
   const isMinuteIndex = minuteHistory.data?.asset_type === 'index' || minuteLatest.data?.asset_type === 'index'
-  const minuteSessions = useMemo(() => {
-    if (!isMinutePeriod) return []
-    const byDate = new Map<string, MinuteKlineSession>()
-    for (const session of minuteHistory.data?.sessions ?? []) {
-      if (!minuteAsOf || session.date <= minuteAsOf) byDate.set(session.date, session)
-    }
-    const latestDate = minuteLatest.data?.date
-    const latestRows = minuteLatest.data?.rows ?? []
-    if (latestDate && (!minuteAsOf || latestDate === minuteAsOf) && latestRows.length > 0) {
-      const existing = byDate.get(latestDate)
-      const existingTail = existing?.rows.at(-1)?.datetime
-      if (!existingTail || existingTail <= latestRows.at(-1)!.datetime) {
-        byDate.set(latestDate, {
-          date: latestDate,
-          prev_close: minuteLatest.data?.prev_close ?? existing?.prev_close ?? null,
-          rows: existing ? mergeMinuteRows(existing.rows, latestRows) : latestRows,
-        })
-      }
-    }
-    return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date)).slice(-minuteDays)
-  }, [isMinutePeriod, minuteHistory.data?.sessions, minuteLatest.data, minuteAsOf, minuteDays])
+  const minuteSessions = useMemo(
+    () => isMinutePeriod ? mergeMinuteSessions(minuteHistory.data?.sessions, minuteLatest.data, minuteDays, minuteAsOf) : [],
+    [isMinutePeriod, minuteHistory.data?.sessions, minuteLatest.data, minuteAsOf, minuteDays],
+  )
 
   const localMinuteCount = minuteHistory.data?.sessions?.length ?? 0
   const minuteLoading = isMinutePeriod && minuteSessions.length === 0 && (minuteHistory.isLoading || minuteLatest.isLoading)
@@ -334,42 +326,15 @@ export function StockPanel({
     onSelectDate?.(date)
   }, [symbol, strategyDate, onSelectDate, onToggleSideIntraday])
 
-  // 当前日K就绪后, 等可见查询空闲再串行预取邻股, 避免首屏争抢带宽。
-  // 按当前视图按需预取: 日K视图只预取日K+单日分时(+财务), 不把分时tab的 minute-range
-  // 和无date分钟请求混进日K切股热路径 (否则切走后还会给旧股补发无date分时与多日分时)。
-  const prefetchKey = prefetchSymbols?.join(',') ?? ''
-  const prefetchSideMinute = !!sidePanel?.visible && sidePanel.intraday && minuteUsable
+  // 退出动画仍会保留旧 props，关闭时立即停止排队，不等动画结束卸载。
+  const isPresent = useIsPresent()
+  const prefetchKey = isPresent ? prefetchSymbols?.join(',') ?? '' : ''
   useEffect(() => {
-    if (!symbol || !prefetchKey || !kline.isSuccess || kline.isPlaceholderData) return
-    const tasks: Array<() => Promise<unknown>> = []
-    const singleStrategyDay = !!strategyDate && intradayDays === 1
-    for (const s of new Set(prefetchKey.split(',').filter(Boolean))) {
-      if (s === symbol) continue
-      let lastDate: string | undefined
-      tasks.push(async () => {
-        const res = await qc.fetchQuery({ ...klineDailyQueryOptions(s, queryRange, extColumns, compactDaily), staleTime: 30_000 })
-        const date = res?.rows?.at(-1)?.date
-        lastDate = date ? String(date).slice(0, 10) : undefined
-      })
-      if ((!infoBarOnly && ((legacyIntraday && !intradayDismissed) || prefetchSideMinute)) || (infoBarOnly && singleStrategyDay)) {
-        // 独立排队, 切股/关闭后的日K响应不会继续级联分钟请求。
-        tasks.push(async () => {
-          const date = strategyDate || lastDate
-          if (date) await qc.prefetchQuery({ ...klineMinuteQueryOptions(s, date, !historicalStrategy), staleTime: 30_000 })
-        })
-      }
-      if (!hideInfoBar && hasFinanceField && hasFinancialCap) {
-        tasks.push(() => qc.prefetchQuery(financialMetricsQueryOptions(s)))
-      }
-      if ((infoBarOnly && !singleStrategyDay) || isMinutePeriod) {
-        const asOf = historicalStrategy ? strategyDate : undefined
-        const rangeDays = isMinutePeriod ? minuteQueryDays : intradayDays
-        tasks.push(() => qc.prefetchQuery({ ...klineMinuteRangeQueryOptions(s, rangeDays, asOf), staleTime: 30_000 }))
-        tasks.push(() => qc.prefetchQuery({ ...klineMinuteQueryOptions(s, asOf, !asOf), staleTime: 30_000 }))
-      }
-    }
+    if (!symbol || !prefetchKey || !prefetchView || !kline.isSuccess || kline.isPlaceholderData) return
+    const tasks = stockPreviewTasks(qc, symbol, prefetchKey.split(','), prefetchView, queryRange, extColumns,
+      !hideInfoBar && hasFinanceField && hasFinancialCap)
     return scheduleNeighborPrefetch(qc, symbol, tasks, 200)
-  }, [prefetchKey, symbol, queryRange, strategyDate, historicalStrategy, extColumns, compactDaily, hideInfoBar, hasFinanceField, hasFinancialCap, infoBarOnly, legacyIntraday, prefetchSideMinute, intradayDismissed, intradayDays, isMinutePeriod, minuteQueryDays, qc, kline.isSuccess, kline.isPlaceholderData])
+  }, [prefetchKey, prefetchView, symbol, queryRange, extColumns, hideInfoBar, hasFinanceField, hasFinancialCap, qc, kline.isSuccess, kline.isPlaceholderData])
 
   // symbol 变化时清空跨图联动悬停价; 分时选中日按 symbol 派生, 切股到已预取邻股首帧即有,
   // 不再经 useEffect 先置空再回填导致右侧分时列闪退重挂。
@@ -456,7 +421,10 @@ export function StockPanel({
         isError: isMinutePeriod ? !!minuteError || !minuteUsable : kline.isError,
         errorMessage: isMinutePeriod ? !minuteUsable ? MINUTE_UNAVAILABLE
           : minuteError instanceof Error ? minuteError.message : '分钟数据加载失败' : undefined,
-        revision: isMinutePeriod ? Math.max(minuteHistory.dataUpdatedAt, minuteLatest.dataUpdatedAt) : kline.dataUpdatedAt,
+        indicatorSource: isMinutePeriod
+          ? minuteSource(minuteHistory.data?.sessions, minuteHistory.dataUpdatedAt, minuteLatest.data, minuteLatest.dataUpdatedAt,
+              minuteDays, minuteAsOf, period.multiplier)
+          : dailySource(sourceRows, kline.dataUpdatedAt, dateRange, period?.id ?? 'daily', displayStart),
         stockInfo,
         assetType: isMinutePeriod ? (minuteHistory.data?.asset_type ?? minuteLatest.data?.asset_type ?? kline.data?.asset_type) : kline.data?.asset_type,
       } : undefined}

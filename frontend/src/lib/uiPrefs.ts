@@ -43,6 +43,8 @@ const SPECS: { ls: string; remote: string; codec: Codec }[] = [
   { ls: 'bt_strategy_list_maxh', remote: 'bt_strategy_list_maxh', codec: 'int' },
   { ls: 'tf-nav-state', remote: 'nav_state', codec: 'string' },
   { ls: 'tf-nav-groups', remote: 'nav_groups', codec: 'string' },
+  // 侧栏左下角指数日内分时展开的标的代码 — 刷新及换端口后保留展开视图
+  { ls: 'tf-sidebar-index-intraday', remote: 'sidebar_index_intraday', codec: 'string' },
   // AI 助手悬浮球显隐 — 不入副本时桌面版换端口即回默认开启 ("关了过一会又开")
   { ls: 'assistant.fab.enabled', remote: 'assistant_fab_enabled', codec: 'bool01' },
   // 保留 JSON 文本，兼容后端界面偏好只接收标量的契约。

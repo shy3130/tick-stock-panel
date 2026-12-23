@@ -210,6 +210,16 @@ it('容器尺寸变化触发图表重排, 空数据后重新挂载不引用已�
   expect(panel().querySelector('[aria-label="综合分 6，满分 100"]')).not.toBeNull()
 })
 
+it('情绪周期卡片只展示客观阶段特征, 不含仓位或操作建议', async () => {
+  await render()
+  await click('情绪周期')
+  const card = panel().querySelector('[aria-label="当前情绪阶段"]')!
+  expect(card.textContent).toContain('各项梯队指标处于常规震荡区间')
+  for (const word of ['试仓', '持股', '兑现', '不追高', '轻仓', '防守']) {
+    expect(card.textContent).not.toContain(word)
+  }
+})
+
 it('旧数据缺少最新阶段时给出缺失说明, 不默认显示修复阶段', async () => {
   vi.mocked(api.regimeHistory).mockResolvedValue({ rows: rows.map((row, index) => ({ ...row, phase: index === 4 ? null : row.phase })), total: 5 })
   await render()

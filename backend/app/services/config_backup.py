@@ -44,6 +44,7 @@ MAX_TOTAL_BYTES = 64 * 1024 * 1024      # 全包解压总量上限
 SENSITIVE_PREFERENCE_KEYS = (
     "feishu_webhook_url",
     "feishu_webhook_secret",
+    "feishu_webhooks",
     "wecom_webhook_url",
     "custom_webhook_url",
     "wecom_bot_id",
@@ -280,7 +281,9 @@ def _collect_backup_files(data_dir: Path) -> list[Path]:
 
     def _glob(directory: Path, pattern: str) -> None:
         if directory.is_dir():
-            out.extend(sorted(directory.glob(pattern)))
+            out.extend(
+                p for p in sorted(directory.glob(pattern)) if not p.name.startswith("._")
+            )
 
     for sub in _STRATEGY_SOURCES:
         _glob(data_dir / "strategies" / sub, "*.py")
@@ -300,7 +303,7 @@ def _collect_backup_files(data_dir: Path) -> list[Path]:
     _glob(data_dir / "analysis_menus", "*.json")
     if (data_dir / "sound_packs").is_dir():
         for f in sorted((data_dir / "sound_packs").iterdir()):
-            if f.is_file() and f.suffix.lower() in _SOUND_PACK_EXTS:
+            if f.is_file() and not f.name.startswith("._") and f.suffix.lower() in _SOUND_PACK_EXTS:
                 out.append(f)
     ext_base = data_dir / "ext_data"
     if ext_base.is_dir():
@@ -593,6 +596,8 @@ def _validate_json_object(payload: bytes, *, what: str) -> dict:
 
 def _validate_preferences(payload: bytes) -> dict:
     document = _validate_json_object(payload, what="偏好设置 ")
+    if "stock_preview_prefetch" in document and not isinstance(document["stock_preview_prefetch"], bool):
+        raise ConfigBackupError("相邻股票预加载开关必须为布尔值")
     if "stock_preview_daily_bars" in document:
         from app.services.preferences import valid_stock_preview_daily_bars
 

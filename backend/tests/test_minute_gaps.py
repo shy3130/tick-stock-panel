@@ -29,11 +29,7 @@ def _write_partition(minute_dir: Path, trade_date: str, rows: list[tuple[str, st
 
 
 def _full_day(symbol: str) -> list[tuple[str, str]]:
-    """完整交易日分钟序列 (与实盘落盘同口径: 09:30~11:30 + 13:00~15:00, 241 根)。
-
-    注意: 实盘分区常见 241 根 (两个端点都含), 完整性阈值是 expected*0.9,
-    所以 241 根也判为完整 —— 与本服务的容差口径一致。
-    """
+    """两段均保留首尾，共 242 根，最多计为 240 个有效交易分钟。"""
     times: list[str] = []
     t = _dt.datetime(2026, 1, 1, 9, 30)
     while t <= _dt.datetime(2026, 1, 1, 11, 30):
@@ -66,8 +62,22 @@ def test_partial_day_reported_with_time_range(tmp_path):
     assert g["date"] == "2026-10-20"
     assert g["actual_bars"] == 171
     assert g["expected_bars"] == FULL_DAY_BARS
-    assert g["missing_bars"] == 69
+    # 09:30 和 11:30 都在上午，不能靠额外的边界记录抵消下午缺口。
+    assert g["covered_bars"] == 170
+    assert g["missing_bars"] == 70
     assert g["last_time"] == "13:49"
+
+
+def test_240_rows_including_lunch_do_not_count_as_a_full_day(tmp_path):
+    from app.services.minute_gaps import partial_session_coverage
+
+    first = _dt.datetime(2026, 9, 30, 9, 31)
+    frame = pl.DataFrame({
+        "symbol": "518880.SH",
+        "datetime": [first + _dt.timedelta(minutes=i) for i in range(240)],
+    })
+    # 09:31 到 13:30 共 240 行，其中午休期间的记录不能代替下午的交易分钟。
+    assert partial_session_coverage(frame, tmp_path / "kline_etf_daily", first.date()) == 151
 
 
 def test_tail_only_sequence_also_reported(tmp_path):
@@ -96,7 +106,7 @@ def test_summary_by_date_aggregates_missing_bars(tmp_path):
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(20, 0))
     cell = r["summary_by_date"][0]
     assert cell["gap_symbols"] == 2
-    assert cell["missing_bars"] == (240 - 171) + (240 - 120)
+    assert cell["missing_bars"] == (240 - 170) + (240 - 120)
 
 
 def test_intraday_expected_scales_with_clock(tmp_path):
@@ -106,7 +116,7 @@ def test_intraday_expected_scales_with_clock(tmp_path):
     rows = _full_day("600519.SH")[:90]   # 11:00 应有 90 根
     _write_partition(minute_dir, today_str, rows)
     r = scan_minute_gaps(minute_dir, today=_BJ, now_hm=(11, 0))
-    assert r["gaps"] == []   # 90 >= 90*0.9, 属正常进度
+    assert r["gaps"] == []   # 11 点应有的 90 个交易分钟均已覆盖
 
 
 def test_missing_dir_returns_empty(tmp_path):

@@ -24,6 +24,7 @@ vi.mock('@/lib/api', () => ({
   watchlistList: vi.fn(async () => ({ items: [] })),
   watchlistGroups: vi.fn(async () => ({ groups: [] })),
   positionPolicyList: vi.fn(async () => ({ policies: [] })),
+  etfSyncStatus: vi.fn(async () => ({ config: { allow_network: true, actions_source: 'route' }, direct_sources: [] })),
   factorColumns: vi.fn(async () => ({ columns: [] })),
   factorLibrary: vi.fn(async () => ({ factors: [] })),
   instrumentSearch: vi.fn(async () => ({ results: [] })),
@@ -261,6 +262,32 @@ it('普通回测默认前复权，可直接选择后复权运行', async () => {
   await act(async () => { select.value = 'hfq'; select.dispatchEvent(new Event('change', { bubbles: true })) })
   await act(async () => runButton()!.click())
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ price_basis: 'hfq' }))
+})
+
+it('普通分钟回测区分买入次日开盘和收盘，模拟盘说明不覆盖已选时点', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], execution_backend: 'minute_filter', max_hold_days: 1,
+    minute_display: { summary: '模拟盘在下一交易日收盘卖出。' },
+    params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1m'],
+  } as StrategyDetail)
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', exitFill: 'open_t+1',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  expect(host.textContent).toContain('模拟盘在下一交易日收盘卖出。')
+  expect(host.textContent).toContain('到期按买入次日开盘价卖出')
+  const select = [...host.querySelectorAll('select')].find(control => control.textContent?.includes('买入次日收盘'))!
+  expect(select.value).toBe('open_t+1')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ exit_fill: 'open_t+1' }))
+  await act(async () => { select.value = 'close_t'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(host.textContent).toContain('到期按买入次日收盘价卖出')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ exit_fill: 'close_t' }))
 })
 
 it.each([false, true])('限价分钟策略允许调整最长持仓并保留开盘退出，封板提前退出 %s', async exitOnSeal => {
@@ -571,4 +598,150 @@ it('动态分钟卖点独立于日线退出设置，保留单仓和最多两日�
   await act(async () => buttons().find(b => b.textContent === '完成')!.click())
   await act(async () => runButton()!.click())
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({ overrides: expect.objectContaining({ max_hold_days: 1 }) }))
+})
+
+it('ETF 回测只导入同类自选，使用零印花税，保留股票费率', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.watchlistList).mockResolvedValue({ symbols: [
+    { symbol: '510300.SH', added_at: '', asset_type: 'etf' },
+    { symbol: '600000.SH', added_at: '', asset_type: 'stock' },
+    { symbol: '000001.SH', added_at: '', asset_type: 'index' },
+  ] })
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', stampTax: '0.5', symbols: '510300.SH',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  const etfStrategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], params: [],
+    params_defaults: {}, basic_filter: {}, entry_signals: [], exit_signals: [], timeframes: ['1d'] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [etfStrategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(etfStrategy)
+  await renderPage()
+  const buttons = () => [...host.querySelectorAll('button')]
+  expect(host.textContent).toContain('税0‰')
+  await act(async () => buttons().find(b => b.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => { await new Promise(r => setTimeout(r, 40)) })
+  expect(host.textContent).toContain('导入自选(1)')
+  expect(host.querySelector('input[placeholder="搜索 ETF 名称或代码"]')).not.toBeNull()
+  await act(async () => buttons().find(b => b.textContent === 'ETF')!.click())
+  expect(host.textContent).toContain('510300')
+  await act(async () => buttons().find(b => b.textContent === '股票')!.click())
+  expect(host.textContent).toContain('税0.5‰')
+})
+
+it('ETF 分钟回测按基金覆盖日期校验并传递日内离场时间', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    ...busy,
+    minute: { earliest_date: '2021-01-01', latest_date: '2026-12-18', trading_days: 900 },
+    etf_minute: { earliest_date: '2026-12-16', latest_date: '2026-12-17', trading_days: 2 },
+  } as DataStatus)
+  const strategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], timeframes: ['1m'],
+    execution_backend: 'minute_filter', params: [], params_defaults: {}, basic_filter: {},
+    scoring: {}, entry_signals: [], exit_signals: [] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [strategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(strategy)
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', start: '2026-12-01', end: '2026-12-17',
+    minuteFill: true, mode: 'position',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  const buttons = () => [...host.querySelectorAll('button')]
+  expect(host.textContent).toContain('本地 ETF 分钟K 2026-12-16')
+  expect(host.textContent).not.toContain('2021-01-01')
+  expect(host.textContent).toContain('T+1 基金最早下一交易日卖出')
+  expect(runButton()!.disabled).toBe(true)
+  await act(async () => buttons().find(b => b.textContent === '从 2026-12-16 开始')!.click())
+  expect(runButton()!.disabled).toBe(false)
+  await act(async () => buttons().find(b => b.textContent === '全部')!.click())
+  const time = host.querySelector<HTMLInputElement>('input[aria-label="T+0 离场信号时间"]')!
+  expect(time.value).toBe('14:50')
+  async function setTime(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(time, value)
+      time.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await setTime('12:00')
+  expect(runButton()!.disabled).toBe(true)
+  await setTime('11:00')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    asset_type: 'etf', stamp_tax_pct: 0, minute_fill: false, start: '2026-12-16',
+    overrides: expect.objectContaining({ etf_exit_time: '11:00' }),
+  }))
+  await act(async () => buttons().find(b => b.textContent?.startsWith('回测配置'))!.click())
+  await act(async () => buttons().find(b => b.textContent === '风控触发')!.click())
+  expect(host.textContent).toContain('11:00 确认')
+  await act(async () => buttons().find(b => b.textContent === '完成')!.click())
+  const toggle = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('T+0 定时离场'))!
+  await act(async () => toggle.querySelector('input')!.click())
+  expect(time.disabled).toBe(true)
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    overrides: expect.objectContaining({ etf_exit_time: null }),
+  }))
+})
+
+it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    ...busy,
+    minute: { earliest_date: '2021-01-01', latest_date: '2026-12-18', trading_days: 900 },
+    etf_minute: { earliest_date: '2026-12-16', latest_date: '2026-12-17', trading_days: 2 },
+  } as DataStatus)
+  const strategy = { ...libraryStrategies[0], id: 'grouped', asset_types: ['etf'], timeframes: ['1m'],
+    execution_backend: 'minute_filter', params: [], params_defaults: {}, basic_filter: {},
+    scoring: {}, entry_signals: [], exit_signals: [] } as StrategyDetail
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: [strategy], load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue(strategy)
+  vi.mocked(api.positionPolicyList).mockResolvedValue({ policies: [
+    { id: 'up_size', label: '半仓', params: [], description: '', source_file: '' },
+  ], errors: {} })
+  storage.strategyBacktestLast.set({
+    assetType: 'etf', selectedStrategy: 'grouped', start: '2026-12-16', end: '2026-12-17',
+    mode: 'position', positionSizing: 'policy', positionPolicyId: 'up_size',
+    positionPolicyParams: { scale: 0.4 },
+  } as unknown as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+  async function select(label: string, value: string) {
+    const node = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!
+    await act(async () => {
+      node.value = value
+      node.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+  }
+  async function number(label: string, value: string) {
+    const node = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(node, value)
+      node.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await select('买入委托', 'ticks')
+  await number('买入加减档数', '-1')
+  await select('卖出委托', 'price')
+  expect(runButton()!.disabled).toBe(true)
+  await number('卖出限价', '7.591')
+  await select('盘口排队', 'estimate')
+  await number('前方排队手数', '20')
+  expect(host.textContent).toContain('前方手数由你设定')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    position_sizing: 'policy', position_policy: 'up_size', position_policy_params: { scale: 0.4 },
+    overrides: expect.objectContaining({
+      etf_orders: { buy: { ticks: -1 }, sell: { price: 7.591 }, queue: 'estimate', ahead_lots: 20 },
+    }),
+  }))
+  await select('买入委托', 'signal')
+  await select('卖出委托', 'signal')
+  expect(host.textContent).toContain('sell_limit_price')
+  await select('盘口排队', 'depth')
+  expect(host.textContent).toContain('etf_depth5')
+  const toggle = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('仅本次联网补查'))!
+  await act(async () => toggle.querySelector('input')!.click())
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    overrides: expect.objectContaining({ etf_orders: expect.objectContaining({ buy: { signal: true }, sell: { signal: true }, queue: 'depth', public_actions: true }) }),
+  }))
+  expect(toggle.querySelector('input')!.checked).toBe(false)
 })

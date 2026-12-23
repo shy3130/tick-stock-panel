@@ -22,6 +22,7 @@ import { RuleEditor } from '@/components/monitor/RuleEditor'
 import { StockPreviewDialog } from '@/components/StockPreviewDialog'
 import { toNavItems, type NavItem } from '@/lib/listNav'
 import { DimensionMembersDialog, type DimensionKind, type DimensionMembersTarget } from '@/components/DimensionMembersDialog'
+import { resolveChannelDisplay } from '@/lib/pushChannels'
 import { usePreferences, useQuoteStatus } from '@/lib/useSharedQueries'
 
 const TYPE_LABEL: Record<string, string> = {
@@ -707,6 +708,7 @@ function RulesList({ rulesQuery, onEdit }: {
   onEdit: (rule: MonitorRule) => void
 }) {
   const qc = useQueryClient()
+  const { data: prefs } = usePreferences()
   const [confirmId, setConfirmId] = useState<string | null>(null)
   const [previewSymbol, setPreviewSymbol] = useState<string | null>(null)
   const resetTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -1015,6 +1017,31 @@ function RulesList({ rulesQuery, onEdit }: {
                     ))}
                     {r.conditions.length > 3 && <span className="text-secondary">+{r.conditions.length - 3}</span>}
                   </span>
+                </div>
+              )}
+              {(r.webhook_channels?.length ?? 0) > 0 && (
+                <div className="mt-1 flex flex-wrap items-center gap-1 pl-0.5">
+                  <span className="text-[9px] text-muted">推送</span>
+                  {(r.webhook_channels ?? []).slice(0, 4).map(ch => {
+                    const info = resolveChannelDisplay(ch, prefs)
+                    return (
+                      <span
+                        key={ch}
+                        title={info.missing ? '通道已删除，请在编辑规则中取消勾选' : (info.configured ? info.label : `${info.label} (未配置)`)}
+                        className={cn(
+                          'max-w-28 truncate rounded px-1.5 py-0.5 text-[9px]',
+                          info.configured
+                            ? 'bg-accent/10 text-accent/90'
+                            : 'bg-warning/10 text-warning',
+                        )}
+                      >
+                        {info.label}
+                      </span>
+                    )
+                  })}
+                  {(r.webhook_channels?.length ?? 0) > 4 && (
+                    <span className="text-[9px] text-muted">+{(r.webhook_channels?.length ?? 0) - 4}</span>
+                  )}
                 </div>
               )}
             </motion.div>

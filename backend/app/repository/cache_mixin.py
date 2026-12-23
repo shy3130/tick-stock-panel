@@ -15,7 +15,7 @@ from app.enriched_generation import (
     enriched_publication_incomplete,
 )
 from app.market_time import cn_today
-from app.parquet import scan_enriched_parquet
+from app.parquet import is_appledouble, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.repository.storage import (
     _ENRICHED_WARMUP_MAX_ATTEMPTS,
@@ -717,7 +717,7 @@ class CacheMixin:
 
             from datetime import timedelta
 
-            from app.indicators.pipeline import compute_indicators, compute_signals
+            from app.indicators.pipeline import compute_all
             start_full = latest - timedelta(days=300)
             read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                      "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low"]
@@ -733,7 +733,8 @@ class CacheMixin:
             if df_hist.is_empty():
                 self._etf_enriched_cache = df_latest.sort(["symbol"])
             else:
-                df_full = compute_signals(compute_indicators(df_hist))
+                instruments = self.get_etf_instruments() if "raw_close" in df_hist.columns else None
+                df_full = compute_all(df_hist, instruments=instruments)
                 self._etf_enriched_cache = df_full.filter(pl.col("date") == latest).sort(["symbol"])
             self._etf_enriched_cache_date = latest
         except Exception as e:  # noqa: BLE001
@@ -786,7 +787,11 @@ class CacheMixin:
     def _refresh_instruments(self) -> None:
         """加载 instruments 到内存。"""
         try:
-            files = sorted((self.store.data_dir / "instruments").rglob("*.parquet"))
+            files = sorted(
+                path
+                for path in (self.store.data_dir / "instruments").rglob("*.parquet")
+                if not is_appledouble(path)
+            )
             if not files:
                 return
             # 先合并各文件的字段，旧文件缺少 as_of 时也能使用新文件的日期。
@@ -836,7 +841,8 @@ class CacheMixin:
         except Exception as e:  # noqa: BLE001
             logger.debug("etf instruments legacy fallback skipped: %s", e)
         if parts:
-            df_all = pl.concat(parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="last").sort("symbol")
+            # 独立 ETF 表在前，旧版指数表只补缺失的标的。
+            df_all = pl.concat(parts, how="diagonal_relaxed").unique(subset=["symbol"], keep="first").sort("symbol")
             self._etf_instruments_cache = df_all
             self._etf_symbol_set_cache = None
             self._name_map_cache = None
@@ -1174,7 +1180,7 @@ class CacheMixin:
     def get_index_symbol_set(self) -> set[str]:
         """返回已缓存指数 symbol 集合 (memo, 随 instruments 缓存失效)。"""
         if self._index_symbol_set_cache is None:
-            df = self.get_index_instruments()
+            df = self.get_instruments_asset("index")
             if df.is_empty() or "symbol" not in df.columns:
                 return set()
             self._index_symbol_set_cache = set(df["symbol"].cast(pl.Utf8).to_list())

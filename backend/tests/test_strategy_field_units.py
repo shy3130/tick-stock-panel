@@ -1,0 +1,72 @@
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app.api.strategy import _validate_change_params
+from app.strategy.ai_generator import AIStrategyGenerator
+from app.strategy.engine import StrategyEngine
+from app.strategy.field_units import validate_comparisons
+
+
+@pytest.mark.parametrize("rule", [
+    'pl.col("change_pct") > 4',
+    'pl.col("change_pct") * 100 > 0.04',
+    '0.04 < matrix_feature(market, "change_pct") * 100',
+    'pl.col("change_pct").is_between(1, 5)',
+    'pl.col("change_pct").gt(params.get("minimum", 3))',
+    'df["change_pct"] <= -3',
+])
+def test_ai_rejects_mismatched_ratios(rule):
+    with pytest.raises(ValueError, match="change_pct"):
+        AIStrategyGenerator._validate_meta_semantics(f"def filter(df,params):\n    return {rule}", {})
+
+
+def test_valid_rate_inputs_and_percent_defaults():
+    item = {"id": "change_pct_min", "label": "最低涨幅%", "default": 4.0}
+    meta = {"params": [item]}
+    code = 'def filter(df,params):\n    x = float(params.get("change_pct_min", 4.0))\n    return pl.col("change_pct") > x'
+    with pytest.raises(ValueError, match="单位不一致"):
+        validate_comparisons(code, meta)
+    validate_comparisons(code + " / 100", meta)
+    validate_comparisons('def filter(df,params):\n    return pl.col("turnover_rate") >= 5', {})
+    item.update(label="最低涨幅（小数）", default=0.04)
+    validate_comparisons(code.replace("4.0", "0.04"), meta)
+    strategy = SimpleNamespace(meta=meta)
+    assert StrategyEngine.resolve_params(strategy)["change_pct_min"] == 0.04
+    with pytest.raises(HTTPException, match=r"0\.04"):
+        _validate_change_params(strategy, {"params": {"change_pct_min": 4}})
+    with pytest.raises(ValueError, match=r"0\.04"):
+        StrategyEngine.resolve_params(strategy, params={"change_pct_min": 4})
+
+
+@pytest.mark.parametrize("expr", [
+    'pl.col("change_pct").mul(100).gt(0.04)',
+    'pl.col("change_pct").mul(other=pl.lit(100)).round(2).gt(other=0.04)',
+    '(pl.col("change_pct") * 100).round(2) > 0.04',
+    'pl.col("change_pct").round(4).is_between(lower_bound=1, upper_bound=5)',
+    'np.round(matrix_feature(market, "change_pct") * 100, 2) > 0.04',
+    'pl.col("change_pct").truediv(0.01).alias("daily") >= 0.04',
+    'round(df["change_pct"], 4) <= -3',
+])
+def test_chained_change_units_checked_before_strategy_save(expr):
+    from app.api.strategy import StrategyCodeValidateRequest, _prepare_strategy_code
+
+    code = (
+        'import polars as pl\nimport numpy as np\n'
+        'META={"id":"check_etf","name":"单位检查","asset_types":["etf"],"params":[]}\n'
+        f'def filter(df, params):\n    return {expr}\n'
+    )
+    with pytest.raises(ValueError, match="change_pct"):
+        _prepare_strategy_code(StrategyCodeValidateRequest(code=code))
+
+
+@pytest.mark.parametrize("expr", [
+    'daily.mul(100).round(2) > 4',
+    'daily.gt(0.04)',
+    'daily.mul(100).truediv(100).gt(0.04)',
+    'daily.is_between(lower_bound=0.01, upper_bound=0.05)',
+    'pl.col("turnover_rate").round(2) > 4',
+])
+def test_chain_units_keep_correct_formulas(expr):
+    validate_comparisons(f'def filter(df, params):\n    daily = pl.col("change_pct")\n    return {expr}', {})

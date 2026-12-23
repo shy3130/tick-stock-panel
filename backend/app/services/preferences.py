@@ -10,7 +10,9 @@ import hashlib
 import json
 import logging
 import re
+import secrets
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -49,6 +51,7 @@ def data_source_stamp() -> tuple:
     data.pop("last_fetch_ms", None)
     data.pop("chart_indicators", None)
     data.pop("stock_preview_daily_bars", None)
+    data.pop("stock_preview_prefetch", None)
     data.pop("stock_preview_periods", None)
     data.pop("stock_info_bar_layout", None)
     data.pop("screener_result_columns", None)
@@ -213,6 +216,11 @@ def valid_stock_preview_daily_bars(value: object) -> bool:
 def get_stock_preview_daily_bars() -> int:
     value = load().get("stock_preview_daily_bars")
     return value if valid_stock_preview_daily_bars(value) else 60
+
+
+def get_stock_preview_prefetch() -> bool:
+    # 旧配置沿用原有的邻股预取行为。
+    return load().get("stock_preview_prefetch") is not False
 
 
 BUILTIN_STOCK_PREVIEW_PERIOD_IDS = frozenset(
@@ -625,9 +633,12 @@ def get_full_minute_data_provider() -> str:
     return _validated_provider(provider, "full_minute_data_provider")
 
 
+def configured_depth5_data_provider() -> str:
+    return str(load().get("depth5_data_provider", "tickflow") or "tickflow").lower()
+
+
 def get_depth5_data_provider() -> str:
-    provider = str(load().get("depth5_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "depth5_data_provider")
+    return _validated_provider(configured_depth5_data_provider(), "depth5_data_provider")
 
 
 def get_realtime_data_provider() -> str:
@@ -955,7 +966,39 @@ def set_depth_finalize_time(hour: int, minute: int) -> dict:
 
 # 监控与复盘共用的外部推送渠道白名单。
 # 多选: 不推送 = 空数组, 而非 'none'
+# 支持在基础渠道外扩展多飞书目标: feishu:<slug> (第一条默认飞书仍保持 "feishu" 以向后兼容)。
 PUSH_CHANNELS = {"feishu", "wecom", "custom", "email"}
+FEISHU_CHANNEL_DEFAULT = "feishu"
+FEISHU_CHANNEL_PREFIX = "feishu:"
+MAX_FEISHU_WEBHOOKS = 10
+FEISHU_NAME_MAX_LEN = 40
+_FEISHU_EXTRA_ID_RE = re.compile(r"^feishu:[a-z0-9][a-z0-9_-]{0,31}$")
+PAPER_WEBHOOK_DEFAULT_CHANNELS = ("feishu", "wecom", "custom")
+
+
+def is_feishu_channel(channel: object) -> bool:
+    """判断渠道标识是否为飞书通道 (默认 'feishu' 或额外 'feishu:<slug>')。"""
+    return isinstance(channel, str) and (
+        channel == FEISHU_CHANNEL_DEFAULT or bool(_FEISHU_EXTRA_ID_RE.match(channel))
+    )
+
+
+def is_valid_push_channel(channel: object) -> bool:
+    """判断渠道标识是否属于合法推送渠道 (基础渠道或额外飞书通道 ID)。"""
+    return isinstance(channel, str) and (
+        channel in PUSH_CHANNELS or bool(_FEISHU_EXTRA_ID_RE.match(channel))
+    )
+
+
+def clean_push_channels(channels: Iterable[str] | None) -> list[str]:
+    """过滤非法渠道、去重、保序。"""
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for ch in channels or []:
+        if is_valid_push_channel(ch) and ch not in seen:
+            seen.add(ch)
+            cleaned.append(ch)
+    return cleaned
 
 
 def get_review_schedule() -> dict:
@@ -1137,7 +1180,7 @@ def get_review_push_channels() -> list[str]:
     d = load()
     raw = d.get("review_push_channels")
     if isinstance(raw, list):
-        return [c for c in raw if c in PUSH_CHANNELS]
+        return clean_push_channels(raw)
     # 兼容老单选字符串
     if d.get("review_push_channel") == "feishu":
         return ["feishu"]
@@ -1149,12 +1192,7 @@ def get_review_push_channels() -> list[str]:
 
 def set_review_push_channels(channels: list[str]) -> list[str]:
     """保存复盘推送渠道(多选)。过滤白名单外的值、去重、保序。空列表 = 不推送。"""
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for c in channels or []:
-        if c in PUSH_CHANNELS and c not in seen:
-            seen.add(c)
-            cleaned.append(c)
+    cleaned = clean_push_channels(channels)
     save({"review_push_channels": cleaned})
     return cleaned
 
@@ -1268,26 +1306,230 @@ def set_paper_webhook_enabled(enabled: bool) -> bool:
     return bool(enabled)
 
 
+def get_paper_webhook_channels() -> list[str]:
+    """模拟盘成交推送渠道 (多选)。
+
+    向后兼容: 老用户从未单独配置过该键时, 默认沿用历史行为 (['feishu', 'wecom', 'custom']),
+    仅发给默认飞书/企业微信/第三方 Webhook, 不会意外发给新增的额外飞书群。
+    用户显式保存后按所选列表投递 (允许空列表)。
+    """
+    raw = load().get("paper_webhook_channels")
+    if isinstance(raw, list):
+        return clean_push_channels(raw)
+    return list(PAPER_WEBHOOK_DEFAULT_CHANNELS)
+
+
+def set_paper_webhook_channels(channels: list[str]) -> list[str]:
+    """保存模拟盘成交推送渠道 (多选)。"""
+    cleaned = clean_push_channels(channels)
+    save({"paper_webhook_channels": cleaned})
+    return cleaned
+
+
 def get_feishu_webhook_url() -> str:
-    """飞书自定义机器人 Webhook 地址 — 全局共用一处, 所有启用推送的规则都推到这一个群。"""
-    return load().get("feishu_webhook_url", "")
+    """默认飞书自定义机器人 Webhook 地址 (通道 id='feishu')。"""
+    return str(load().get("feishu_webhook_url") or "")
 
 
 def get_feishu_webhook_secret() -> str:
-    """飞书自定义机器人签名密钥 — 机器人启用「签名校验」时必填, 留空表示不验签。"""
-    return load().get("feishu_webhook_secret", "")
+    """默认飞书自定义机器人签名密钥 (通道 id='feishu')。"""
+    return str(load().get("feishu_webhook_secret") or "")
+
+
+def _sync_default_feishu_item(d: dict, *, url: str | None = None, secret: str | None = None) -> dict:
+    """更新旧单值字段时, 若已存在 feishu_webhooks 列表则同步默认项 (id='feishu')。"""
+    updates: dict = {}
+    if url is not None:
+        updates["feishu_webhook_url"] = url
+    if secret is not None:
+        updates["feishu_webhook_secret"] = secret
+    raw = d.get("feishu_webhooks")
+    if isinstance(raw, list):
+        updated_list: list[dict[str, str]] = []
+        found_default = False
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            copied = dict(item)
+            if copied.get("id") == FEISHU_CHANNEL_DEFAULT:
+                found_default = True
+                if url is not None:
+                    copied["url"] = url
+                if secret is not None:
+                    copied["secret"] = secret
+            updated_list.append(copied)
+        if not found_default:
+            updated_list.insert(0, {
+                "id": FEISHU_CHANNEL_DEFAULT,
+                "name": "飞书",
+                "url": url if url is not None else str(d.get("feishu_webhook_url") or ""),
+                "secret": secret if secret is not None else str(d.get("feishu_webhook_secret") or ""),
+            })
+        updates["feishu_webhooks"] = updated_list
+    return updates
 
 
 def set_feishu_webhook_url(url: str) -> str:
-    """保存飞书 Webhook 地址。传入空串表示清空配置。"""
-    save({"feishu_webhook_url": str(url or "").strip()})
+    """保存默认飞书 Webhook 地址。传入空串表示清空配置。"""
+    cleaned = str(url or "").strip()
+    with _SAVE_LOCK:
+        save(_sync_default_feishu_item(load(), url=cleaned))
     return get_feishu_webhook_url()
 
 
 def set_feishu_webhook_secret(secret: str) -> str:
-    """保存飞书签名密钥。传入空串表示不验签。"""
-    save({"feishu_webhook_secret": str(secret or "").strip()})
+    """保存默认飞书签名密钥。传入空串表示不验签。"""
+    cleaned = str(secret or "").strip()
+    with _SAVE_LOCK:
+        save(_sync_default_feishu_item(load(), secret=cleaned))
     return get_feishu_webhook_secret()
+
+
+def _clean_feishu_name(name: object, fallback: str) -> str:
+    text = str(name or "").strip()[:FEISHU_NAME_MAX_LEN]
+    return text or fallback
+
+
+def get_feishu_webhooks() -> list[dict[str, str]]:
+    """返回全部飞书 Webhook 通道列表 (至少包含首位 id='feishu' 默认项)。
+
+    默认项的 url/secret 经 get_feishu_webhook_url/secret 读取, 保持与历史单字段及测试
+    monkeypatch 的单一事实源一致; 其展示名称允许用户自由修改而不影响渠道 ID 绑定。
+    """
+    d = load()
+    raw = d.get("feishu_webhooks")
+    default_url = str(get_feishu_webhook_url() or "").strip()
+    default_secret = str(get_feishu_webhook_secret() or "").strip()
+    default_name = "飞书"
+    extras: list[dict[str, str]] = []
+    seen: set[str] = {FEISHU_CHANNEL_DEFAULT}
+
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("id") or "").strip()
+            if cid == FEISHU_CHANNEL_DEFAULT:
+                default_name = _clean_feishu_name(item.get("name"), "飞书")
+                continue
+            if not _FEISHU_EXTRA_ID_RE.match(cid) or cid in seen:
+                continue
+            seen.add(cid)
+            fallback = f"飞书 {len(extras) + 2}"
+            extras.append({
+                "id": cid,
+                "name": _clean_feishu_name(item.get("name"), fallback),
+                "url": str(item.get("url") or "").strip(),
+                "secret": str(item.get("secret") or "").strip(),
+            })
+            if len(extras) >= MAX_FEISHU_WEBHOOKS - 1:
+                break
+
+    return [
+        {
+            "id": FEISHU_CHANNEL_DEFAULT,
+            "name": default_name,
+            "url": default_url,
+            "secret": default_secret,
+        },
+        *extras,
+    ]
+
+
+def get_feishu_webhook(channel_id: str) -> dict[str, str] | None:
+    """按通道 ID ('feishu' 或 'feishu:<slug>') 获取对应飞书配置; 不存在返回 None。"""
+    if not is_feishu_channel(channel_id):
+        return None
+    for item in get_feishu_webhooks():
+        if item["id"] == channel_id:
+            return item
+    return None
+
+
+def set_feishu_webhooks(items: list[dict]) -> list[dict[str, str]]:
+    """保存全部飞书 Webhook 通道列表, 并同步默认项旧字段与失效通道引用。
+
+    - 首位始终为 id='feishu' 默认项 (兼容历史单飞书配置与旧规则绑定);
+    - 额外项使用稳定 id='feishu:<slug>' (缺省自动生成);
+    - 每条的 name 允许随时修改, 不改变 id;
+    - 删除额外飞书时自动从全局默认/复盘/模拟盘渠道列表移除失效 id。
+    """
+    if len(items) > MAX_FEISHU_WEBHOOKS:
+        raise ValueError(f"飞书通道最多配置 {MAX_FEISHU_WEBHOOKS} 个")
+
+    seen: set[str] = set()
+    default_item: dict[str, str] | None = None
+    extras: list[dict[str, str]] = []
+
+    for idx, raw in enumerate(items):
+        if not isinstance(raw, dict):
+            raise ValueError("飞书通道格式无效")
+        raw_id = str(raw.get("id") or "").strip()
+        url = str(raw.get("url") or "").strip()
+        secret = str(raw.get("secret") or "").strip()
+
+        if raw_id == FEISHU_CHANNEL_DEFAULT or (idx == 0 and not raw_id and default_item is None):
+            cid = FEISHU_CHANNEL_DEFAULT
+        elif not raw_id:
+            while True:
+                candidate = f"{FEISHU_CHANNEL_PREFIX}{secrets.token_hex(4)}"
+                if candidate not in seen:
+                    cid = candidate
+                    break
+        elif _FEISHU_EXTRA_ID_RE.match(raw_id):
+            cid = raw_id
+        else:
+            raise ValueError(f"非法的飞书通道 ID: {raw_id}")
+
+        if cid in seen:
+            raise ValueError(f"重复的飞书通道 ID: {cid}")
+        seen.add(cid)
+
+        fallback_name = "飞书" if cid == FEISHU_CHANNEL_DEFAULT else f"飞书 {len(extras) + 2}"
+        normalized = {
+            "id": cid,
+            "name": _clean_feishu_name(raw.get("name"), fallback_name),
+            "url": url,
+            "secret": secret,
+        }
+        if cid == FEISHU_CHANNEL_DEFAULT:
+            default_item = normalized
+        else:
+            extras.append(normalized)
+
+    if default_item is None:
+        default_item = {
+            "id": FEISHU_CHANNEL_DEFAULT,
+            "name": "飞书",
+            "url": "",
+            "secret": "",
+        }
+
+    saved_list = [default_item, *extras[: MAX_FEISHU_WEBHOOKS - 1]]
+    valid_feishu_ids = {item["id"] for item in saved_list}
+
+    def _prune_deleted(channels: list[str]) -> list[str]:
+        return [
+            ch for ch in clean_push_channels(channels)
+            if not is_feishu_channel(ch) or ch in valid_feishu_ids
+        ]
+
+    with _SAVE_LOCK:
+        cur = load()
+        updates: dict = {
+            "feishu_webhooks": saved_list,
+            "feishu_webhook_url": default_item["url"],
+            "feishu_webhook_secret": default_item["secret"],
+        }
+        if isinstance(cur.get("webhook_default_channels"), list):
+            updates["webhook_default_channels"] = _prune_deleted(cur["webhook_default_channels"])
+        if isinstance(cur.get("review_push_channels"), list):
+            updates["review_push_channels"] = _prune_deleted(cur["review_push_channels"])
+        if isinstance(cur.get("paper_webhook_channels"), list):
+            updates["paper_webhook_channels"] = _prune_deleted(cur["paper_webhook_channels"])
+        save(updates)
+
+    return get_feishu_webhooks()
 
 
 def get_wecom_webhook_url() -> str:
@@ -1440,7 +1682,7 @@ def get_webhook_default_channels() -> list[str]:
     d = load()
     raw = d.get("webhook_default_channels")
     if isinstance(raw, list):
-        return [c for c in raw if c in PUSH_CHANNELS]
+        return clean_push_channels(raw)
     # 兼容老布尔开关 (勾选即双推)
     if d.get("webhook_enabled_default") is True:
         return ["feishu", "wecom"]
@@ -1449,12 +1691,7 @@ def get_webhook_default_channels() -> list[str]:
 
 def set_webhook_default_channels(channels: list[str]) -> list[str]:
     """保存新建规则默认推送渠道 (多选)。过滤白名单外、去重、保序。空列表 = 不推送。"""
-    seen: set[str] = set()
-    cleaned: list[str] = []
-    for c in channels or []:
-        if c in PUSH_CHANNELS and c not in seen:
-            seen.add(c)
-            cleaned.append(c)
+    cleaned = clean_push_channels(channels)
     save({"webhook_default_channels": cleaned})
     return cleaned
 
@@ -1736,6 +1973,8 @@ _UI_PREFS_KEYS = (
     "bt_strategy_list_maxh",
     "nav_state",
     "nav_groups",
+    # 侧栏左下角指数日内分时展开状态 (tf-sidebar-index-intraday 的后端副本)
+    "sidebar_index_intraday",
     # AI 助手悬浮球显隐 (assistant.fab.enabled 的后端副本) — 同样受端口漂移影响
     "assistant_fab_enabled",
     # JSON 文本沿用标量契约，保存统一策略池的 ID 顺序与显式空选择。

@@ -84,7 +84,7 @@ logger = logging.getLogger(__name__)
 # send_feishu 内置重试(最坏 ~3×5s 超时 + 退避), 若在 _poll_loop 上同步投递,
 # webhook 慢/宕机会逐条累加, 拖垮整条实时行情+告警轮询。这里 fire-and-forget,
 # 失败由 webhook_adapter 记 WARNING(可见), 但绝不阻塞热路径。
-_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feishu-webhook")
+_WEBHOOK_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="feishu-webhook")
 
 # 系统通知投递专用单线程池 —— 同因隔离。notify_adapter 底层是 subprocess
 # (osascript/notify-send, 每条最长 5s 超时), 在 _poll_loop 上同步逐条执行的话,
@@ -912,10 +912,10 @@ class QuoteService:
 
     def _fetch_full_market_quotes(
         self, final_boundary_ms: int | None = None
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """拉取全市场行情 → 写 daily + 计算 enriched + 更新缓存。
 
-        返回 (daily_df, quote_extra) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
+        返回 (daily_df, quote_extra, etf_snapshot) 快照供调用方在锁外评估监控; 空/失败轮返回 None。
         """
         from app.services import preferences
 
@@ -1131,7 +1131,7 @@ class QuoteService:
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
         partial_assets: set[str] | None = None,
-    ) -> tuple[pl.DataFrame, pl.DataFrame | None] | None:
+    ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """把全市场 records 更新到内存，定时发布日 K 和 enriched。
 
         final_boundary_ms (final 定版边界) 传入时, 快照最大时间戳未达边界的本轮
@@ -1206,11 +1206,12 @@ class QuoteService:
 
         daily_df = self._build_daily(stock_records)
         etf_daily_df = self._build_daily(etf_records)
+        etf_extra = self._build_quote_extra(etf_records)
         quote_extra = self._build_quote_extra(stock_records)
         if self._repo is not None:
             for asset, daily, extra in (
                 ("stock", daily_df, quote_extra),
-                ("etf", etf_daily_df, self._build_quote_extra(etf_records)),
+                ("etf", etf_daily_df, etf_extra),
                 ("index", self._build_daily(index_records), self._build_quote_extra(index_records)),
             ):
                 if daily.is_empty():
@@ -1226,8 +1227,11 @@ class QuoteService:
 
         # ---- 策略监控 + 告警评估 ----
         # 由调用方 (_fetch_quotes) 持 _evaluate_lock 在取数锁外执行;
-        # 返回本轮快照 (daily_df, quote_extra) 作为评估输入
-        return daily_df, quote_extra
+        # 仅使用本轮通过交易日与停牌过滤的 ETF 原始价，不从磁盘或前轮缓存补齐。
+        etf_snapshot = etf_daily_df
+        if not etf_daily_df.is_empty() and "prev_close" in etf_extra.columns:
+            etf_snapshot = etf_daily_df.join(etf_extra.select("symbol", "prev_close"), on="symbol", how="left")
+        return daily_df, quote_extra, etf_snapshot
 
     def _stage_live_write(self, asset: str, frame: pl.DataFrame, *, merge: bool, enriched: bool) -> None:
         key = (frame["date"][0], asset, enriched)
@@ -1530,7 +1534,9 @@ class QuoteService:
     # 策略监控
     # ================================================================
 
-    def _evaluate_monitors(self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None) -> None:
+    def _evaluate_monitors(
+        self, daily_df: pl.DataFrame, quote_extra: pl.DataFrame | None, etf_snapshot: pl.DataFrame | None = None,
+    ) -> None:
         """行情更新后评估统一监控规则引擎,并刷新策略结果缓存。"""
         try:
             # 连续竞价时段正常评估; 集合竞价窗口 (9:25:30~9:30) 额外允许「策略类规则」
@@ -1710,9 +1716,9 @@ class QuoteService:
 
             # 模拟盘钩子: 与监控评估同频 —— ① 用同一份实时快照撮合 pending 即时单;
             # ② rule_events 喂给自动跟单规则触发自动下单。逐账户执行 (账户间规则与订单隔离)。
-            # 即时撮合仅股票 (ETF 即时单在下单时已转次日开盘); 独立 try ——
-            # 模拟盘任何异常只留痕, 不得影响监控告警链路。
-            if stock_ready and self._app_state is not None:
+            # ETF 可独立报价。集合竞价窗口仍可提交策略单，连续竞价才撮合即时单。
+            etf_ready = etf_snapshot is not None and not etf_snapshot.is_empty()
+            if self._app_state is not None and (stock_ready or etf_ready or paper_watch_events):
                 try:
                     from app.strategy import paper as paper_trading
                     from app.strategy import paper_auto
@@ -1721,11 +1727,30 @@ class QuoteService:
                         enriched_today["symbol"].to_list(),
                         enriched_today["raw_close"].to_list(),
                         strict=False,
-                    ))
+                    )) if stock_ready else {}
+                    refs, stamps = {}, {}
+                    if stock_ready and "quote_ts" in enriched_today.columns:
+                        stamps.update(zip(enriched_today["symbol"], enriched_today["quote_ts"], strict=True))
+                    if etf_ready and {"symbol", "date", "close", "quote_ts"} <= set(etf_snapshot.columns):
+                        from app.services.quote_freshness import QuoteFreshness
+
+                        freshness = QuoteFreshness(now=cn_now(), interval=self._interval)
+                        now_ms = int(freshness.now.timestamp() * 1000)
+                        fresh = etf_snapshot.filter(
+                            (pl.col("date") == freshness.now.date())
+                            & pl.col("quote_ts").is_between(now_ms - freshness.max_age_ms, now_ms)
+                        )
+                        snapshot.update(zip(fresh["symbol"], fresh["close"], strict=True))
+                        stamps.update(zip(fresh["symbol"], fresh["quote_ts"], strict=True))
+                        if "prev_close" in fresh.columns:
+                            refs = dict(zip(fresh["symbol"], fresh["prev_close"], strict=True))
                     paper_events: list[dict] = []
                     for acc_id in paper_trading.list_account_ids(data_dir):
-                        paper_events.extend(
-                            paper_trading.evaluate_intraday(data_dir, snapshot, account_id=acc_id))
+                        if in_continuous and snapshot:
+                            paper_events.extend(paper_trading.evaluate_intraday(
+                                data_dir, snapshot, account_id=acc_id, reference_prices=refs, quote_times=stamps,
+                                stock_bars=daily_df if stock_ready else None,
+                            ))
                         feed = rule_events + paper_watch_events
                         if feed:
                             created = paper_auto.on_rule_events(data_dir, feed, account_id=acc_id)
@@ -2026,21 +2051,24 @@ class QuoteService:
             from app import secrets_store
             from app.services import email_adapter, preferences, webhook_adapter
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
             email_config = preferences.get_email_smtp_config()
             email_password = secrets_store.get_email_smtp_password()
-            if not any((feishu_url, wecom_url, custom_url, email_adapter.is_configured(email_config))):
+            if not any((feishu_map, wecom_url, custom_url, email_adapter.is_configured(email_config))):
                 return
 
             registry = getattr(getattr(self, "_app_state", None), "extension_registry", None)
             repo = getattr(self, "_repo", None)
             card_formatters = (
                 registry.feishu_card_formatters()
-                if feishu_url and registry is not None and repo is not None else ()
+                if feishu_map and registry is not None and repo is not None else ()
             )
 
             # 反查规则, 过滤出启用推送的事件
@@ -2053,6 +2081,7 @@ class QuoteService:
                 channels = rule.get("webhook_channels") if rule else None
                 if not channels:
                     continue
+                selected_channels = list(dict.fromkeys(channels))
                 source = ev.get("source", "")
                 source_label = SOURCE_LABELS.get(source, source or "通知")
                 symbol = ev.get("symbol") or ""
@@ -2063,22 +2092,29 @@ class QuoteService:
                 # 补上触发时的现价/涨跌幅, 让推送可执行 (止损到底触发在哪个价位)
                 body = _body_with_quote(body, ev)
                 # 提交到独立线程池, 不阻塞行情轮询线程 (webhook 慢/重试不拖累实时行情+告警)。
-                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道。
+                # 按渠道独立投递: 只投递同时“已勾选 + 已配置”的渠道 (支持同规则多飞书群)。
                 # 应用内 alerts.jsonl 记录与 SSE 已在前面完成, 不依赖 webhook 成败,
                 # 失败由 webhook_adapter 记 WARNING(可见)。
-                if feishu_url and "feishu" in channels:
+                for ch in selected_channels:
+                    if not preferences.is_feishu_channel(ch):
+                        continue
+                    target = feishu_map.get(ch)
+                    if not target:
+                        continue
+                    f_url = target["url"]
+                    f_secret = target.get("secret", "")
                     if card_formatters:
                         context = FeishuCardContext(BACKEND_EXTENSION_API_VERSION, repo.store.data_dir)
                         _WEBHOOK_EXECUTOR.submit(
-                            _deliver_feishu_alert, feishu_url, title, body, feishu_secret, ev, context, card_formatters,
+                            _deliver_feishu_alert, f_url, title, body, f_secret, ev, context, card_formatters,
                         )
                     else:
-                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, feishu_url, title, body, feishu_secret)
+                        _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_feishu, f_url, title, body, f_secret)
                     enqueued += 1
-                if wecom_url and "wecom" in channels:
+                if wecom_url and "wecom" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, title, body)
                     enqueued += 1
-                if custom_url and "custom" in channels:
+                if custom_url and "custom" in selected_channels:
                     # 合批标的供飞书卡片使用，第三方 webhook 沿用既有事件字段。
                     custom_event = {key: value for key, value in ev.items() if key != "strategy_members"}
                     _WEBHOOK_EXECUTOR.submit(
@@ -2091,7 +2127,7 @@ class QuoteService:
                         custom_secret,
                     )
                     enqueued += 1
-                if email_adapter.is_configured(email_config) and "email" in channels:
+                if email_adapter.is_configured(email_config) and "email" in selected_channels:
                     _WEBHOOK_EXECUTOR.submit(
                         email_adapter.send_email,
                         email_config,
@@ -2122,19 +2158,37 @@ class QuoteService:
         """
         try:
             from app import secrets_store
-            from app.services import preferences, webhook_adapter
+            from app.services import email_adapter, preferences, webhook_adapter
 
-            # 独立开关: 模拟盘成交不经规则的 webhook_channels 勾选, 只受这个总开关
-            # 控制。关掉它只停模拟盘, 策略告警与竞价推送照常。
+            # 独立开关 + 多选渠道: 模拟盘成交不经规则的 webhook_channels 勾选,
+            # 只受 paper_webhook_enabled 总开关与 paper_webhook_channels 勾选控制。
             if not preferences.get_paper_webhook_enabled():
                 return
 
-            feishu_url = preferences.get_feishu_webhook_url()
-            feishu_secret = preferences.get_feishu_webhook_secret()
+            paper_channels = preferences.get_paper_webhook_channels()
+            if not paper_channels:
+                return
+
+            feishu_map = {
+                item["id"]: item
+                for item in preferences.get_feishu_webhooks()
+                if item.get("url")
+            }
             wecom_url = preferences.get_wecom_webhook_url()
             custom_url = preferences.get_custom_webhook_url()
             custom_secret = secrets_store.get_custom_webhook_secret()
-            if not any((feishu_url, wecom_url, custom_url)):
+            email_config = preferences.get_email_smtp_config()
+            email_password = secrets_store.get_email_smtp_password()
+            email_ready = email_adapter.is_configured(email_config)
+
+            selected_feishu = [
+                feishu_map[ch] for ch in paper_channels
+                if preferences.is_feishu_channel(ch) and ch in feishu_map
+            ]
+            use_wecom = bool(wecom_url and "wecom" in paper_channels)
+            use_custom = bool(custom_url and "custom" in paper_channels)
+            use_email = bool(email_ready and "email" in paper_channels)
+            if not any((selected_feishu, use_wecom, use_custom, use_email)):
                 return
 
             # 名称: symbol → name (维表 memo, 不做 iter_rows 重建)
@@ -2199,16 +2253,30 @@ class QuoteService:
                     ),
                 })
 
-                if feishu_url:
+                for target in selected_feishu:
                     _WEBHOOK_EXECUTOR.submit(
-                        webhook_adapter.send_feishu, feishu_url, "模拟盘成交", body, feishu_secret)
+                        webhook_adapter.send_feishu,
+                        target["url"],
+                        "模拟盘成交",
+                        body,
+                        target.get("secret", ""),
+                    )
                     enqueued += 1
-                if wecom_url:
+                if use_wecom:
                     _WEBHOOK_EXECUTOR.submit(webhook_adapter.send_wecom, wecom_url, "模拟盘成交", body)
                     enqueued += 1
-                if custom_url:
+                if use_custom:
                     _WEBHOOK_EXECUTOR.submit(
                         webhook_adapter.send_custom, custom_url, "模拟盘成交", body, "paper_fill", ev, custom_secret)
+                    enqueued += 1
+                if use_email:
+                    _WEBHOOK_EXECUTOR.submit(
+                        email_adapter.send_email,
+                        email_config,
+                        email_password,
+                        "模拟盘成交",
+                        body,
+                    )
                     enqueued += 1
             if enqueued:
                 logger.info("模拟盘 Webhook 已提交 %d 条 (异步投递, 失败记 WARNING)", enqueued)
@@ -2418,6 +2486,9 @@ class QuoteService:
                             asset_type, e,
                         )
                 instruments = self._repo.get_instruments() if asset_type == "stock" else None
+                if asset_type == "etf":
+                    # 盘中限价由当日标的与规则确定，不依赖整张股票维表或无日期的旧限价。
+                    instruments = daily_ohlcv.select("symbol").unique()
 
                 enriched_full = compute_enriched(
                     full_df,

@@ -14,8 +14,9 @@ import { QK } from '@/lib/queryKeys'
 import { toast } from '@/components/Toast'
 import { Modal } from '@/components/Modal'
 
+const LABEL_CLS = 'mb-1 block text-[11px] text-secondary'
 const INPUT_CLS =
-  'w-full rounded-input border border-border bg-surface px-2.5 py-1.5 text-xs text-foreground outline-none transition-colors focus:border-accent'
+  'w-full min-w-0 rounded-input border border-border bg-base px-2.5 py-1.5 text-xs text-foreground outline-none transition-colors focus:border-accent'
 
 interface EditorState {
   id: string
@@ -29,7 +30,7 @@ const BLANK_EDITOR: EditorState = { id: '', label: '我的仓位策略', descrip
 
 function SectionTitle({ children, hint }: { children: React.ReactNode; hint?: string }) {
   return (
-    <div className="flex items-baseline justify-between">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-2">
       <div className="text-xs font-medium text-foreground">{children}</div>
       {hint && <div className="text-[10px] text-muted">{hint}</div>}
     </div>
@@ -141,6 +142,7 @@ export function PositionPoliciesPanel() {
 
   const policies = listQ.data?.policies ?? []
   const errors = listQ.data?.errors ?? {}
+  const editorTitle = editor?.id ? '编辑仓位策略' : '新建仓位策略'
 
   return (
     <div className="rounded-card border border-border bg-surface p-4">
@@ -207,20 +209,18 @@ export function PositionPoliciesPanel() {
       {editor && (
         <Modal
           onClose={() => setEditor(null)}
-          ariaLabel="编辑仓位策略"
-          panelClassName="flex w-[92vw] max-w-2xl flex-col overflow-hidden p-0"
+          ariaLabel={editorTitle}
+          panelClassName="flex max-h-[92%] w-[94%] max-w-2xl flex-col overflow-hidden rounded-dialog border border-border bg-surface shadow-2xl [container-type:inline-size]"
         >
           {/* 头部 */}
-          <div className="flex shrink-0 items-center justify-between border-b border-border px-5 py-3.5">
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-8 w-8 items-center justify-center rounded-btn bg-accent/10 text-accent">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-4 py-3 sm:px-5">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-btn bg-accent/10 text-accent">
                 <Scale className="h-4 w-4" />
               </div>
-              <div>
-                <div className="text-sm font-medium text-foreground">
-                  {editor.id ? '编辑仓位策略' : '新建仓位策略'}
-                </div>
-                <div className="text-[11px] text-muted">{editor.id || '保存后自动分配 id'}</div>
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-foreground">{editorTitle}</div>
+                <div className="truncate text-[11px] text-muted">{editor.id || '保存后自动分配 id'}</div>
               </div>
             </div>
             <button
@@ -233,16 +233,16 @@ export function PositionPoliciesPanel() {
           </div>
 
           {/* 主体 (可滚动) */}
-          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain p-4 [overflow-wrap:anywhere] sm:px-5">
             <div className="space-y-2">
               <SectionTitle hint="模板会覆盖名称、参数与代码">基本信息</SectionTitle>
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="mb-1 block text-[11px] text-secondary">名称</label>
+              <div className="grid gap-2 [@container(min-width:30rem)]:grid-cols-2">
+                <label className="min-w-0">
+                  <span className={LABEL_CLS}>名称</span>
                   <input className={INPUT_CLS} value={editor.label} onChange={e => setEditor({ ...editor, label: e.target.value })} />
-                </div>
-                <div>
-                  <label className="mb-1 block text-[11px] text-secondary">从模板开始</label>
+                </label>
+                <label className="min-w-0">
+                  <span className={LABEL_CLS}>从模板开始</span>
                   <select className={INPUT_CLS} value={tplKey} onChange={e => applyTemplate(e.target.value)}>
                     <option value="">选择模板…</option>
                     {(templatesQ.data?.templates ?? []).map(t => (
@@ -251,17 +251,17 @@ export function PositionPoliciesPanel() {
                       </option>
                     ))}
                   </select>
-                </div>
+                </label>
               </div>
-              <div>
-                <label className="mb-1 block text-[11px] text-secondary">说明</label>
+              <label className="block">
+                <span className={LABEL_CLS}>说明</span>
                 <input
                   className={INPUT_CLS}
                   value={editor.description}
                   placeholder="这个策略用什么思路分配仓位"
                   onChange={e => setEditor({ ...editor, description: e.target.value })}
                 />
-              </div>
+              </label>
             </div>
 
             <div className="space-y-2">
@@ -271,56 +271,65 @@ export function PositionPoliciesPanel() {
                   暂无参数 — 规则里的固定数字建议提成参数, 方便回测时调优。
                 </div>
               ) : (
-                <div className="space-y-1.5">
-                  <div className="grid grid-cols-[1fr_1.2fr_4.5rem_5rem_1.75rem] gap-1.5 px-0.5 text-[10px] text-muted">
-                    <span>标识 (代码里引用)</span>
-                    <span>显示名称</span>
-                    <span>类型</span>
-                    <span>默认值</span>
-                    <span />
-                  </div>
-                  {editor.params.map((pd, i) => (
-                    <div key={i} className="grid grid-cols-[1fr_1.2fr_4.5rem_5rem_1.75rem] items-center gap-1.5">
-                      <input
-                        className={INPUT_CLS}
-                        placeholder="window"
-                        value={pd.id}
-                        onChange={e => setParam(i, { id: e.target.value })}
-                      />
-                      <input
-                        className={INPUT_CLS}
-                        placeholder="波动率窗口"
-                        value={pd.label ?? ''}
-                        onChange={e => setParam(i, { label: e.target.value })}
-                      />
-                      <select
-                        className={INPUT_CLS}
-                        value={pd.type}
-                        onChange={e => setParam(i, { type: e.target.value as StrategyParamDef['type'] })}
-                      >
-                        <option value="float">小数</option>
-                        <option value="int">整数</option>
-                        <option value="bool">开关</option>
-                      </select>
-                      <input
-                        className={INPUT_CLS}
-                        placeholder="20"
-                        value={String(pd.default ?? '')}
-                        onChange={e =>
-                          setParam(i, {
-                            default: pd.type === 'bool' ? e.target.value === 'true' || e.target.value === '1' : e.target.value,
-                          })
-                        }
-                      />
-                      <button
-                        className="justify-self-center rounded-btn p-1 text-secondary transition-colors hover:text-danger"
-                        title="删除参数"
-                        onClick={() => setEditor({ ...editor, params: editor.params.filter((_, j) => j !== i) })}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
+                <div className="space-y-3 [@container(min-width:34rem)]:space-y-1.5">
+                  {editor.params.map((pd, i) => {
+                    // 宽屏共用首行表头，窄屏按参数分组，每个字段保留标签。
+                    const labelClass = i === 0 ? LABEL_CLS : `${LABEL_CLS} [@container(min-width:34rem)]:sr-only`
+                    return (
+                      <div key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_1.75rem] items-end gap-1.5 [@container(min-width:34rem)]:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)_4.5rem_5rem_1.75rem]">
+                        <label>
+                          <span className={labelClass}>标识 (代码里引用)</span>
+                          <input
+                            className={INPUT_CLS}
+                            placeholder="window"
+                            value={pd.id}
+                            onChange={e => setParam(i, { id: e.target.value })}
+                          />
+                        </label>
+                        <label>
+                          <span className={labelClass}>显示名称</span>
+                          <input
+                            className={INPUT_CLS}
+                            placeholder="波动率窗口"
+                            value={pd.label ?? ''}
+                            onChange={e => setParam(i, { label: e.target.value })}
+                          />
+                        </label>
+                        <label>
+                          <span className={labelClass}>类型</span>
+                          <select
+                            className={INPUT_CLS}
+                            value={pd.type}
+                            onChange={e => setParam(i, { type: e.target.value as StrategyParamDef['type'] })}
+                          >
+                            <option value="float">小数</option>
+                            <option value="int">整数</option>
+                            <option value="bool">开关</option>
+                          </select>
+                        </label>
+                        <label>
+                          <span className={labelClass}>默认值</span>
+                          <input
+                            className={INPUT_CLS}
+                            placeholder="20"
+                            value={String(pd.default ?? '')}
+                            onChange={e =>
+                              setParam(i, {
+                                default: pd.type === 'bool' ? e.target.value === 'true' || e.target.value === '1' : e.target.value,
+                              })
+                            }
+                          />
+                        </label>
+                        <button
+                          className="col-start-3 row-start-1 justify-self-center rounded-btn p-1.5 text-secondary transition-colors hover:text-danger [@container(min-width:34rem)]:col-start-5"
+                          title="删除参数"
+                          onClick={() => setEditor({ ...editor, params: editor.params.filter((_, j) => j !== i) })}
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    )
+                  })}
                 </div>
               )}
               <button
@@ -342,7 +351,8 @@ export function PositionPoliciesPanel() {
             <div className="space-y-2">
               <SectionTitle hint="只需写这一个函数">规则代码 · def compute(ctx)</SectionTitle>
               <textarea
-                className="h-44 w-full rounded-input border border-border bg-surface px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground outline-none transition-colors focus:border-accent"
+                aria-label="规则代码"
+                className="block h-44 w-full resize-y rounded-input border border-border bg-base px-3 py-2 font-mono text-[11px] leading-relaxed text-foreground outline-none transition-colors focus:border-accent"
                 value={editor.code}
                 onChange={e => setEditor({ ...editor, code: e.target.value })}
                 spellCheck={false}
@@ -380,9 +390,9 @@ export function PositionPoliciesPanel() {
           </div>
 
           {/* 底部操作栏 */}
-          <div className="flex shrink-0 items-center justify-between border-t border-border px-5 py-3">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-t border-border px-4 py-3 sm:px-5">
             <div className="text-[10px] text-muted">保存时自动执行安全校验 + 冒烟</div>
-            <div className="flex items-center gap-2">
+            <div className="ml-auto flex shrink-0 items-center gap-2">
               <button
                 className="rounded-btn border border-border px-3 py-1.5 text-xs text-secondary transition-colors hover:text-foreground disabled:opacity-50"
                 disabled={validateMut.isPending || !editor.code.trim()}

@@ -34,7 +34,8 @@ def _session(day: date, symbol: str = SYMBOL) -> pl.DataFrame:
     start = datetime(day.year, day.month, day.day, 9, 31)
     return pl.DataFrame({
         "symbol": [symbol] * 240,
-        "datetime": [start + timedelta(minutes=i) for i in range(240)],
+        # 完整交易日需要跳过午休，下午从 13:01 开始。
+        "datetime": [start + timedelta(minutes=i + (90 if i >= 120 else 0)) for i in range(240)],
         "close": [100.0] * 240,
     })
 
@@ -165,6 +166,8 @@ def test_minute_on_weekday_holiday_falls_back_to_last_session(market, live) -> N
     assert body["date"] == "2026-09-30"
     assert body["source"] == "local"
     assert len(body["rows"]) == 240
+    assert body["rows"][120]["datetime"][11:16] == "13:01"
+    assert body["rows"][-1]["datetime"][11:16] == "15:00"
     fetch.assert_not_called()
 
 

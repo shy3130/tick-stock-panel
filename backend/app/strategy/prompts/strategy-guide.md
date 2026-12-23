@@ -162,7 +162,7 @@ anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) els
 
 ### 一分钟策略（minute_filter）
 
-分钟条件使用 `EXECUTION_BACKEND = "minute_filter"`、`META.asset_types = ["stock"]` 与 `META.timeframes = ["1m"]`，唯一入口为 `filter_minute_history(df, params) -> pl.DataFrame`。不要同时定义日线入口。
+分钟条件使用 `EXECUTION_BACKEND = "minute_filter"` 与 `META.timeframes = ["1m"]`。股票策略声明 `META.asset_types = ["stock"]`，工作台 ETF 分钟回测可声明 `META.asset_types = ["etf"]`。ETF 策略返回入场信号，可卖时间按买入日规则判断，定时离场、止盈止损、限价、排队和组合仓位策略在回测页配置。选择策略信号限价时，入场行同时返回对应的未复权买价 `limit_price` 或离场时使用的未复权卖价 `sell_limit_price`，最小单位 0.001 元，只能使用该时刻已知的信息。唯一入口为 `filter_minute_history(df, params) -> pl.DataFrame`。不要同时定义日线入口。
 
 - 输入为当日窗口，含 `symbol/datetime/open/high/low/close/volume/amount`，按 `symbol/datetime` 排序。`datetime` 为北京时间墙钟，成交量为手，成交额为元，价格使用仓库复权口径。
 - 每标的返回一行，至少包含 `symbol/close/last_datetime`。函数内可生成数值列用于 `META.scoring`，非空权重之和仍为 1。
@@ -196,7 +196,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 | open, high, low, close | float | OHLCV 开高低收 (前复权) |
 | raw_close, raw_high, raw_low | float | 原始未复权价 |
 | prev_close | float | 昨收价 |
-| change_pct | float | 涨跌幅 (如 0.032 = +3.2%) |
+| change_pct | float | 涨跌幅小数，0.04 表示 4%。change_pct_min 和 change_pct_max 使用小数，默认步长 0.01。标注 % 的输入 4 只在比较前除以 100 一次 |
 | change_amount | float | 涨跌额 |
 | amount | float | 成交额 |
 | amplitude | float | 振幅 |
@@ -227,7 +227,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 | volume | 成交量 |
 | vol_ma5, vol_ma10 | 成交量均线 |
 | vol_ratio_5d | 5日量比 |
-| turnover_rate | 换手率 |
+| turnover_rate | 日线换手率（百分点，5 表示 5%），与实时源入口小数制区分 |
 
 ### 动量与波动
 

@@ -9,9 +9,12 @@ import { api, type KlineRow } from '@/lib/api'
 import { toast } from '@/components/Toast'
 import { useQuoteStream } from '@/lib/useQuoteStream'
 import { QK } from '@/lib/queryKeys'
+import { storage } from '@/lib/storage'
 
 const state = vi.hoisted(() => ({
   pool: ['minute', 'daily'],
+  groups: [] as { id: string; name: string }[],
+  groupById: {} as Record<string, string>,
   removeFromPool: vi.fn<(id: string, successMessage?: string) => Promise<void>>(),
   prune: vi.fn(),
   builderSaved: null as null | ((id: string, researchOnly?: boolean) => Promise<void>),
@@ -21,7 +24,7 @@ const state = vi.hoisted(() => ({
 vi.mock('@/lib/api', async importOriginal => {
   const original = await importOriginal<typeof import('@/lib/api')>()
   return { ...original, api: { ...original.api,
-    screenerTradingDates: vi.fn(), screenerStrategies: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
+    screenerTradingDates: vi.fn(), screenerStrategies: vi.fn(), strategyList: vi.fn(), screenerCachedSummary: vi.fn(), screenerCachedResult: vi.fn(), screenerCached: vi.fn(),
     screenerRunPreset: vi.fn(), screenerRunAll: vi.fn(), klineDailyBatch: vi.fn(),
     screenerColumnProfiles: vi.fn(), screenerResultExt: vi.fn(),
     strategyGet: vi.fn(async (id: string) => ({
@@ -51,9 +54,9 @@ vi.mock('@/lib/useSharedQueries', () => ({
 vi.mock('@/lib/useDataVersions', () => ({ useDataVersions: () => {} }))
 vi.mock('@/lib/useStrategyPool', () => ({ useStrategyPool: () => ({
   pool: state.pool,
-  groups: [],
-  groupNames: new Map(),
-  metaMap: new Map(state.pool.map(id => [id, { group: null, archived: false, archived_at: null, added_at: '2026-01-01T00:00:00' }])),
+  groups: state.groups,
+  groupNames: new Map(state.groups.map(g => [g.id, g.name])),
+  metaMap: new Map(state.pool.map(id => [id, { group: state.groupById[id] ?? null, archived: false, archived_at: null, added_at: '2026-01-01T00:00:00' }])),
   archivedIds: [],
   isLoading: false,
   isError: false,
@@ -111,6 +114,8 @@ beforeEach(() => {
   vi.clearAllMocks()
   state.showCandle = false
   state.pool = ['minute', 'daily']
+  state.groups = []
+  state.groupById = {}
   state.removeFromPool.mockReset().mockResolvedValue(undefined)
   state.prefs.screener_auto_run = false
   localStorage.clear()
@@ -196,7 +201,7 @@ it('requests only the selected columns on the first run and does not reload prof
   })
   await render()
   await clickCard('日线策略')
-  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'rank.daily', false, day)
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'rank.daily', false, day, undefined)
   await clickCard('分钟策略')
   expect(api.screenerRunPreset).toHaveBeenCalledWith('minute', undefined, day, 'rank.bid', 'stock', '1m', true)
   expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('竞价专用')
@@ -257,7 +262,7 @@ it('uses local defaults on read failure and retries without overwriting any prof
   }]))
   await render()
   await clickCard('日线策略')
-  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'local.n', false, day)
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'local.n', false, day, undefined)
   await clickCard('列方案读取失败，重试')
   expect(api.screenerColumnProfiles).toHaveBeenCalledTimes(2)
   expect(host.querySelector('[title="列表配置"]')?.textContent).toContain('全局默认')
@@ -401,6 +406,194 @@ function dateArrow(label: '上一个交易日' | '下一个交易日') {
 function latestTradingDayButton() {
   return host.querySelector<HTMLButtonElement>('button[aria-label="回到最新交易日"]')!
 }
+
+async function groupedPool() {
+  state.groups = [{ id: 'a', name: '甲组' }, { id: 'b', name: '乙组' }]
+  state.groupById = { minute: 'a', daily: 'a', second: 'b', other: 'b' }
+  state.pool = ['minute', 'daily', 'second', 'other', 'loose']
+  storage.screenerPoolGroupTab.set('a')
+  const library = await api.screenerStrategies()
+  const [minute, daily] = library.presets
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ ...library, presets: [
+    minute, daily, { ...daily, id: 'second', name: '另一日线' },
+    { ...minute, id: 'other', name: '另一分钟' }, { ...daily, id: 'loose', name: '独立策略' },
+  ] })
+  vi.mocked(api.screenerCachedSummary).mockImplementation(async (_, date) => ({
+    as_of: date!, results: {}, today_ever_counts: {}, updated_at: null,
+  }))
+  vi.mocked(api.screenerRunAll).mockImplementation(async (date = day, ids = []) => ({
+    as_of: date, results: Object.fromEntries(ids.map(id => [id, { as_of: date, total: 1 }])),
+  }))
+}
+
+async function chooseGroup(name: string) {
+  const tab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(t => t.textContent?.startsWith(name))
+  await act(async () => tab!.click())
+  await tick()
+  await tick()
+}
+
+it('scans only the selected group on entry and date changes, including minute and ungrouped strategies', async () => {
+  await groupedPool()
+  state.prefs.screener_auto_run = true
+  const batch = vi.mocked(api.screenerRunAll)
+  const submitted = () => batch.mock.calls.flatMap(([, ids]) => ids!).sort()
+  await render()
+  await tick()
+  expect(submitted()).toEqual(['daily', 'minute'])
+  batch.mockClear()
+  await chooseGroup('乙组')
+  expect(submitted()).toEqual(['other', 'second'])
+  batch.mockClear()
+  await selectHistoricalDay()
+  await tick()
+  expect(submitted()).toEqual(['other', 'second'])
+  expect(batch).toHaveBeenCalledWith('2026-11-04', ['other'], 'stock', '1m', true)
+  expect(batch).toHaveBeenCalledWith('2026-11-04', ['second'], 'stock', '1d', true)
+  expect(api.screenerCachedSummary).toHaveBeenLastCalledWith(undefined, '2026-11-04', 'second,other')
+  batch.mockClear()
+  await chooseGroup('未分组')
+  expect(submitted()).toEqual(['loose'])
+  batch.mockClear()
+  await chooseGroup('乙组')
+  expect(submitted()).not.toContain('other')
+  await chooseGroup('全部')
+  batch.mockClear()
+  await act(async () => dateArrow('下一个交易日').click())
+  await tick()
+  await tick()
+  expect(submitted()).toEqual([...state.pool].sort())
+})
+
+it('shows an empty group at zero only when checked in the library and hides it on uncheck', async () => {
+  state.groups = [{ id: 'zero', name: '观察组' }, { id: 'other', name: '备用组' }]
+  state.pool = []
+  vi.mocked(api.strategyList).mockResolvedValue({ strategies: [] })
+  await render()
+  const tabs = () => host.querySelector('[aria-label="策略分组"]')?.textContent
+  expect(tabs()).not.toContain('观察组')
+  const library = [...host.querySelectorAll('button')].find(b => b.textContent?.startsWith('策略库'))!
+  await act(async () => library.click())
+  const checkbox = document.querySelector<HTMLInputElement>('[aria-label="在策略页显示空分组：观察组"]')!
+  expect(checkbox.disabled).toBe(false)
+  await act(async () => checkbox.click())
+  expect(tabs()).toContain('观察组0')
+  expect(tabs()).not.toContain('备用组')
+  expect(storage.screenerVisibleEmptyGroups.get([])).toEqual(['zero'])
+  await act(async () => checkbox.click())
+  expect(tabs()).not.toContain('观察组')
+  expect(storage.screenerVisibleEmptyGroups.get([])).toEqual([])
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+})
+
+it('keeps a saved zero-count group active through date changes without querying or scanning other groups', async () => {
+  await groupedPool()
+  state.groups.push({ id: 'zero', name: '观察组' })
+  state.prefs.screener_auto_run = true
+  storage.screenerVisibleEmptyGroups.set(['zero'])
+  storage.screenerPoolGroupTab.set('zero')
+  await render()
+  await selectHistoricalDay()
+  await tick()
+  expect(host.querySelector('[role="tab"][aria-selected="true"]')?.textContent).toBe('观察组0')
+  expect(host.textContent).toContain('本组暂无已选策略')
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+  expect(api.screenerRunPreset).not.toHaveBeenCalled()
+  expect(api.screenerCachedSummary).not.toHaveBeenCalled()
+  expect(api.screenerCached).not.toHaveBeenCalled()
+  await chooseGroup('甲组')
+  expect(api.screenerRunAll).toHaveBeenCalledWith('2026-11-04', ['daily'], 'stock', '1d', true)
+})
+
+it('keeps an empty timeframe in the selected group instead of running the whole pool', async () => {
+  await groupedPool()
+  storage.screenerPoolGroupTab.set('none')
+  state.prefs.screener_auto_run = true
+  await render()
+  await tick()
+  vi.mocked(api.screenerRunAll).mockClear()
+  await clickCard('分钟')
+  await selectHistoricalDay()
+  await tick()
+  expect(host.textContent).toContain('当前周期下没有策略')
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+  expect(api.screenerCachedSummary).not.toHaveBeenCalledWith(undefined, '2026-11-04', undefined)
+  await clickCard('日线')
+  expect(api.screenerRunAll).toHaveBeenCalledWith('2026-11-04', ['loose'], 'stock', '1d', true)
+})
+
+it('uses a cached group member without computing missing strategies from other groups', async () => {
+  await groupedPool()
+  state.prefs.screener_auto_run = true
+  vi.mocked(api.screenerCachedSummary).mockResolvedValue({
+    as_of: day, results: { daily: { as_of: day, total: 1 } }, today_ever_counts: {}, updated_at: null,
+  })
+  await render()
+  await tick()
+  await clickCard('日线策略')
+  expect(api.screenerRunAll).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunAll).toHaveBeenCalledWith(day, ['minute'], 'stock', '1m', true)
+  expect(api.screenerCachedResult).toHaveBeenCalledWith('daily', undefined, false, day, 'minute,daily')
+  expect(api.screenerRunPreset).not.toHaveBeenCalled()
+})
+
+it('does not carry a pending batch into another group on a new date', async () => {
+  await groupedPool()
+  state.prefs.screener_auto_run = true
+  const batch = vi.mocked(api.screenerRunAll)
+  batch.mockImplementationOnce(async (date, ids) => ({
+    as_of: date!, results: {}, pending: ids, task_id: 'previous-task',
+  }))
+  await render()
+  await tick()
+  await chooseGroup('乙组')
+  batch.mockClear()
+  await selectHistoricalDay()
+  await tick()
+  expect(batch.mock.calls.flatMap(([, ids]) => ids!).sort()).toEqual(['other', 'second'])
+  expect(api.screenerCachedSummary).not.toHaveBeenCalledWith('previous-task', '2026-11-04', expect.anything())
+})
+
+it.each(['minute', 'daily'])('does not reopen a hidden %s card when stepping to another date', async id => {
+  await groupedPool()
+  vi.mocked(api.screenerRunPreset).mockResolvedValue({
+    strategy: id, as_of: day, total: 1, rows: [{ symbol: 'OLD' }], elapsed_ms: 1,
+  })
+  await render()
+  await clickCard(id === 'daily' ? '日线策略' : '分钟策略')
+  expect(host.querySelector('output')?.textContent).toContain('OLD')
+  await chooseGroup('乙组')
+  expect(host.querySelector('output')).toBeNull()
+  await selectHistoricalDay()
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
+  expect(api.screenerRunAll).not.toHaveBeenCalled()
+})
+
+it('limits cached results, totals and failures to the current group', async () => {
+  await groupedPool()
+  state.prefs.screener_auto_run = true
+  vi.mocked(api.screenerRunAll).mockImplementation(async (date, ids) => ({
+    as_of: date!, results: {}, errors: ids?.includes('daily') ? { daily: '甲组出错' } : undefined,
+  }))
+  vi.mocked(api.screenerCached).mockResolvedValue({
+    as_of: day, updated_at: null, today_ever_rows: null, today_ever_matched: null,
+    results: { daily: { total: 1, as_of: day, rows: [{ symbol: 'AAA' }] },
+      second: { total: 1, as_of: day, rows: [{ symbol: 'BBB' }] } },
+  })
+  await render()
+  await tick()
+  expect(host.textContent).toContain('甲组出错')
+  await act(async () => host.querySelector<HTMLButtonElement>('button[title*="策略个股"]')!.click())
+  await tick()
+  expect(host.querySelector('output')?.textContent).toContain('AAA')
+  expect(host.querySelector('output')?.textContent).not.toContain('BBB')
+  await chooseGroup('乙组')
+  expect(api.screenerCached).toHaveBeenLastCalledWith(undefined, false, day, 'second,other')
+  expect(host.querySelector('output')?.textContent).toContain('BBB')
+  expect(host.querySelector('output')?.textContent).not.toContain('AAA')
+  expect(host.textContent).not.toContain('甲组出错')
+  expect(host.textContent).toContain('2 策略')
+})
 
 it('steps through available trading days and updates the open strategy without opening the calendar', async () => {
   const first = '2026-09-30'
@@ -592,7 +785,7 @@ it('keeps the selected historical date when an earlier batch run returns late', 
   expect(api.screenerRunAll).toHaveBeenLastCalledWith('2026-11-04', ['daily'], 'stock', '1d', true)
 })
 
-it.each([false, true])('reports a batch failure once as progress changes (initial failure: %s)', async (earlyFailure) => {
+it.each([false, true])('shows each failed strategy and reason once across progress updates (initial failure: %s)', async (earlyFailure) => {
   state.pool = ['daily', 'slow', 'slower']
   state.prefs.screener_auto_run = true
   const library = await api.screenerStrategies()
@@ -612,12 +805,12 @@ it.each([false, true])('reports a batch failure once as progress changes (initia
   }))
   vi.mocked(api.screenerRunAll).mockImplementation(async date => date === day
     ? { as_of: day, results: {}, task_id: taskId, pending: initialTask.pending, errors: initialTask.errors }
-    : { as_of: date ?? null, results: {}, task_id: 'new-task', errors, complete: true })
+    : { as_of: date ?? null, results: {}, task_id: 'new-task', errors: {}, complete: true })
 
   await render()
   await tick()
-  expect(api.screenerCachedSummary).toHaveBeenCalledWith(taskId, day)
-  expect(toast).toHaveBeenCalledTimes(earlyFailure ? 1 : 0)
+  expect(api.screenerCachedSummary).toHaveBeenCalledWith(taskId, day, undefined)
+  expect(host.querySelectorAll('[role="alert"]')).toHaveLength(earlyFailure ? 1 : 0)
 
   for (const pending of [['slower'], []]) {
     await act(async () => {
@@ -626,13 +819,59 @@ it.each([false, true])('reports a batch failure once as progress changes (initia
       })
     })
     await tick()
-    expect(toast).toHaveBeenCalledTimes(1)
-    expect(toast).toHaveBeenLastCalledWith(expect.stringContaining('部分策略计算失败'), 'error')
+    const alert = host.querySelector('[role="alert"]')
+    expect(alert?.textContent).toContain(day)
+    expect(alert?.textContent).toContain('日线策略')
+    expect(alert?.textContent?.match(/成交量字段类型不一致/g)).toHaveLength(1)
+    expect(toast).not.toHaveBeenCalled()
   }
 
   await selectHistoricalDay()
   await tick()
-  expect(toast).toHaveBeenCalledTimes(2)
+  expect(host.textContent).not.toContain(errors.daily)
+})
+
+it.each(['1d', '1m'] as const)('preserves progress and retries across batches with %s first', async first => {
+  state.prefs.screener_auto_run = true
+  const summary = { as_of: day, results: {}, today_ever_counts: {}, updated_at: null }
+  // Daily runs start first when the summary is already available.
+  if (first === '1d') client.setQueryData(QK.screenerSummaryForDate(day), summary)
+  const id = first === '1d' ? 'daily' : 'minute'
+  const other = first === '1d' ? 'minute' : 'daily'
+  const errors = { daily: '历史不足', minute: '缺少开盘价' }
+  vi.mocked(api.screenerCachedSummary).mockImplementation(async task => ({
+    ...summary, task: task ? { id: task, pending: [id], errors: {}, error: null, complete: false } : undefined,
+  }))
+  vi.mocked(api.screenerRunAll).mockImplementation(async (_date, _ids, _asset, tf) => tf === first
+    ? { as_of: day, results: {}, pending: [id], task_id: 'first-task' }
+    : { as_of: day, results: {}, errors: { [other]: errors[other] }, complete: true })
+  await render()
+  await tick()
+  expect(vi.mocked(api.screenerRunAll).mock.calls.map(args => args[3])).toEqual([first])
+  await act(async () => {
+    client.setQueryData(QK.screenerSummaryForDate(day, 'first-task'), {
+      ...summary, task: { id: 'first-task', pending: [], errors: { [id]: errors[id] }, error: null, complete: true },
+    })
+  })
+  await tick()
+  await tick()
+  expect(api.screenerRunAll).toHaveBeenCalledTimes(2)
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('历史不足')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('缺少开盘价')
+  expect(toast).not.toHaveBeenCalled()
+  vi.mocked(api.screenerRunPreset).mockResolvedValueOnce({
+    as_of: day, strategy: 'minute', total: 0, elapsed_ms: 1, rows: [],
+  })
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="重试分钟策略"]')!.click())
+  await tick()
+  expect(host.textContent).not.toContain('缺少开盘价')
+  expect(host.querySelector('[role="alert"]')?.textContent).toContain('历史不足')
+  vi.mocked(api.screenerRunPreset).mockResolvedValueOnce({
+    as_of: day, strategy: 'daily', total: 0, elapsed_ms: 1, rows: [],
+  })
+  await clickCard('日线策略')
+  expect(host.querySelector('[role="alert"]')).toBeNull()
+  expect(api.screenerRunPreset).toHaveBeenCalledTimes(2)
 })
 
 it('keeps a picked date across data updates and recalculates a daily detail evicted after its summary was read', async () => {
@@ -707,7 +946,7 @@ it('clears a failed minute run when opening a counted daily card, without recalc
 
   await clickCard('日线策略')
 
-  expect(api.screenerCachedResult).toHaveBeenCalledWith('daily', undefined, false, day)
+  expect(api.screenerCachedResult).toHaveBeenCalledWith('daily', undefined, false, day, undefined)
   expect(host.textContent).toContain('000001.SZ')
   expect(host.textContent).not.toContain(errorMessage)
   expect(api.screenerRunPreset).toHaveBeenCalledTimes(1)
@@ -829,7 +1068,7 @@ it('loads referenced ext_columns automatically and filters strategy rows via con
   await act(async () => addBtn.click())
   await tick()
 
-  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'ext_tdxrq.rank', false, day)
+  expect(api.screenerCachedResult).toHaveBeenLastCalledWith('daily', 'ext_tdxrq.rank', false, day, undefined)
 
   const input = host.querySelector<HTMLInputElement>('input[aria-label="条件 1 比较值"]')!
   await act(async () => {

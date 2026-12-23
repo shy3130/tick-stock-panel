@@ -9,7 +9,8 @@ import { QK } from '@/lib/queryKeys'
 import { MinuteSyncConfig } from './MinuteSyncConfig'
 
 vi.mock('@/lib/api', () => ({ api: {
-  preferences: vi.fn(), updateMinuteSync: vi.fn(), syncMinute: vi.fn(), syncMinuteRange: vi.fn(),
+  preferences: vi.fn(), dataStatus: vi.fn(), migrateMinuteToRaw: vi.fn(),
+  updateMinuteSync: vi.fn(), syncMinute: vi.fn(), syncMinuteRange: vi.fn(),
   clearMinute: vi.fn(), minuteGaps: vi.fn(), syncMinuteSingle: vi.fn(), repairMinuteGaps: vi.fn(), reloadMinuteDay: vi.fn(),
 } }))
 vi.mock('@/components/Toast', () => ({ toast: vi.fn() }))
@@ -39,6 +40,13 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
   const prefs = { minute_sync_enabled: false, minute_sync_days: 5, minute_sync_segment_days: 20 } as Preferences
   vi.mocked(api.preferences).mockResolvedValue(prefs)
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    minute: { rows: 0, trading_days: 10, earliest_date: '2026-10-01', latest_date: '2026-10-20', raw_basis: false },
+  } as Awaited<ReturnType<typeof api.dataStatus>>)
+  vi.mocked(api.migrateMinuteToRaw).mockResolvedValue({
+    status: 'ok', partitions: 10, converted_symbols: 120,
+    skipped_no_daily: 0, skipped_incomplete: 0, incomplete_dates: [], failed: 0, marked: true,
+  })
   vi.mocked(api.updateMinuteSync).mockResolvedValue(prefs)
   vi.mocked(api.minuteGaps).mockResolvedValue(report)
   vi.mocked(api.syncMinute).mockResolvedValue({ job_id: 'minute-job', status: 'started' })
@@ -311,4 +319,61 @@ it('体检覆盖失败和空结果状态', async () => {
   await click('重新体检')
   expect(host.textContent).toContain('体检失败')
   expect(host.textContent).toContain('无法读取分钟分区')
+})
+
+it('旧版前复权库展示迁移入口，未收敛与已完成分别给出清晰提示', async () => {
+  vi.mocked(api.migrateMinuteToRaw).mockResolvedValueOnce({
+    status: 'ok', partitions: 10, converted_symbols: 80,
+    skipped_no_daily: 1, skipped_incomplete: 1, incomplete_dates: ['2025-08-25'], failed: 0, marked: false,
+  })
+  await render()
+  expect(host.textContent).toContain('旧版前复权')
+  expect(host.textContent).toContain('迁为原始价')
+  await click('迁为原始价')
+  expect(api.migrateMinuteToRaw).toHaveBeenCalledTimes(1)
+  expect(host.textContent).toContain('暂未打上原始基准标记')
+  expect(host.textContent).toContain('2025-08-25')
+
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    minute: { rows: 0, trading_days: 10, earliest_date: '2026-10-01', latest_date: '2026-10-20', raw_basis: true },
+  } as Awaited<ReturnType<typeof api.dataStatus>>)
+  await click('迁为原始价')
+  expect(host.textContent).toContain('已完成迁移')
+  expect(host.textContent).toContain('原始价基准')
+  expect(host.textContent).toContain('原始价存储（读取时自动复权）')
+  expect([...host.querySelectorAll('button')].some(b => b.textContent?.includes('迁为原始价'))).toBe(false)
+})
+
+it('单独展示和清空 ETF 分钟K，需明确切换资产', async () => {
+  vi.mocked(api.dataStatus).mockResolvedValue({
+    minute: null,
+    etf_minute: { rows: 0, trading_days: 2, earliest_date: '2026-10-19', latest_date: '2026-10-20', raw_basis: true },
+  } as Awaited<ReturnType<typeof api.dataStatus>>)
+  await render()
+  expect(host.textContent).toContain('ETF 分钟 K 覆盖')
+  await click('清空分钟K数据')
+  const choices = host.querySelectorAll<HTMLInputElement>('input[name="clear-minute"]')
+  expect(choices[0].checked).toBe(true)
+  await act(async () => choices[1].click())
+  expect(api.clearMinute).not.toHaveBeenCalled()
+  await click('确认清空')
+  expect(api.clearMinute).toHaveBeenCalledExactlyOnceWith('etf')
+})
+
+it('ETF 体检与股票隔离，补拉传入 ETF 类型', async () => {
+  const etf = { ...rows[0], symbol: '518880.SH', actual_bars: 240, covered_bars: 239, missing_bars: 1 }
+  vi.mocked(api.minuteGaps).mockImplementation(async params =>
+    params?.asset_type === 'etf' ? { ...report, gaps: [etf] } : report)
+  await render()
+  await click('数据体检')
+  await click('ETF 体检')
+  expect(api.minuteGaps).toHaveBeenLastCalledWith({ limit: 2000, asset_type: 'etf' })
+  expect(host.textContent).toContain('518880.SH')
+  expect(host.textContent).toContain('239/240')
+  expect(host.textContent).not.toContain('000001.SZ')
+  await click('一键补齐')
+  expect(api.repairMinuteGaps).toHaveBeenCalledWith([{ symbol: etf.symbol, date: etf.date }], 'etf')
+  await click('股票体检')
+  expect(host.textContent).toContain('000001.SZ')
+  expect(host.textContent).not.toContain('518880.SH')
 })

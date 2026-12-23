@@ -68,7 +68,7 @@ def test_merge_preserves_untouched_symbols_and_keeps_last_for_touched(tmp_path):
     a = stored.filter(pl.col("symbol") == "000001.SZ")
     assert a["close"].to_list() == [10.0, 10.9, 10.2]
     assert stored.height == 6
-    assert written == 6
+    assert written == 2  # 仅本批触及的两根，不重计分区旧行
     assert stored.select(["symbol", "datetime"]).unique().height == stored.height
     # 全局有序不变量
     assert stored.equals(stored.sort("symbol", "datetime"))
@@ -97,7 +97,7 @@ def test_merge_aligns_provider_columns_and_legacy_numeric_types(tmp_path):
         "000001.SZ": [("2026-01-05 09:31:00", 11.0), ("2026-01-05 09:32:00", 12.0)],
     }).with_columns(pl.col("close").cast(pl.Int64)).select("symbol", "close", "datetime")
 
-    assert _write_minute_partition(incoming, minute_dir) == 3
+    assert _write_minute_partition(incoming, minute_dir) == 2
     stored = _read(minute_dir / "date=2026-01-05" / "part.parquet")
     assert stored.filter(pl.col("symbol") == "000001.SZ")["close"].to_list() == [11.0, 12.0]
     assert stored.filter(pl.col("symbol") == "600000.SH")["close"].to_list() == [8.0]
@@ -142,7 +142,7 @@ def test_sorted_merge_keeps_last_touched_minute_and_preserves_other_rows(tmp_pat
     incoming = _bars({"000001.SZ": [("2026-01-05 09:33:00", 12.0), ("2026-01-05 09:32:00", 11.0),
                                    ("2026-01-05 09:32:00", 11.1)]})
 
-    assert _write_minute_partition(incoming, minute_dir) == 5
+    assert _write_minute_partition(incoming, minute_dir) == 2
     stored = pl.read_parquet(path)
     assert stored["close"].to_list() == [10.0, 11.1, 12.0, 7.9, 8.0]
     assert stored.equals(stored.sort("symbol", "datetime", maintain_order=True))
@@ -155,5 +155,5 @@ def test_unsorted_legacy_partition_is_repaired_on_write(tmp_path):
     _bars({"000001.SZ": [("2026-01-05 09:32:00", 8.1), ("2026-01-05 09:31:00", 8.0)]}).write_parquet(path)
     incoming = _bars({"000001.SZ": [("2026-01-05 09:32:00", 8.2)]})
 
-    assert _write_minute_partition(incoming, minute_dir) == 2
+    assert _write_minute_partition(incoming, minute_dir) == 1
     assert pl.read_parquet(path)["close"].to_list() == [8.0, 8.2]

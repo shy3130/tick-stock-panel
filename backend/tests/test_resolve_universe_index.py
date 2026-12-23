@@ -67,3 +67,42 @@ def test_resolve_universe_watchlist_only_when_no_table(repo, monkeypatch, tmp_pa
 
     universe = daily_pipeline._resolve_universe(_Capset(), repo)
     assert universe == ["600000.SH"]
+
+
+def test_watchlist_etf_only_in_minute_pool(repo, monkeypatch, tmp_path):
+    from app.services import extend_history
+    from app.tickflow import pools
+
+    _write_instruments(tmp_path, ["600000.SH"])
+    monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(repo, "get_etf_symbol_set", lambda: {"510300.SH"})
+    monkeypatch.setattr(repo, "get_index_symbol_set", lambda: {"000001.SH"})
+    for module in (daily_pipeline, pools):
+        monkeypatch.setattr(module, "get_pool", lambda name: ["510300.SH", "000001.SH"])
+    assert daily_pipeline._resolve_universe(_Capset(), repo) == ["600000.SH"]
+    assert extend_history._resolve_universe(_Capset(), repo) == ["600000.SH"]
+    assert daily_pipeline._resolve_minute_symbols(_Capset(), repo) == ["510300.SH", "600000.SH"]
+
+
+def test_legacy_mixed_instruments_keep_etf_in_minute_pool(repo, monkeypatch, tmp_path):
+    symbol = "510300.SH"
+    repo.save_index_instruments(pl.DataFrame({
+        "symbol": [symbol, "000001.SH"], "name": ["旧名", "指数"], "asset_type": ["etf", "index"],
+    }))
+    monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(daily_pipeline, "get_pool", lambda name: [symbol, "000001.SH"])
+    assert daily_pipeline._resolve_minute_symbols(_Capset(), repo) == [symbol]
+    repo.save_etf_instruments(pl.DataFrame({"symbol": [symbol], "name": ["新名"]}))
+    assert repo.get_name_map([symbol])[symbol] == "新名"
+    assert repo.get_index_symbol_set() == {"000001.SH"}
+
+
+def test_refresh_index_preserves_legacy_etf_before_separate_source_fetch(repo):
+    repo.save_index_instruments(pl.DataFrame({
+        "symbol": ["510300.SH", "000001.SH"], "name": ["基金", "上证"], "asset_type": ["etf", "index"],
+    }))
+    repo.save_index_instruments(pl.DataFrame({
+        "symbol": ["000001.SH"], "name": ["上证指数"], "asset_type": ["index"],
+    }))
+    assert repo.resolve_asset_type("510300.SH") == "etf"
+    assert repo.get_name_map(["510300.SH"])["510300.SH"] == "基金"

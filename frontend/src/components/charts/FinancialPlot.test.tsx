@@ -70,6 +70,22 @@ afterEach(async () => {
 const data = [{ time: '2026-11-04', value: 10 }, { time: '2026-11-05', value: 11 }]
 const model: PlotSeries[] = [{ id: 'price', type: 'Line', pane: 0, data }]
 
+it('inverts only the requested pane and resets it in both the chart and single-pane preview', async () => {
+  const render = async (invertScale: boolean, preview = false) => {
+    const rank: PlotSeries = { id: 'position', type: 'Line', pane: preview ? 0 : 1, invertScale, data }
+    await act(async () => root.render(<FinancialPlot scope={preview ? 'preview' : 'daily'} height={400}
+      series={preview ? [rank] : [...model, rank]} paneHeights={preview ? [400] : [280, 120]} />))
+  }
+  for (const preview of [false, true]) {
+    await render(true, preview)
+    const rank = native.series.at(-1)
+    expect(rank.priceScale().applyOptions).toHaveBeenLastCalledWith(expect.objectContaining({ invertScale: true }))
+    expect(native.series[0].priceScale().applyOptions).not.toHaveBeenCalled()
+    await render(false, preview)
+    expect(rank.priceScale().applyOptions).toHaveBeenLastCalledWith(expect.objectContaining({ invertScale: false }))
+  }
+})
+
 it('places one shared time axis between price and all subpanes, preserving the viewport on indicator changes', async () => {
   const volume: PlotSeries = { id: 'volume', type: 'Histogram', pane: 1, data }
   const render = (extra = false) => act(async () => root.render(<FinancialPlot scope="daily" mainTimeAxis
@@ -664,13 +680,13 @@ it('uses compact intraday price margins and anchors volume at zero while preserv
       annotations={{ dates: [], priceLines: [{ value: 10, axisLabel: true }] }} />))
   await render(true)
   expect(native.createChart.mock.calls[0][1]).toMatchObject({ rightPriceScale: { scaleMargins: { top: 0, bottom: 0 } } })
-  expect(native.series[1].priceScale().applyOptions).toHaveBeenLastCalledWith({ entireTextOnly: true, scaleMargins: { top: 0.22, bottom: 0 } })
+  expect(native.series[1].priceScale().applyOptions).toHaveBeenLastCalledWith({ invertScale: false, entireTextOnly: true, scaleMargins: { top: 0.22, bottom: 0 } })
   const priceFormat = native.chart.addSeries.mock.calls[0][1].priceFormat
   expect(priceFormat.formatter(12.5)).toBe('12.50')
   expect(priceFormat.tickmarksFormatter([10, 10.05, 10.18, 11])).toEqual(['', '', '', '11.00'])
   await render(false)
   expect(native.chart.applyOptions).toHaveBeenCalledWith(expect.objectContaining({ rightPriceScale: expect.objectContaining({ scaleMargins: { top: 0.08, bottom: 0.06 } }) }))
-  expect(native.series.at(-1).priceScale().applyOptions).toHaveBeenLastCalledWith({ entireTextOnly: false, scaleMargins: { top: 0.3, bottom: 0 } })
+  expect(native.series.at(-1).priceScale().applyOptions).toHaveBeenLastCalledWith({ invertScale: false, entireTextOnly: false, scaleMargins: { top: 0.3, bottom: 0 } })
 })
 
 it('links ETF price and percentage scales, including the single-session tab, and removes stale axes on context changes', async () => {
@@ -1017,6 +1033,11 @@ it('keeps the requested candle count visible while reserving the right label ban
     height={400} paneHeights={[300]} visibleBars={120} rightOffsetPixels={140} />))
   expect(native.createChart.mock.calls[0][1]).toMatchObject({ timeScale: { fixRightEdge: false, rightOffsetPixels: 140 } })
   expect(native.timeScale.applyOptions).toHaveBeenLastCalledWith({ rightOffsetPixels: 140 })
+  expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 80, to: 199 + 140 * 120 / 360 })
+
+  await act(async () => root.render(<FinancialPlot scope="short" series={[{ id: 'price', type: 'Line', pane: 0, data: rows.slice(0, 14) }]}
+    height={400} paneHeights={[300]} visibleBars={120} rightOffsetPixels={140} />))
+  expect(native.timeScale.setVisibleLogicalRange).toHaveBeenLastCalledWith({ from: 0, to: 13 + 140 * 14 / 360 })
 })
 
 it('支持容器原生 dblclick 命中主图价格区（含左侧百分比轴偏移）并避开坐标轴和副图', async () => {

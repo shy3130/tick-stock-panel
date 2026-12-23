@@ -99,10 +99,18 @@ def validate_minute_backtest_coverage(
     """页面与 AI 工具共用分钟回测前置检查，不改变逐日回放的缺分区语义。"""
     if strategy.execution_backend != "minute_filter":
         return
-    if asset_type != "stock":
-        raise ValueError("分钟策略回测当前仅支持 A 股 (stock)")
+    if asset_type not in {"stock", "etf"}:
+        raise ValueError("分钟策略回测仅支持 A 股和 ETF")
+    if asset_type == "etf" and "etf" not in getattr(strategy, "meta", {}).get("asset_types", ()):
+        raise ValueError("该分钟策略未声明支持 ETF，请选择 ETF 分钟策略")
     if repo is None:
         raise ValueError("行情仓库未注入，无法检查分钟K覆盖范围")
+    if asset_type == "etf":
+        dates = repo.list_minute_dates(date.min, date.max, "etf")
+        if not dates or start < dates[0]:
+            hint = f"最早到 {dates[0]}" if dates else "暂无数据"
+            raise ValueError(f"本地 ETF 分钟K{hint}，无法覆盖回测起始日 {start}，请先同步 ETF 分钟K")
+        return
     earliest = repo.earliest_minute_date()
     if earliest is None or start < earliest:
         have = f"最早到 {earliest}, " if earliest else ""
@@ -682,6 +690,8 @@ class StrategyBacktestConfig:
     entry_execution: Literal["post_auction"] | None = None
 
     def __post_init__(self) -> None:
+        if self.asset_type == "etf":
+            self.stamp_tax_pct = 0.0
         if self.price_basis not in ("qfq", "hfq", "dynamic"):
             raise ValueError("无效的策略回测复权方式")
         if self.entry_fill is None:
@@ -1573,7 +1583,7 @@ class StrategyBacktestService:
 
         if s.execution_backend == "minute_filter":
             # 分钟策略回测: 逐交易日回放 filter_minute_history (与实盘策略同源),
-            # 按策略声明的分钟成交规则入场，之后复用日K矩阵模拟离场与组合管理。
+            # 股票沿用原有离场模型，ETF 的买入和卖出都按分钟撮合。
             return self._run_minute_backtest(
                 config, s, params, overrides,
                 stop_loss=stop_loss,
@@ -2516,12 +2526,30 @@ class StrategyBacktestService:
 
         if not hasattr(minute_strategy, "run_minute_backtest"):
             return _err("分钟回测需要 Tivelo Backtest 0.1.0a5 或更高版本，请升级回测引擎")
-        if config.asset_type != "stock":
-            return _err("分钟策略回测当前仅支持 A 股 (stock)")
+        etf = config.asset_type == "etf"
+        if config.asset_type not in {"stock", "etf"}:
+            return _err("分钟策略回测仅支持 A 股和 ETF")
+        if etf and "etf" not in s.meta.get("asset_types", ()):
+            return _err("该分钟策略未声明支持 ETF")
+        if etf:
+            # 全量模拟尊重页面的兜底上限，仓位模拟未指定期限时允许隔夜至 T+1。
+            if max_hold_days is None:
+                max_hold_days = config.holding_days if config.mode == "full" else 1
+            if type(max_hold_days) is not int or max_hold_days < 1:
+                return _err("最长持仓天数须为正整数，T+0 由基金规则决定")
+        if etf and s.meta.get("minute_exit"):
+            return _err("股票专用的扩展卖点不适用于 ETF 分钟策略")
+        if etf and config.regime_filter:
+            return _err("ETF 分钟策略不支持市场环境过滤")
+        if etf and config.position_sizing == "policy":
+            if config.mode == "full":
+                return _err("全量模拟按候选独立统计，自定义仓位策略请使用仓位模拟")
+            if not config.position_policy:
+                return _err("请选择自定义仓位策略")
         if config.exit_fill == "signal_next_minute":
             return _err("分钟策略回测暂不支持「信号触发卖出」离场口径")
 
-        next_limit = s.meta.get("minute_entry") == "next_minute_limit"
+        next_limit = not etf and s.meta.get("minute_entry") == "next_minute_limit"
         minute_exit = s.meta.get("minute_exit")
         from app.strategy_library import adapter as strategy_adapter
 
@@ -2551,7 +2579,9 @@ class StrategyBacktestService:
             if config.symbols:
                 return _err("限价策略需要全市场分钟行情，请选择全部 A 股")
             cap = s.meta.get("minute_position_limit")
-            if cap not in (1, 2) or config.max_positions < 1:
+            # 上方已校验本机分钟卖点扩展，扩展自行管理组合。通用限价撮合仍最多两只。
+            max_slots = 9 if minute_exit else 2
+            if type(cap) is not int or not 1 <= cap <= max_slots or config.max_positions < 1:
                 return _err("请检查限价策略的最大持仓数")
             capacity = min(config.max_positions, cap, int(params.get("max_picks", cap)))
             if capacity < 1:
@@ -2565,7 +2595,9 @@ class StrategyBacktestService:
                 max_exposure_pct=config.max_exposure_pct * capacity / config.max_positions,
             )
 
-        minute_days = self.engine.repo.list_minute_dates(config.start, config.end, "stock")
+        minute_days = self.engine.repo.list_minute_dates(config.start, config.end, config.asset_type)
+        if not minute_days and etf:
+            return _err("回测区间内无 ETF 分钟K数据，请先同步 ETF 分钟K")
         if not minute_days:
             earliest = self.engine.repo.earliest_minute_date()
             hint = f"本地分钟K最早到 {earliest}, " if earliest else "本地无分钟K数据, "
@@ -2575,8 +2607,8 @@ class StrategyBacktestService:
 
         # 日线面板一次加载: 覆盖首个回测日的日线窗口 + 模拟区间 (含 full 模式尾部)。
         daily_bars = int(s.minute_daily_bars or 0)
-        feature_plan = minute_replay_feature_plan(daily_bars)
-        load_start = minute_panel_start(config.start, daily_bars)
+        feature_plan = minute_replay_feature_plan(daily_bars, config.asset_type)
+        load_start = minute_panel_start(config.start, max(daily_bars, 61) if etf and config.position_sizing == "policy" else daily_bars)
         full_horizon_days = int(max_hold_days or config.holding_days or 5)
         load_end = config.end
         if config.mode == "full":
@@ -2608,7 +2640,7 @@ class StrategyBacktestService:
                 )
             else:
                 panel = self.engine.load_panel_for_backtest(
-                    panel_symbols, load_start, load_end, feature_plan, asset_type="stock",
+                    panel_symbols, load_start, load_end, feature_plan, asset_type=config.asset_type,
                     **({"price_basis": config.price_basis} if config.price_basis == "hfq" else {}),
                     **({"evidence": evidence} if evidence is not None else {}),
                 )
@@ -2617,7 +2649,10 @@ class StrategyBacktestService:
         timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
         if panel.is_empty():
             return _err("无日线数据, 请检查日期范围或先运行盘后管道")
-        position_policy_compute, position_policy_params = _resolve_position_policy(config)
+        try:
+            position_policy_compute, position_policy_params = _resolve_position_policy(config)
+        except ValueError as exc:
+            return _err(str(exc))
         matcher_config = MatcherConfig(
             matching=config.matching,
             entry_fill="close_t",
@@ -2650,6 +2685,33 @@ class StrategyBacktestService:
         adapter = MinuteSignalReplayer(self.engine, self.strategy_engine)
         runner = minute_strategy.run_minute_backtest
         details = {}
+        if etf:
+            from functools import partial
+
+            from app.backtest.etf_minute import run_etf_minute
+            from app.etf_rules import etf_rules
+
+            policy = etf_rules(getattr(getattr(self.engine.repo, "store", None), "data_dir", None))
+            matcher_config = replace(matcher_config, asset_type="etf", score_descending=s.meta.get("descending", True))
+            overrides = {
+                **overrides, "basic_filter": _basic_filter_for_asset(
+                    self._effective_basic_filter(s, overrides), "etf",
+                ),
+            }
+            order_settings = overrides.get("etf_orders", s.meta.get("etf_orders", {}))
+            if not isinstance(order_settings, dict):
+                return _err("ETF 委托配置需要提供对象")
+            # 策略文件的 META 只能声明交易参数，不能代用户授权向外部发送回测标的。
+            if "etf_orders" not in overrides and "public_actions" in order_settings:
+                order_settings = {**order_settings, "public_actions": False}
+            one_minute = s.meta.get("minute_entry") == "next_minute_limit"
+            if one_minute and not order_settings.get("buy"):
+                order_settings = {**order_settings, "buy": {"ticks": 0}}
+            runner = partial(
+                run_etf_minute, order_settings=order_settings, one_minute=one_minute,
+                explicit_symbols=bool(config.symbols), repo=self.engine.repo, policy=policy, details=details,
+                exit_time=overrides.get("etf_exit_time", "14:50"), evidence=evidence,
+            )
         if minute_exit:
             runner = execution.minute_runner(self.engine.repo, params, details, evidence)
         try:
@@ -2665,6 +2727,7 @@ class StrategyBacktestService:
                 **adapter.inputs(
                     s, panel=panel, minute_days=minute_days, params=params, overrides=overrides,
                     symbols=config.symbols, evidence=evidence, price_basis=config.price_basis,
+                    asset_type=config.asset_type,
                 ),
             )
         except TiveloError as exc:
@@ -2737,7 +2800,10 @@ class StrategyBacktestService:
             else []
         )
         # 入场时间戳补分钟: 交易记录携带触发分钟 (HH:MM), 与日线回测的纯日期区分。
-        for trade in trades:
+        for i, trade in enumerate(trades):
+            if etf:
+                trade.update(details[i])
+                continue
             entry_text = str(trade.get("entry_date") or "")
             try:
                 key = (str(trade.get("symbol")), date.fromisoformat(entry_text[:10]))
@@ -2750,6 +2816,11 @@ class StrategyBacktestService:
                 trade.update(details[key])
 
         effective_config = self._config_to_dict(config)
+        if etf:
+            effective_config.update(
+                minute_exit="etf_intraday", timing_mode="etf_intraday", etf_orders=order_settings,
+                etf_exit_time=overrides.get("etf_exit_time", "14:50"), etf_rule_version=policy.fingerprint,
+            )
         if minute_exit:
             effective_config.update(minute_exit=minute_exit, timing_mode="custom")
             if strategy_info:

@@ -31,6 +31,12 @@ from app.services import preferences
 from app.services.quote_service import QuoteService
 
 
+@pytest.fixture(autouse=True)
+def _isolated_preferences(tmp_path, monkeypatch):
+    # 模拟无行情权限时 boot_check 会写回关闭状态，不能改动正在运行的模拟盘。
+    monkeypatch.setattr(preferences, "_path", lambda: tmp_path / "preferences.json")
+
+
 def _make(monkeypatch, *, tier_allowed: bool, pref_enabled: bool):
     """构造一个不真启动线程的 QuoteService, 并返回 (qs, started 记录器)。"""
     monkeypatch.setattr(QuoteService, "is_realtime_allowed", classmethod(lambda cls: tier_allowed))

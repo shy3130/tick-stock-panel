@@ -8,7 +8,7 @@ import math
 from collections.abc import Callable
 from datetime import date, timedelta
 from functools import lru_cache, partial
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import anyio
@@ -404,7 +404,7 @@ def _get_price_limit_info(
 
     # 注册制新股上市初期无涨跌幅: listing_date 命中窗口时 no_limit=True,
     # 压过 rate 与维表值 (前端不再画涨跌停带, y 轴按实际数据自适应)
-    if row is not None:
+    if row is not None and asset_type == "stock":
         listing = parse_listing_date(row.get("listing_date"))
         if listing is not None and is_no_limit_day(symbol, listing, trade_date):
             info["no_limit"] = True
@@ -502,7 +502,7 @@ _COMPACT_DAILY_COLUMNS = list(
 def get_daily(
     request: Request,
     symbol: str = Query(..., description="标的代码,如 000001.SZ"),
-    days: int = Query(120, ge=10, le=2000),
+    days: int = Query(120, ge=10, le=2000, description="向前回溯的自然日数，含截止日"),
     start_date: Optional[str] = Query(None, description="起始日期 YYYY-MM-DD, 优先于 days"),
     end_date: Optional[str] = Query(None, description="截止日期 YYYY-MM-DD, 默认今天"),
     ext_columns: Optional[str] = Query(None, description="逗号分隔的 ext 列: config_id.field_name"),
@@ -1208,10 +1208,7 @@ def get_minute_range(
     daily_dir = repo.store.data_dir / ("kline_etf_daily" if asset_type == "etf" else "kline_daily")
     for trade_date in trade_dates:
         day = minute.filter(pl.col("_trade_date") == trade_date).sort("datetime")
-        partial = False
-        if trade_date < today:
-            bad, _ = minute_gaps.incomplete_minute_groups(day, daily_dir, trade_date.isoformat(), minute_gaps.FULL_DAY_BARS)
-            partial = not bad.is_empty()
+        partial = trade_date < today and minute_gaps.partial_session_coverage(day, daily_dir, trade_date) is not None
         sessions.append({
             "date": trade_date.isoformat(),
             "prev_close": previous_closes.get(trade_date),
@@ -1240,7 +1237,8 @@ def get_minute(
     """读取某只股票某天的分钟 K 线。
 
     - 本地有完整数据(240条) → 直接返回
-    - 本地无数据或不完整 → 从有效分钟数据源实时拉取返回(不写入)
+    - 历史数据不完整时保留本地记录并标明覆盖分钟数
+    - 本地无数据或盘中进度滞后时从有效分钟数据源实时拉取返回(不写入)
     - 自定义源失败时, 仅具备 TickFlow 单股分钟能力才回退 TickFlow
     - live=true 且当日连续竞价时段 → 跳过本地优先直接实时拉取:
       盘中分钟增量落盘的本地分区按 ≥60s 轮次更新, 90% 完整度启发式会让
@@ -1337,56 +1335,26 @@ def get_minute(
 
     df = repo.get_minute(symbol, trade_date, asset_type=asset_type)
 
-    # 完整交易日应有 240 条分钟K；如果是今天(盘中)，期望条数按已交易分钟估算
-    expected = 240
     today = cn_today()
-    if trade_date == today:
-        now = cn_now()
-        h, m = now.hour, now.minute
-        if h < 9 or (h == 9 and m < 30):
-            expected = 0  # 还没开盘
-        elif h < 11 or (h == 11 and m <= 30):
-            expected = (h - 9) * 60 + m - 30  # 9:30 起
-        elif h < 13:
-            expected = 120  # 午休
-        elif h < 15:
-            expected = 120 + (h - 13) * 60 + m
-        else:
-            expected = 240
-
-    is_complete = not df.is_empty() and len(df) >= expected * 0.9  # 允许 10% 容差
-
-    if is_complete:
+    now = cn_now()
+    expected = minute_gaps.expected_bars_for(trade_date, today, (now.hour, now.minute))
+    # 盘中沿用实时补拉阈值。历史只读本地已有行，缺口口径与体检、多日查询一致。
+    if not df.is_empty() and (trade_date < today or len(df) >= expected * 0.9):
+        covered = None
+        if expected == minute_gaps.FULL_DAY_BARS and asset_type in ("stock", "etf"):
+            daily_dir = repo.store.data_dir / ("kline_etf_daily" if asset_type == "etf" else "kline_daily")
+            covered = minute_gaps.partial_session_coverage(df, daily_dir, trade_date)
+        counts = {} if covered is None else {"expected": expected, "actual": len(df), "covered_bars": covered}
         return _gzip_payload(
             request,
             {
                 "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-                "date": str(trade_date), "source": "local",
+                "date": str(trade_date), "source": "local" if covered is None else "local_partial",
                 "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, df),
                 "asset_type": asset_type,
                 "price_limit": price_limit,
                 "prev_close": prev_close,
-            },
-            pref_key="minute_batch_compress",
-        )
-
-    # 历史日期本地有数据但不完整: 优先返回已有行, 不再丢弃去问一个给不出
-    # 历史分钟的源。历史上这里把 171 根当「无数据」→ 补拉历史日期恒为空 →
-    # 前端白屏, 用户看到「同步完成却显示不出来」。
-    # 当日盘中不适用: 盘中本地落后于实时源是常态, 仍应走下方补拉 (见
-    # test_minute_lunch_break_still_pulls_when_morning_incomplete)。
-    if not df.is_empty() and trade_date != cn_today():
-        return _gzip_payload(
-            request,
-            {
-                "symbol": symbol, "name": stock_name, "stock_info": stock_info,
-                "date": str(trade_date),
-                "rows": _chart_minute_rows(repo, symbol, trade_date, asset_type, df),
-                "source": "local_partial",
-                "expected": expected, "actual": len(df),
-                "asset_type": asset_type,
-                "price_limit": price_limit,
-                "prev_close": prev_close,
+                **counts,
             },
             pref_key="minute_batch_compress",
         )
@@ -1552,10 +1520,13 @@ async def repair_minute_gaps(request: Request, body: dict):
         raise HTTPException(status_code=400, detail="标的代码必须是非空字符串")
     symbols = list(dict.fromkeys(symbol.strip() for symbol in symbols))
     repo = request.app.state.repo
-    if any(repo.resolve_asset_type(symbol) != "stock" for symbol in symbols):
-        raise HTTPException(status_code=400, detail="分钟缺口补拉仅支持股票, ETF 和指数请使用各自的数据入口")
+    asset = body.get("asset_type", "stock")
+    if asset not in ("stock", "etf") or any(repo.resolve_asset_type(symbol) != asset for symbol in symbols):
+        raise HTTPException(status_code=400, detail="请分开补拉股票和 ETF，并核对标的列表与资产类型")
     return await trigger_minute_sync(
-        repo, request.app.state.capabilities, override_days=10, repair_symbols=symbols, repair_targets=repair_targets or None,
+        repo, request.app.state.capabilities, override_days=10, repair_symbols=symbols,
+        repair_targets=repair_targets or None, repair_asset=asset,
+        on_minute_updated=getattr(getattr(request.app.state, "quote_service", None), "notify_data_updated", None),
     )
 
 
@@ -1594,6 +1565,7 @@ async def reload_minute_day(request: Request, body: dict):
 async def trigger_minute_sync(
     repo, capset, *, override_days=None, extend_flag=None, repair_symbols: list[str] | None = None,
     repair_targets: dict[date, list[str]] | None = None,
+    repair_asset: Literal["stock", "etf"] = "stock",
     reload_target: tuple[date, dict[kline_sync.AssetType, list[str]]] | None = None,
     date_range: tuple[date, date] | None = None,
     on_minute_updated: Callable[[str], None] | None = None,
@@ -1671,6 +1643,14 @@ async def trigger_minute_sync(
                     action = "补拉缺口分钟K" if targeted else "拉取分钟K"
                     progress("sync_minute", pct, f"{action}… {done}/{total} 批 [{seg_label}]")
 
+            def _on_check(index: int, total: int) -> None:
+                job_store.progress(
+                    job_id, "sync_minute", 95 + 4 * (index - 1) // total,
+                    f"核对分钟覆盖 {index}/{total} 个分区", skip_log=True,
+                )
+
+            repair_table = "kline_etf_minute" if repair_asset == "etf" else "kline_minute"
+
             def _run():
                 from app.jobs.daily_pipeline import _refresh_single_view
 
@@ -1684,25 +1664,28 @@ async def trigger_minute_sync(
                         )
                     if repair_targets:
                         added = remaining = 0
+                        repair_audit = kline_sync.MinuteAudit()
                         source = kline_sync.minute_source_stamp()
                         for group_index, (day, group) in enumerate(repair_targets.items()):
                             on_chunk = partial(_on_chunk, group_index=group_index)
                             on_chunk(0, 1, day.isoformat())
                             added += kline_sync.sync_and_persist_minute(
-                                group, repo, capset, repair_date=day, asset_type="stock", on_chunk_done=on_chunk,
-                                expected_source=source,
+                                group, repo, capset, repair_date=day, asset_type=repair_asset, on_chunk_done=on_chunk,
+                                expected_source=source, audit=repair_audit, on_updated=on_minute_updated,
                             )
                             remaining += minute_gaps.count_remaining_gaps(
-                                repo.store.data_dir / "kline_minute", day, group, cn_now(),
+                                repo.store.data_dir / repair_table, day, group, cn_now(),
                             )
                         return {"minute_rows": added, "remaining_gaps": remaining,
-                                "requested_gaps": sum(map(len, repair_targets.values()))}
+                                "requested_gaps": sum(map(len, repair_targets.values())),
+                                **({"minute_rejected": repair_audit.rejected} if repair_audit.rejected else {})}
+                    audit = kline_sync.MinuteAudit()
                     if date_range is not None:
                         written = kline_sync.sync_and_persist_minute(
                             universe, repo, capset, date_range=date_range,
-                            on_chunk_done=_on_chunk, on_updated=on_minute_updated,
+                            on_chunk_done=_on_chunk, on_updated=on_minute_updated, audit=audit,
                         )
-                        return {"minute_rows": written}
+                        return audit.finish(universe, date_range, _on_check) if audit.folders else {"minute_rows": written}
                     if repair_symbols is not None:
                         progress("sync_minute", 10, f"补拉 {len(universe)} 只缺口标的的分钟K…")
                     days = override_days if override_days else get_minute_sync_days()
@@ -1710,13 +1693,14 @@ async def trigger_minute_sync(
                         universe, repo, capset, days=days,
                         extend_backward=bool(extend_flag) or days >= 365,
                         force_full_days=repair_symbols is not None,
-                        on_chunk_done=_on_chunk,
+                        asset_type=repair_asset if repair_symbols is not None else None,
+                        on_chunk_done=_on_chunk, audit=audit,
                     )
-                    return {"minute_rows": written}
+                    return audit.finish(universe, None, _on_check) if audit.folders else {"minute_rows": written}
                 finally:
                     if repair_symbols is not None:
                         # 补拉分块已写入的数据在失败/取消后也要可见, 刷新仍占用原执行槽。
-                        _refresh_single_view(repo, "kline_minute")
+                        _refresh_single_view(repo, repair_table)
 
             result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, _run)
             if not explicit_request:
@@ -1734,6 +1718,13 @@ async def trigger_minute_sync(
                     message = f"分钟数据源没有返回 {day} 的有效记录，预计仍缺 {result['minute_missing']} 根"
             elif repair_targets:
                 message = f"新增 {written} 根分钟 K，复查 {result['requested_gaps']} 条，仍有 {result['remaining_gaps']} 条缺口"
+            elif "coverage_status" in result:
+                message = (
+                    f"{prefix}分钟 K 拉取完成，新增 {result['minute_added']} 根，更新 {result['minute_updated']} 根，"
+                    f"跳过 {result['minute_skipped']} 根，返回 {result['symbols_covered']}/{len(universe)} 只"
+                )
+                if result["coverage_status"] != "full":
+                    message += "。覆盖不完整或缺少日线对照，请核对数据源范围"
             elif repair_symbols is not None:
                 message = f"缺口分钟补拉完成, 写入 {written} 行; 是否补齐以体检结果为准"
             elif date_range is not None:
@@ -1743,6 +1734,8 @@ async def trigger_minute_sync(
                 )
             else:
                 message = f"分钟 K 同步完成,{written} 行"
+            if result.get("minute_rejected"):
+                message += f"。另过滤无效或超出请求范围的记录 {result['minute_rejected']} 条"
             progress("done", 100, message)
             job_store.succeed(job_id, {**result, "universe_size": len(universe)})
             invalidate_storage_cache()
@@ -1812,6 +1805,7 @@ def get_minute_gaps(
     symbols: str | None = Query(None, description="逗号分隔, 只看这些标的"),
     dates: str | None = Query(None, description="逗号分隔 YYYY-MM-DD, 只看这些交易日"),
     limit: int = Query(500, ge=1, le=2000, description="最多返回的缺口行数"),
+    asset_type: Literal["stock", "etf"] = "stock",
 ):
     """分钟数据缺口体检: 列出本地分区中分钟 K 不完整的 (标的, 交易日)。
 
@@ -1823,14 +1817,25 @@ def get_minute_gaps(
 
     repo = request.app.state.repo
     now = cn_now()
-    return scan_minute_gaps(
-        repo.store.data_dir / "kline_minute",
+    tracked = None
+    if asset_type == "etf" and not symbols:
+        from app.tickflow.pools import get_pool
+
+        tracked = set(get_pool("watchlist")) & repo.get_etf_symbol_set()
+    result = scan_minute_gaps(
+        repo.store.data_dir / ("kline_etf_minute" if asset_type == "etf" else "kline_minute"),
+        tracked=tracked,
         today=cn_today(),
         now_hm=(now.hour, now.minute),
         symbols=[s.strip() for s in symbols.split(",") if s.strip()] if symbols else None,
         dates=[d.strip() for d in dates.split(",") if d.strip()] if dates else None,
         limit=limit,
     )
+    if not symbols:
+        from app.api.data import invalidate_data_cache
+
+        invalidate_data_cache("minute")
+    return result
 
 
 @router.post("/minute-migrate")
@@ -1869,19 +1874,23 @@ async def minute_migrate(request: Request):
 
 @router.post("/clear_minute")
 async def clear_minute(request: Request):
-    """清空全部分钟K数据 (仅 kline_minute, 不影响其他数据)。
+    """清空指定资产的分钟K分区，旧请求仅清空股票，保留两类资产共用的价格基准。
 
-    删除 data/kline_minute/ 下所有分区 parquet, 刷新视图。
-    需二次确认: body { "confirm": true }。
+    需二次确认: body { "confirm": true, "asset_type": "stock" | "etf" }。
     """
     import shutil
 
     body = await request.json() if request.method == "POST" else {}
-    if not body.get("confirm"):
+    if not isinstance(body, dict) or body.get("confirm") is not True:
         raise HTTPException(status_code=400, detail="需传 confirm: true 以确认清空")
-
+    asset = body.get("asset_type", "stock")
+    if asset not in ("stock", "etf"):
+        raise HTTPException(status_code=400, detail="仅支持股票或 ETF 分钟K")
     repo = request.app.state.repo
-    minute_dir = repo.store.data_dir / "kline_minute"
+    table = "kline_etf_minute" if asset == "etf" else "kline_minute"
+    minute_dir = repo.store.data_dir / table
+    if minute_dir.is_symlink():
+        raise HTTPException(status_code=400, detail="分钟K目录为符号链接，无法清空")
 
     # 统计待删除行数 (用于返回)
     removed = 0
@@ -1889,18 +1898,27 @@ async def clear_minute(request: Request):
         try:
             # execute_one (cursor+close): 直连 db.execute 的未消费结果集会在 Windows 上
             # 钉住分区句柄, 导致下方 rmtree 静默删不掉被钉文件
-            result = repo.execute_one("SELECT COUNT(*) AS cnt FROM kline_minute")
+            result = repo.execute_one(f"SELECT COUNT(*) AS cnt FROM {table}")
             removed = result[0] if result else 0
         except Exception:
             pass
     # 清空内存与磁盘的同一批分钟，普通增量请求拿到旧版本后不能补写回来。
     with repo._write_lock:
-        shutil.rmtree(minute_dir, ignore_errors=True)
-        repo.invalidate_live_minute_cache()
+        if minute_dir.exists():
+            marker = minute_adjust.marker_path(repo.store.data_dir)
+            for path in minute_dir.iterdir():
+                if path == marker:
+                    continue
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink(missing_ok=True)
+        if asset == "stock":
+            repo.invalidate_live_minute_cache()
 
     # 刷新视图 (重建空视图)
     from app.jobs.daily_pipeline import _refresh_single_view
-    _refresh_single_view(repo, "kline_minute")
+    _refresh_single_view(repo, table)
 
     from app.api.data import invalidate_storage_cache
     from app.services import index_equal_weight, sector_rotation
@@ -1909,7 +1927,7 @@ async def clear_minute(request: Request):
     sector_rotation.invalidate_cache()
     index_equal_weight.clear_cache()
 
-    logger.info("minute K cleared: %d rows removed", removed)
+    logger.info("%s minute K cleared: %d rows removed", asset, removed)
     return {"status": "ok", "removed": removed}
 
 
@@ -1918,25 +1936,49 @@ async def extend_history(request: Request):
     """向前扩展历史日K数据 — 独立于盘后管道。
 
     body: { "value": int, "unit": "day"|"month"|"year" }
+    asset_type=etf 时也可单独传 start_date 或 full_history=true。
     返回 job_id,可轮询 /api/pipeline/jobs 查看进度。
     """
     import asyncio
     import traceback as _tb
     try:
         body = await request.json()
+        from app.services.extend_history import ETF_HISTORY_START, compute_offset, run_etf_history
+
+        if not isinstance(body, dict) or body.get("asset_type", "stock") not in ("stock", "etf"):
+            raise HTTPException(status_code=400, detail="资产类型仅支持 stock 或 etf")
+        etf = body.get("asset_type") == "etf"
         value = body.get("value")
         unit = body.get("unit", "month")
-        if not value or value <= 0:
-            raise HTTPException(status_code=400, detail="value 必须为正整数")
-        if unit not in ("day", "month", "year"):
-            raise HTTPException(status_code=400, detail="unit 只支持 day/month/year")
+        start = None
+        offset = None
+        if "full_history" in body or "start_date" in body:
+            if not etf or "value" in body or "unit" in body or ("start_date" in body and "full_history" in body):
+                raise HTTPException(status_code=400, detail="请为 ETF 选择一种历史范围")
+            if body.get("full_history") is True:
+                start = ETF_HISTORY_START
+            else:
+                try:
+                    start = date.fromisoformat(body.get("start_date"))
+                except (ValueError, TypeError):
+                    raise HTTPException(status_code=400, detail="起始日期应为 YYYY-MM-DD") from None
+                if start.isoformat() != body["start_date"] or not ETF_HISTORY_START <= start <= cn_today():
+                    raise HTTPException(status_code=400, detail="ETF 起始日期超出有效范围")
+        else:
+            if type(value) is not int or value <= 0:
+                raise HTTPException(status_code=400, detail="value 必须为正整数")
+            if unit not in ("day", "month", "year"):
+                raise HTTPException(status_code=400, detail="unit 只支持 day/month/year")
+            if etf:
+                if value > {"day": 36500, "month": 1200, "year": 100}[unit]:
+                    raise HTTPException(status_code=400, detail="ETF 扩展范围过大")
+                offset = compute_offset(value, unit)
 
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.data_providers.capability_set import Cap
-        if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
+        if not kline_sync.daily_batch_available(capset):
+            raise HTTPException(status_code=403, detail="请配置可用的批量日K数据源")
 
         from app.api.data import invalidate_storage_cache
         from app.services.extend_history import run_extend_history
@@ -1948,8 +1990,10 @@ async def extend_history(request: Request):
             try_acquire_run_slot,
         )
 
-        job_id, is_new = job_store.create()
+        job_id, is_new = job_store.create(long_running=etf)
         if not is_new:
+            if etf:
+                raise HTTPException(status_code=409, detail="已有数据任务在运行，请完成后再获取 ETF 历史")
             return {"status": "reused", "job_id": job_id}
 
         async def task() -> None:
@@ -1963,11 +2007,22 @@ async def extend_history(request: Request):
                 job_store.progress(job_id, stage, pct, msg,
                                    stage_pct=stage_pct, skip_log=skip_log)
 
+            def run():
+                if not etf:
+                    return run_extend_history(repo, capset, value, unit, on_progress=progress)
+                from contextlib import nullcontext
+
+                quotes = getattr(request.app.state, "quote_service", None)
+                with quotes.paused() if quotes else nullcontext():
+                    try:
+                        return run_etf_history(repo, capset, start=start, offset=offset, on_progress=progress)
+                    finally:
+                        if quotes:
+                            quotes.notify_data_updated("daily")
+                            quotes.notify_daily_integrity_updated(["etf"], data_changed=True)
+
             try:
-                result = await loop.run_in_executor(
-                    _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_extend_history(repo, capset, value, unit, on_progress=progress),
-                )
+                result = await loop.run_in_executor(_long_task_executor, run_with_capacity, job_id, run)
                 if "error" in result:
                     job_store.fail(job_id, result["error"])
                 else:

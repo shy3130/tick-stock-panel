@@ -27,6 +27,7 @@ import {
 } from '@/lib/voiceBroadcast'
 import { loadStockExternalTemplate, saveStockExternalTemplate } from '@/lib/stock-external-link'
 import { ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, getPageZoom, setPageZoom } from '@/lib/pageZoom'
+import { DataDirCard } from './DataDirCard'
 
 // 回测 worker RSS 内存上限 (GiB) 界面范围; 与后端 BacktestWorkerRssLimitIn 校验一致
 const BACKTEST_RSS_LIMIT_GIB_MIN = 0
@@ -219,7 +220,7 @@ export function SettingsSystemPanel() {
 
         <ToggleRow
           label="进入策略页自动运行策略"
-          desc="开启后进入策略页自动跑所有策略获取命中数; 关闭则需手动点击"
+          desc="开启后，进入策略页、切换日期或分组时，只自动计算当前分组和周期的策略。关闭后可手动点击策略卡片。"
           checked={screenerAutoRun}
           disabled={saving}
           onChange={(v) => save({ screener_auto_run: v })}
@@ -673,6 +674,7 @@ export function SettingsSystemPanel() {
         <ExtensionSlot name="settings.system.section" context={{}} compact />
       </section>
 
+      <DataDirCard />
       <UpgradeGuardCard />
     </>
   )

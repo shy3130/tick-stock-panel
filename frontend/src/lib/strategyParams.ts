@@ -1,5 +1,13 @@
 import type { ParamVisibleIf, StrategyParamDef } from '@/lib/api'
 
+/** 只解释明确的换算约定，不改变用户保存的值。 */
+export function changeUnitHint(def: StrategyParamDef, value: unknown): string {
+  if (!['change_pct_min', 'change_pct_max', 'min_change_pct', 'max_change_pct', 'min_change'].includes(def.id)) return ''
+  if (/[%％]|百分/.test(def.label) && def.unit !== 'ratio' && def.unit !== 'decimal') return '输入 4 表示 4%'
+  if (!['change_pct_min', 'change_pct_max'].includes(def.id) && !def.label.includes('小数')) return ''
+  return Math.abs(Number(value ?? def.default)) >= 1 ? '请核对单位，4% 应填 0.04' : '输入 0.04 表示 4%'
+}
+
 /**
  * 策略参数级联显隐与分组（META 里的 visible_if/group 为 UI 元数据，后端原样透传）。
  *

@@ -16,6 +16,7 @@ from pathlib import Path
 from app.config import settings
 from app.indicators.pipeline import ENRICHED_COLUMNS
 from app.strategy import custom_signals
+from app.strategy.field_units import validate_comparisons
 from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 
 # 策略开发精简指南路径 (随 backend/app 打包进 Docker, 避免 .dockerignore 排除 docs/ 导致运行时缺失)
@@ -37,6 +38,8 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 5. 优先使用 Polars 表达式、窗口函数、聚合和 with_columns/filter 实现，避免逐行/逐股 Python 循环；只有表达式难以描述的复杂状态机才使用 partition_by/to_dicts
 6. 直接输出Python代码，不要输出其他内容
 7. 元数据必须使用模块顶层的 META = {...} 或 META: dict = {...}，不得省略或改名；并且必须定义所选执行后端要求的策略入口
+
+8. 日线 change_pct 用小数，4% 直接与 0.04 比较。change_pct_min/max 默认使用小数，步长 0.01，标签注明小数。沿用标为 % 的旧参数时只将参数除以 100 一次。日线 turnover_rate 用百分点，5 表示 5%，禁止按数值大小猜单位。
 
 --- 策略开发指南 ---
 
@@ -420,6 +423,7 @@ class AIStrategyGenerator:
                 if isinstance(item, dict) and not str(item.get("id") or "").strip():
                     raise ValueError(f"META.params[{index}] 缺少非空 id")
 
+        validate_comparisons(code, meta)
         scoring = meta.get("scoring", {})
         if not isinstance(scoring, dict):
             raise ValueError("META.scoring 必须是字典")

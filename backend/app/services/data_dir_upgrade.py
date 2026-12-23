@@ -12,9 +12,11 @@ import stat
 import sys
 import tempfile
 import threading
+from contextlib import suppress
 from pathlib import Path
 
-from app.services.fs_utils import atomic_write_text
+from app.services.fs_utils import atomic_write_text, link_or_create_exclusive
+from app.services.storage_bootstrap import is_desktop_data_dir_pinned
 
 logger = logging.getLogger(__name__)
 _LOCK = threading.RLock()
@@ -32,16 +34,10 @@ def _copy_missing(source: Path, dest: Path, *, private: bool = False) -> bool:
             shutil.copyfileobj(incoming, output)
             output.flush()
             os.fsync(output.fileno())
-        temporary.chmod(0o600 if private else stat.S_IMODE(source.stat().st_mode))
-        try:
-            if os.name == "nt":
-                # Windows rename fails when the destination exists.
-                temporary.rename(dest)
-            else:
-                os.link(temporary, dest)
-        except FileExistsError:
-            return False
-        return True
+        file_mode = 0o600 if private else stat.S_IMODE(source.stat().st_mode)
+        with suppress(OSError):
+            temporary.chmod(file_mode)
+        return link_or_create_exclusive(temporary, dest, mode=file_mode)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -115,7 +111,7 @@ def _merge_tree(source: Path, dest: Path, data_dir: Path, backup: Path, depth: i
         return
     dest.mkdir(parents=True, exist_ok=True)
     for item in sorted(source.iterdir()):
-        if item.name.casefold() in _LOCK_FILES or item.is_symlink():
+        if item.name.casefold() in _LOCK_FILES or item.name.startswith("._") or item.is_symlink():
             continue
         # Older releases could repeatedly nest user_data in itself.
         target = dest if source.name.casefold() == item.name.casefold() == "user_data" and item.is_dir() else dest / item.name
@@ -194,6 +190,8 @@ def _restore_source(source: Path, dest: Path, data_dir: Path) -> None:
 def recover_desktop_data(data_dir: Path) -> None:
     """Run before backend imports on desktops; source and Docker never migrate."""
     if not getattr(sys, "frozen", False):
+        return
+    if is_desktop_data_dir_pinned():
         return
     with _LOCK:
         data_dir = Path(data_dir).resolve()

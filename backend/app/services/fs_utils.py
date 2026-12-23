@@ -5,12 +5,47 @@
 """
 from __future__ import annotations
 
+import errno
 import os
+import shutil
+import time
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+_WIN_TRANSIENT_REPLACE_ERRS = frozenset({5, 32})
+_WIN_REPLACE_BACKOFFS = (0.02, 0.05, 0.1, 0.2, 0.4)
+
+_UNSUPPORTED_LINK_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "EPERM", None),
+        getattr(errno, "EACCES", None),
+        getattr(errno, "EXDEV", None),
+    )
+    if code is not None
+)
+
 if TYPE_CHECKING:  # 只做类型标注; JSON 原子写的调用方 (preferences/secrets) 不必加载 polars
     import polars as pl
+
+
+def replace_file_with_retry(src: Path, dst: Path) -> None:
+    """``os.replace`` with brief Windows retry for transient Defender/indexer locks."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    for delay in (*_WIN_REPLACE_BACKOFFS, None):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if delay is None or (winerr is not None and winerr not in _WIN_TRANSIENT_REPLACE_ERRS):
+                raise
+            time.sleep(delay)
 
 
 def atomic_write_text(path: Path, text: str, *, mode: int | None = None, durable: bool = False) -> None:
@@ -30,12 +65,10 @@ def atomic_write_text(path: Path, text: str, *, mode: int | None = None, durable
             os.fsync(stream.fileno())
     else:
         tmp.write_text(text, encoding="utf-8")
-    if mode is not None:
-        try:
+    if mode is not None and os.name != "nt":
+        with suppress(OSError):
             os.chmod(tmp, mode)
-        except OSError:
-            pass
-    os.replace(tmp, path)
+    replace_file_with_retry(tmp, path)
     if durable and os.name != "nt":
         descriptor = os.open(path.parent, os.O_RDONLY)
         try:
@@ -58,3 +91,52 @@ def atomic_write_parquet(df: pl.DataFrame, path: Path) -> None:
     tmp = path.with_name(path.name + ".tmp")
     df.write_parquet(tmp)
     replace_with_retry(tmp, path)
+
+
+def link_or_create_exclusive(src: Path, dest: Path, *, mode: int | None = None) -> bool:
+    """Publish ``src`` to ``dest`` without ever overwriting an existing file.
+
+    Uses ``os.link`` on POSIX (and ``Path.rename`` on Windows where rename fails if
+    ``dest`` exists). When the target filesystem does not support hard links
+    (e.g. exFAT / FAT32 external drives), falls back to ``O_CREAT | O_EXCL`` copy
+    so the exact non-overwriting guarantee is preserved across filesystems.
+
+    Returns ``True`` when published by this call, ``False`` if ``dest`` already exists.
+    """
+    if os.name == "nt":
+        try:
+            src.rename(dest)
+            return True
+        except FileExistsError:
+            return False
+
+    try:
+        os.link(src, dest)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as exc:
+        if exc.errno not in _UNSUPPORTED_LINK_ERRNOS:
+            raise
+
+    open_mode = mode if mode is not None else 0o644
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(dest, flags, open_mode)
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(fd, "wb") as out, src.open("rb") as incoming:
+            shutil.copyfileobj(incoming, out)
+            out.flush()
+            os.fsync(out.fileno())
+        if mode is not None:
+            with suppress(OSError):
+                os.chmod(dest, mode)
+        return True
+    except BaseException:
+        with suppress(OSError):
+            dest.unlink(missing_ok=True)
+        raise

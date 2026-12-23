@@ -18,6 +18,10 @@ export interface ExecutionSnapshot {
   max_positions: number
   max_exposure_pct: number
   position_sizing: string
+  fixed_budget?: number
+  timing_label?: string
+  entry_label?: string
+  exit_label?: string
   initial_capital: number
   fees: { commission_pct: number; stamp_tax_pct: number; slippage_bps: number }
 }

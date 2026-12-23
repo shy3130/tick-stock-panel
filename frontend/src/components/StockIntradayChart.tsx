@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 're
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
+import { chartSourceKey } from '@/lib/chartIndicatorQuery'
 import { QK } from '@/lib/queryKeys'
 import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
@@ -88,7 +89,7 @@ export function StockIntradayChart({
   const chartHeight = renderer === 'lightweight' && !customChart && minute.data?.source === 'local_partial' ? Math.max(260, height - 32) : height
   const partialNotice = minute.data?.source === 'local_partial' ? (
     <div className={`${customChart ? '' : 'mb-1'} flex flex-wrap items-center gap-2 rounded border border-warning/30 bg-warning/5 px-2 py-1 text-[10px] text-warning`}>
-      <span>该日分钟数据不完整：{minute.data.actual ?? minuteRows.length}/{minute.data.expected ?? 240} 根</span>
+      <span>该日分钟数据不完整：{minute.data.covered_bars ?? minute.data.actual ?? minuteRows.length}/{minute.data.expected ?? 240} 根</span>
       {reviewingHistory ? <span>可在数据页补齐该交易日</span> : <button type="button" onClick={() => fetchMinute.mutate()} disabled={fetchMinute.isPending}
         className="ml-auto shrink-0 rounded border border-warning/40 px-1.5 py-0.5 hover:bg-warning/10 disabled:opacity-50">
         {fetchMinute.isPending ? '补齐中…' : '尝试补齐'}
@@ -179,7 +180,7 @@ export function StockIntradayChart({
           <Chart
             alignedLayout={alignedLayout}
             {...(customChart ? { chartNotice: partialNotice } : {})}
-            {...(customChart ? { indicatorRevision: minute.dataUpdatedAt } : {})}
+            {...(customChart ? { indicatorSource: chartSourceKey(minute.data?.rows, minute.dataUpdatedAt, date ?? undefined) } : {})}
             assetType={minute.data?.asset_type}
             symbol={symbol}
             data={minuteRows}

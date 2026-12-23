@@ -21,6 +21,7 @@ const BUTTON = 'inline-flex min-h-11 items-center justify-center gap-1.5 rounded
 const PRIMARY = cn(BUTTON, 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700 hover:text-white')
 const DANGER = cn(BUTTON, 'border-danger/40 text-danger hover:bg-danger/10 hover:text-danger')
 const PRO_DYNAMIC_EXTENSION_ID = 'tivelo.pro.dynamic-adjustment'
+const PRO_USAGE_NOTICE = 'Tivelo Pro 仅限个人自用，不提供商业授权。可免费申请本机使用凭证。'
 // 16px 用 text-[16px]: 主题色有 base, text-base 会生成 color 规则让文字变成背景色 (见 tailwind.config.ts)
 const INPUT = 'min-h-11 w-full min-w-0 rounded-input border border-border bg-base px-3 py-2 text-[16px] leading-6 text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:min-h-9 sm:text-sm'
 const KIND = { strategy: '策略', factor: '因子', signal: '信号', settings: '调参', code: '辅助模块' }
@@ -295,7 +296,8 @@ export function SettingsImportCenterPanel() {
                 {review.kind === 'engine' && <section className="space-y-3 text-sm">
                   <h4 className="font-semibold text-foreground">已验证的发行签名</h4>
                   <p className="break-all text-secondary">{review.preview.manifest.issuer} · {review.preview.kid}</p>
-                  <p className="break-all">版本 {review.preview.manifest.version} · {review.preview.manifest.license_kind === 'commercial' ? '商业制品，运行时另行授权' : '社区制品'}</p>
+                  <p className="break-all">版本 {review.preview.manifest.version} · {review.preview.manifest.license_kind === 'commercial' ? '运行时需要本机使用凭证' : '社区制品'}</p>
+                  {review.preview.manifest.id === PRO_DYNAMIC_EXTENSION_ID && <p>{PRO_USAGE_NOTICE}</p>}
                   <p className="break-all">声明能力 {review.preview.manifest.provides.map(cap => cap.id).join('、')}</p>
                   <p className="break-all text-xs text-secondary">SHA-256 {review.preview.digest}</p>
                   {packageErrors.length > 0 && <ul role="alert" className="text-danger">{packageErrors.map(issue => <li key={issue}>{issue}</li>)}</ul>}
@@ -387,8 +389,9 @@ function EngineLicenseControls({ candidate }: { candidate: EngineReleaseCandidat
       setBusy(false)
     }
   }
-  return <section className="space-y-3 border-t border-border pt-4" aria-label="商业授权">
-    <h4 className="font-medium text-foreground">商业授权</h4>
+  return <section className="space-y-3 border-t border-border pt-4" aria-label="使用授权">
+    <h4 className="font-medium text-foreground">使用授权</h4>
+    {candidate.id === PRO_DYNAMIC_EXTENSION_ID && <p className="text-xs leading-5 text-secondary">{PRO_USAGE_NOTICE}</p>}
     {status.isError ? <button type="button" className={BUTTON} onClick={() => void status.refetch()}>重新读取授权状态</button>
       : status.isLoading ? <p role="status">正在读取本机授权…</p>
       : identity ? <>
@@ -587,7 +590,7 @@ function InstalledView({ candidates, packages, sources, pages, selected, select,
           <p className="break-all">发行公钥 {candidate.kid}</p>
           {candidate.provider_ids?.length ? <p className="break-all">研究数据源 {candidate.provider_ids.join('、')}</p> : null}
           <p className="break-all">SHA-256 {candidate.digest}</p>
-          <p>{candidate.state === 'active' ? '该版本已通过独立进程自检。商业能力在每次任务开始时校验权益。'
+          <p>{candidate.state === 'active' ? '该版本已通过独立进程自检。需要凭证的功能会在每次任务开始时校验使用权限。'
             : '启用时，工作台会在独立进程中加载并验证此版本。'}</p>
           <div className="flex flex-wrap gap-2 pt-2">
             {candidate.state === 'active' ? <>

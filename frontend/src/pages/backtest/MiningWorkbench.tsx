@@ -566,7 +566,7 @@ export function MiningWorkbench() {
       return
     }
     const commissionBps = parseBoundedNumber(draft.commissionBps, '佣金', 0, 500)
-    const stampTaxBps = parseBoundedNumber(draft.stampTaxBps, '印花税', 0, 500)
+    const stampTaxBps = draft.assetType === 'etf' ? 0 : parseBoundedNumber(draft.stampTaxBps, '印花税', 0, 500)
     const slippageBps = parseBoundedNumber(draft.slippageBps, '滑点', 0, 1000)
     const correlationThreshold = parseBoundedNumber(draft.correlationThreshold, '相关阈值', Number.EPSILON, 1)
     const maxCombinationFactors = parseBoundedNumber(draft.maxCombinationFactors, '组合上限', 1, 4, true)
@@ -755,7 +755,7 @@ export function MiningWorkbench() {
             <div className="mb-2 flex items-center gap-1.5 text-[10px] font-semibold text-secondary"><Settings2 className="h-3 w-3" />成本与预算</div>
             <div className="grid grid-cols-3 gap-2">
               <label><span className={LABEL}>佣金 bp</span><input className={INPUT} inputMode="decimal" value={draft.commissionBps} onChange={event => updateDraft('commissionBps', event.target.value)} /></label>
-              <label><span className={LABEL}>印花税 bp</span><input className={INPUT} inputMode="decimal" value={draft.stampTaxBps} onChange={event => updateDraft('stampTaxBps', event.target.value)} /></label>
+              <label><span className={LABEL}>印花税 bp</span><input className={INPUT} inputMode="decimal" disabled={draft.assetType === 'etf'} value={draft.assetType === 'etf' ? '0' : draft.stampTaxBps} onChange={event => updateDraft('stampTaxBps', event.target.value)} /></label>
               <label><span className={LABEL}>滑点 bp</span><input className={INPUT} inputMode="decimal" value={draft.slippageBps} onChange={event => updateDraft('slippageBps', event.target.value)} /></label>
               <label><span className={LABEL}>相关阈值</span><input className={INPUT} inputMode="decimal" value={draft.correlationThreshold} onChange={event => updateDraft('correlationThreshold', event.target.value)} /></label>
               <label><span className={LABEL}>组合上限</span><input className={INPUT} inputMode="numeric" value={draft.maxCombinationFactors} onChange={event => updateDraft('maxCombinationFactors', event.target.value)} /></label>

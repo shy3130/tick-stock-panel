@@ -19,7 +19,7 @@ import {
   WandSparkles,
   Upload,
 } from 'lucide-react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { EndpointTestDialog } from '@/components/EndpointTestDialog'
 import { api, type ExtDataConfig } from '@/lib/api'
 import {
@@ -43,6 +43,7 @@ import { findDataSource } from '@/lib/dataSources'
 import { StatCard, type FieldTab, type CapLimitValue } from '@/components/data/StatCard'
 import { ActiveJobCard } from '@/components/data/ActiveJobCard'
 import { SectionTitle, HistoryRow } from '@/components/data/SectionTitle'
+import { EtfHistoryPanel } from '@/components/data/EtfHistoryPanel'
 import { SettingsModal } from '@/components/data/SettingsModal'
 import { ScheduleEditor } from '@/components/data/ScheduleEditor'
 import { ExtendHistoryPanel } from '@/components/data/ExtendHistoryPanel'
@@ -169,6 +170,10 @@ export function Data() {
   const [showCreateExt, setShowCreateExt] = useState(false)
   const [showImportExt, setShowImportExt] = useState(false)
   const [showRepair, setShowRepair] = useState(false)
+  const location = useLocation()
+  useEffect(() => {
+    if (location.state?.openIntegrity) setShowRepair(true)
+  }, [location.key, location.state])
   const [editingExt, setEditingExt] = useState<ExtDataConfig | null>(null)
   const [indexBatchInput, setIndexBatchInput] = useState('100')
 
@@ -307,7 +312,7 @@ export function Data() {
       const t = setTimeout(() => setActiveJobId(null), 5_000)
       return () => clearTimeout(t)
     }
-  }, [job.data?.status])
+  }, [job.data?.id, job.data?.status])
 
   useEffect(() => {
     if (job.isError && /404/.test(String((job.error as any)?.message ?? ''))) {
@@ -332,9 +337,12 @@ export function Data() {
   // 修复期间) 统计为 null = 未知 → 按有数据对待, 不误禁"修复数据"; 非 busy
   // 的 null = 表确为空 (后端空表返回 null 而非 rows:0) → 显示首装引导。
   const statsPending = s?.stats_pending === true
-  const hasData = statsPending || !!(s?.instruments?.rows || s?.daily?.rows)
-  // none 档(无 key / 无效 key) → 禁用立即同步 (同步依赖付费档的批量端点)
-  const isNoKey = settings.data?.mode === 'none'
+  const hasData = statsPending || !!(s?.instruments?.rows || s?.daily?.rows || s?.etf_daily?.rows || s?.etf_minute?.trading_days || s?.minute?.trading_days)
+  const isNoKey = settings.data?.mode === 'none' && !routeProviderDisplay(matrix.data, 'daily')
+  const minuteStats = s?.minute ?? s?.etf_minute
+  const minuteLabel = minuteStats
+    ? `完整 ${minuteStats.full_days ?? 0} 日 · 部分 ${minuteStats.partial_days ?? 0} 日 · 待核实 ${minuteStats.unknown_days ?? minuteStats.trading_days} 日`
+    : undefined
   const indexOverviewStats = s ? {
     rows: 0,
     earliest_date: s.index_daily?.earliest_date ?? s.index_enriched?.earliest_date ?? null,
@@ -372,6 +380,7 @@ export function Data() {
     compute_enriched: 'enriched',
     rebuild_enriched: 'enriched',
     sync_index: 'index_daily',
+    sync_etf: 'etf_daily',
     sync_minute: 'minute',
     extend_minute: 'minute',
     compute_regime: 'regime',
@@ -531,8 +540,16 @@ export function Data() {
             tierKey="etf"
             capLimits={mergedCaps}
             customProvider={routeProviderDisplay(matrix.data, 'daily')}
+            active={activeCard === 'etf_daily'}
+            done={doneStages.has('etf_daily')}
+            skipped={skippedCards.has('etf_daily')}
+            stagePct={activeCard === 'etf_daily' ? (job.data?.stage_pct ?? 0) : 0}
+            onPull={() => setOpenSettings('etf')}
+            pullTitle="获取 ETF 日K历史"
             auto={etfAuto}
-            subLabel="维表 · 日K · 指标"
+            subLabel="日K · 五档 · 分红"
+            onSettings={() => setOpenSettings('etf')}
+            settingsOpen={openSettings === 'etf'}
             fieldTabs={[
               { label: '维表', table: 'etf_instruments' },
               { label: '日K', table: 'etf_daily' },
@@ -545,8 +562,8 @@ export function Data() {
         return (
           <StatCard
             title="分钟 K"
-            hint="全市场同步"
-            stats={s?.minute}
+            hint={minuteStats ? `${s?.minute ? '股票' : 'ETF'} · 有数据的天数` : '全市场同步'}
+            stats={minuteStats}
             loading={isLoading}
             active={activeCard === 'minute'}
             done={doneStages.has('minute')}
@@ -559,6 +576,7 @@ export function Data() {
             onShowFields={() => setSchemaTable('minute')}
             onSettings={hasData ? () => setOpenSettings(v => v === 'minute' ? null : 'minute') : undefined}
             settingsOpen={openSettings === 'minute'}
+            subLabel={minuteLabel}
           />
         )
       case 'financials': {
@@ -917,7 +935,11 @@ export function Data() {
                 { label: '日 K',     files: storage?.daily_files,       size: storage?.daily_size_mb },
                 { label: '除权因子', files: storage?.adj_factor_files,  size: storage?.adj_factor_size_mb },
                 { label: 'Enriched', files: storage?.enriched_files,    size: storage?.enriched_size_mb },
-                { label: '分钟 K',   files: storage?.minute_files,      size: storage?.minute_size_mb },
+                { label: '股票分钟 K', files: storage?.minute_files, size: storage?.minute_size_mb },
+                { label: 'ETF 日 K', files: storage?.etf_daily_files, size: storage?.etf_daily_size_mb },
+                { label: 'ETF 指标', files: storage?.etf_enriched_files, size: storage?.etf_enriched_size_mb },
+                { label: 'ETF 除权因子', files: storage?.etf_adj_factor_files, size: storage?.etf_adj_factor_size_mb },
+                { label: 'ETF 分钟 K', files: storage?.etf_minute_files, size: storage?.etf_minute_size_mb },
                 { label: '财务数据', files: storage?.financials_files,   size: storage?.financials_size_mb },
               ].map((item) => (
                 <div key={item.label} className="flex items-center justify-between text-[11px]">
@@ -1050,7 +1072,7 @@ export function Data() {
       <AnimatePresence>
         {showRepair && (
           <SettingsModal title="日K数据自检与修补" width="max-w-3xl" onClose={() => setShowRepair(false)}>
-            <DataIntegrityPanel hasCap={hasDailyBatchCap} isRunning={!!activeJobId}
+            <DataIntegrityPanel hasCap={hasDailyBatchCap} isRunning={!!activeJobId && (!job.data || isRunning)}
               job={job.data}
               defaultAssets={[
                 ...(prefs.data?.pipeline_pull_a_share !== false ? ['stock' as const] : []),
@@ -1125,6 +1147,18 @@ export function Data() {
       </AnimatePresence>
 
       <AnimatePresence>
+        {openSettings === 'etf' && (
+          <SettingsModal title="ETF · 行情与分红" onClose={() => setOpenSettings(null)}>
+            <EtfHistoryPanel
+              earliestDate={s?.etf_enriched?.earliest_date ?? null}
+              latestDate={s?.etf_enriched?.latest_date ?? null}
+              hasCap={hasDailyBatchCap}
+              hasAdjCap={hasAdjCap}
+              isRunning={!!activeJobId}
+              onStart={(id) => { setActiveJobId(id); setOpenSettings(null) }}
+            />
+          </SettingsModal>
+        )}
         {openSettings === 'index' && (
           <SettingsModal title="指数 · 手动获取" onClose={() => setOpenSettings(null)}>
             <div className="space-y-4">
@@ -1220,6 +1254,13 @@ export function Data() {
                   <MissingCapChip capKey="kline.daily.batch" />
                 )}
               </div>
+              {syncIndexDaily.isError && <p role="alert" className="text-xs text-danger">{syncIndexDaily.error.message}</p>}
+              {!!syncIndexDaily.data?.custom_coverage?.missing_symbol_days && <p role="status" className="text-xs text-warning">
+                指数日 K 还有 {syncIndexDaily.data.custom_coverage.missing_symbol_days} 条待核实，最早 {syncIndexDaily.data.custom_coverage.earliest_gap}
+              </p>}
+              {!!syncIndexDaily.data?.custom_coverage?.missing && <p role="status" className="text-xs text-warning">
+                自定义源返回 {syncIndexDaily.data.custom_coverage.received}/{syncIndexDaily.data.custom_coverage.requested} 只指数。请核对历史范围和资产参数。
+              </p>}
             </div>
           </SettingsModal>
         )}

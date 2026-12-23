@@ -1005,7 +1005,11 @@ def _looks_like_html(text: str, content_type: str) -> bool:
 
 
 def _compact_error_text(text: str) -> str:
+    from app.services.diagnostics import sensitive_diagnostic
+
     text = _ANSI_RE.sub("", text)
+    if sensitive_diagnostic(text):
+        return ""
     text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text[:500]

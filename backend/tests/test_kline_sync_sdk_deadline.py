@@ -64,7 +64,9 @@ def test_minute_loop_timeout_keeps_heartbeat(monkeypatch):
     (保留进度上报与协作取消的检查点, 防僵尸线程滞留独占槽)。"""
     _fast_deadline(monkeypatch)
     monkeypatch.setattr(kline_sync, "_try_custom_minute", lambda *a, **k: (None, True))
-    monkeypatch.setattr(kline_sync, "get_client", lambda: _HangingClient())
+    monkeypatch.setattr("app.data_providers.tickflow_provider.cn_today", lambda: datetime(2026, 8, 7).date())
+    monkeypatch.setattr("app.data_providers.tickflow_provider._MINUTE_PACER.wait", lambda *a: None)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", lambda: _HangingClient())
 
     beats: list[tuple[int, int, str]] = []
     with pytest.raises(ProviderRequestError, match="未完成"):

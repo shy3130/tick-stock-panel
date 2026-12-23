@@ -184,6 +184,8 @@ class CNTradingRules:
     def __init__(self, configuration: RuleConfiguration, calendar: CNCalendar):
         self._configuration = RuleConfiguration.model_validate_json(configuration.model_dump_json())
         self._calendar = calendar
+        if len({term.asset_class for term in configuration.terms}) > 1:
+            raise TiveloError(ErrorCode.UNSUPPORTED_ASSET, "Stocks and ETFs require separate fee profiles")
         grouped: dict[str, list[TradingTerms]] = {}
         for term in self.configuration.terms:
             grouped.setdefault(term.spec_revision, []).append(term)
@@ -191,8 +193,11 @@ class CNTradingRules:
                 term.market_id != self.market_id
                 or term.venue_id != calendar.version.contents.venue_id
                 or term.currency != configuration.currency
-                or term.asset_class != "equity"
-                or term.quantity_unit != "share"
+                or not (
+                    (term.asset_class == "equity" and term.quantity_unit == "share")
+                    or (term.asset_class == "fund" and term.instrument_type == "etf"
+                        and term.quantity_unit == "unit" and term.spec_revision.startswith("cn.etf."))
+                )
             ):
                 raise TiveloError(
                     ErrorCode.UNSUPPORTED_ASSET, "CN cash-equity profile has incompatible terms"
@@ -262,7 +267,8 @@ class CNTradingRules:
         return bool(
             term is not None
             and instrument.market_id == self.market_id
-            and instrument.asset_class == "equity"
+            and instrument.asset_class == term.asset_class
+            and (term.asset_class != "fund" or term.spec_revision == f"cn.etf.{instrument.instrument_id}")
             and instrument.venue_id == term.venue_id
             and instrument.instrument_type == term.instrument_type
             and instrument.calendar_id == self.calendar.version.contents.calendar_id
@@ -378,7 +384,8 @@ class CNTradingRules:
     def is_open(self, instrument: Instrument, *, at: datetime) -> bool:
         at = utc_datetime(at)
         self.trading_terms(instrument, at=at)
-        return self.calendar.session_at(at, as_of=at) is not None
+        session = self.calendar.session_at(at, as_of=at)
+        return session is not None and (instrument.asset_class != "fund" or session.kind == "continuous")
 
     def sell_quantity(
         self,

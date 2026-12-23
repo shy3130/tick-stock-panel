@@ -50,6 +50,7 @@ export const QK = {
   // 全局 / 共享 (Layout 预取)
   capabilities:   ['capabilities'] as const,
   settings:       ['settings'] as const,
+  dataDirStatus:  ['settings-data-dir'] as const,
   endpoints:      ['endpoints'] as const,
   version:        ['version'] as const,
   preferences:    ['preferences'] as const,
@@ -100,9 +101,12 @@ export const QK = {
                           ['strategies', assetType, timeframe, includeResearch] as const,
   screenerCachedPrefix,
   screenerCachedSummary: [...screenerCachedPrefix, 'summary'] as const,
-  screenerSummaryForDate: (asOf: string, taskId?: string) => [...screenerCachedPrefix, 'summary', asOf, taskId ?? ''] as const,
-  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
-  screenerCached:       (asOf?: string, ext?: string, events = false) => [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', ...candleEventKey(events)] as const,
+  screenerSummaryForDate: (asOf: string, taskId?: string, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'summary', asOf, taskId ?? '', strategyIds] as const,
+  screenerCachedResult: (strategyId: string, asOf?: string, ext?: string, events = false, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'strategy', strategyId, asOf ?? '', ext ?? '', strategyIds, ...candleEventKey(events)] as const,
+  screenerCached: (asOf?: string, ext?: string, events = false, strategyIds?: string) =>
+    [...screenerCachedPrefix, 'all', asOf ?? '', ext ?? '', strategyIds, ...candleEventKey(events)] as const,
   screenerKlineBatch:   (asOf: string, symbols: string, days: number, events: boolean) => ['screener-kline-batch', asOf, days, events, symbols] as const,
   screenerDailyTail:    (asOf: string, symbols: string, events: boolean) => [...screenerCachedPrefix, 'daily-tail', asOf, events, symbols] as const,
   /** 扩展列迷你图: 列集 (含显示周期和天数) + 日期 + 标的集。 */
@@ -140,9 +144,11 @@ export const QK = {
 
   // Data / Pipeline
   dataStatus:           ['data-status'] as const,
+  etfSyncStatus:        ['etf-sync'] as const,
   dataIntegrity:        ['data-integrity'] as const,
   /** 分钟数据缺口体检 (发现本地分区中不完整的 标的×交易日) */
   minuteGaps:           ['minute-gaps'] as const,
+  etfMinuteGaps:        ['minute-gaps', 'etf'] as const,
   pipelineJobs:         ['pipeline-jobs'] as const,
   pipelineJobsList:     (limit: number) => ['pipeline-jobs', limit] as const,
   pipelineJob:          (id: string) => ['pipeline-job', id] as const,
@@ -170,7 +176,7 @@ export const QK = {
   instrumentNames:      (symbols: readonly string[]) =>
                          ['instrument-names', [...new Set(symbols)].sort().join(',')] as const,
   klineLatest:          (symbol: string) => ['kline-latest', symbol] as const,
-  stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 120] as const,
+  stockLevels:          (symbol: string, days?: number) => ['stock-levels', symbol, days ?? 250] as const,
   klineMinute:          (symbol: string, date: string) =>
                              ['kline-minute', symbol, date] as const,
   klineMinuteRange:     (symbol: string, days: number, asOf?: string) => asOf

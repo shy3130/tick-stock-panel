@@ -186,6 +186,7 @@ class Program:
     statements: tuple[Statement, ...]
     dependencies: frozenset[str]
     warmup: int
+    external_fields: tuple[tuple[str, str], ...] = ()
 
 
 def statements(source):
@@ -464,13 +465,21 @@ def expression_warmup(node, warmups, horizons):
 
 
 @lru_cache(maxsize=128)
-def compile_source(source: str, parameters: tuple[tuple[str, float], ...] = ()) -> Program:
+def compile_source(
+    source: str,
+    parameters: tuple[tuple[str, float], ...] = (),
+    external_fields: tuple[tuple[str, str], ...] = (),
+) -> Program:
     if not source.strip():
         raise error(1, "请输入指标源码")
     if len(source) > 40000:
         raise error(1, "源码超过 40000 字符")
+    bindings = dict(external_fields)
     available = set(FIELDS) | CONSTANTS | {name.upper() for name, _ in parameters}
-    roots = {name: {field} for name, field in FIELDS.items()}
+    if bindings.keys() & (available | SIGNATURES.keys() | DRAWINGS.keys()):
+        raise ValueError("扩展字段变量与行情字段、常量、参数或函数重名")
+    available.update(bindings)
+    roots = {name: {field} for name, field in (FIELDS | bindings).items()}
     warmups = {name: 0 for name in available}
     constants = {name.upper(): value for name, value in parameters}
     types = {}
@@ -485,6 +494,8 @@ def compile_source(source: str, parameters: tuple[tuple[str, float], ...] = ()) 
         assignment = re.match(r"^([^\W\d]\w*)\s*(:=|:)\s*(.+)$", text, re.S)
         label = assignment[1] if assignment else f"输出{index + 1}"
         name = label.upper() if assignment else f"_OUTPUT_{index}"
+        if name in bindings:
+            raise error(line, f"变量 {label} 与扩展字段重名")
         output = not assignment or assignment[2] == ":"
         parts = split_parts(assignment[3] if assignment else text)
         expression = parse_expression(parts[0], line)
@@ -672,4 +683,4 @@ def compile_source(source: str, parameters: tuple[tuple[str, float], ...] = ()) 
         result.append(Statement(name, label, expression, output, style, line, drawing))
     if not result or not any(statement.output for statement in result):
         raise error(1, "至少需要一条输出或绘图语句")
-    return Program(tuple(result), frozenset(dependencies), max(warmups.values(), default=0))
+    return Program(tuple(result), frozenset(dependencies), max(warmups.values(), default=0), external_fields)

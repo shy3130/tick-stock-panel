@@ -218,7 +218,8 @@ function DisclaimerStep({ onNext }: { onNext: () => void }) {
               <dt>软件许可与服务协议</dt>
               <dd className="mt-2 space-y-2 leading-6 text-violet-950/75 dark:text-violet-100/80">
                 <p>TSP 工作台采用 {PROJECT_LICENSE_NAME} 许可。分发副本或实质部分时须保留版权与许可声明。软件按现状提供，不作保证。Tivelo 组件适用各自的许可。</p>
-                <p>数据源、插件与模型服务适用各自条款。请取得必要授权，遵守使用范围与访问限制。</p>
+                <p>数据源、插件与模型服务适用各自条款。请先核对采集、留存、分析及转发权限。</p>
+                <p>联网取数会发送标的代码等查询信息。使用 AI 会将输入与相关数据交给所选服务。开启外部通知后，接收端可看到推送内容。</p>
               </dd>
             </div>
           </dl>
@@ -428,7 +429,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
       configured: !!settings.data?.has_tickflow_key,
       masked: settings.data?.tickflow_api_key_masked ?? '',
       desc: '不填 Key 即免费档(历史日K可用);填写后按订阅档位解锁实时、分钟、盘口、财务等能力。',
-      link: { label: '注册获取 Key', url: 'https://tickflow.org/auth/register?ref=V3KDKGXPEA' },
+      link: { label: '注册获取 Key（推广链接）', url: 'https://tickflow.org/auth/register?ref=V3KDKGXPEA' },
       autoFocus: !settings.data?.has_tickflow_key,
     },
     {
@@ -453,8 +454,8 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
         <h2 className="text-xl font-bold text-foreground">配置数据源</h2>
       </div>
       <p className="mt-2.5 text-sm text-secondary leading-relaxed">
-        下方数据服务均由第三方提供。TickFlow 不填 Key 即可用,填写后按档位解锁更多能力;
-        扶摇填写 Key 后启用。所有 Key 仅存本地,保存前会先验证。
+        下方数据服务由第三方提供。TickFlow 支持免密钥访问部分数据，扶摇需配置 Key。
+        密钥保存在工作台后端，验证和调用时发送给对应服务商。请先核对授权和使用范围。
       </p>
 
       {/* 数据源面板: 每行一个源, 行内完成「看懂 → 配 Key」的闭环 */}

@@ -7,7 +7,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.services import preferences
-from app.services.market_recap import _SYSTEM_PROMPT, effective_system_prompt
+from app.services.market_recap import (
+    _COMPLIANCE_GUARDRAIL,
+    _SYSTEM_PROMPT,
+    effective_system_prompt,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -59,9 +63,11 @@ def test_effective_prompt_falls_back_to_builtin_default():
     assert effective_system_prompt() == _SYSTEM_PROMPT
 
 
-def test_effective_prompt_uses_custom_and_reverts_after_clear():
+def test_effective_prompt_uses_custom_with_guardrail_and_reverts_after_clear():
     preferences.set_market_recap_system_prompt("我的自定义复盘提示词")
-    assert effective_system_prompt() == "我的自定义复盘提示词"
+    effective = effective_system_prompt()
+    assert effective == f"我的自定义复盘提示词{_COMPLIANCE_GUARDRAIL}"
+    assert "不构成任何投资建议或买卖指令" in effective
     preferences.set_market_recap_system_prompt("")
     assert effective_system_prompt() == _SYSTEM_PROMPT
 
@@ -98,7 +104,10 @@ async def test_stream_passes_custom_prompt_to_llm(monkeypatch, tmp_path):
     preferences.set_market_recap_system_prompt("自定义系统提示词A")
     events = [e async for e in market_recap.recap_market_stream(repo)]
     assert "done" in [json.loads(e).get("type") for e in events]
-    assert captured[-1][0] == {"role": "system", "content": "自定义系统提示词A"}
+    assert captured[-1][0] == {
+        "role": "system",
+        "content": f"自定义系统提示词A{_COMPLIANCE_GUARDRAIL}",
+    }
 
     preferences.set_market_recap_system_prompt("")
     events = [e async for e in market_recap.recap_market_stream(repo)]

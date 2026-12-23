@@ -106,7 +106,8 @@ def test_compare_arena_fields_with_nav(tmp_path: Path):
     nav_dir.mkdir(parents=True, exist_ok=True)
     with (nav_dir / "daily.jsonl").open("w", encoding="utf-8") as f:
         f.write(json.dumps({"date": "2026-09-30", "nav": 100000.0}) + "\n")
-        f.write(json.dumps({"date": "2026-10-04", "nav": 101500.0}) + "\n")
+        f.write(json.dumps({"date": "2026-10-08", "nav": 101500.0}) + "\n")
+        f.write(json.dumps({"date": "2026-10-10", "nav": 99999.0}) + "\n")  # 周六误结算
     row = c.get("/api/paper/compare").json()["accounts"][0]
-    assert row["last_nav_date"] == "2026-10-04"
+    assert row["last_nav_date"] == "2026-10-08"
     assert row["day_change_pct"] == 1.5  # (101500/100000 - 1) * 100

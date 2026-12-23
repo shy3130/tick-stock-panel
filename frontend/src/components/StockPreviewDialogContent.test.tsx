@@ -14,7 +14,7 @@ import type { StockPanelSideContext } from './StockPanel'
 
 vi.mock('./StockPanel', () => ({
   StockPanel: ({
-    symbol, dateRange, strategyDate, infoBarOnly, customIndicators, visibleBars,
+    symbol, dateRange, strategyDate, infoBarOnly, customIndicators, visibleBars, prefetchSymbols,
     onCustomizeInfoBar, showInfoBarCustomizer, period, rangeControl,
     showIntraday, onToggleSideIntraday, onLatestPrice, minuteDays, minuteQueryDays, sidePanel, embedded, showMarkerToggle = true,
   }: {
@@ -22,6 +22,7 @@ vi.mock('./StockPanel', () => ({
     dateRange: { start: string; end: string }
     strategyDate?: string
     infoBarOnly?: boolean
+    prefetchSymbols?: string[]
     customIndicators?: boolean
     visibleBars?: number | 'all'
     onCustomizeInfoBar?: () => void
@@ -39,7 +40,7 @@ vi.mock('./StockPanel', () => ({
   }) => (
     <>
       {infoBarOnly ? (
-        <div data-testid="resident-quote-bar" data-quote-end={dateRange.end}>
+        <div data-testid="resident-quote-bar" data-quote-end={dateRange.end} data-prefetch={prefetchSymbols?.join(',')}>
           <span>行情 {symbol}</span>
           <button type="button" onClick={() => onLatestPrice?.(28.5)}>模拟现价</button>
         </div>
@@ -118,7 +119,7 @@ afterEach(() => {
   vi.resetModules()
 })
 
-async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: string, onClose = () => {}) {
+async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: string, onClose = () => {}, navList = [first, second]) {
   const registry = await import('@/extensions/registry')
   if (slots.length) {
     await registry.loadFrontendExtensions({
@@ -130,7 +131,7 @@ async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: stri
   const { StockPreviewDialogContent } = await import('./StockPreviewDialogContent')
   const render = (stock: Pick<Props, 'symbol' | 'name'>) => {
     root.render(<MemoryRouter><QueryClientProvider client={client}>
-      <StockPreviewDialogContent {...stock} strategyDate={strategyDate} onClose={onClose} navList={[first, second]}
+      <StockPreviewDialogContent {...stock} strategyDate={strategyDate} onClose={onClose} navList={navList}
         onNavigate={(symbol, name) => render({ symbol, name })} />
     </QueryClientProvider></MemoryRouter>)
   }
@@ -138,8 +139,8 @@ async function setup(slots: FrontendSlotRegistration[] = [], strategyDate?: stri
   return (stock: Pick<Props, 'symbol' | 'name'>) => act(async () => render(stock))
 }
 
-function button(label: string) {
-  const match = [...host.querySelectorAll('button')].find(el =>
+function button(label: string, container: ParentNode = host) {
+  const match = [...container.querySelectorAll('button')].find(el =>
     el.textContent?.trim() === label || el.title === label || el.getAttribute('aria-label') === label)
   if (!match) throw new Error(`找不到按钮 ${label}`)
   return match
@@ -287,6 +288,76 @@ it('个股详情的日 K 首屏保持 60 根，半年和一年只控制加载区
   expect(panel().querySelector('[data-end]')!.textContent).toBe(initial)
   expect(button('半年').getAttribute('aria-pressed')).toBe('true')
   expect(visibleBars()).toBe('60')
+})
+
+it('日 K 自定义区间翻月和选日时保持打开，点击外部或按 Esc 可关闭', async () => {
+  vi.spyOn(await import('@/lib/useQuoteClock'), 'useQuoteClock').mockReturnValue(Date.parse('2026-11-20T04:00:00Z'))
+  await setup()
+  const range = button('自定义日期区间')
+  const mouseDown = (target: HTMLElement) => {
+    act(() => { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+  }
+  const clickCalendar = (label: string) => {
+    // 日历挂在 body 上，单独调用 click() 会跳过关闭菜单的 mousedown。
+    const target = button(label, document.body)
+    mouseDown(target)
+    act(() => target.click())
+    expect(range.getAttribute('aria-expanded')).toBe('true')
+  }
+
+  click('自定义日期区间')
+  click('2026-05-20')
+  clickCalendar('上个月')
+  clickCalendar('16')
+  expect(panel().textContent).toContain(`${first.symbol} 2026-04-16`)
+  mouseDown(quoteBar())
+  expect(range.getAttribute('aria-expanded')).toBe('false')
+
+  click('自定义日期区间')
+  click('2026-11-20')
+  clickCalendar('17')
+  expect(panel().querySelector('[data-end]')?.getAttribute('data-end')).toBe('2026-11-17')
+  expect(panel().textContent).toContain(`${first.symbol} 2026-04-16`)
+  act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  expect(range.getAttribute('aria-expanded')).toBe('false')
+})
+
+it('首尾循环预加载相邻两只，保存关闭后仍能切股，重新打开设置保留选择', async () => {
+  const save = await mockPreferenceSave()
+  const list = [first, second, ...Array.from({ length: 8 }, (_, i) => ({ symbol: `stock-${i + 3}` }))]
+  await setup([], undefined, undefined, list)
+  expect(quoteBar().dataset.prefetch).toBe(`stock-10,${second.symbol}`)
+  const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"][id$="-prefetch"]')!
+  click('默认配置')
+  expect(toggle().getAttribute('aria-checked')).toBe('true')
+  expect(host.textContent).toContain('网络流量')
+  act(() => toggle().click())
+  click('取消')
+  expect(quoteBar().dataset.prefetch).toBe(`stock-10,${second.symbol}`)
+  click('默认配置')
+  act(() => toggle().click())
+  await act(async () => button('保存').click())
+  expect(save).toHaveBeenCalledWith({ stock_preview_prefetch: false })
+  await vi.waitFor(async () => {
+    await act(async () => {})
+    expect(quoteBar().dataset.prefetch).toBe('')
+  })
+  await act(async () => host.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true })))
+  expect(quoteBar().textContent).toContain('stock-10')
+  expect(quoteBar().dataset.prefetch).toBe('')
+  click('默认配置')
+  expect(toggle().getAttribute('aria-checked')).toBe('false')
+  act(() => toggle().click())
+  await act(async () => button('保存').click())
+  await vi.waitFor(async () => {
+    await act(async () => {})
+    expect(quoteBar().dataset.prefetch).toBe(`stock-9,${first.symbol}`)
+  })
+})
+
+it('两只股票时前后是同一只，只预加载一次', async () => {
+  await setup()
+  expect(quoteBar().dataset.prefetch).toBe(second.symbol)
 })
 
 it('在默认配置中保存首屏根数，失败保留草稿且加载区间不变', async () => {

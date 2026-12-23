@@ -732,7 +732,9 @@ class MonitorRuleEngine:
 
         for rule_id, rule in rules.items():
             try:
-                events.extend(self._evaluate_rule(df, rule, now))
+                for event in self._evaluate_rule(df, rule, now):
+                    event["asset_type"] = asset_type
+                    events.append(event)
             except Exception as e:
                 logger.warning("规则评估失败 %s: %s", rule_id, e)
 

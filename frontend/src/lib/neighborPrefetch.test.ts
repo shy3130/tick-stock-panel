@@ -118,3 +118,19 @@ test('delayMs postpones initial prefetch so debounced foreground work can claim 
     assert.deepEqual(calls, ['delayed'])
   } finally { stop(); client.clear() }
 })
+
+test('the indicator library loads before prefetch even though its cache key is shared by all symbols', async () => {
+  const client = new QueryClient()
+  const library = deferred()
+  const observer = new QueryObserver(client, { queryKey: ['chart-indicators'], queryFn: async () => { await library.promise; return [] } })
+  const unsubscribe = observer.subscribe(() => {})
+  let started = false
+  const stop = scheduleNeighborPrefetch(client, 'current', [async () => { started = true }])
+  try {
+    await tick()
+    assert.equal(started, false)
+    library.resolve()
+    await tick()
+    assert.equal(started, true)
+  } finally { stop(); unsubscribe(); client.clear() }
+})

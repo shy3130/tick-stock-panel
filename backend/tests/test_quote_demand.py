@@ -113,8 +113,8 @@ def test_custom_targeted_quotes_follow_asset_route_without_duplicate_stock_fetch
 
 def test_partial_quotes_merge_both_raw_and_enriched_instead_of_replacing(market, monkeypatch):
     service, _, _ = market
-    # Exercise the real publication path, isolated from the market worker.
-    del service._process_full_market_records
+    # Remove the fixture's stub through monkeypatch so teardown can undo both operations.
+    monkeypatch.delattr(service, "_process_full_market_records")
     repo = service._repo
     writes = []
     repo.merge_live_daily_asset = lambda asset, frame: writes.append(("raw", asset))

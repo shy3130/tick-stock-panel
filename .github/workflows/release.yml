@@ -18,7 +18,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.5.1'
+        default: 'v0.5.3'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -114,6 +114,10 @@ jobs:
   build:
     needs: prepare
     runs-on: ${{ matrix.os }}
+    env:
+      # Windows 的重定向输出可能使用 cp1252，发布检查和打包子进程需要输出中文。
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: 'utf-8'
     strategy:
       fail-fast: false   # 单平台失败不影响其他平台
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}

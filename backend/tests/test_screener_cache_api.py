@@ -31,7 +31,7 @@ def test_cached_summary_cannot_complete_task_with_snapshot_read_before_publicati
         return {"id": task_id, "complete": state["complete"],
                 "pending": [] if state["complete"] else ["strategy_a"]}
 
-    def read_cache(_request, _as_of):
+    def read_cache(_request, _as_of, _scope):
         cached = {"as_of": "2026-07-20", "results": {
             "strategy_a": {"as_of": "2026-07-20", "total": state["total"]},
         }}
@@ -87,6 +87,43 @@ def test_cached_summary_omits_rows_and_counts_realtime_expirations(monkeypatch, 
     }
     assert payload["today_ever_counts"] == {"strategy_a": 4}
     assert "rows" not in payload["results"]["strategy_a"]
+
+
+def test_group_cache_scope_filters_daily_realtime_and_minute_results(monkeypatch, tmp_path):
+    day = date(2026, 7, 20)
+    row = {"symbol": "000001.SZ"}
+    result = {"as_of": str(day), "rows": [row], "total": 1}
+    cached = {
+        "as_of": str(day),
+        "results": dict.fromkeys(["a", "b"], result),
+        "today_ever_rows": {sid: {row["symbol"]: row} for sid in ("a", "b")},
+        "today_ever_matched": {sid: [row["symbol"]] for sid in ("a", "b")},
+    }
+    monkeypatch.setattr(screener_api.strategy_cache, "read_cache", lambda *_: cached)
+    monkeypatch.setattr(screener_api.screener_work, "hard_identity", lambda *_: ())
+    minutes = {
+        "as_of": str(day), "results": {"m1": {"total": 2}, "m2": {"total": 3}},
+        "pending": ["p1", "p2"],
+    }
+    monkeypatch.setattr(
+        screener_api.strategy_run_queue.MANAGER, "minute_summaries", lambda **_: [minutes],
+    )
+    request = _request(tmp_path, {"live": result})
+    args = {"as_of": day, "strategy_ids": "a,m1,p1"}
+    summary = screener_api.get_cached_summary(request, **args)
+    assert set(summary["results"]) == {"a", "m1"}
+    assert summary["today_ever_counts"] == {"a": 1}
+    assert summary["minute_pending"] == ["p1"]
+    full = screener_api.get_cached(request, ext_columns=None, **args)
+    for field in ("results", "today_ever_rows", "today_ever_matched"):
+        assert set(full[field]) == {"a"}
+    detail = screener_api.get_cached_result("a", request, ext_columns=None, **args)
+    assert detail["strategy_ids_by_symbol"] == {"000001.SZ": ["a"]}
+    assert screener_api.get_cached_result("b", request, ext_columns=None, **args)["result"] is None
+    assert screener_api.get_cached_summary(request, strategy_ids="")["results"] == {}
+    # 组内查询不修改共享缓存，切回全部后仍能看到其他策略。
+    assert set(screener_api.get_cached(request, ext_columns=None)["results"]) == {"a", "b", "live"}
+    assert set(cached["today_ever_rows"]) == {"a", "b"}
 
 
 def test_cached_result_returns_only_requested_rows_with_ext_and_strategy_membership(monkeypatch, tmp_path):

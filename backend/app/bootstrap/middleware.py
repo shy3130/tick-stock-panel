@@ -77,7 +77,7 @@ async def auth_middleware(request: Request, call_next):
 
     # ── API Token 通道 (外部调用方; 与密码会话并行, 见 open-platform-plan §4) ──
     if authz.startswith("Bearer "):
-        from app.services import api_gateway
+        from app.services import api_gateway, api_tokens
 
         # 网络门禁先行: 默认仅本机/内网可调 Token 通道 (API_TOKEN_LOCAL_ONLY=0 放开);
         # 先于 evaluate 拦截 → 不消耗限流额度, 公网探测者也拿不到 Token 有效性信号
@@ -87,11 +87,20 @@ async def auth_middleware(request: Request, call_next):
                 status_code=gate["status"],
                 content={"detail": gate["detail"]},
             )
+        # 本机 MCP 必须直连。即使转发的源地址为回环，也不信任代理请求。
+        plaintext = authz[len("Bearer ") :].strip()
+        direct_loopback = False
+        if plaintext.startswith(api_tokens.MCP_TOKEN_PREFIX):
+            direct_loopback = auth_api._is_local_setup(request) and not any(
+                name in {"forwarded", "via", "x-real-ip"} or name.startswith("x-forwarded-")
+                for name in request.headers
+            )
         verdict = api_gateway.evaluate(
             settings.data_dir,
             request.method,
             path,
-            authz[len("Bearer ") :].strip(),
+            plaintext,
+            direct_loopback=direct_loopback,
         )
         if verdict["status"] is not None:
             return JSONResponse(

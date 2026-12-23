@@ -1,0 +1,35 @@
+.assistant-header {
+  container: assistant-header / inline-size;
+}
+
+/* 抽屉可单独调宽，按标题栏的实际可用宽度换行。 */
+@container assistant-header (max-width: 540px) {
+  .assistant-promo {
+    order: 1;
+    flex-basis: 100%;
+  }
+}
+
+/* 轨道两半内容相同，平移一半后无缝接回开头。 */
+@keyframes assistant-promo-marquee {
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
+}
+
+.assistant-promo-track {
+  animation: assistant-promo-marquee 26s linear infinite;
+}
+
+.assistant-promo:is(:hover, :focus-within) .assistant-promo-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-promo-track {
+    animation: none;
+  }
+
+  .assistant-promo-track > [aria-hidden="true"] {
+    display: none;
+  }
+}

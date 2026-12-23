@@ -5,6 +5,7 @@ import io
 import json
 import zipfile
 from datetime import date, timedelta
+from types import SimpleNamespace
 
 import numpy as np
 import polars as pl
@@ -101,6 +102,129 @@ def test_native_presets_and_saved_tdx_formula_evaluate_together():
     assert indicators["saved_tdx"]["syntax"] == "tdx"
     assert indicators["saved_tdx"]["outputs"][0]["values"][-1] == 78.0
     assert len(indicators["saved_tdx"]["drawings"][0]["points"]) == 5
+
+
+def test_external_series_uses_business_day_latest_amount_and_reloads_repaired_partitions(tmp_path):
+    base = tmp_path / "ext_data" / "flows"
+    base.mkdir(parents=True)
+    (base / "config.json").write_text(json.dumps({
+        "id": "flows", "mode": "timeseries", "label": "资金流",
+        "fields": [{"name": "日期"}, {"name": "主力净流入", "dtype": "float"}],
+    }), encoding="utf-8")
+    symbol = "000001.SZ"
+    days = ["2026-01-05", "2026-01-06", "2026-01-07"]
+
+    def write(day, rows):
+        path = base / "timeseries" / f"date={day}"
+        path.mkdir(parents=True, exist_ok=True)
+        pl.DataFrame(rows, schema=["symbol", "日期", "主力净流入"], orient="row").write_parquet(
+            path / "part.parquet"
+        )
+
+    write(days[0], [(symbol, days[0], 20000), (symbol, days[0], 35000),
+                    (symbol, days[0], None), ("000002.SZ", days[0], 80000)])
+    write(days[1], [(symbol, days[0], 40000)])
+    write(days[2], [(symbol, days[2], -15000)])
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    flow = {
+        "id": "custom_flow", "name": "净额",
+        "external_fields": [{"alias": "FLOW", "config_id": "flows", "field": "主力净流入"}],
+        "outputs": [{"key": "NET", "label": "净额", "formula": "FLOW/10000", "style": "histogram"}],
+    }
+    request = charts.EvaluateRequest.model_validate({
+        "symbol": symbol, "timeframe": "daily", "period_code": 5, "definitions": [flow],
+        "rows": [{"time": d, "close": 10} for d in days],
+    })
+    output = charts.evaluate(request, repo)["results"][0]["outputs"][0]
+    assert (output["style"], output["color_mode"]) == ("histogram", "sign")
+    assert output["values"] == [3.5, None, -1.5]
+    assert charts.evaluate(request, repo)["cache_hit"]
+    write(days[1], [(symbol, days[1], 0), ("000002.SZ", days[1], 12000)])
+    updated = charts.evaluate(request, repo)
+    assert not updated["cache_hit"]
+    assert updated["results"][0]["outputs"][0]["values"] == [3.5, 0, -1.5]
+    for timeframe, period in (("daily", 6), ("minute", 0)):
+        other = charts.EvaluateRequest.model_validate({
+            **request.model_dump(), "timeframe": timeframe, "period_code": period,
+            "rows": [{"time": days[0] + (" 10:00:00" if period == 0 else ""), "close": 10}],
+        })
+        assert "仅支持日 K" in charts.evaluate(other, repo)["errors"][0]["message"]
+
+
+def test_external_fields_are_scoped_and_exportable_and_missing_sources_are_isolated(tmp_path):
+    symbol = "000001.SZ"
+    day = "2026-01-06"
+    for table, value, market in (("first", 16, False), ("second", 9, True)):
+        base = tmp_path / "ext_data" / table
+        path = base / "timeseries" / f"date={day}"
+        path.mkdir(parents=True)
+        (base / "config.json").write_text(json.dumps({
+            "id": table, "label": table, "mode": "timeseries", "market_level": market,
+            "fields": [{"name": "数值.1", "dtype": "int"}, {"name": "名称", "dtype": "string"}],
+        }), encoding="utf-8")
+        data = {"数值.1": [value], "名称": ["样本"]}
+        if not market:
+            data["symbol"] = [symbol]
+        pl.DataFrame(data).write_parquet(path / "part.parquet")
+    a = {"config_id": "first", "alias": "EXT1", "field": "数值.1"}
+    b = {**a, "config_id": "second"}
+    definition = {
+        "id": "pair", "name": "两个来源", "invert_scale": True,
+        "external_fields": [a, {**b, "alias": "EXT2"}],
+        "outputs": [{"key": "VALUE", "label": "结果", "formula": "EXT1-EXT2+C"}],
+    }
+    definitions = [
+        definition,
+        {"id": "other", "name": "另一个来源", "syntax": "tdx",
+         "external_fields": [b], "source": "数值:EXT1;"},
+        {**definition, "id": "bad", "external_fields": [a, {**b, "alias": "EXT2", "field": "名称"}]},
+        {**definition, "id": "missing", "external_fields": [a, {**b, "alias": "EXT2", "config_id": "gone"}]},
+    ]
+    request = charts.EvaluateRequest.model_validate({
+        "symbol": symbol, "timeframe": "daily", "definitions": definitions,
+        "rows": [{"time": day, "close": 5}],
+    })
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    result = charts.evaluate(request, repo)
+    assert [o["outputs"][0]["values"] for o in result["results"]] == [[12], [9]]
+    assert [o["invert_scale"] for o in result["results"]] == [True, False]
+    assert [e["id"] for e in result["errors"]] == ["bad", "missing"]
+    assert charts.evaluate(request, repo)["cache_hit"]
+    stored = charts.save_library(charts.LibrarySave(
+        library=ChartLibrary(definitions=request.definitions[:2]), revision=charts.get_library()["revision"],
+    ))
+    package = charts.export_definitions(["pair", "other"], stored["revision"])
+    assert package["definitions"][0]["external_fields"] == definition["external_fields"]
+    assert package["definitions"][0]["invert_scale"]
+    preview = charts.inspect_definitions(json.dumps(package).encode())
+    assert [d["action"] for d in preview["entries"]] == ["reuse", "reuse"]
+
+
+@pytest.mark.parametrize("override", [
+    {"config_id": "../outside"}, {"alias": "c"}, {"alias": "X"}, {"alias": "A+B"},
+])
+def test_external_bindings_reject_unsafe_table_ids_and_name_collisions(override):
+    with pytest.raises(ValueError):
+        ChartIndicator.model_validate({
+            "id": "invalid", "name": "无效",
+            "external_fields": [{"config_id": "sample", "field": "列", "alias": "EXT1", **override}],
+            "outputs": [{"key": "X", "label": "值", "formula": "EXT1"}],
+        })
+
+
+def test_local_variable_does_not_require_an_external_table():
+    result = charts.evaluate(charts.EvaluateRequest.model_validate({
+        "symbol": "000001.SZ", "timeframe": "minute",
+        "rows": [{"time": "2026-01-05 10:00:00", "close": 12.5}],
+        "definitions": [{
+            "id": "saved", "name": "原有表达式", "outputs": [
+                {"key": "EXT1", "label": "中间值", "formula": "C", "hidden": True},
+                {"key": "OUT", "label": "显示", "formula": "EXT1*2"},
+            ],
+        }],
+    }))
+    assert result["errors"] == []
+    assert result["results"][0]["outputs"][1]["values"] == [25]
 
 
 def test_saved_null_and_empty_schemes_do_not_receive_defaults():

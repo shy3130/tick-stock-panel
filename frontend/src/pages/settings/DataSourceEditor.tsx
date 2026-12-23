@@ -661,11 +661,7 @@ function DatasetDetail({
                               className={`${INPUT_CLS} w-full`}
                             />
                           </Field>
-                        </>
-                      )}
-                      {(datasetKey === 'minute' || datasetKey === 'full_minute') && (
-                        <>
-                          <Field label="资产类型参数">
+                          <Field label="资产类型参数（可选）">
                             <input
                               value={cfg.asset_type_param ?? ''}
                               onChange={e => onUpdate({ asset_type_param: e.target.value || null })}
@@ -673,15 +669,17 @@ function DatasetDetail({
                               className={`${INPUT_CLS} w-full`}
                             />
                           </Field>
-                          <Field label="周期参数">
-                            <input
-                              value={cfg.freq_param ?? ''}
-                              onChange={e => onUpdate({ freq_param: e.target.value || null })}
-                              placeholder="period"
-                              className={`${INPUT_CLS} w-full`}
-                            />
-                          </Field>
                         </>
+                      )}
+                      {(datasetKey === 'minute' || datasetKey === 'full_minute') && (
+                        <Field label="周期参数">
+                          <input
+                            value={cfg.freq_param ?? ''}
+                            onChange={e => onUpdate({ freq_param: e.target.value || null })}
+                            placeholder="period"
+                            className={`${INPUT_CLS} w-full`}
+                          />
+                        </Field>
                       )}
                       {datasetKey === 'realtime' && (
                         <div className="col-span-full text-[10px] text-muted/50">

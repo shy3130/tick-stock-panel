@@ -65,6 +65,32 @@ def test_self_check_identifies_only_the_bad_symbol(env):
     assert report["issues"][0]["symbol_count"] == 1
 
 
+@pytest.mark.parametrize("view", ["kline_daily", "kline_enriched"])
+def test_unavailable_repaired_view_remains_blocked_and_resumes_locally(env, monkeypatch, view):
+    from app.services import daily_health
+
+    report = integrity_check.run_check(env.root, asset_types=["stock"])
+    refresh = env.repo.refresh_view
+    with monkeypatch.context() as scoped:
+        scoped.setattr(env.repo, "refresh_view", lambda name, glob: False if name == view else refresh(name, glob))
+        with pytest.raises(RuntimeError, match="视图"):
+            integrity_check.run_repair(env.repo, env.caps, report["id"])
+    daily_health._read.cache_clear()
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(env.root)
+    pending = integrity_check.latest_report(env.root)
+    assert pending["issues"][0]["kind"] == "recompute"
+    assert pending["backup_dir"]
+    final = integrity_check.run_repair(env.repo, env.caps, pending["id"], source_available=False)
+    assert final["status"] == "clean" and "repair_error" not in final
+    assert final["backup_dir"] == pending["backup_dir"]
+    assert env.calls == [([A], BAD_DAY, BAD_DAY, "stock")]
+    assert env.repo.store.db.execute(
+        f"SELECT close FROM {view} WHERE symbol = ? AND date = ?", [A, BAD_DAY],
+    ).fetchone() == (10.0,)
+    daily_health.assert_usable(env.root)
+
+
 def test_repair_fetches_only_bad_symbol_and_day_and_preserves_other_rows(env):
     report = integrity_check.run_check(env.root, asset_types=["stock"])
     next_day = env.root / "kline_daily" / f"date={BAD_DAY + timedelta(days=1)}" / "part.parquet"

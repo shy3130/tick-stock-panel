@@ -5,6 +5,9 @@ from app.services.concept_rotation_analyzer import (
     _build_user_prompt as build_rotation_user_prompt,
 )
 from app.services.financial_analyzer import (
+    _SYSTEM_PROMPT as FINANCIAL_SYSTEM_PROMPT,
+)
+from app.services.financial_analyzer import (
     _build_user_prompt as build_financial_user_prompt,
 )
 from app.services.market_recap import (
@@ -60,3 +63,8 @@ def test_empty_focus_does_not_add_focus_section() -> None:
     ]
 
     assert all("用户关注重点" not in prompt for prompt in prompts)
+
+
+def test_financial_system_prompt_avoids_rating_and_keeps_disclaimer() -> None:
+    assert "综合评级" not in FINANCIAL_SYSTEM_PROMPT
+    assert "不构成任何投资建议或买卖指令" in FINANCIAL_SYSTEM_PROMPT

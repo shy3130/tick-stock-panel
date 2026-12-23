@@ -16,9 +16,9 @@ test('selects and saves the factor profile independently from daily bars', async
   const initial: CustomSourceConfig = {
     name: 'dividends', display_name: '事件源', auth: { type: 'none' },
     datasets: {
-      daily: { url: '/bars', method: 'GET', response_path: 'rows', field_map: {},
+      daily: { url: '/bars', method: 'GET', response_path: 'rows', field_map: {}, asset_type_param: 'kind',
         research_profile: 'cn.equity.regular.raw.lot100.v1' },
-      adj_factor: { url: '/events', method: 'GET', response_path: 'rows',
+      adj_factor: { url: '/events', method: 'GET', response_path: 'rows', asset_type_param: 'asset',
         field_map: { code: 'symbol', date: 'trade_date', ratio: 'ex_factor', status: 'event_status' } },
     },
   }

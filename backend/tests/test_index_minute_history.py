@@ -102,6 +102,7 @@ def test_cache_ttl_and_provider_switch(context, monkeypatch):
     clock = [100.0]
     monkeypatch.setattr(indices.time, "monotonic", lambda: clock[0])
     day = date(2026, 9, 11)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.cn_today", lambda: day)
     first = indices.get_index_minute(request, symbol="000001.SH", trade_date=day)
     assert indices.get_index_minute(request, symbol="000001.SH", trade_date=day) == first
     assert fetch.call_count == 1
@@ -198,7 +199,7 @@ def test_history_preserves_native_permissions_and_requested_window(context, monk
     client = MagicMock()
     client.klines.batch.return_value = []
     get_client = MagicMock(return_value=client)
-    monkeypatch.setattr(indices.kline_sync, "get_client", get_client)
+    monkeypatch.setattr("app.data_providers.tickflow_provider.get_minute_client", get_client)
     day = date(2026, 9, 11)
     first = indices.get_index_minute(request, symbol="000001.SH", trade_date=day)
     assert first["rows"] == []

@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import html
 import logging
@@ -32,6 +33,89 @@ _APP_NAME = "TSP"
 _BASE_PORT = 3018
 _PORT_PROBE_RANGE = 50  # 从 3018 起最多试 50 个端口
 _instance_lock: BinaryIO | None = None
+_runtime_lock = threading.Lock()
+_active_server: object | None = None
+_active_window: object | None = None
+_handoff_action: str | None = None  # "migrate" | "relaunch" | None
+
+
+def is_desktop_runtime() -> bool:
+    """Return True when running inside the pywebview desktop host."""
+    with _runtime_lock:
+        return _active_window is not None or bool(getattr(sys, "frozen", False))
+
+
+def request_desktop_restart(action: str = "relaunch") -> bool:
+    """Trigger graceful desktop shutdown followed by offline migration or relaunch."""
+    global _handoff_action
+    if action not in ("migrate", "relaunch"):
+        raise ValueError(f"unsupported desktop handoff action: {action}")
+    with _runtime_lock:
+        window = _active_window
+        if window is None:
+            return False
+        _handoff_action = action
+
+    def _close_later() -> None:
+        time.sleep(0.25)
+        try:
+            window.destroy()  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("关闭桌面窗口触发重启失败: %s", exc)
+
+    threading.Thread(target=_close_later, daemon=True, name="desktop-handoff").start()
+    return True
+
+
+def consume_handoff_action() -> str | None:
+    global _handoff_action
+    with _runtime_lock:
+        action, _handoff_action = _handoff_action, None
+    return action
+
+
+class _DesktopJsApi:
+    """Thin pywebview JS bridge for native folder picker and OS file explorer."""
+
+    def is_desktop(self) -> bool:
+        return True
+
+    def pick_data_directory(self, initial_dir: str = "") -> str | None:
+        import webview  # type: ignore[import-not-found]
+
+        with _runtime_lock:
+            window = _active_window
+        if window is None:
+            return None
+        kwargs: dict[str, object] = {}
+        if initial_dir:
+            from pathlib import Path
+
+            p = Path(initial_dir).expanduser()
+            if p.is_dir():
+                kwargs["directory"] = str(p)
+        selected = window.create_file_dialog(webview.FOLDER_DIALOG, **kwargs)  # type: ignore[attr-defined]
+        if not selected:
+            return None
+        return selected if isinstance(selected, str) else str(selected[0])
+
+    def open_directory(self, path_text: str) -> bool:
+        import subprocess
+        from pathlib import Path
+
+        target = Path(path_text).expanduser()
+        if not target.is_dir():
+            return False
+        try:
+            if sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            elif os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+            return True
+        except OSError:
+            return False
 
 
 def _failed_html(reason: str | None = None) -> str:
@@ -316,6 +400,9 @@ def _run_uvmicorn(listener: socket.socket, ready_event: threading.Event) -> None
         log_config=None,
     )
     server = uvicorn.Server(config)
+    with _runtime_lock:
+        global _active_server
+        _active_server = server
 
     # 线程结束时通知主线程 (无论正常退出还是异常)
     def _signal_done(*exc):
@@ -330,6 +417,9 @@ def _run_uvmicorn(listener: socket.socket, ready_event: threading.Event) -> None
         # 真正的崩溃原因 (如某个原生库加载失败 / 缺 hidden import) 永远看不到。
         logger.exception("uvicorn 后端启动/运行失败")
     finally:
+        with _runtime_lock:
+            if _active_server is server:
+                _active_server = None
         ready_event.set()
 
 
@@ -382,12 +472,21 @@ def _open_window(url: str) -> None:
         min_size=(1024, 700),
         # 桌面版固定单窗口, 禁用外部浏览器跳转
         confirm_close=False,
+        js_api=_DesktopJsApi(),
     )
-    # 继承隐藏启动标志时首次显示可能被抑制, GUI 就绪后再显式显示 (同失败页)。
-    webview.start(
-        lambda: window.show(), debug=False,
-        private_mode=False, storage_path=str(storage_path),
-    )
+    with _runtime_lock:
+        global _active_window
+        _active_window = window
+    try:
+        # 继承隐藏启动标志时首次显示可能被抑制, GUI 就绪后再显式显示 (同失败页)。
+        webview.start(
+            lambda: window.show(), debug=False,
+            private_mode=False, storage_path=str(storage_path),
+        )
+    finally:
+        with _runtime_lock:
+            if _active_window is window:
+                _active_window = None
 
 
 def _open_static_window(html_text: str) -> None:
@@ -471,12 +570,27 @@ def main() -> int:
             _open_static_window(_failed_html(reason))
             return 1
 
+        if getattr(sys, "frozen", False) and not os.environ.get("DATA_DIR", "").strip():
+            from app.services.storage_bootstrap import confirm_desktop_start
+
+            confirm_desktop_start(logical_root(settings.data_dir))
         url = f"http://127.0.0.1:{port}"
         logger.info("打开桌面窗口: %s", url)
         _open_window(url)
 
-        # 窗口关闭后, 进程退出 (daemon 线程会被回收)
-        logger.info("窗口已关闭, 桌面版退出")
+        # 窗口关闭后先优雅停服并释放数据目录日志/锁句柄，保证迁移或退出时无文件占用
+        logger.info("窗口已关闭, 正在优雅停止后端服务…")
+        with _runtime_lock:
+            server = _active_server
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.should_exit = True  # type: ignore[attr-defined]
+        server_thread.join(timeout=15.0)
+        if server_thread.is_alive():
+            logger.warning("后端服务未在 15 秒内完全退出")
+        from app.logfile import detach_rotating_logs
+
+        detach_rotating_logs()
         return 0
     except KeyboardInterrupt:
         return 0
@@ -494,19 +608,88 @@ def main() -> int:
             _release_single_instance()
 
 
-if __name__ == "__main__":
+def _parse_wait_pid(argv: list[str]) -> int | None:
+    if "--wait-pid" not in argv:
+        return None
+    idx = argv.index("--wait-pid")
+    if idx + 1 >= len(argv):
+        return None
+    try:
+        return int(argv[idx + 1])
+    except ValueError:
+        return None
+
+
+def _entrypoint() -> None:
     import multiprocessing
     import sqlite3
 
+    # 离线迁移与断盘恢复必须在挂载 DesktopStore / 导入 app.main 之前拦截，
+    # 避免提前打开/创建旧目录或未挂载外置盘的句柄与锁。
+    if "--apply-data-migration" in sys.argv[1:]:
+        _guard_streams()
+        from app.desktop_storage_ui import run_offline_migration_gui
+
+        sys.exit(run_offline_migration_gui(wait_pid=_parse_wait_pid(sys.argv[1:])))
+
+    wait_pid = _parse_wait_pid(sys.argv[1:])
+    if wait_pid:
+        from app.desktop_storage_ui import wait_for_pid_exit
+
+        if not wait_for_pid_exit(wait_pid, timeout_s=15.0):
+            sys.exit(1)
+
     if getattr(sys, "frozen", False):
+        # 跳过子进程资源跟踪器与 --engine CLI，其余正常 GUI 启动先检查绑定目录状态。
+        from multiprocessing.spawn import is_forking
+
+        if sys.argv[1:2] != ["--engine"] and sys.argv[-2:-1] != ["-c"] and not is_forking(sys.argv):
+            _guard_streams()
+            from app.desktop_storage_ui import (
+                ensure_desktop_storage_ready,
+                run_offline_migration_gui,
+            )
+
+            decision, code = ensure_desktop_storage_ready()
+            if decision == "migrate":
+                sys.exit(run_offline_migration_gui())
+            if decision != "proceed":
+                sys.exit(code)
+
         from app.desktop_engines.launcher import launch
 
         try:
-            sys.exit(launch(main))
+            exit_code = launch(main)
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
             if len(sys.argv) == 1:
                 _show_crash("TSP 引擎启动失败", f"{exc}\n\n可使用 TSP --engine status 检查当前组合。")
                 sys.exit(1)
             raise
+        action = consume_handoff_action()
+        if action in ("migrate", "relaunch"):
+            from app.desktop_storage_ui import spawn_detached_desktop
+
+            extra = ["--wait-pid", str(os.getpid())]
+            if action == "migrate":
+                extra = ["--apply-data-migration", *extra]
+            spawn_detached_desktop(extra)
+        sys.exit(exit_code)
     multiprocessing.freeze_support()
-    sys.exit(main())
+    exit_code = main()
+    action = consume_handoff_action()
+    if action in ("migrate", "relaunch"):
+        from app.desktop_storage_ui import spawn_detached_desktop
+
+        extra = ["--wait-pid", str(os.getpid())]
+        if action == "migrate":
+            extra = ["--apply-data-migration", *extra]
+        spawn_detached_desktop(extra)
+    sys.exit(exit_code)
+
+
+if __name__ == "__main__":
+    # PyInstaller executes this file as __main__. The HTTP handlers import app.desktop.
+    # Run the host on that same module so window and handoff state are shared.
+    from app.desktop import _entrypoint as run_desktop
+
+    run_desktop()

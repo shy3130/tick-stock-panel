@@ -41,6 +41,7 @@ from app.price_limits import (
     polars_is_risk_warning_name,
     polars_limit_price,
     polars_price_limit_pct,
+    polars_tick_scale,
 )
 from app.share_capital import apply_historical_float_shares, load_share_history
 
@@ -202,8 +203,8 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "rsi_14":                  "14日相对强弱指标",
     "rsi_24":                  "24日相对强弱指标",
     # ── 涨跌停判定价 (bool 信号列已迁移为自定义信号定义, 见 user_data/custom_signals) ──
-    "limit_up_price":         "涨停判定价 (生效价-0.005容差; raw_close>=即涨停)",
-    "limit_down_price":       "跌停判定价 (生效价+0.005容差; raw_close<=即跌停)",
+    "limit_up_price":         "涨停判定价 (生效价减半个报价单位; raw_close>=即涨停)",
+    "limit_down_price":       "跌停判定价 (生效价加半个报价单位; raw_close<=即跌停)",
     # ── JOIN 列 (由 repository 从 instruments 表补充) ───
     "name":                    "股票名称 (来自 instruments)",
     "total_shares":            "总股本 (来自 instruments)",
@@ -603,7 +604,7 @@ def compute_indicators(
 # 硬编码任何信号布尔表达式 —— 依赖关系见 get_signal_dependencies()。
 
 # compute_limit_signals 的可请求输出 (涨跌停判定价 + 连板状态 + 换手率)。
-# 涨跌停判定价 = 交易所生效价 ∓0.005 容差 (raw_close >= limit_up_price 即涨停),
+# 涨跌停判定价 = 交易所生效价 ∓半个报价单位 (raw_close >= limit_up_price 即涨停),
 # 供迁移后的 signal_limit_* 自定义信号条件引用。
 LIMIT_SIGNAL_OUTPUTS: frozenset[str] = frozenset({
     "limit_up_price",
@@ -728,7 +729,7 @@ def compute_limit_signals(
     """计算涨跌停判定价与连板状态 (信号布尔列由自定义信号定义注入)。
 
     产出:
-      limit_up_price / limit_down_price  涨跌停判定价 (生效价∓0.005 容差;
+      limit_up_price / limit_down_price  涨跌停判定价 (生效价∓半个报价单位;
                                          raw_close >= limit_up_price 即涨停;
                                          无涨跌幅限制日为 null)
       consecutive_limit_ups / consecutive_limit_downs  连板数
@@ -844,13 +845,13 @@ def compute_limit_signals(
 
     # 理论涨停价 = prev_close × (1 + limit_pct)  整数算术，避免浮点误差
     df = df.with_columns(
-        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=True)
+        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=True, scale=polars_tick_scale())
         .alias("_theoretical_limit_up")
     )
 
     # 理论跌停价 = prev_close × (1 - limit_pct)
     df = df.with_columns(
-        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=False)
+        polars_limit_price(pl.col("_prev_raw_close"), pl.col("_limit_pct"), up=False, scale=polars_tick_scale())
         .alias("_theoretical_limit_down")
     )
 
@@ -911,7 +912,7 @@ def compute_limit_signals(
         no_price_limit.fill_null(False).alias("_no_price_limit")
     )
     if need_price_limits:
-        # 涨跌停判定价 (含 0.005 交易所容差): raw_close >= limit_up_price 即涨停。
+        # 涨跌停判定价 (含半个报价单位容差): raw_close >= limit_up_price 即涨停。
         # 无涨跌幅限制日 / 昨收缺失 → null (引用它的信号条件为 null, 下游按未命中处理)。
         _prev_ok = (
             pl.col("_prev_raw_close").is_not_null() & (pl.col("_prev_raw_close") > 0)
@@ -919,11 +920,11 @@ def compute_limit_signals(
         df = df.with_columns(
             pl.when(pl.col("_no_price_limit") | ~_prev_ok)
               .then(None)
-              .otherwise(effective_limit_up - 0.005)
+              .otherwise(effective_limit_up - 0.5 / polars_tick_scale())
               .alias("limit_up_price"),
             pl.when(pl.col("_no_price_limit") | ~_prev_ok)
               .then(None)
-              .otherwise(effective_limit_down + 0.005)
+              .otherwise(effective_limit_down + 0.5 / polars_tick_scale())
               .alias("limit_down_price"),
         )
 
@@ -1515,7 +1516,7 @@ def _compute_storage_batches(
 
 def recompute_daily_symbols(
     repo, asset_type: str, *, start: date, symbols: list[str] | None,
-    on_batch_done: Callable[[int, int], None] | None = None,
+    on_batch_done: Callable[[int, int], None] | None = None, preserve_missing: bool = False,
 ) -> int:
     """修补后按股票重算: 输入使用完整本地原始历史, 只发布 start 起的受影响行。
 
@@ -1529,11 +1530,36 @@ def recompute_daily_symbols(
     files = repo.daily_repair_files(asset_type)
     if not files:
         raise ValueError("没有可用于重算的原始日K")
+
+    def register_defects(issues):
+        if not issues:
+            return
+        daily_health.record_issues(root, issues)
+        first = issues[0]
+        codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
+        raise data_integrity.HistoricalDataError(
+            f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
+            f"（{codes}：{first.reason}），未发布指标。"
+            "已登记待处理项，请到 数据→自检/修补 处理后重试", issues,
+        )
+
+    def collect_history(scan: pl.LazyFrame) -> pl.DataFrame:
+        try:
+            return scan.collect(engine="streaming")
+        except (OSError, pl.exceptions.PolarsError):
+            register_defects(data_integrity.inspect_unreadable_history(root, daily_dirname(asset_type), files))
+            raise
+
     raw_scan = scan_daily_parquet(files, glob=False, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-    selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
+    selected = sorted(set(symbols)) if symbols is not None else collect_history(raw_scan.select("symbol").unique())["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
-    factors = _load_factors(root / ("adj_factor_etf" if asset_type == "etf" else "adj_factor") / "all.parquet") if asset_type != "index" else pl.DataFrame()
+    if asset_type == "etf":
+        from app.services import etf_adjustment
+
+        factors = etf_adjustment.load_factors(root)
+    else:
+        factors = _load_factors(root / "adj_factor" / "all.parquet") if asset_type != "index" else pl.DataFrame()
     instruments = repo.get_instruments_asset("stock") if asset_type == "stock" else pl.DataFrame()
     shares = load_share_history(root) if asset_type == "stock" else pl.DataFrame()
     batch_size = max(1, min(preferences.get_enriched_batch_size(), 200))
@@ -1544,19 +1570,10 @@ def recompute_daily_symbols(
     try:
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
-            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            raw = collect_history(raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]))
             bad = data_integrity.invalid_daily_rows(raw)
             if not bad.is_empty():
-                issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
-                daily_health.record_issues(root, issues)
-                if issues:
-                    first = issues[0]
-                    codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
-                    raise ValueError(
-                        f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
-                        f"（{codes}：{first.reason}）, 未发布指标。"
-                        "已加入自检报告，请到 数据→自检/修补 处理后重试"
-                    )
+                register_defects(data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad))
                 raise ValueError("原始日K未通过校验或在检查期间发生变化，请重新自检或完成当日日K同步后重试，未发布指标")
             enriched = compute_enriched(
                 raw,
@@ -1565,7 +1582,11 @@ def recompute_daily_symbols(
                 historical_shares=shares.filter(pl.col("symbol").is_in(batch)) if not shares.is_empty() else shares,
             )
             output = _select_storage_cols(enriched.filter(pl.col("date") >= start))
-            written += repo.replace_enriched_rows(asset_type, output, start=start, symbols=batch, publication=publication)
+            if asset_type == "etf":
+                output = etf_adjustment.retain_adjusted_prices(root, output, factors)
+            written += repo.replace_enriched_rows(
+                asset_type, output, start=start, symbols=batch, publication=publication, preserve_missing=preserve_missing,
+            )
             publication.heartbeat()
             if on_batch_done:
                 on_batch_done(offset // batch_size + 1, total)
@@ -1574,7 +1595,8 @@ def recompute_daily_symbols(
         publication.abandon()
         raise
     table = enriched_dirname(asset_type)
-    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
+    if not repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table)):
+        raise RuntimeError(f"{daily_health.ASSET_LABELS[asset_type]}指标视图刷新失败，请检查数据目录后继续重算")
     repo.invalidate_enriched_asset(asset_type)
     return written
 
@@ -2405,8 +2427,8 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
         is_risk_warning,
     ).alias("_limit_pct")
 
-    limit_up_price = polars_limit_price(prev_raw, limit_pct, up=True)
-    limit_down_price = polars_limit_price(prev_raw, limit_pct, up=False)
+    limit_up_price = polars_limit_price(prev_raw, limit_pct, up=True, scale=polars_tick_scale())
+    limit_down_price = polars_limit_price(prev_raw, limit_pct, up=False, scale=polars_tick_scale())
 
     # 生效涨跌停价: 维表日期与行情日期一致时优先使用交易所权威值;
     # 维表过期或价格缺失时回退自算理论价。旧版无 as_of 维表保持兼容。
@@ -2464,15 +2486,15 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     up_ok = valid_prev_raw | has_authoritative_up
     down_ok = valid_prev_raw | has_authoritative_down
 
-    # 涨跌停判定价 (含 0.005 交易所容差): raw_close >= limit_up_price 即涨停。
+    # 涨跌停判定价 (含半个报价单位容差): raw_close >= limit_up_price 即涨停。
     # 无涨跌幅限制日 / 昨收与权威价均缺失 → null; 引用它的自定义信号
     # (signal_limit_* 等) 由 compute_enriched_today 末尾按定义注入。
     df = df.with_columns([
         pl.when(no_price_limit | ~up_ok).then(None)
-          .otherwise(effective_limit_up - 0.005)
+          .otherwise(effective_limit_up - 0.5 / polars_tick_scale())
           .alias("limit_up_price"),
         pl.when(no_price_limit | ~down_ok).then(None)
-          .otherwise(effective_limit_down + 0.005)
+          .otherwise(effective_limit_down + 0.5 / polars_tick_scale())
           .alias("limit_down_price"),
     ])
 
