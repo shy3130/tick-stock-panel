@@ -201,7 +201,7 @@ class EntryInputData:
                         except ValueError:
                             continue
                         if (lower <= day <= end and (covered is None or not covered[0] <= day <= covered[1])
-                                and next(partition.glob("*.parquet"), None)):
+                                and next((p for p in partition.glob("*.parquet") if not p.name.startswith(".")), None)):
                             rows[day] = datetime.combine(day, time(15), tzinfo=CN_TZ).astimezone(UTC)
             return pl.DataFrame(
                 sorted(rows.items()), schema={"date": pl.Date, "decision_at": pl.Datetime("us", "UTC")},

@@ -93,24 +93,74 @@ def _apply_backup(request: Request, data: bytes, allow_overwrite: bool, categori
         )
     except config_backup.ConfigBackupError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    reload_backup_states(request, result.get("reload_hints") or {})
+    imported_categories = {
+        str(cat["key"])
+        for cat in result.get("categories") or ()
+        if isinstance(cat, dict) and cat.get("imported", 0) > 0
+    }
+    reload_backup_states(
+        request,
+        result.get("reload_hints") or {},
+        imported_categories=imported_categories,
+    )
     return result
 
 
-def reload_backup_states(request: Request, hints: dict) -> None:
-    """按导入结果刷新进程内状态 (与 monitor_rules API 的 _sync_engine 同模式)。"""
-    if hints.get("custom_signals"):
+def reload_backup_states(
+    request: Request,
+    hints: dict,
+    *,
+    imported_categories: set[str] | None = None,
+) -> None:
+    """按导入结果刷新进程内状态 (因子/扩展表 → 信号/缓存 → 策略引擎 → 监控/数据源)。"""
+    cats = imported_categories or set()
+    repo = getattr(request.app.state, "repo", None)
+    store = getattr(repo, "store", None) if repo is not None else None
+    data_dir = getattr(store, "data_dir", None)
+    if data_dir is None:
+        from app.config import settings
+
+        data_dir = settings.data_dir
+
+    factors_or_ext_changed = bool(
+        hints.get("custom_factors")
+        or hints.get("ext_data")
+        or "custom_factors" in cats
+        or "ext_data" in cats
+    )
+    if factors_or_ext_changed:
+        from app.factors.store import reload_runtime_registry
+
+        reload_runtime_registry(data_dir)
+        if hints.get("ext_data") or "ext_data" in cats:
+            pull_scheduler = getattr(request.app.state, "pull_scheduler", None)
+            if pull_scheduler is not None and hasattr(pull_scheduler, "refresh"):
+                pull_scheduler.refresh(data_dir)
+
+    needs_resource_refresh = bool(
+        hints.get("custom_signals")
+        or hints.get("strategies")
+        or factors_or_ext_changed
+        or "strategy_overrides" in cats
+    )
+    if needs_resource_refresh:
         from app.api.definitions import refresh_resource_state
 
         refresh_resource_state(request)
-    if hints.get("strategies"):
+
+    if (
+        hints.get("strategies")
+        or hints.get("custom_signals")
+        or factors_or_ext_changed
+        or "strategy_overrides" in cats
+    ):
         engine = getattr(request.app.state, "strategy_engine", None)
         if engine is not None:
             engine.reload()
     if hints.get("monitor_rules"):
         monitor_engine = getattr(request.app.state, "monitor_engine", None)
         if monitor_engine is not None:
-            rules = monitor_rules.load_all(request.app.state.repo.store.data_dir)
+            rules = monitor_rules.load_all(data_dir)
             monitor_engine.set_rules(rules)
     if hints.get("data_sources"):
         custom_loader.load_all()

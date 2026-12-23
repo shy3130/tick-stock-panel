@@ -71,6 +71,8 @@ def load_all(path: Path | None = None, *, include_plugins: bool = True) -> None:
     base = path or data_sources_dir()
     base.mkdir(parents=True, exist_ok=True)
     for file in sorted([*base.glob("*.yaml"), *base.glob("*.yml")]):
+        if file.name.startswith("."):
+            continue
         try:
             config = load_config(file)
             provider = GenericHTTPProvider(config)

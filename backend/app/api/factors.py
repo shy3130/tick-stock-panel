@@ -411,6 +411,8 @@ def _find_references(data_dir, factor_id: str) -> list[str]:
     strategies_dir = data_dir / "strategies"
     if strategies_dir.is_dir():
         for file in strategies_dir.glob("*.json"):
+            if file.name.startswith("."):
+                continue
             try:
                 text = file.read_text(encoding="utf-8")
             except OSError:

@@ -549,8 +549,23 @@ def _token_from_env(name: str | None) -> str | None:
     token = os.getenv(name)
     if token:
         return token
-    candidates = [settings.data_dir.parent / ".env", Path.cwd() / ".env", Path.cwd().parent / ".env"]
-    env_path = next((path for path in candidates if path.exists()), None)
+    from app import config as _cfg
+
+    raw_candidates = [
+        _cfg._ENV_FILE,
+        _cfg._PROJECT_ROOT / ".env",
+        settings.data_dir.parent / ".env",
+        Path.cwd() / ".env",
+        Path.cwd().parent / ".env",
+    ]
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for path in raw_candidates:
+        resolved = path.expanduser()
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+    env_path = next((path for path in candidates if path.is_file()), None)
     if env_path is None:
         return None
     try:

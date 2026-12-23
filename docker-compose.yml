@@ -24,7 +24,9 @@ services:
       # 将主机 Codex Desktop 的 loopback local-access 端点映射到 Docker host gateway。
       - CODEX_DOCKER_HOST=host.docker.internal
     volumes:
-      - ./data:/app/data
+      # 宿主机数据目录默认使用 ./data；迁到外置/其他硬盘时可在 .env 中设置
+      # HOST_DATA_DIR=/path/to/your/data，容器内固定挂载到 /app/data。
+      - ${HOST_DATA_DIR:-./data}:/app/data
       - ./tiers.yaml:/app/tiers.yaml:ro
       # 保留原始 dotenv 值供首次密码初始化读取，避免 Compose 展开密码中的 $VAR。
       - ./.env:/app/.env:ro

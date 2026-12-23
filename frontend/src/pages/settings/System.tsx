@@ -27,6 +27,7 @@ import {
 } from '@/lib/voiceBroadcast'
 import { loadStockExternalTemplate, saveStockExternalTemplate } from '@/lib/stock-external-link'
 import { ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, getPageZoom, setPageZoom } from '@/lib/pageZoom'
+import { DataDirCard } from './DataDirCard'
 
 // 回测 worker RSS 内存上限 (GiB) 界面范围; 与后端 BacktestWorkerRssLimitIn 校验一致
 const BACKTEST_RSS_LIMIT_GIB_MIN = 0
@@ -673,6 +674,7 @@ export function SettingsSystemPanel() {
         <ExtensionSlot name="settings.system.section" context={{}} compact />
       </section>
 
+      <DataDirCard />
       <UpgradeGuardCard />
     </>
   )
