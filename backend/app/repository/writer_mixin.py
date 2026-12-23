@@ -20,12 +20,11 @@ class WriterMixin:
         self._write_daily_partition(df, "kline_daily")
 
     def append_enriched(self, df: pl.DataFrame) -> None:
-        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
+        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 18 列存储列。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_daily_enriched")
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
@@ -38,9 +37,8 @@ class WriterMixin:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_index_enriched")
 
     def append_etf_daily(self, df: pl.DataFrame) -> None:
@@ -53,9 +51,8 @@ class WriterMixin:
         """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_etf_enriched")
 
     def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
@@ -308,7 +305,7 @@ class WriterMixin:
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
         """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。
 
-        内存缓存保留完整指标列供各服务使用，磁盘仅写入 14 列存储列。
+        内存缓存保留完整指标列供各服务使用，磁盘仅写入 18 列存储列。
         """
         self.flush_live_enriched_asset("stock", df)
 
@@ -337,9 +334,8 @@ class WriterMixin:
         if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
             return
 
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols).sort(["symbol"])
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df).sort(["symbol"])
         base = self.store.data_dir / enriched_dirname(asset_type)
         dt = df["date"][0]
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
