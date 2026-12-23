@@ -282,3 +282,94 @@ def test_mixed_legacy_and_patched_partitions_read_18_cols_and_compute_batch(tmp_
     assert "dividend_yield" in batch.columns
     patched = batch.filter(pl.col("date") == datetime.date(2026, 3, 31))
     assert patched["dividend_yield"][0] == 3.0
+
+
+# ---------- 发布流程: 补列写入换 generation + 每日管道顺序 (评审 2026-12-22 P1) ----------
+
+def test_backfill_bumps_enriched_generation(tmp_path):
+    """补列落盘后 enriched generation 换新 (读端按代缓存/快照失效), 跳过时不空转。"""
+    from app.enriched_generation import get_enriched_generation
+
+    _write_inputs(tmp_path)
+    _write_enriched(tmp_path, "2026-03-31")
+    before = get_enriched_generation(tmp_path)
+
+    result = dv.backfill_dividend_factors(tmp_path)
+
+    after = get_enriched_generation(tmp_path)
+    assert result["updated"] == 1
+    assert result["generation"] == after
+    assert after != before
+
+    # 全部跳过 (无 LTM 分红事件) → 不写盘也不动版本
+    noop_dir = tmp_path / "noop"
+    _write_inputs(noop_dir)
+    _write_enriched(noop_dir, "2024-01-02")
+    gen = get_enriched_generation(noop_dir)
+    noop = dv.backfill_dividend_factors(noop_dir)
+    assert noop["updated"] == 0
+    assert noop["generation"] is None
+    assert get_enriched_generation(noop_dir) == gen
+
+
+def test_apply_dividend_factors_bumps_enriched_generation(tmp_path):
+    """只补最新分区的入口同样按发布处理, 落盘后换新 generation。"""
+    from app.enriched_generation import get_enriched_generation
+
+    _write_inputs(tmp_path)
+    _write_enriched(tmp_path, "2026-03-31")
+    before = get_enriched_generation(tmp_path)
+
+    assert dv.apply_dividend_factors(tmp_path) == 1
+    assert get_enriched_generation(tmp_path) != before
+
+
+def test_daily_pipeline_backfills_dividend_before_refresh_and_invalidate(tmp_path, monkeypatch):
+    """Step 2.0.5 顺序: 先补列落盘, 再刷新 enriched 视图 / 换版本 / 失效缓存。
+
+    旧顺序先刷新视图与失效缓存再补列, 补列结果对按代缓存不可见, 且 generation
+    停在补列前 (评审 2026-12-22 P1)。
+    """
+    from app.jobs import daily_pipeline
+    from app.services import data_integrity, preferences
+    from app.tickflow.capabilities import CapabilitySet
+
+    monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "pipeline_pull_a_share": False, "pipeline_pull_etf": False,
+        "pipeline_regime_enabled": False, "minute_sync_enabled": False,
+        "adj_factor_provider": "tickflow",
+    })
+    monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_: 0)
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_: [])
+    monkeypatch.setattr(daily_pipeline, "_refresh_views", lambda *_: None)
+    monkeypatch.setattr(daily_pipeline, "_refresh_instruments_view", lambda *_: None)
+    monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_, **__: [])
+
+    events: list[str] = []
+    monkeypatch.setattr(
+        daily_pipeline, "_invalidate",
+        lambda table=None: events.append(f"invalidate:{table}"),
+    )
+    monkeypatch.setattr(
+        daily_pipeline, "_refresh_single_view",
+        lambda repo, name: events.append(f"view:{name}"),
+    )
+
+    def fake_backfill(data_dir, on_progress=None):
+        events.append("backfill")
+        return {"partitions": 1, "updated": 1, "skipped": 0, "generation": "gen-1"}
+
+    monkeypatch.setattr(dv, "backfill_dividend_factors", fake_backfill)
+
+    repo = SimpleNamespace(
+        store=SimpleNamespace(data_dir=tmp_path),
+        latest_daily_date=lambda: datetime.date(2026, 9, 28),
+        invalidate_enriched_asset=lambda asset: events.append(f"cache:{asset}"),
+    )
+    daily_pipeline.run_now(repo, CapabilitySet(set()))
+
+    backfill_at = events.index("backfill")
+    assert events.index("view:kline_enriched") > backfill_at
+    assert events.index("invalidate:enriched") > backfill_at
+    assert events.index("cache:stock") > backfill_at

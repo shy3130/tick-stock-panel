@@ -8,11 +8,22 @@
 import datetime
 import logging
 import os
+import time
 from pathlib import Path
 
 import polars as pl
 
+from app.enriched_generation import (
+    EnrichedGenerationUnavailableError,
+    bump_enriched_generation,
+)
+
 logger = logging.getLogger(__name__)
+
+# 补列/回填落盘后换新 enriched generation 的重试上限: 命中并发发布(publishing)
+# 时短暂让出, 有限次后放弃 —— 数据已原子落盘, 下一轮发布会换新 generation。
+_BUMP_ATTEMPTS = 3
+_BUMP_BACKOFF_S = 0.5
 
 
 def load_dividend_events(data_dir: Path) -> pl.DataFrame:
@@ -170,11 +181,40 @@ def _attach_columns(df: pl.DataFrame, metrics: pl.DataFrame, eps: pl.DataFrame) 
     ]).drop(["_psd_ltm", "_div_count", "basic_eps"])
 
 
+def _storage_frame(df: pl.DataFrame) -> pl.DataFrame:
+    """按 enriched 标准存储列裁剪 (写入方统一列集: 分红因子列缺则补 null)。
+
+    延迟导入: app.indicators.pipeline 是重模块, 只有落盘时才需要。
+    """
+    from app.indicators.pipeline import _select_storage_cols
+
+    return _select_storage_cols(df)
+
+
 def _write_partition(df: pl.DataFrame, target: Path) -> None:
-    """原子覆盖写单个分区 parquet。"""
+    """原子覆盖写单个分区 parquet (列集统一为标准存储列)。"""
     tmp = target.with_name(target.name + ".tmp")
-    df.write_parquet(tmp)
+    _storage_frame(df).write_parquet(tmp)
     os.replace(tmp, target)
+
+
+def _bump_generation(data_dir: Path) -> str | None:
+    """落盘成功后换新 enriched generation, 让按代缓存/快照失效。
+
+    bump 要求发布标记处于 ready 态: 实时行情发布占用期间 (publishing) 会抛
+    EnrichedGenerationUnavailableError, 这里有限次退避重试后放弃并返回 None
+    —— 数据已原子落盘, 下一次发布会换新 generation 自然失效缓存, 不能因为
+    版本号没换成而把已完成的补列当失败。
+    """
+    for attempt in range(1, _BUMP_ATTEMPTS + 1):
+        try:
+            return bump_enriched_generation(data_dir, "stock")
+        except EnrichedGenerationUnavailableError as e:
+            if attempt >= _BUMP_ATTEMPTS:
+                logger.warning("分红因子落盘后未能更新 enriched generation (%s), 由下一轮发布刷新", e)
+                return None
+            time.sleep(_BUMP_BACKOFF_S)
+    return None
 
 
 def apply_dividend_factors(data_dir: Path) -> int:
@@ -182,6 +222,8 @@ def apply_dividend_factors(data_dir: Path) -> int:
 
     分红事件与年报 EPS 都按该分区的**交易日**截取, 而不是运行当天 —— 否则
     历史回填会把之后才除权的分红、之后才公告的年报算进当天。
+
+    落盘后换新 enriched generation (发布语义), 读端按代缓存随之失效。
     """
     enriched_dir = data_dir / "kline_daily_enriched"
     parts = sorted(enriched_dir.glob("date=*/part.parquet"))
@@ -200,6 +242,7 @@ def apply_dividend_factors(data_dir: Path) -> int:
     df = _attach_columns(df, metrics, eps)
 
     _write_partition(df, latest)
+    _bump_generation(data_dir)
     logger.info("dividend factors: %d 行补列 (%s)", df.height, latest)
     return df.height
 
@@ -217,15 +260,22 @@ def backfill_dividend_factors(data_dir: Path, on_progress=None) -> dict:
     ``pl.read_parquet``; 旧做法在回填期间会把调用方带 ``columns`` 的读取
     也劫持成整表(进度回调里读 ``columns=["symbol"]`` 会拿到全部列)。
     静态帧不可变、跨分区共享安全; 任务结束即释放, 不常驻内存。
+
+    发布语义: 每个分区原子替换落盘, 全部结束后换新 enriched generation
+    (返回值里的 ``generation``) —— 版本不更新时读端按代缓存会继续返回补列前
+    的快照, 下游也看不到新因子。调用方仍需自行刷新视图并失效运行时缓存。
+
+    返回: {"partitions", "updated", "skipped", "generation"}。
     """
     enriched_dir = data_dir / "kline_daily_enriched"
     parts = sorted(enriched_dir.glob("date=*/part.parquet"))
     if not parts:
-        return {"partitions": 0, "updated": 0, "skipped": 0}
+        return {"partitions": 0, "updated": 0, "skipped": 0, "generation": None}
 
     events = load_dividend_events(data_dir)
     reports = load_annual_reports(data_dir)
     updated = skipped = 0
+    generation: str | None = None
     try:
         for i, p in enumerate(parts):
             d = _partition_date(p)
@@ -242,11 +292,18 @@ def backfill_dividend_factors(data_dir: Path, on_progress=None) -> dict:
             updated += 1
             if on_progress and i % 100 == 0:
                 on_progress(i, len(parts))
+        if updated:
+            generation = _bump_generation(data_dir)
     finally:
         # 静态全量帧可能很大 (全市场多年除权事件): 回填结束即释放
         del events, reports
     logger.info(
-        "dividend factors 回填完成: %d/%d 分区补列, %d 分区无 LTM 分红事件跳过",
-        updated, len(parts), skipped,
+        "dividend factors 回填完成: %d/%d 分区补列, %d 分区无 LTM 分红事件跳过 (generation=%s)",
+        updated, len(parts), skipped, generation,
     )
-    return {"partitions": len(parts), "updated": updated, "skipped": skipped}
+    return {
+        "partitions": len(parts),
+        "updated": updated,
+        "skipped": skipped,
+        "generation": generation,
+    }
