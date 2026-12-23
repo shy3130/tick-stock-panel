@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from app.services import dividend_factors as dv
 
@@ -99,3 +100,49 @@ def test_ltm_window_is_anchored_to_partition_date(tmp_path):
     # 2025-09-01 的分红刚好满 365 天边界之外/之内由窗口决定, 这里只校验 6/15 已计入
     assert row["dividend_count"] >= 1
     assert row["dividend_yield"] is not None
+
+
+# ---------- 回填: 不劫持全局读 (评审 2026-12-22) ----------
+
+def test_backfill_does_not_hijack_global_read_parquet(tmp_path):
+    """回填期间调用方带 columns 的读取仍只返回所请求的列。"""
+    _write_inputs(tmp_path)
+    _write_enriched(tmp_path, "2026-03-31")
+    _write_enriched(tmp_path, "2026-07-01")
+    adj = tmp_path / "adj_factor" / "all.parquet"
+    seen: list[list[str]] = []
+
+    def progress(done: int, total: int) -> None:
+        seen.append(list(pl.read_parquet(adj, columns=["symbol"]).columns))
+
+    result = dv.backfill_dividend_factors(tmp_path, on_progress=progress)
+
+    assert result["updated"] == 2
+    # 旧实现全局替换 pl.read_parquet, 这里会拿到全部 4 列
+    assert seen == [["symbol"]]
+
+
+def test_backfill_interrupted_then_rerun_recovers_idempotently(tmp_path):
+    """中断后重跑可恢复: 已补分区值不变, 未补分区补齐, 结果幂等。"""
+    _write_inputs(tmp_path)
+    _write_enriched(tmp_path, "2026-03-31")
+    _write_enriched(tmp_path, "2026-07-01")
+
+    def interrupt(done: int, total: int) -> None:
+        raise RuntimeError("injected interruption")
+
+    with pytest.raises(RuntimeError):
+        dv.backfill_dividend_factors(tmp_path, on_progress=interrupt)
+
+    # 中断点: 首个分区已补, 其余仍是旧 schema
+    assert _row(tmp_path, "2026-03-31")["dividend_yield"] == 3.0
+    pending = tmp_path / "kline_daily_enriched" / "date=2026-07-01" / "part.parquet"
+    assert "dividend_yield" not in pl.read_parquet(pending).columns
+
+    rerun = dv.backfill_dividend_factors(tmp_path)
+    assert rerun["updated"] == 2
+    assert _row(tmp_path, "2026-03-31")["dividend_yield"] == 3.0
+    assert _row(tmp_path, "2026-07-01")["dividend_yield"] == 9.0
+    # 再跑一次结果完全一致 (幂等)
+    dv.backfill_dividend_factors(tmp_path)
+    assert _row(tmp_path, "2026-07-01")["dividend_yield"] == 9.0
