@@ -652,45 +652,57 @@ class GenericHTTPProvider(CheckedDailyClient):
             # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
             # 会因取不到 symbol 而被丢弃。
             rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
-            wanted = (
-                "symbol", "asks", "bids", "ask_prices", "ask_volumes",
-                "bid_prices", "bid_volumes", "timestamp", "datetime",
-            )
-            mapped: list[dict] = []
-            for r in rows:
-                item = {rename.get(k, k): v for k, v in r.items()} if rename else r
-                mapped.append({k: item.get(k) for k in wanted})
-            for r in mapped:
-                for k in ("asks", "bids"):
-                    # 按档位规整: 价/量缺失或非法一律保留占位 None, 不抛错也不
-                    # 丢档 (一只股票卖一量为 null 不得让整批一起失败)。
-                    r[k] = _normalize_depth_levels(r.get(k))
+            renamed: list[dict] = [
+                {rename.get(k, k): v for k, v in r.items()} if rename else r for r in rows
+            ]
+            # 只输出输入数据里实际存在的列 (改名后的键集合 ∩ 允许列集合): 源没给
+            # timestamp/datetime 就不凭空补一列全 null, 试拉预览与实际返回的列集
+            # 与上游给的数据保持一致 (main 既有的路由用例断言 preview 逐键相等)。
+            present = [k for k in _DEPTH_COLUMNS if any(k in r for r in renamed)]
+            mapped: list[dict] = [{k: r.get(k) for k in present} for r in renamed]
             # 逐列显式 dtype: timestamp 浮点、datetime 字符串各自成列, 任一列
             # 类型不合规也不会报废整批 (评审 2026-12-22 P2)。
-            df = pl.DataFrame({
-                "symbol": [_depth_symbol(r.get("symbol")) for r in mapped],
-                "asks": [r.get("asks") for r in mapped],
-                "bids": [r.get("bids") for r in mapped],
-                "ask_prices": [_depth_numbers(r.get("ask_prices")) for r in mapped],
-                "ask_volumes": [_depth_numbers(r.get("ask_volumes")) for r in mapped],
-                "bid_prices": [_depth_numbers(r.get("bid_prices")) for r in mapped],
-                "bid_volumes": [_depth_numbers(r.get("bid_volumes")) for r in mapped],
-                "timestamp": [_depth_number(r.get("timestamp")) for r in mapped],
-                "datetime": [_depth_datetime(r.get("datetime")) for r in mapped],
-            }, schema={
-                "symbol": pl.Utf8,
-                "asks": pl.List(pl.List(pl.Float64)),
-                "bids": pl.List(pl.List(pl.Float64)),
-                "ask_prices": pl.List(pl.Float64),
-                "ask_volumes": pl.List(pl.Float64),
-                "bid_prices": pl.List(pl.Float64),
-                "bid_volumes": pl.List(pl.Float64),
-                "timestamp": pl.Float64,
-                "datetime": pl.Utf8,
-            }, strict=False)
-            return df
+            return pl.DataFrame(
+                {k: _depth_column(k, mapped) for k in present},
+                schema={k: _DEPTH_COLUMN_SCHEMA[k] for k in present},
+                strict=False,
+            )
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
+
+
+# depth5 允许输出的列与逐列显式 dtype (顺序即列顺序)。asks/bids 是 [价, 量]
+# 嵌套数组, 缺量时用 None 占位, 因此元素类型固定成 Float64; timestamp 浮点、
+# datetime 字符串各自成列, 不共用一个推断, 避免某一列类型不合规报废整批。
+_DEPTH_COLUMN_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "asks": pl.List(pl.List(pl.Float64)),
+    "bids": pl.List(pl.List(pl.Float64)),
+    "ask_prices": pl.List(pl.Float64),
+    "ask_volumes": pl.List(pl.Float64),
+    "bid_prices": pl.List(pl.Float64),
+    "bid_volumes": pl.List(pl.Float64),
+    "timestamp": pl.Float64,
+    "datetime": pl.Utf8,
+}
+_DEPTH_COLUMNS: tuple[str, ...] = tuple(_DEPTH_COLUMN_SCHEMA)
+
+
+def _depth_column(key: str, rows: list[dict]) -> list[Any]:
+    """取 depth5 某一列的值: 每列走各自的规整函数, 保证 dtype 稳定。
+
+    asks/bids 按档位规整 (价/量缺失或非法保留占位 None, 不丢档: 一只股票卖一量
+    为 null 不得把卖二顶到卖一, 也不得让整批一起失败)。
+    """
+    if key == "symbol":
+        return [_depth_symbol(r.get("symbol")) for r in rows]
+    if key == "datetime":
+        return [_depth_datetime(r.get("datetime")) for r in rows]
+    if key == "timestamp":
+        return [_depth_number(r.get("timestamp")) for r in rows]
+    if key in ("asks", "bids"):
+        return [_normalize_depth_levels(r.get(key)) for r in rows]
+    return [_depth_numbers(r.get(key)) for r in rows]
 
 
 def _depth_number(value: Any) -> float | None:
