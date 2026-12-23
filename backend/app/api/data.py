@@ -51,6 +51,7 @@ class IntegrityScanIn(BaseModel):
 
 class IntegrityRepairIn(BaseModel):
     report_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    include_history: bool = False
 
 
 def _start_data_job(request: Request, operation: Callable, *, repair: bool, etf: bool = False) -> dict:
@@ -167,11 +168,12 @@ def import_etf_depth(request: Request, file: UploadFile) -> dict:
 @router.get("/integrity")
 def get_integrity_report(request: Request) -> dict:
     from app.services import daily_health
-    from app.services.integrity_check import latest_report
+    from app.services.integrity_check import latest_report, pending_issues
 
     root = request.app.state.repo.store.data_dir
-    return {"report": latest_report(root), "blocking_assets": sorted({
-        e["asset_type"] for e in daily_health.snapshot(root)["entries"]
+    pending = pending_issues(root)
+    return {"report": latest_report(root), "pending_issues": pending, "blocking_assets": sorted({
+        e["asset_type"] for e in pending
     }), "data_revisions": {
         asset: daily_health.revision(root, asset) for asset in daily_health.ASSET_LABELS
     }}
@@ -202,10 +204,12 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
         raise HTTPException(status_code=400, detail="当前没有可自动修补的问题")
     provider = preferences.get_daily_data_provider()
     custom_daily = provider != "tickflow" and custom.provider_has_dataset(provider, "daily")
-    if not custom_daily and not state.capabilities.has(Cap.KLINE_DAILY_BATCH):
+    available = custom_daily or state.capabilities.has(Cap.KLINE_DAILY_BATCH)
+    if not available and any(i["repairable"] and i["kind"] != "recompute" for i in report["issues"]):
         raise HTTPException(status_code=403, detail="当前日K数据源不可用, 请先检查数据源配置")
     return _start_data_job(request, lambda progress: run_repair(
         state.repo, state.capabilities, body.report_id, on_progress=progress,
+        include_history=body.include_history, source_available=available,
     ), repair=True)
 
 # 表统计仍沿用 TTL + 写入事件失效; 请求只返回快照, 重统计由单个后台线程执行。

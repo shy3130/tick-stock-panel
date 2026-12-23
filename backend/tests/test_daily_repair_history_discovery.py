@@ -79,6 +79,66 @@ def files(root, table):
     return {p: p.read_bytes() for p in (root / table).rglob("*.parquet")}
 
 
+def test_unreadable_history_can_be_located_backed_up_and_repaired(env):
+    damaged = env.root / env.raw_dir / f"date={OLD}/part.parquet"
+    damaged.write_bytes(b"truncated parquet")
+    initial = report(env)
+    result = integrity_check.run_repair(env.repo, object(), initial["id"], include_history=True)
+    assert result["status"] == "clean"
+    assert env.calls == [(env.asset, OLD, sorted([env.symbol, env.other]))]
+    assert (env.root / result["backup_dir"] / env.raw_dir / f"date={OLD}/part.parquet").read_bytes() == b"truncated parquet"
+    assert pl.read_parquet(damaged).height == 2
+    daily_health._read.cache_clear()
+    daily_health.assert_usable(env.root, env.asset)
+
+
+def test_mac_metadata_does_not_hide_real_bad_row_or_break_publication(env):
+    sidecars = []
+    for table in (env.raw_dir, env.enriched_dir):
+        for day in (OLD, RECENT):
+            path = env.root / table / f"date={day}/._part.parquet"
+            path.write_bytes(b"AppleDouble metadata")
+            sidecars.append(path)
+    result = integrity_check.run_repair(env.repo, object(), report(env)["id"], include_history=True)
+    assert result["status"] == "clean"
+    assert env.calls == [(env.asset, OLD, [env.symbol])]
+    assert all(p.read_bytes() == b"AppleDouble metadata" for p in sidecars)
+    assert pl.read_parquet(env.root / env.raw_dir / f"date={OLD}/part.parquet")["close"].max() == 20.0
+    assert env.repo.store.db.execute(f"SELECT max(close) FROM {env.raw_dir}").fetchone() == (20.0,)
+    daily_health.assert_usable(env.root, env.asset)
+
+
+def test_followup_source_failure_keeps_first_backup_and_retries_only_old_day(env, monkeypatch):
+    recent = env.root / env.raw_dir / f"date={RECENT}/part.parquet"
+    frame(RECENT, [env.symbol, env.other], bad=True).write_parquet(recent)
+    before = recent.read_bytes()
+
+    def unavailable(symbols, caps, *, start_time, **kwargs):
+        if start_time.date() == OLD:
+            raise ValueError("旧行情暂无权限")
+        yield from env.fetch(symbols, caps, start_time=start_time, **kwargs)
+
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", unavailable)
+    with pytest.raises(ValueError, match="旧行情暂无权限"):
+        integrity_check.run_repair(env.repo, object(), report(env)["id"], include_history=True)
+    daily_health._read.cache_clear()
+    pending = report(env)
+    assert pending["repair_error"] == "旧行情暂无权限"
+    assert [(i["date"], i["kind"]) for i in pending["issues"]] == [
+        (OLD.isoformat(), "invalid"), (RECENT.isoformat(), "recompute"),
+    ]
+    backup = env.root / pending["backup_dir"] / env.raw_dir / f"date={RECENT}/part.parquet"
+    assert backup.read_bytes() == before
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(env.root, env.asset)
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", env.fetch)
+    final = integrity_check.run_repair(env.repo, object(), pending["id"], include_history=True)
+    assert env.calls == [(env.asset, RECENT, [env.symbol]), (env.asset, OLD, [env.symbol])]
+    assert final["status"] == "clean" and "repair_error" not in final
+    assert backup.read_bytes() == before
+    daily_health.assert_usable(env.root, env.asset)
+
+
 def test_discovery_registers_old_partition_and_retry_keeps_narrow_scope(env):
     before_raw, before_enriched = files(env.root, env.raw_dir), files(env.root, env.enriched_dir)
     pending, issue = discover(env)
@@ -223,3 +283,42 @@ def test_discovery_after_an_earlier_batch_write_keeps_publication_blocked(env, m
     assert integrity_check.run_repair(env.repo, object(), pending["id"])["status"] == "clean"
     assert not pipeline.enriched_publication_incomplete(env.root, env.asset)
     assert env.calls == [(env.asset, OLD, [env.other])]
+
+
+def test_known_missing_not_shadowed_by_unconfirmed_when_calendar_unavailable(env, monkeypatch):
+    missing_day = date(2026, 10, 29)  # Thursday < END, no partition on disk
+    daily_health.record_issues(
+        env.root,
+        [data_integrity.IntegrityIssue(missing_day, env.raw_dir, "missing", reason="交易日日K缺失")],
+    )
+    monkeypatch.setattr(data_integrity, "_trading_calendar", lambda: None)
+    checked = integrity_check.run_check(env.root, lookback_days=30, asset_types=[env.asset], end_date=END)
+    matched = [row for row in checked["issues"] if row["date"] == missing_day.isoformat()]
+    assert len(matched) == 1
+    assert matched[0]["kind"] == "missing"
+    assert matched[0]["repairable"] is True
+    assert checked["repairable_count"] >= 1
+
+
+def test_run_repair_follows_up_newer_historical_defect_past_stale_report_end_date(env):
+    # Make OLD valid and END (> stale report end_date RECENT) invalid.
+    frame(OLD, [env.symbol, env.other]).write_parquet(env.root / env.raw_dir / f"date={OLD}/part.parquet")
+    frame(END, [env.symbol, env.other], bad=True).write_parquet(env.root / env.raw_dir / f"date={END}/part.parquet")
+    stale = integrity_check.run_check(env.root, lookback_days=30, asset_types=[env.asset], end_date=RECENT)
+    assert stale["end_date"] == RECENT.isoformat()
+    result = integrity_check.run_repair(env.repo, object(), stale["id"], include_history=True)
+    assert result["status"] == "clean"
+    assert result["end_date"] == END.isoformat()
+    assert env.calls == [(env.asset, END, [env.symbol])]
+    daily_health.assert_usable(env.root, env.asset)
+
+
+def test_inspect_unreadable_history_ignores_non_iso_date_folders(env):
+    stray = env.root / env.raw_dir / "date=2026-08-31.bak"
+    stray.mkdir(parents=True)
+    (stray / "part.parquet").write_bytes(b"corrupt backup")
+    damaged = env.root / env.raw_dir / f"date={OLD}/part.parquet"
+    damaged.write_bytes(b"truncated parquet")
+    files_list = env.repo.daily_repair_files(env.asset)
+    issues = data_integrity.inspect_unreadable_history(env.root, env.raw_dir, files_list)
+    assert [(i.day, i.kind) for i in issues] == [(OLD, "corrupt")]

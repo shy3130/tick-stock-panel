@@ -4552,15 +4552,16 @@ export const api = {
   dataIntegrity: () => request<{
     report: IntegrityReport | null
     blocking_assets?: IntegrityAsset[]
+    pending_issues?: IntegrityReport['issues']
     data_revisions?: DailyDataRevisions
   }>('/api/data/integrity'),
   scanDataIntegrity: (lookbackDays: number, assetTypes: IntegrityAsset[]) =>
     request<{ job_id: string }>('/api/data/integrity/scan', {
       method: 'POST', body: JSON.stringify({ lookback_days: lookbackDays, asset_types: assetTypes }),
     }),
-  repairDataIntegrity: (reportId: string) =>
+  repairDataIntegrity: (reportId: string, includeHistory = false) =>
     request<{ job_id: string }>('/api/data/integrity/repair', {
-      method: 'POST', body: JSON.stringify({ report_id: reportId }),
+      method: 'POST', body: JSON.stringify({ report_id: reportId, include_history: includeHistory }),
     }),
   dataClear: () => request<{ deleted_files: number }>('/api/data/clear', { method: 'POST' }),
   refreshCache: () => request<{ ok: boolean }>('/api/data/refresh-cache', { method: 'POST' }),
