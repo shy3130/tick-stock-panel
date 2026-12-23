@@ -63,6 +63,8 @@ TickFlow 是内置默认数据源;同时支持插件化接入第三方数据源(
 
 **ModelGo** 紧跟「自定义」。选中后自动填入 `https://api.modelgo.ai/v1` 和模型名 `deepseek-flash`，使用 Chat Completions。填写自己的 ModelGo API Key，测试连接后保存。可按账号权限更换模型。[ModelGo 接入指南](https://modelgo.ai/zh/docs/quickstart/quickstart)
 
+**RunningHub** 预设会填入 `https://llm.runninghub.ai/v1`。按[官方接入说明](https://www.runninghub.cn/runninghub-api-doc-cn/doc-8287334)创建「企业级-共享」API Key。在[模型目录](https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c)中勾选「工具调用」，对比适合 AI 助手的模型和价格。点击「模型」输入框右侧的箭头才会获取模型列表。选好模型、填入密钥，测试连接后保存。
+
 **Modelflare** 预设会填入 `https://modelflare.dev/v1`，采用 Chat Completions，并以 `gpt-5.6-sol` 为示例模型。填入支持该模型的 Modelflare API Key，测试连接后保存。模型可按 Key 所在分组修改。[Modelflare 快速开始](https://docs.modelflare.dev/zh/quickstart/)
 
 **OpenDesign Go** 兼容 OpenAI Chat Completions。选择该预设后，系统会填入 `https://amr-link.open-design.ai/v1` 和示例模型 `deepseek-v4.1-flash`，可按账号权限更换模型。通过 [OpenDesign Go 合作伙伴专属链接](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a) 订阅后，参考 [OpenDesign Cloud API 文档](https://open-design.ai/help/cloud-api/) 创建工作区 API Key，填入后测试连接并保存。

@@ -34,10 +34,15 @@
 
 <p id="runninghub" align="center">
   <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" target="_blank" rel="sponsored noopener noreferrer">
-    <img src="docs/sponsors/runninghub-banner-v8.svg?v=2" alt="RunningHub API — 一个 API Key 直连 400+ 主流大模型" width="100%">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/sponsors/runninghub-banner-v9-mobile.svg">
+      <img src="docs/sponsors/runninghub-banner-v9.svg" alt="RunningHub API，400+ 主流模型、8,000+ 个版本。Seedance 2.6 720p 在线工具低至 0.15 元/秒，节省成本 60%–80%。支持对话、生图和视频，可申请免费测试。" width="100%">
+    </picture>
   </a><br>
-  <strong>本项目由赞助商 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">RunningHub</a> 提供支持</strong> · 一个 API&nbsp;Key 直连 400+ 主流大模型。<br>
-  提供 8,000+ 个模型版本，支持生成图片和视频、调用工作流，按需付费。<strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">立即免费测试&nbsp;→</a></strong>
+  <strong>本项目由 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">RunningHub</a> 赞助。</strong>支持国际版权限，随用随充、按量计费，无需绑定套餐。<br>
+  通过工作流 API 和 AI 应用，你可以在线编写剧本、生成分镜，再把分镜做成视频。<br>
+  据 RunningHub 介绍，平台已服务数千家企业，个人月活用户达 <strong>700&nbsp;万</strong>。<br>
+  <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格</a></strong> · 申请折扣或免费测试，请联系 <a href="mailto:zhenyuedong@haima.me">zhenyuedong@haima.me</a>
 </p>
 
 <p id="x6-ai" align="center">
@@ -50,14 +55,6 @@
 </p>
 
 <table width="100%" aria-label="合作伙伴与服务简介">
-  <tr id="modelflare">
-    <td width="26%" height="68" align="center" valign="middle">
-      <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="sponsored noopener noreferrer">
-        <img src="docs/sponsors/modelflare-logo.svg" alt="Modelflare" width="178">
-      </a>
-    </td>
-    <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
-  </tr>
   <tr id="opendesign-go">
     <td width="26%" height="68" align="center" valign="middle">
       <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="sponsored noopener noreferrer">
@@ -65,6 +62,14 @@
       </a>
     </td>
     <td>首次按月订阅 Go，首月 US$8，续费 US$10/月。按 DeepSeek V4.1 Flash&nbsp;Eco 计算，团队每月共享额度最高折合 US$220，相当于首月费用的 27.5&nbsp;倍。</td>
+  </tr>
+  <tr id="modelflare">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/modelflare-logo.svg" alt="Modelflare" width="178">
+      </a>
+    </td>
+    <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
   </tr>
 </table>
 
