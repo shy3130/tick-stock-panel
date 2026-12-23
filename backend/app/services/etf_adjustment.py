@@ -12,6 +12,7 @@ from app.indicators.pipeline import _apply_adj_factor
 from app.parquet import (
     DAILY_STORAGE_SCHEMA,
     parquet_glob,
+    partition_parquet_files,
     scan_daily_parquet,
     scan_enriched_parquet,
 )
@@ -43,7 +44,7 @@ def load_factors(root: Path) -> pl.DataFrame:
 def _parts(repo: KlineRepository, table: str) -> list[Path]:
     folder = repo.store.data_dir / table
     repo._validate_repair_path(folder)
-    parts = sorted(folder.glob("date=*/*.parquet"))
+    parts = partition_parquet_files(folder, "date=*/*.parquet")
     for path in parts:
         repo._validate_repair_path(path)
     return parts
@@ -132,7 +133,7 @@ def retain_adjusted_prices(root: Path, frame: pl.DataFrame, factors: pl.DataFram
     if not factors.is_empty():
         missing.difference_update(factors["symbol"])
     folder = root / "kline_etf_enriched"
-    if not missing or not any(folder.glob("date=*/*.parquet")):
+    if not missing or not any(folder.glob("date=*/[!.]*.parquet")):
         return frame
     prior = (
         scan_enriched_parquet(parquet_glob(folder))

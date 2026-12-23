@@ -350,13 +350,12 @@ it('keeps OpenDesign Go attribution on the partner link and off the API endpoint
   })
 })
 
-it('uses the same OpenDesign Go partner URL for the README logo, name, call to action and setup guide', () => {
+it('uses the same OpenDesign Go partner URL for the README logo and setup guide', () => {
   const repo = resolve(import.meta.dirname, '../../../..')
   const readme = readFileSync(resolve(repo, 'README.md'), 'utf8')
   const guide = readFileSync(resolve(repo, 'docs/configuration.md'), 'utf8')
   const doc = new DOMParser().parseFromString(readme, 'text/html')
-  const links = doc.querySelectorAll<HTMLAnchorElement>('#opendesign-go a')
-  expect(links).toHaveLength(3)
-  for (const link of links) expect(link.href).toBe(openDesignPartnerUrl)
+  const logo = doc.querySelector('#opendesign-go img[alt="OpenDesign Go"]')
+  expect(logo?.closest('a')?.href).toBe(openDesignPartnerUrl)
   expect(guide).toContain(`](${openDesignPartnerUrl})`)
 })

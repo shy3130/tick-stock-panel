@@ -1530,8 +1530,28 @@ def recompute_daily_symbols(
     files = repo.daily_repair_files(asset_type)
     if not files:
         raise ValueError("没有可用于重算的原始日K")
+
+    def register_defects(issues):
+        if not issues:
+            return
+        daily_health.record_issues(root, issues)
+        first = issues[0]
+        codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
+        raise data_integrity.HistoricalDataError(
+            f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
+            f"（{codes}：{first.reason}），未发布指标。"
+            "已登记待处理项，请到 数据→自检/修补 处理后重试", issues,
+        )
+
+    def collect_history(scan: pl.LazyFrame) -> pl.DataFrame:
+        try:
+            return scan.collect(engine="streaming")
+        except (OSError, pl.exceptions.PolarsError):
+            register_defects(data_integrity.inspect_unreadable_history(root, daily_dirname(asset_type), files))
+            raise
+
     raw_scan = scan_daily_parquet(files, glob=False, cast_options=pl.ScanCastOptions(integer_cast="allow-float"))
-    selected = sorted(set(symbols)) if symbols is not None else raw_scan.select("symbol").unique().collect()["symbol"].to_list()
+    selected = sorted(set(symbols)) if symbols is not None else collect_history(raw_scan.select("symbol").unique())["symbol"].to_list()
     if not selected:
         raise ValueError("没有可用于重算的股票")
     if asset_type == "etf":
@@ -1550,19 +1570,10 @@ def recompute_daily_symbols(
     try:
         for offset in range(0, len(selected), batch_size):
             batch = selected[offset:offset + batch_size]
-            raw = raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]).collect(engine="streaming")
+            raw = collect_history(raw_scan.filter(pl.col("symbol").is_in(batch)).sort(["symbol", "date"]))
             bad = data_integrity.invalid_daily_rows(raw)
             if not bad.is_empty():
-                issues = data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad)
-                daily_health.record_issues(root, issues)
-                if issues:
-                    first = issues[0]
-                    codes = "、".join(first.symbols[:5]) or "无法定位具体标的"
-                    raise ValueError(
-                        f"{daily_health.ASSET_LABELS[asset_type]}在 {first.day} 的原始历史日K仍异常"
-                        f"（{codes}：{first.reason}）, 未发布指标。"
-                        "已加入自检报告，请到 数据→自检/修补 处理后重试"
-                    )
+                register_defects(data_integrity.inspect_invalid_history(root, daily_dirname(asset_type), files, bad))
                 raise ValueError("原始日K未通过校验或在检查期间发生变化，请重新自检或完成当日日K同步后重试，未发布指标")
             enriched = compute_enriched(
                 raw,
@@ -1584,7 +1595,8 @@ def recompute_daily_symbols(
         publication.abandon()
         raise
     table = enriched_dirname(asset_type)
-    repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table))
+    if not repo.refresh_view("kline_enriched" if asset_type == "stock" else table, parquet_glob(root / table)):
+        raise RuntimeError(f"{daily_health.ASSET_LABELS[asset_type]}指标视图刷新失败，请检查数据目录后继续重算")
     repo.invalidate_enriched_asset(asset_type)
     return written
 

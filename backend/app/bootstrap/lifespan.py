@@ -157,8 +157,9 @@ def _bootstrap_providers_and_extensions(
     # 各能力的生效源与可用性: 切换数据源后一眼看出路由落点, 无需回设置页对照
     try:
         from app.data_providers.capabilities import resolve_capability_sources
+        from app.tickflow import policy
 
-        for row in resolve_capability_sources():
+        for row in resolve_capability_sources(policy.base_tier_name()):
             log.info(
                 "  能力路由 | %-8s ← %-12s %s",
                 row["label"],

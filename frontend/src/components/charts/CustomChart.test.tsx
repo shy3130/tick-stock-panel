@@ -302,3 +302,47 @@ it('分钟 K 模式下从 ResampledMinuteBar 的 date 提取时间并以 timefra
   expect(req.rows.map(r => r.time)).toEqual(['2026-12-09 09:35:00', '2026-12-09 09:40:00'])
   await settle(() => expect(props().customIndicatorValues?.results).toHaveLength(1))
 })
+
+it.each([
+  { label: '当日日线', active: true, today: true, visible: true, polls: true },
+  { label: '历史日线', active: true, today: false, visible: true, polls: false },
+  { label: '无扩展字段', active: false, today: true, visible: true, polls: false },
+  { label: '扩展指标隐藏', active: true, today: true, visible: false, polls: false },
+])('收盘后只刷新正在显示的当日扩展指标，K 线不变也能切到归档值 ($label)', async ({ active, today, visible, polls }) => {
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date('2026-01-05T15:08:00+08:00'))
+    const d = newChartIndicator('macd'), ma = newChartIndicator()
+    if (active) d.external_fields = [{ alias: 'FLOW', config_id: 'flow', field: '主力净流入' }]
+    library.definitions = [ma, d]
+    library.views.daily = [{ id: ma.id, parameters: {} }, { id: d.id, parameters: {}, visible }]
+    const bars = today ? [...rows, { ...rows[3], date: '2026-01-05' }] : rows
+    let net = 3
+    calls.evaluate.mockImplementation(async body => {
+      const output = response(body)
+      output.results[1].outputs[0].values = body.rows.map(() => net)
+      return output
+    })
+    const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+    await render('000001.SZ', bars)
+    await tick(10)
+    await tick(100)
+    await tick(10)
+    expect(calls.evaluate).toHaveBeenCalledOnce()
+    if (polls) expect(props().customIndicatorValues.results[1].outputs[0].values.at(-1)).toBe(3)
+    net = -1.5
+    await tick(60_000)
+    expect(calls.evaluate).toHaveBeenCalledOnce()
+    await tick(60_000)
+    await tick(20)
+    expect(calls.evaluate).toHaveBeenCalledTimes(polls ? 2 : 1)
+    if (polls) expect(props().customIndicatorValues.results[1].outputs[0].values.at(-1)).toBe(-1.5)
+    vi.setSystemTime(new Date('2026-01-05T16:01:00+08:00'))
+    await tick(65_000)
+    const stopped = calls.evaluate.mock.calls.length
+    await tick(120_000)
+    expect(calls.evaluate).toHaveBeenCalledTimes(stopped)
+  } finally {
+    vi.useRealTimers()
+  }
+})

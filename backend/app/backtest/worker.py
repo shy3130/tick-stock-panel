@@ -276,11 +276,19 @@ def _worker_entry(task: dict[str, Any], event_queue, cancel_event) -> None:
     store = None
     try:
         kind = task["kind"]
-        if kind == "backtest" and task["config"].get("price_basis") == "dynamic":
-            from app.config import settings
+        data_dir = Path(task["data_dir"]).expanduser().resolve()
+        # Synchronize settings.data_dir and DATA_DIR before downstream modules read
+        # ext_factors, materialize_cache, position_policies, custom_signals, or preferences.
+        os.environ["DATA_DIR"] = str(data_dir)
+        from app.config import settings
 
-            if settings.backtest_dynamic_polars_threads:
-                os.environ["POLARS_MAX_THREADS"] = str(settings.backtest_dynamic_polars_threads)
+        settings.data_dir = data_dir
+        if (
+            kind == "backtest"
+            and task["config"].get("price_basis") == "dynamic"
+            and settings.backtest_dynamic_polars_threads
+        ):
+            os.environ["POLARS_MAX_THREADS"] = str(settings.backtest_dynamic_polars_threads)
 
         from app.backtest.engine import BacktestEngine
         from app.backtest.strategy import StrategyBacktestService
@@ -288,7 +296,6 @@ def _worker_entry(task: dict[str, Any], event_queue, cancel_event) -> None:
         from app.strategy import config as strategy_config
         from app.strategy.engine import StrategyEngine
 
-        data_dir = Path(task["data_dir"])
         store = DataStore(data_dir, defer_database=task["kind"] == "backtest")
         repo = KlineRepository(store)
         # 子进程不继承主进程的因子注册表; 自定义/复合因子 (uf_/cf_) 在任何

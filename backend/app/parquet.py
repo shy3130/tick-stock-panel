@@ -41,8 +41,33 @@ ENRICHED_STORAGE_SCHEMA: dict[str, pl.DataType] = {
 }
 
 
+def is_appledouble(path: PurePath) -> bool:
+    """Return True for macOS AppleDouble resource-fork files (``._*``)."""
+    return path.name.startswith("._")
+
+
+def partition_parquet_files(directory: Path, pattern: str = "*.parquet") -> list[Path]:
+    """枚举实际数据文件，排除 macOS 写在同目录的资源分支。"""
+    return sorted(path for path in directory.glob(pattern) if not is_appledouble(path))
+
+
+_PARQUET_TABLE_DIRS = frozenset({
+    "kline_daily", "kline_etf_daily", "kline_index_daily",
+    "kline_daily_enriched", "kline_etf_enriched", "kline_index_enriched",
+    "kline_minute", "kline_etf_minute",
+    "adj_factor", "adj_factor_etf",
+    "instruments", "instruments_index", "instruments_etf", "instruments_ext",
+    "kline_ext", "depth5",
+})
+
+
 def parquet_glob(directory: PurePath, pattern: str = "**/*.parquet") -> str:
     """Match a Parquet pattern beneath a literal directory on Windows and POSIX."""
+    # DuckDB 和 Polars 的 * 均会匹配 macOS 外置盘的 ._part.parquet，统一跳过点开头侧车文件。
+    if pattern == "**/*.parquet" and directory.name in _PARQUET_TABLE_DIRS:
+        pattern = "**/[!.]*.parquet"
+    elif pattern == "*.parquet" and directory.parent.name == "financials":
+        pattern = "[!.]*.parquet"
     if isinstance(directory, Path):
         # Escaped components are still matched case-sensitively by the globber.
         parts = list(directory.parts)

@@ -7,15 +7,24 @@ import { CHART_LAYOUT } from '@/lib/chart-layout'
 import type { DailyChartProps } from '@/lib/chart-types'
 import { loadChartIndicatorLibrary } from '@/lib/chart-indicator-library'
 import {
-  resolveChartIndicators,
+  hasExternalFields, resolveChartIndicators,
   type IndicatorLibraryResponse, type IndicatorView,
 } from '@/lib/custom-chart-indicators'
+import { cnToday } from '@/lib/kline'
 import { chartSourceKey, indicatorSnapshot } from '@/lib/chartIndicatorQuery'
 import { LightweightDaily } from './LightweightDaily'
 import { LightweightIntraday, type LightweightIntradayProps } from './LightweightIntraday'
 
 const IndicatorManager = lazy(() => import('./IndicatorManager').then(m => ({ default: m.IndicatorManager })))
 const EMPTY_ROWS: object[] = []
+
+// 当日扩展表的收盘归档可以晚于最后一根 K 线到达。仅前台有可见扩展指标时，
+// 在北京时间 15:10 起每分钟重算一次，16:00 停止，复用现有查询和缓存。
+function closeRefreshInterval(day: string): number | false {
+  const now = Date.now()
+  if (now >= Date.parse(`${day}T16:00:00+08:00`)) return false
+  return Math.max(60_000, Date.parse(`${day}T15:10:00+08:00`) - now)
+}
 
 function useIndicators(
   symbol: string,
@@ -52,8 +61,13 @@ function useIndicators(
     return () => clearTimeout(timer)
   }, [cached, snapshot])
   const sameContext = ready.symbol === symbol && ready.view === evalTimeframe && ready.program === program && ready.periodCode === periodCode
+  const lastDay = ready.body.rows.at(-1)?.time
+  const watchClose = sameContext && evalTimeframe === 'daily' && !!lastDay
+    && definitions.some(d => visibleIds.has(d.id) && hasExternalFields(d)) && lastDay === cnToday()
   const values = useQuery({
     ...ready.options,
+    refetchInterval: watchClose ? () => closeRefreshInterval(lastDay) : false,
+    refetchOnWindowFocus: watchClose,
     enabled: sameContext && !!symbol && ready.body.rows.length > 0 && ready.body.definitions.length > 0 && visibleIds.size > 0,
     placeholderData: (previous, query) => query?.queryKey[1] === symbol && query.queryKey[2] === evalTimeframe && query.queryKey[3] === program && (query.queryKey[5] as number | undefined) === periodCode
       && previous?.times[0] === ready.body.rows[0]?.time && previous.times.length <= ready.body.rows.length ? previous : undefined,

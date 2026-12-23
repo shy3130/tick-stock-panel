@@ -115,3 +115,14 @@ def attach_rotating_log(filename: str, *, max_mb: int, backup_count: int) -> Non
         logging.getLogger().addHandler(handler)
     except Exception as e:  # noqa: BLE001
         logger.warning("文件日志初始化失败, 仅输出到终端: %s", e)
+
+
+def detach_rotating_logs() -> None:
+    """移除并关闭 root logger 上所有轮转文件 handler（迁移/退出前释放文件句柄）。"""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        if isinstance(handler, StallSafeRotatingFileHandler):
+            root.removeHandler(handler)
+            with contextlib.suppress(Exception):
+                handler.flush()
+                handler.close()

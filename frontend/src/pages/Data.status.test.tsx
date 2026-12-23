@@ -9,10 +9,12 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Data } from './Data'
+import { DailyDataHealthNotice } from '@/components/data/DailyDataHealthNotice'
 import type { DataStatus } from '@/lib/api'
 
 vi.mock('@/lib/api', () => ({ api: {
   dataStatus: vi.fn(),
+  dataIntegrity: vi.fn(async () => ({ report: null })),
   extendEtfHistory: vi.fn(),
   etfSyncStatus: vi.fn(), saveEtfSync: vi.fn(), runEtfSync: vi.fn(), importEtfDepth: vi.fn(),
   regimeCoverage: vi.fn(async () => ({ rows: 0, earliest_date: null, latest_date: null })),
@@ -83,6 +85,20 @@ async function renderPage() {
   spy.mockRestore()
   return errors
 }
+
+it('从全局日K异常提示进入时直接打开修补窗口', async () => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busyStatus)
+  vi.mocked(api.dataIntegrity).mockResolvedValue({ report: null, blocking_assets: ['etf'] })
+  await act(async () => root.render(
+    <MemoryRouter initialEntries={['/data']}><QueryClientProvider client={client}>
+      <DailyDataHealthNotice /><Data />
+    </QueryClientProvider></MemoryRouter>,
+  ))
+  await act(async () => { await new Promise(r => setTimeout(r, 60)) })
+  await act(async () => host.querySelector<HTMLAnchorElement>('[role="alert"] a')!.click())
+  expect(host.querySelector('[role="dialog"]')?.textContent).toContain('复检待处理项')
+})
 
 it('只有 ETF 分钟时分开显示完整、部分和待核实天数', async () => {
   const { api } = await import('@/lib/api')
