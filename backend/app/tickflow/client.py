@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 # 单次请求最坏 4×30s + 退避 ≈ 127s。日志中标注此值, 便于在卡死时对照耗时。
 
 _sync_client: TickFlow | None = None
-_minute_client: TickFlow | None = None
+_single_attempt_client: TickFlow | None = None
 _async_client: AsyncTickFlow | None = None
 _paid_realtime_client: TickFlow | None = None
 
@@ -74,17 +74,22 @@ def get_client() -> TickFlow:
     return _sync_client
 
 
-def get_minute_client() -> TickFlow:
-    """分钟历史每次重试都要经过源内限速，不能沿用共享客户端的自动重试。"""
-    global _minute_client
-    if _minute_client is None:
+def get_single_attempt_client() -> TickFlow:
+    """分钟历史和股票名单自行控制重试，避免叠加 SDK 内置重试。"""
+    global _single_attempt_client
+    if _single_attempt_client is None:
         if _should_use_free_server():
-            _minute_client = TickFlow.free(max_retries=0)
+            _single_attempt_client = TickFlow.free(max_retries=0)
         else:
-            _minute_client = TickFlow(
+            _single_attempt_client = TickFlow(
                 api_key=secrets_store.get_tickflow_key(), base_url=_base_url(), max_retries=0,
             )
-    return _minute_client
+    return _single_attempt_client
+
+
+def get_minute_client() -> TickFlow:
+    """分钟历史每次重试都要经过源内限速。"""
+    return get_single_attempt_client()
 
 
 def get_async_client() -> AsyncTickFlow:
@@ -119,9 +124,9 @@ def get_paid_realtime_client() -> TickFlow | None:
 
 def reset_clients() -> None:
     """Key 变化后调用 — 让下一次 get_client() 拿新实例。"""
-    global _sync_client, _minute_client, _async_client, _paid_realtime_client
+    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client
     _sync_client = None
-    _minute_client = None
+    _single_attempt_client = None
     _async_client = None
     _paid_realtime_client = None
 

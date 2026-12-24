@@ -621,8 +621,16 @@ class FactorBacktestService:
             return self._error_result(config, run_id, t0, msg)
 
         factor_col = config.factor_name
+        spec = get_factor(factor_col)
+        if spec and factor_col.startswith("ext_"):
+            source = "竞价" if "竞价" in spec.label else "扩展"
+            missing_message = f"所选标的和日期没有可用的{source}数据，请检查扩展表「{spec.label.split('·')[0]}」"
+        elif factor_col in FUNDAMENTAL_FACTOR_NAMES:
+            missing_message = "所选标的和日期没有已生效的财务数据，请检查财报公告日和指标覆盖范围"
+        else:
+            missing_message = None
         if factor_col not in source_panel.columns:
-            return _err(f"因子列 '{factor_col}' 不存在于 enriched 数据中, 且无法从基础行情计算")
+            return _err(missing_message or f"因子列 '{factor_col}' 不存在于 enriched 数据中, 且无法从基础行情计算")
         if "close" not in source_panel.columns:
             return _err("enriched 数据缺少收盘价 close")
         if "_next_return" not in source_panel.columns:
@@ -646,7 +654,7 @@ class FactorBacktestService:
             pl.col(factor_col).is_not_null() & pl.col(factor_col).is_finite()
         )
         if panel.is_empty():
-            return _err("过滤后无有效数据")
+            return _err(missing_message or "过滤后无有效数据")
 
         panel = panel.sort(["symbol", "date"])
         coverage = panel.height / total_price_rows if total_price_rows else None

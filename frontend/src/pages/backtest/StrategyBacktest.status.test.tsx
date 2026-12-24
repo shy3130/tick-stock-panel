@@ -99,6 +99,27 @@ function runButton(): HTMLButtonElement | undefined {
   return [...host.querySelectorAll('button')].find(b => b.textContent?.includes('运行回测'))
 }
 
+it.each([
+  [{ benchmark_return: .04, excess_return: .08, alpha: .252 }, ['+4.00%', '+8.00%', '+25.20%']],
+  [{ benchmark_return: null, excess_return: null, alpha: null }, ['年化 Alpha', '同期上证']],
+  [{}, ['+20.00%', '-8.00%']],
+] as const)('优先使用服务端基准指标并兼容旧曲线 %o', async (stats, expected) => {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 1, isPending: false, progress: null, error: null, reconnecting: false,
+    result: {
+      run_id: 'benchmark', config: { mode: 'position' }, elapsed_ms: 1, error: null,
+      strategy_info: { id: 'grouped', name: '观察组策略' } as StrategyBacktestResult['strategy_info'],
+      stats: { total_return: .12, ...stats }, equity_curve: [], trades: [], per_symbol_stats: [], drawdown_curve: [],
+      benchmark_curve: [{ date: '2026-01-05', value: 100 }, { date: '2026-01-06', value: 120 }],
+    },
+  })
+  await renderPage()
+  for (const label of expected) expect(host.textContent).toContain(label)
+  if ('benchmark_return' in stats) expect(host.textContent).not.toContain('+20.00%')
+})
+
 it('叠加条件为空时隐藏回测过滤摘要', async () => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busy)

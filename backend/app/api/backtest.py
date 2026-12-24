@@ -130,15 +130,20 @@ class FactorColumnsResponse(BaseModel):
 
 
 @router.get("/factor/columns")
-def factor_columns(request: Request):
+def factor_columns(request: Request, asset_type: Literal["stock", "etf"] | None = None):
     """返回可用的因子列列表 (含运行期注册的自定义/复合因子)。"""
     from app.factors import store
-    from app.factors.registry import factor_columns_view
+    from app.factors.readiness import factor_readiness
+    from app.factors.registry import all_factors
 
+    data_dir = request.app.state.repo.store.data_dir
+    # 保留已选因子，切换资产后对不适用的因子显示原因。
+    specs = all_factors()
+    readiness = factor_readiness(specs, data_dir, asset_type)
     archived = {item["id"]: item.get("archived") is True
-                for item in store.load_all(request.app.state.repo.store.data_dir)}
-    return {"columns": [{**item, "archived": archived.get(item["id"], False)}
-                        for item in factor_columns_view()]}
+                for item in store.load_all(data_dir)}
+    return {"columns": [{**spec.column_view(), "archived": archived.get(spec.id, False), **readiness[spec.id]}
+                        for spec in specs]}
 
 
 class FactorBacktestRequest(BaseModel):

@@ -700,6 +700,82 @@ def test_full_mode_reports_factor_attribution():
     assert attribution["factors"][0]["win_mean"] == 5.0
 
 
+@pytest.mark.parametrize(("descending", "expected"), [
+    (False, ["A", "B", "C", "D", "E"]),
+    (True, ["C", "D", "A", "B", "E"]),
+])
+def test_scanner_breaks_text_ties_by_symbol_before_limit(descending, expected):
+    from app.strategy.engine import StrategyDataContext
+
+    rows = pl.DataFrame({
+        "symbol": ["D", "C", "F", "B", "A", "E"],
+        "name": ["Beta", "Beta", None, "Alpha", "Alpha", None],
+    })
+    scanner = StrategyEngine()
+    scanner._strategies["test"] = _strategy(
+        meta={"id": "test", "order_by": "name", "descending": descending, "limit": 5},
+        basic_filter={"enabled": False},
+    )
+    for current in (rows, rows.reverse()):
+        context = StrategyDataContext("stock", "1d", date(2024, 1, 2), current=current)
+        result = scanner.run("test", context)
+        assert [row["symbol"] for row in result.rows] == expected
+
+
+@pytest.mark.parametrize(("column", "descending", "winner"), [
+    ("symbol", False, "A"), ("symbol", True, "C"),
+    ("name", False, "B"), ("name", True, "A"),
+])
+@pytest.mark.parametrize("weights", [{}, {"close": 0.}])
+def test_text_order_matches_scanner_and_first_fill(column, descending, winner, weights):
+    from app.backtest.matrix import build_matrix_score
+    from app.strategy.engine import StrategyDataContext
+
+    start = date(2024, 1, 2)
+    panel = pl.DataFrame([
+        {"symbol": sym, "name": name, "date": start + timedelta(days=i),
+         "open": 10., "high": 10., "low": 10., "close": 10., "amount": 1000., "volume": 1000.}
+        for sym, name in [("A", "Beta"), ("B", "Alpha"), ("C", None), ("D", "Gamma")]
+        for i in range(3)
+    ])
+    strategy = _strategy(filter_fn=lambda frame, params: pl.col("symbol") != "D")
+    strategy.meta.update(order_by=column, descending=descending, scoring=weights)
+    scanner = StrategyEngine()
+    scanner._strategies["test"] = strategy
+    today = panel.filter(pl.col("date") == start)
+    assert scanner.run("test", StrategyDataContext("stock", "1d", start, current=today)).rows[0]["symbol"] == winner
+
+    engine = BacktestEngine(repo=_RepoStub())
+    engine.load_panel_for_backtest = lambda *args, **kwargs: panel
+    service = StrategyBacktestService(engine, _StrategyEngineStub(strategy))
+    result = service.run(StrategyBacktestConfig(
+        strategy_id="test", symbols=None, start=start, end=start + timedelta(days=2),
+        matching="close_t", max_positions=1,
+    ))
+    assert result.error is None
+    assert result.trades[0]["symbol"] == winner
+
+    candidates = (panel["symbol"] != "D") & ((panel["date"] == start) | (panel["symbol"] != "A"))
+    scored = service._apply_score(panel, strategy, {}, candidates)
+    assert scored.drop("score").equals(panel)
+    market = build_market_data_matrix(panel)
+    scores = build_matrix_score(
+        market, candidates.to_numpy().reshape(4, 3).T, weights, column, descending, fallback=np.zeros(market.shape),
+    )
+    np.testing.assert_array_equal(scores, scored["score"].to_numpy().reshape(4, 3).T)
+    assert scores[0, 3] == 0 and scores[1, 0] == 0
+    assert scores[1].max() == (1 if column == "name" else 2)
+
+
+def test_weighted_score_has_priority_over_text_order_with_missing_field_fallback():
+    frame = pl.DataFrame({"symbol": ["A", "B"], "date": [date(2024, 1, 2)] * 2, "close": [20., 10.]})
+    strategy = _strategy(meta={"order_by": "symbol", "descending": False, "scoring": {"close": 1.}})
+    scored = StrategyBacktestService._apply_score(frame, strategy, {})
+    assert scored["score"].to_list() == [100., 0.]
+    fallback = StrategyBacktestService._apply_score(frame.drop("close"), strategy, {})
+    assert fallback.sort("score")["symbol"].to_list() == ["A", "B"]
+
+
 @pytest.mark.parametrize("use_history", [False, True])
 @pytest.mark.parametrize(("descending", "winner"), [(True, "A"), (False, "B")])
 def test_overlay_and_score_order_select_same_stock_as_scanner(descending, winner, use_history):

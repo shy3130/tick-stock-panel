@@ -62,7 +62,7 @@ def test_expert_paces_each_real_sdk_request(minute_clock):
 
 
 def test_retry_is_paced_and_rate_limit_stops_remaining_batches(monkeypatch, minute_clock):
-    monkeypatch.setattr(tickflow_client, "_minute_client", None)
+    monkeypatch.setattr(tickflow_client, "_single_attempt_client", None)
     monkeypatch.setattr(tickflow_client, "_should_use_free_server", lambda: False)
     monkeypatch.setattr(tickflow_client, "_base_url", lambda: "https://example.invalid")
     monkeypatch.setattr(tickflow_client.secrets_store, "get_tickflow_key", lambda: "test-key")

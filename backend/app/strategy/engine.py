@@ -1249,7 +1249,11 @@ class StrategyEngine:
         elif s.meta.get("order_by") and s.meta["order_by"] != "score":
             ob = s.meta["order_by"]
             if ob in df.columns:
-                df = df.sort(ob, descending=order_desc, nulls_last=True)
+                # 文本同值时与回测撮合保持一致，在截取名额前按代码升序决胜。
+                if ob != "symbol" and df.schema[ob].base_type() in (pl.String, pl.Categorical, pl.Enum, pl.Null):
+                    df = df.sort([ob, "symbol"], descending=[order_desc, False], nulls_last=True)
+                else:
+                    df = df.sort(ob, descending=order_desc, nulls_last=True)
         if limit is not None and not minute_etf:
             df = df.head(limit)
 

@@ -323,12 +323,15 @@ class JobStore:
             self._publish_summary(j)
             self._write_file(j)
 
-    def fail(self, job_id: str, error: str) -> None:
+    def fail(self, job_id: str, error: str, *, stage: str | None = None) -> None:
         with self._lock:
             j = self._active_jobs.pop(job_id, None)
             if not j:
                 return
             j["status"] = "failed"
+            # 允许在其余步骤跑完后将软失败归到出错阶段，保留完整的进度日志。
+            if stage is not None:
+                j["stage"] = stage
             j["finished_at"] = datetime.utcnow().isoformat(timespec="seconds") + "Z"
             j["error"] = error
             j["duration_s"] = _duration_s(j)

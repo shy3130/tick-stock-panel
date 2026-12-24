@@ -119,6 +119,89 @@ def test_all_factors_lazy_sync(data_dir):
     assert COL in {s.id for s in all_factors()}  # all_factors 内部惰性同步
 
 
+def test_factor_readiness_tracks_real_values_in_both_lists(data_dir):
+    from types import SimpleNamespace
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import backtest, factors
+    from app.backtest.fundamentals import FUNDAMENTAL_FACTORS
+    from app.custom.auction_scan import ensure_auction_scan_config
+
+    cfg = ensure_auction_scan_config(data_dir)
+    app = FastAPI()
+    app.include_router(factors.router)
+    app.include_router(backtest.router)
+    app.state.repo = SimpleNamespace(store=SimpleNamespace(data_dir=data_dir))
+    client = TestClient(app)
+
+    def listing():
+        items = client.get("/api/factors").json()["factors"]
+        columns = client.get("/api/backtest/factor/columns").json()["columns"]
+        for source in (items, columns):
+            assert {item["id"] for item in source} >= set(FUNDAMENTAL_FACTORS)
+        assert {i["id"]: (i["data_ready"], i["data_hint"]) for i in items} == {
+            i["id"]: (i["data_ready"], i["data_hint"]) for i in columns
+        }
+        return {i["id"]: i for i in items}
+
+    gap = "ext_ext_auction_scan_open_gap_pct"
+    ratio = "ext_ext_auction_scan_auction_vol_ratio"
+    initial = listing()
+    assert initial["momentum_5d"]["data_ready"] is False
+    assert initial[gap]["data_hint"] == "缺少竞价数据"
+    assert all(initial[fid]["data_hint"] == "缺少财务数据" for fid in FUNDAMENTAL_FACTORS)
+    assert initial["roe_latest"]["status"] is None
+
+    day = date(2026, 4, 8)
+    daily = data_dir / "kline_daily_enriched" / f"date={day}"
+    daily.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["600000.SH"], "date": [day], "close": [10.]}).write_parquet(daily / "part.parquet")
+    metrics = data_dir / "financials" / "metrics"
+    metrics.mkdir(parents=True)
+    frame = pl.DataFrame({
+        "symbol": ["600000.SH"], "announce_date": [day],
+        **{spec["column"]: [2.] for spec in FUNDAMENTAL_FACTORS.values()},
+    })
+    frame.write_parquet(metrics / "part.parquet")
+    empty = pl.DataFrame(schema={"symbol": pl.String, "open_gap_pct": pl.Float64})
+    write_ext_parquet(empty, cfg, data_dir, day, allow_empty=True)
+    current = listing()
+    assert current["momentum_5d"]["data_hint"] == "日线预热不足"
+    assert current["roe_latest"]["data_ready"] is False  # 公告当日尚未生效
+    assert current[gap]["data_ready"] is False
+
+    frame.with_columns(pl.lit(date(2026, 4, 7)).alias("announce_date"), pl.lit(0.).alias("bps")).write_parquet(
+        metrics / "part.parquet"
+    )
+    write_ext_parquet(pl.DataFrame({
+        "symbol": ["600000.SH"], "open_gap_pct": [0.], "auction_vol_ratio": [None],
+    }), cfg, data_dir, day, replace_partition=True)
+    updated = listing()
+    assert updated["roe_latest"]["data_ready"] is True
+    assert updated["pb_latest"]["data_ready"] is False
+    assert updated[gap]["data_ready"] is True and updated[gap]["data_hint"] is None
+    assert updated[ratio]["data_ready"] is False
+    etf = client.get("/api/backtest/factor/columns?asset_type=etf").json()["columns"]
+    assert next(item for item in etf if item["id"] == "roe_latest")["data_hint"] == "不适用于当前资产"
+
+    from app.services.tool_catalog import list_factors
+
+    for item in list_factors(data_dir=data_dir)["factors"]:
+        assert item["data_ready"] == updated[item["id"]]["data_ready"]
+
+    # 同一次会话中，数据文件被替换或移除后不能继续展示缓存的就绪状态。
+    (metrics / "part.parquet").unlink()
+    part = data_dir / "ext_data" / cfg.id / "timeseries" / f"date={day}" / "part.parquet"
+    pl.DataFrame({"symbol": ["  "], "open_gap_pct": [1.]}).write_parquet(part)
+    removed = listing()
+    assert removed["roe_latest"]["data_ready"] is False
+    assert removed[gap]["data_ready"] is False
+    part.write_bytes(b"unreadable")
+    assert listing()[gap]["data_ready"] is False
+
+
 # ── 时序按日对齐 (PIT) ────────────────────────────────────
 
 def test_timeseries_exact_date_alignment(data_dir):
