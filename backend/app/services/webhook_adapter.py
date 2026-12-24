@@ -92,7 +92,11 @@ def _truncate_to_bytes(text: str, max_bytes: int, suffix: str = "…") -> str:
     return cut.decode("utf-8", errors="ignore") + suffix
 
 
-_FEISHU_MAX_ATTEMPTS = 3
+# 瞬时失败 (网络/超时/5xx) 的退避间隔: 初次失败后 1s → 5s → 30s 重试。
+# 12-16 生产实测: Docker 内嵌 DNS 瞬时解析失败可持续数秒, 旧的 1s/2s 窗口
+# 全部砸在同一故障窗内, 三连败后告警永久丢失。30s 级退避覆盖典型 DNS 抖动。
+_FEISHU_BACKOFF_S = (1.0, 5.0, 30.0)
+_FEISHU_MAX_ATTEMPTS = 1 + len(_FEISHU_BACKOFF_S)
 
 
 def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int = _FEISHU_MAX_ATTEMPTS) -> bool:
@@ -100,16 +104,18 @@ def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int
 
     成功响应: HTTP 200 且业务 code=0 (或非 JSON/非 dict 的 200)。
 
-    瞬时失败 (网络/超时/HTTP 5xx) 会**带退避重试** —— 告警冷却在事件生成时即打戳,
-    一次瞬时 5xx/timeout 若不重试, 该告警会被冷却窗口(默认 1h)压掉, 离屏用户彻底
-    收不到推送。永久失败 (4xx / 业务 code≠0, 如签名错、URL 失效) 不重试。最终失败
-    记 WARNING (而非之前的 debug), 保证「推送丢了」在日志里可见。
+    瞬时失败 (网络/超时/HTTP 5xx) 会**带指数退避重试** (1s/5s/30s) —— 告警冷却在
+    事件生成时即打戳, 一次瞬时 5xx/timeout 若不重试, 该告警会被冷却窗口(默认 1h)
+    压掉, 离屏用户彻底收不到推送。永久失败 (4xx / 业务 code≠0, 如签名错、URL 失效)
+    不重试。每次失败与最终失败均落日志 (含主机名与错误摘要), 保证「推送丢了」在
+    日志里可见、可归因。
 
-    max_attempts: 尝试次数, 默认 3 (生产推送语义)。诊断用途(如手动测试配置)可传 1,
-    避免失败时等满退避重试。
+    max_attempts: 总尝试次数, 默认 4 (初次 + 3 次退避重试)。诊断用途(如手动测试
+    配置)可传 1, 避免失败时等满退避重试。
     """
     import httpx
 
+    host = urlparse(webhook_url).netloc or webhook_url
     last_err = ""
     for attempt in range(1, max_attempts + 1):
         try:
@@ -130,21 +136,29 @@ def _post_feishu(webhook_url: str, payload: dict, secret: str, max_attempts: int
                     if code == 0:
                         return True
                     # 业务失败(签名错/格式错等): 重试无益, 直接失败
-                    logger.warning("飞书推送业务失败(不重试): %s", data)
+                    logger.warning("飞书推送业务失败(%s, 不重试): %s", host, data)
                     return False
                 return True  # 200 且 JSON 非 dict, 视为成功
             # 4xx 客户端错误(URL 失效等): 不重试; 5xx: 落入重试
             last_err = f"HTTP {resp.status_code}: {resp.text[:200]}"
             if resp.status_code < 500:
-                logger.warning("飞书推送失败(不重试, 客户端错误): %s", last_err)
+                logger.warning("飞书推送失败(%s, 不重试, 客户端错误): %s", host, last_err)
                 return False
-        except Exception as e:  # noqa: BLE001 — 网络/超时, 可重试
-            last_err = str(e)
+        except Exception as e:  # noqa: BLE001 — 网络/超时/DNS, 可重试
+            last_err = f"{type(e).__name__}: {e}"
 
         if attempt < max_attempts:
-            time.sleep(min(2 ** (attempt - 1), 3))  # 退避: 1s, 2s
+            delay = _FEISHU_BACKOFF_S[min(attempt - 1, len(_FEISHU_BACKOFF_S) - 1)]
+            logger.info(
+                "飞书推送第 %d/%d 次失败(%s): %s — %.0fs 后重试",
+                attempt, max_attempts, host, last_err, delay,
+            )
+            time.sleep(delay)
 
-    logger.warning("飞书 Webhook 推送最终失败(已重试 %d 次): %s", max_attempts, last_err)
+    logger.warning(
+        "飞书 Webhook 推送最终失败(主机 %s, 共尝试 %d 次): %s",
+        host, max_attempts, last_err,
+    )
     return False
 
 

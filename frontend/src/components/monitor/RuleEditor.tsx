@@ -1482,6 +1482,17 @@ export function RuleEditor({ rule, preset, simple, onClose, onSaved }: Props) {
           <span className="text-[11px] text-muted">冷却期(秒)</span>
           <input type="number" value={draft.cooldown_seconds} onChange={e => setDraft(d => ({ ...d, cooldown_seconds: parseInt(e.target.value) || 0 }))} min={0} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground" />
         </label>
+        {['signal', 'price', 'market'].includes(draft.type) && (
+          <label className="flex items-center gap-2 self-end pb-2 cursor-pointer" title="条件从不满足→满足的跳变时告警一次，回落再进入才再发；不按冷却期整点复读">
+            <input
+              type="checkbox"
+              checked={!!draft.edge_trigger}
+              onChange={e => setDraft(d => ({ ...d, edge_trigger: e.target.checked }))}
+              className="h-3.5 w-3.5 accent-accent cursor-pointer"
+            />
+            <span className="text-[11px] text-foreground">边沿触发(进入阈值提醒一次)</span>
+          </label>
+        )}
         <label className="space-y-1.5">
           <span className="text-[11px] text-muted">严重级别</span>
           <select value={draft.severity} onChange={e => setDraft(d => ({ ...d, severity: e.target.value as MonitorRule['severity'] }))} className="h-9 w-full rounded-btn border border-border bg-base px-3 text-xs text-foreground">

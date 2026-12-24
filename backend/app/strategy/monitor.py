@@ -64,6 +64,8 @@ _SIGNAL_CN: dict[str, str] = {
     "momentum_5d": "5日动量", "momentum_20d": "20日动量", "momentum_60d": "60日动量",
     "atr_14": "ATR14", "annual_vol_20d": "20日年化波动",
     "consecutive_limit_ups": "连板数", "consecutive_limit_downs": "跌停连板",
+    # 运行时列 (监控评估时注入, enriched 持久层不产出)
+    "vwap_dev": "价均偏离",
 }
 
 
@@ -372,6 +374,9 @@ class MonitorRuleEngine:
         # abnormal 规则边缘触发状态: (rule_id, symbol) → 上一轮是否已达阈值。
         # 只在 False → True 跳变时告警 (首轮观测不触发, 防止新建规则瞬间刷屏)。
         self._abnormal_condition_state: dict[tuple[str, str], bool] = {}
+        # 条件类规则 (signal/price/market) 的 edge_trigger 边缘状态:
+        # (rule_id, symbol) → 上一轮条件掩码是否满足。与 abnormal 同款边沿语义。
+        self._condition_edge_state: dict[tuple[str, str], bool] = {}
 
     def set_strategy_engine(self, engine) -> None:
         """注入 StrategyEngine, type=strategy 规则据此跑策略。"""
@@ -440,6 +445,10 @@ class MonitorRuleEngine:
     # ── 规则管理 ───────────────────────────────────────
     @staticmethod
     def _rule_state_signature(rule: dict) -> tuple[Any, ...]:
+        # 条件语义 (conditions/logic) 与作用域绑定 (group_id) 必须进签名:
+        # 改阈值/换分组后旧边沿状态残留, 会让「未命中→命中」的语义变化被当成
+        # 持续命中 (漏报) 或反之在 set_rules 后首轮误报 (review #641 问题②)。
+        conditions = rule.get("conditions") or []
         return (
             rule.get("type"),
             rule.get("strategy_id"),
@@ -448,6 +457,7 @@ class MonitorRuleEngine:
             rule.get("asset_type", "stock"),
             rule.get("scope", "symbols"),
             tuple(sorted(str(symbol) for symbol in rule.get("symbols", []))),
+            rule.get("group_id"),
             rule.get("sector"),
             rule.get("sector_kind"),
             tuple(sorted(str(target.get("key")) for target in rule.get("sector_targets", []))),
@@ -458,6 +468,13 @@ class MonitorRuleEngine:
             rule.get("abnormal_window"),
             rule.get("remind_date"),
             rule.get("lead_days"),
+            rule.get("edge_trigger", False),
+            rule.get("logic", "and"),
+            tuple(
+                (str(c.get("field")), str(c.get("op")), c.get("value"))
+                for c in conditions
+                if isinstance(c, dict)
+            ),
         )
 
     def set_rules(self, rules: list[dict]) -> None:
@@ -505,6 +522,11 @@ class MonitorRuleEngine:
             for key, value in list(self._abnormal_condition_state.items())
             if key[0] in active_ids
         }
+        self._condition_edge_state = {
+            key: value
+            for key, value in list(self._condition_edge_state.items())
+            if key[0] in active_ids
+        }
         logger.info("MonitorRuleEngine: 装载 %d 条规则", len(self._rules))
         self._rules_version += 1
 
@@ -530,6 +552,9 @@ class MonitorRuleEngine:
         self._sector_condition_state = {
             k: v for k, v in self._sector_condition_state.items() if k[0] != rule_id
         }
+        self._condition_edge_state = {
+            k: v for k, v in self._condition_edge_state.items() if k[0] != rule_id
+        }
         self._rules_version += 1
 
     def clear(self) -> None:
@@ -539,6 +564,7 @@ class MonitorRuleEngine:
         self._strategy_signal_state.clear()
         self._strategy_signal_seen.clear()
         self._sector_condition_state.clear()
+        self._condition_edge_state.clear()
         self._rules_version += 1
 
     @property
@@ -599,6 +625,22 @@ class MonitorRuleEngine:
             ):
                 symbols.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
         return symbols
+
+    def uses_vwap_dev(self, asset_type: str) -> bool:
+        """是否存在引用价均偏离(vwap_dev)运行时列的启用规则。
+
+        供 quote_service 判断本轮评估前是否需要注入该临时列 —— 无规则引用时
+        零成本跳过 (不进实时热路径)。
+        """
+        return any(
+            rule.get("enabled", True)
+            and rule.get("asset_type", "stock") == asset_type
+            and any(
+                isinstance(c, dict) and c.get("field") == "vwap_dev"
+                for c in rule.get("conditions", [])
+            )
+            for rule in list(self._rules.values())
+        )
 
     # ── 评估 ───────────────────────────────────────────
     def has_asset_rules(self, asset_type: str) -> bool:
@@ -1107,6 +1149,14 @@ class MonitorRuleEngine:
         # 1. 按 scope 过滤作用域
         scoped = self._apply_scope(df, rule)
         if scoped.is_empty():
+            # 走到这里说明行情批次本身有效 (df 非空, 整批不可用在 evaluate 入口拦截),
+            # 是规则标的在快照中缺席 (停牌/恢复中)。边沿规则需把缺席标的的状态
+            # 复位回 False —— 否则恢复报价后仍达阈值时, 旧 True 状态会压掉
+            # 本应触发的「再进入沿」(review #641 问题③: 期望 [0,1,0,1] 而非 [0,1,0,0])。
+            if rule.get("edge_trigger"):
+                for key, value in list(self._condition_edge_state.items()):
+                    if key[0] == rule["id"] and value:
+                        self._condition_edge_state[key] = False
             return []
 
         # 2. 根据 type 构建命中集
@@ -1116,17 +1166,23 @@ class MonitorRuleEngine:
         rtype = rule.get("type", "signal")
         if rtype == "strategy":
             # 策略类型: 跑策略, 同时产出所选的信号和结果池变更事件
-            hit_rows = self._match_strategy(scoped, rule)
+            # (末位补 None 对齐条件行的 7 元组, 策略事件无 vwap_dev)
+            hit_rows = [(*row, None) for row in self._match_strategy(scoped, rule)]
         elif rtype == "ladder":
             # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message)
             return self._evaluate_ladder(scoped, rule, now)
         elif rtype == "volume_delta":
             # 轮询放量监控: 相邻两次全市场快照的成交量差值, 独立处理走专属 message
             return self._evaluate_volume_delta(scoped, rule, now)
+        elif rule.get("edge_trigger"):
+            # 边沿式条件规则: 条件从不满足→满足的跳变触发一次 (回落再进入才再发),
+            # 不走 cooldown 轮询复读。适用「价均偏离 ≥ +3.5% 即时高抛提醒」类
+            # 一次性事件 —— 电平持续满足只在进入沿告警。
+            return self._evaluate_edge_rule(scoped, rule, now)
         else:
-            # signal / price / market: 通用条件匹配
-            for sym, name, price, pct, hit_sigs in self._match_conditions(scoped, rule):
-                hit_rows.append((rtype, sym, name, price, pct, hit_sigs))
+            # signal / price / market: 通用条件匹配 (尾部附带 vwap_dev 供占位符渲染)
+            for sym, name, price, pct, hit_sigs, vwap_dev in self._match_conditions(scoped, rule):
+                hit_rows.append((rtype, sym, name, price, pct, hit_sigs, vwap_dev))
 
         if not hit_rows:
             return []
@@ -1137,7 +1193,7 @@ class MonitorRuleEngine:
         source = rtype
 
         events: list[dict] = []
-        for ev_type, sym, name, price, pct, hit_sigs in hit_rows:
+        for ev_type, sym, name, price, pct, hit_sigs, vwap_dev in hit_rows:
             # cooldown 键包含事件类型, 同股不同策略事件互不压制。
             is_batch = sym == "_batch"
             key_symbol = f"_{ev_type}_batch" if is_batch else sym
@@ -1152,11 +1208,10 @@ class MonitorRuleEngine:
                 message = name.message if isinstance(name, _StrategyBatch) else name
             else:
                 resolved_name = name if name else self._name_map.get(sym)
-                message = rule.get("message", "") or self._default_message(
+                # 占位符渲染与边沿模式共用同一实现 (review #641 第二轮问题②)
+                message = self._render_rule_message(
                     rule, ev_type=ev_type, sym=sym, name=resolved_name,
-                    pct=pct, price=price,
-                    conditions=list(rule.get("conditions", [])) if rule.get("type") != "strategy" else None,
-                    signals=hit_sigs,
+                    price=price, pct=pct, hit_sigs=hit_sigs, vwap_dev=vwap_dev,
                 )
 
             ev = {
@@ -1187,6 +1242,157 @@ class MonitorRuleEngine:
                 except Exception as e:
                     logger.warning("alert handler failed: %s", e)
 
+        return events
+
+    # 消息占位符: rule.message 可引用触发时刻的行情值 (如 "偏离{vwap_dev:+.1%}")。
+    # 只做受限 format, 任何未知占位符/格式错误都回退原文, 用户输入不进表达式。
+    _MESSAGE_TOKEN_KEYS = ("symbol", "name", "price", "change_pct", "vwap_dev")
+
+    @classmethod
+    def _template_uses_only_declared_tokens(cls, message: str) -> bool:
+        """模板只允许声明占位符与基础格式: 未知字段、属性/索引访问
+        (如 {price.unit})、非法模板一律判不可渲染 —— 由调用方回退默认文案
+        (review #641 问题④: 此前 format 抛 AttributeError 会吞掉整条告警)。
+        """
+        from string import Formatter
+
+        try:
+            parsed = list(Formatter().parse(message))
+        except ValueError:
+            return False
+        for _literal, field_name, _spec, _conversion in parsed:
+            # field_name 含 '.'/'[' 的属性/索引访问不会等于任何声明键, 统一拒绝
+            if field_name is not None and field_name not in cls._MESSAGE_TOKEN_KEYS:
+                return False
+        return True
+
+    @classmethod
+    def _render_message(cls, message: str, values: dict[str, Any]) -> str:
+        """渲染 message 中的 {symbol}/{name}/{price}/{change_pct}/{vwap_dev} 占位符。
+
+        模板含未声明占位符/属性访问/非法格式, 或值缺失 (None)、格式化失败时
+        原样返回 (调用方据此回退默认文案), 绝不抛错 —— message 是展示文案,
+        不能因占位符问题吞掉告警。
+        """
+        if not message or "{" not in message:
+            return message
+        if not cls._template_uses_only_declared_tokens(message):
+            return message
+        usable = {k: v for k, v in values.items() if k in cls._MESSAGE_TOKEN_KEYS and v is not None}
+        try:
+            return message.format(**usable)
+        except Exception:  # noqa: BLE001 — 任何格式化失败都回退, 不上抛
+            return message
+
+    def _render_rule_message(
+        self, rule: dict, *, ev_type: str, sym: str, name: str | None,
+        price, pct, hit_sigs: list[str], vwap_dev=None,
+    ) -> str:
+        """条件类规则的告警文案: rule.message 占位符渲染, 不可渲染或为空时回退默认文案。
+
+        边沿与默认冷却两模式共用同一实现, 保证同规则两种模式的文案能力一致
+        (review #641 第二轮问题②)。渲染失败按条回退, 不影响同轮其他标的。
+        """
+        message = rule.get("message", "")
+        if message:
+            rendered = self._render_message(message, {
+                "symbol": sym, "name": name, "price": price,
+                "change_pct": pct, "vwap_dev": vwap_dev,
+            })
+            # 渲染结果与原文相同且原文含占位符 → 模板不可渲染/值缺失, 走默认文案
+            if rendered != message or "{" not in message:
+                return rendered
+        return self._default_message(
+            rule, ev_type=ev_type, sym=sym, name=name or "",
+            pct=pct, price=price,
+            conditions=list(rule.get("conditions", [])) if rule.get("type") != "strategy" else None,
+            signals=hit_sigs,
+        )
+
+    def _evaluate_edge_rule(self, scoped: pl.DataFrame, rule: dict, now: float) -> list[dict]:
+        """边沿式条件评估 (edge_trigger=true 的 signal/price/market 规则)。
+
+        语义: 条件掩码从「不满足 → 满足」跳变时触发一次; 持续满足不重复告警,
+        回落到不满足后再次进入才再触发。与 cooldown 轮询复读互斥 —— 边沿本身
+        就是去重, 不查 _last_fire (回落-再进入的合理再提醒不应被冷却压制)。
+
+        首轮观测只建状态不触发 (与 abnormal 边缘规则同款, 防新建规则时条件
+        已满足的标的瞬间刷屏); 本轮跌出快照的标的 (停牌等) 状态置 False,
+        恢复交易后再次进入阈值仍可触发。
+        """
+        conditions = rule.get("conditions", [])
+        if not conditions:
+            return []
+        hit_df = _build_condition_mask(scoped, conditions, rule.get("logic", "and"))
+        hit_rows: dict[str, dict] = {}
+        for row in hit_df.iter_rows(named=True):
+            sym = str(row.get("symbol") or "")
+            if sym:
+                hit_rows[sym] = row
+        scoped_symbols = set(scoped["symbol"].cast(pl.Utf8).to_list())
+
+        rtype = rule.get("type", "signal")
+        events: list[dict] = []
+        for sym in sorted(scoped_symbols):
+            condition = sym in hit_rows
+            state_key = (rule["id"], sym)
+            previous = self._condition_edge_state.get(state_key)
+            if previous is None or previous or not condition:
+                self._condition_edge_state[state_key] = condition
+                continue
+
+            # 进入沿: 事件构建成功后才落 True 状态 —— 构建途中任何异常都让
+            # 状态停在旧值, 下一轮重试告警而不是永久吞掉 (review #641 问题④)。
+            row = hit_rows[sym]
+            # 现价优先用未复权 raw_close: 与 vwap_dev 同口径, 前复权 close 在
+            # 除权因子≠1 时会把「现价」显示成复权价 (review #641 问题①)
+            price = row.get("raw_close")
+            if price is None:
+                price = row.get("close")
+            pct = row.get("change_pct")
+            name = row.get("name") or self._name_map.get(sym)
+            hit_sigs = [
+                c["field"] for c in conditions
+                if c.get("op") == "truth" and row.get(c["field"])
+            ]
+            # 占位符渲染与默认冷却模式共用同一实现 (含按条回退默认文案)
+            message = self._render_rule_message(
+                rule, ev_type=rtype, sym=sym, name=name,
+                price=price, pct=pct, hit_sigs=hit_sigs, vwap_dev=row.get("vwap_dev"),
+            )
+            ev = {
+                "ts": int(now * 1000),
+                "rule_id": rule["id"],
+                "rule_name": rule.get("name", ""),
+                "strategy_id": None,
+                "source": rtype,
+                "type": rtype,
+                "symbol": sym,
+                "name": name,
+                "message": message,
+                "price": price,
+                "change_pct": pct,
+                "signals": hit_sigs,
+                "severity": rule.get("severity", "info"),
+                "conditions": list(conditions),
+                "logic": rule.get("logic", "and"),
+                "edge_triggered": True,
+            }
+            if row.get("vwap_dev") is not None:
+                ev["vwap_dev"] = row["vwap_dev"]
+            events.append(ev)
+            self._condition_edge_state[state_key] = condition
+            if self._alert_handler:
+                try:
+                    self._alert_handler(ev)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("alert handler failed: %s", e)
+
+        # 本轮未出现的标的状态置 False 而非删除: 删除会被当成「首轮观测」,
+        # 置 False 才能在恢复后再次穿越阈值时正常触发。
+        for key, value in list(self._condition_edge_state.items()):
+            if key[0] == rule["id"] and key[1] not in scoped_symbols and value:
+                self._condition_edge_state[key] = False
         return events
 
     @staticmethod
@@ -1508,8 +1714,8 @@ class MonitorRuleEngine:
     @staticmethod
     def _match_conditions(
         df: pl.DataFrame, rule: dict,
-    ) -> list[tuple[str, Any, Any, Any, list[str]]]:
-        """按 conditions + logic 匹配,返回命中行 [(symbol,name,price,pct,signals)]。"""
+    ) -> list[tuple[str, Any, Any, Any, list[str], Any]]:
+        """按 conditions + logic 匹配,返回命中行 [(symbol,name,price,pct,signals,vwap_dev)]。"""
         conditions = rule.get("conditions", [])
         logic = rule.get("logic", "and")
         if not conditions:
@@ -1519,14 +1725,18 @@ class MonitorRuleEngine:
         for row in hit_df.iter_rows(named=True):
             sym = row.get("symbol", "")
             name = row.get("name")
-            price = row.get("close")
+            # 现价统一取未复权 raw_close, 与边沿模式/价均偏离同口径
+            # (前复权 close 在除权因子≠1 时显示成复权价); 缺失回退 close
+            price = row.get("raw_close")
+            if price is None:
+                price = row.get("close")
             pct = row.get("change_pct")
             # 收集命中的信号列名 (仅 op=truth 且为真的)
             hit_sigs = [
                 c["field"] for c in conditions
                 if c.get("op") == "truth" and row.get(c["field"])
             ]
-            results.append((sym, name, price, pct, hit_sigs))
+            results.append((sym, name, price, pct, hit_sigs, row.get("vwap_dev")))
         return results
 
     @staticmethod
