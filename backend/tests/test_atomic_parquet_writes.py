@@ -140,14 +140,29 @@ def _instruments(names: list[str]) -> pl.DataFrame:
     return pl.DataFrame({"symbol": ["600000.SH", "000001.SZ"], "name": names})
 
 
+def _full_market_instruments() -> list[dict]:
+    """覆盖 SH/SZ/BJ 且过完整性下限的全市场维表行 —— 只有过了校验才会真的写盘。"""
+    rows = [
+        {"symbol": f"60{i:04d}.SH", "name": f"沪{i}", "exchange": "SH", "type": "stock"}
+        for i in range(2000)
+    ]
+    rows += [
+        {"symbol": f"00{i:04d}.SZ", "name": f"深{i}", "exchange": "SZ", "type": "stock"}
+        for i in range(1000)
+    ]
+    rows += [
+        {"symbol": f"83{i:04d}.BJ", "name": f"京{i}", "exchange": "BJ", "type": "stock"}
+        for i in range(500)
+    ]
+    return rows
+
+
 def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash, monkeypatch) -> None:
     target = tmp_path / "instruments" / "instruments.parquet"
     old = _instruments(["浦发银行", "平安银行"])
     _seed(old, target)
-    monkeypatch.setattr(
-        instrument_sync, "_fetch_instruments_via_provider",
-        lambda: [{"symbol": "600036.SH", "name": "招商银行"}],
-    )
+    rows = _full_market_instruments()
+    monkeypatch.setattr(instrument_sync, "_fetch_instruments_via_provider", lambda: rows)
 
     crash.armed = True
     with pytest.raises(OSError, match="simulated kill"):
@@ -155,8 +170,8 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     assert_frame_equal(pl.read_parquet(target), old)
 
     crash.armed = False
-    assert instrument_sync.sync_instruments(tmp_path) == 1
-    assert pl.read_parquet(target)["symbol"].to_list() == ["600036.SH"]
+    assert instrument_sync.sync_instruments(tmp_path) == len(rows)
+    assert pl.read_parquet(target)["symbol"].to_list() == [row["symbol"] for row in rows]
     assert _no_tmp_left(target)
 
 

@@ -8,6 +8,9 @@ from .frame import filter_halt_days
 
 DAILY_COLS = ["symbol", "date", "open", "high", "low", "close", "volume", "amount", "quote_ts"]
 ADJ_FACTOR_COLS = ["symbol", "trade_date", "ex_factor"]
+# 除权事件明细列(可选, 缺省则该列不出现): 每股口径, 供 dividend_yield / 等差显示
+# 投影复用。纯送转事件 dividend 为 null、纯派息事件 bonus 为 null 均合法, 故不能据此去空。
+ADJ_DETAIL_COLS = ("dividend", "bonus", "allot", "allot_price", "prev_close")
 INSTRUMENT_COLS = ["symbol", "name", "code", "exchange", "asset_type", "source"]
 
 
@@ -95,8 +98,17 @@ def normalize_adj_factors(data, source: str = "tickflow") -> pl.DataFrame:  # no
             df = df.with_columns(pl.col("trade_date").cast(pl.Date, strict=False))
     if "ex_factor" in df.columns:
         df = df.with_columns(pl.col("ex_factor").cast(pl.Float64, strict=False))
+    # 明细列透传: 数据源声明了就把每股分红/送转/配股/配股价/前收带下去,
+    # 否则 kline_sync 只能拿到规范三列, all.parquet 的明细永远是 null。
+    detail = [c for c in ADJ_DETAIL_COLS if c in df.columns]
+    if detail:
+        df = df.with_columns([pl.col(c).cast(pl.Float64, strict=False) for c in detail])
     keep = [c for c in ADJ_FACTOR_COLS if c in df.columns]
-    return df.select(keep).drop_nulls() if len(keep) == len(ADJ_FACTOR_COLS) else pl.DataFrame()
+    if len(keep) != len(ADJ_FACTOR_COLS):
+        return pl.DataFrame()
+    # 只按规范三列去空: 明细列合法可为 null(纯送转事件的 dividend 为 null),
+    # 全列 drop_nulls 会把这类事件整行删掉。
+    return df.select(ADJ_FACTOR_COLS + detail).drop_nulls(subset=ADJ_FACTOR_COLS)
 
 
 def normalize_instruments(

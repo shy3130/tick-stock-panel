@@ -21,7 +21,7 @@ from pathlib import Path
 import polars as pl
 
 from app.market_time import cn_today
-from app.parquet import parquet_glob
+from app.parquet import parquet_glob, scan_enriched_parquet
 from app.services.fs_utils import atomic_write_parquet
 
 logger = logging.getLogger(__name__)
@@ -345,7 +345,11 @@ def _compute_batch(repo, enriched_dir, instruments, historical_shares,
     from datetime import timedelta
     from app.indicators.pipeline import compute_indicators, compute_limit_signals
     warmup_start = batch_start - timedelta(days=warmup_days)
-    df = pl.scan_parquet(parquet_glob(enriched_dir)).filter(
+    # 绑标准 18 列 schema 扫描 (scan_enriched_parquet): 分红因子并入 schema 前写下的
+    # 15 列旧分区与已补列的 18 列新分区混在同一目录时, 按首个文件推 schema 会
+    # 报 extra column 冲突或按文件排序丢列 (评审 2026-12-22 P1); 绑 schema 后列集
+    # 恒为标准 18 列, 旧分区新列补 null, 新分区的因子值照常可见。
+    df = scan_enriched_parquet(parquet_glob(enriched_dir)).filter(
         (pl.col("date") >= warmup_start) & (pl.col("date") <= batch_end)
     ).collect()
     if df.is_empty():
