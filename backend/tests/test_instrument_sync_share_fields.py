@@ -15,6 +15,13 @@ import pytest
 from app.services import instrument_sync as isync
 
 
+@pytest.fixture(autouse=True)
+def _relax_coverage_gate(monkeypatch):
+    """这些用例只关心字段补全, 用少量行构造; 完整性门禁在 test_instrument_sync_coverage 覆盖。"""
+    monkeypatch.setattr(isync, "_MIN_VALID_ROWS", 0)
+    monkeypatch.setattr(isync, "_REQUIRED_EXCHANGES", ())
+
+
 def _write_existing(data_dir: Path) -> None:
     out = data_dir / "instruments"
     out.mkdir(parents=True, exist_ok=True)
@@ -156,7 +163,8 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
 
     from app.tickflow import client
 
-    item = {"symbol": "002172.SZ", "name": "澳洋健康", "ext": {
+    item = {"symbol": "002172.SZ", "name": "澳洋健康", "limit_date": isync.cn_today().isoformat(),
+            "ext": {
         "limit_up": 6.50, "limit_down": 5.32, "float_shares": 765140730.0,
     }}
     monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)

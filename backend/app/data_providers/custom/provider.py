@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+from tivelo_data._http_request import retry_after
 from tivelo_data.http import config as research_config
 from tivelo_data.http.client import DAILY_FIELDS, CheckedDailyClient
 
@@ -56,6 +58,45 @@ _REQUIRED = {
 _PCT_FRACTION_MAX = 0.31
 
 _PCT_COLUMNS = ("change_pct", "amplitude", "turnover_rate")
+
+# 429 限流退避: 上游(如 TdxSharp /api/adj_factor)过载时返回 429 + retry_after。
+# 单批最多按 retry_after 退避重试 N 次, 累计等待封顶, 仍失败交给上层隔离/汇总。
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+_RATE_LIMIT_DEFAULT_WAIT_S = 2.0
+_RATE_LIMIT_MIN_WAIT_S = 0.2
+_RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """429 响应给出建议等待秒数; 非 429 返回 None。
+
+    优先 Retry-After 头, 其次 JSON 响应体的 retry_after 字段(TdxSharp 只给 body),
+    都没有时用默认值; 避免旧行为 1s 硬重发把已过载的上游再次打满。
+    """
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 429:
+        return None
+    wait: float | None = None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw_header = headers.get("Retry-After")
+        if raw_header:
+            wait = retry_after(raw_header)
+    if wait is None:
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001 — 非 JSON 响应体
+            body = None
+        if isinstance(body, dict):
+            raw = body.get("retry_after")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+                wait = float(raw)
+            elif isinstance(raw, str):
+                wait = retry_after(raw)
+    if wait is None:
+        wait = _RATE_LIMIT_DEFAULT_WAIT_S
+    return min(max(wait, _RATE_LIMIT_MIN_WAIT_S), _RATE_LIMIT_MAX_SINGLE_WAIT_S)
 
 
 def _normalize_pct_units(
@@ -160,21 +201,41 @@ class GenericHTTPProvider(CheckedDailyClient):
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1,
         asset_type: str = "stock",
     ) -> list[dict]:
-        """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
+        """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
+
+        普通异常短退避(1s 起)最多重试 retries 次; 429 限流按 retry_after(响应头或
+        JSON body)退避, 独立配额: 最多 _RATE_LIMIT_MAX_RETRIES 次且累计等待不超过
+        _RATE_LIMIT_MAX_WAIT_S, 耗尽后照常抛出由上层隔离。
+        """
         scope = {cfg.asset_type_param: asset_type} if cfg.asset_type_param else None
-        last: Exception | None = None
-        for attempt in range(retries + 1):
+        ordinary = 0
+        rate_retries = 0
+        rate_waited = 0.0
+        while True:
             try:
                 return self._request_rows(
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time,
                     override_params=scope, override_body=scope,
                 )
-            except Exception as e:  # noqa: BLE001
-                last = e
-                if attempt < retries:
-                    time.sleep(1.0 * (attempt + 1))
-        assert last is not None
-        raise last
+            except Exception as e:
+                # 每条路径都 raise 或退避后重试, 不会吞掉异常 —— 无需 BLE001 豁免
+                wait = _rate_limit_wait(e)
+                if wait is not None:
+                    if (rate_retries >= _RATE_LIMIT_MAX_RETRIES
+                            or rate_waited + wait > _RATE_LIMIT_MAX_WAIT_S):
+                        raise
+                    rate_retries += 1
+                    rate_waited += wait
+                    logger.warning(
+                        "custom %s: 429 限流, 按 retry_after 等待 %.1fs 后重试(%d/%d)",
+                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES,
+                    )
+                    time.sleep(wait)
+                    continue
+                if ordinary >= retries:
+                    raise
+                ordinary += 1
+                time.sleep(1.0 * ordinary)
 
     def get_daily(
         self,
@@ -212,7 +273,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="daily")
             df = normalize_daily(df, source=self.name)
             if not df.is_empty():
                 yield df
@@ -254,7 +315,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="adj_factor")
             df = normalize_adj_factors(df, source=self.name)
             if not df.is_empty():
                 frames.append(df)
@@ -272,7 +333,7 @@ class GenericHTTPProvider(CheckedDailyClient):
     def get_realtime(self) -> list[dict]:
         cfg = self._dataset("realtime")
         rows = self._request_rows(cfg)
-        df = self._mapped_frame(cfg, rows)
+        df = self._mapped_frame(cfg, rows, dataset="realtime")
         # 单位归一: 显式 pct_unit 声明优先; 未声明时 amplitude/turnover_rate
         # fail-closed 置 None(交下游重算), change_pct 保留截面判定
         df = _normalize_pct_units(
@@ -299,7 +360,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                     i + 1, len(chunks), len(chunk), e,
                 )
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="depth5")
             for row in df.to_dicts():
                 symbol = row.get("symbol")
                 if not symbol:
@@ -334,6 +395,48 @@ class GenericHTTPProvider(CheckedDailyClient):
         frames = list(self.iter_minute(symbols, start_time, end_time, asset_type, freq, on_chunk_done))
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
+
+    def _instrument_frame(self, asset_type: str = "stock") -> pl.DataFrame:
+        """instruments 数据集的全表取数与规整: 请求 → 映射/透传 → 股票过滤。
+
+        试拉 (``test_dataset``) 与正式同步 (``get_instruments``) 共用这一条路径:
+        - 都不带 symbols 过滤参数(维表是全表接口, 带 symbols 会只拿到 1 行);
+        - 都走同一 field_map: 声明了映射就映射成标准列名, 没声明则行结构原样
+          透传(instruments 按设计不强制 field_map);
+        - 都做同一个 asset_type 过滤(把 ETF/指数行挡在维表之外)。
+        因此试拉看到的行数/列/内容就是同步落库的规模(评审 2026-12-22 P2)。
+        """
+        if "instruments" not in self.config.datasets:
+            raise LookupError("数据源未声明 instruments 数据集")
+        cfg = self._dataset("instruments")
+        # symbols=[] → 请求不带代码过滤参数, 与生产同步的全表口径一致
+        rows = self._request_rows_retry(cfg, symbols=[])
+        if not rows:
+            return pl.DataFrame()
+        df = (
+            self._mapped_frame(cfg, rows, dataset="instruments")
+            if cfg.field_map
+            else pl.DataFrame(rows, infer_schema_length=None)
+        )
+        if not asset_type or df.is_empty() or "type" not in df.columns:
+            # 没有 type 列时全部按股票看待(与 _flatten_instruments 的缺省口径一致)
+            return df
+        kind = pl.col("type").cast(pl.Utf8)
+        normalized = (
+            pl.when(kind.is_null() | (kind.str.strip_chars() == ""))
+            .then(pl.lit("stock"))
+            .otherwise(kind.str.strip_chars())
+        )
+        return df.filter(normalized == asset_type)
+
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源;
+        没有有效行时返回 None, 同样让调用方继续尝试下一个源。
+        """
+        df = self._instrument_frame(asset_type)
+        return df.to_dicts() if not df.is_empty() else None
 
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
@@ -401,7 +504,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 )
             except Exception as exc:  # history failures must reach the task
                 raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset=ds_name)
             df = self._normalize_minute(df)
             yield df
             if on_chunk_done:
@@ -433,7 +536,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 cfg, symbols=chunk,
                 override_params=extra_params, override_body=extra_body,
             )
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="financial")
             if not df.is_empty():
                 frames.append(df)
         if not frames:
@@ -482,6 +585,17 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         cfg = self._dataset(dataset)
+        if dataset == "instruments":
+            # 维表是全表接口: 试拉走与正式同步完全相同的路径(不带 symbols 过滤
+            # 参数、同一 field_map 与股票过滤), 保证试拉行数/内容 = 落库规模。
+            df = self._instrument_frame()
+            return {
+                "provider": self.name,
+                "dataset": dataset,
+                "rows": df.height,
+                "columns": df.columns,
+                "preview": df.head(5).to_dicts() if not df.is_empty() else [],
+            }
         test_symbols = symbols or ["000001.SZ"]
         end_time = datetime.now()
         start_time = end_time - timedelta(days=7)
@@ -514,7 +628,13 @@ class GenericHTTPProvider(CheckedDailyClient):
             )
         else:
             rows = self._request_rows(cfg, symbols=test_symbols)
-        df = self._mapped_frame(cfg, rows)
+        if not cfg.field_map:
+            # 无 field_map 的数据集(instruments: 行结构原样透传, 无需映射)没有
+            # 可过滤的目标列集, map_rows 对空 field_map 返回空表, 试拉面板会
+            # 显示 0 列 0 行, 看起来像没拉到数据。这里直接展示原始行。
+            df = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
+        else:
+            df = self._mapped_frame(cfg, rows, dataset=dataset)
         return {
             "provider": self.name,
             "dataset": dataset,
@@ -524,22 +644,139 @@ class GenericHTTPProvider(CheckedDailyClient):
         }
 
 
-    def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
+    def _mapped_frame(
+        self, cfg: DatasetConfig, rows: list[dict], dataset: str | None = None,
+    ) -> pl.DataFrame:
+        """按数据集类型构造映射后的帧。
+
+        depth5 走显式 schema 特化 (tdxapi 嵌套挂单量是 JSON int 形态, 与价格
+        float 同数组混合, 泛型推断的 List/Int64 builder 冲突), 且特化只按调用方
+        显式传入的 ``dataset == "depth5"`` 判定 —— 不能猜原始行里有没有 ``asks``:
+        realtime 附带盘口时 (评审 2026-12-23 P1) 会被误当五档, 按五档列白名单
+        裁剪后价格/成交量等报价字段全部丢失。
+        """
+        if dataset == "depth5" and rows and isinstance(rows[0], dict):
+            # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
+            # 会因取不到 symbol 而被丢弃。
+            rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
+            renamed: list[dict] = [
+                {rename.get(k, k): v for k, v in r.items()} if rename else r for r in rows
+            ]
+            # 只输出输入数据里实际存在的列 (改名后的键集合 ∩ 允许列集合): 源没给
+            # timestamp/datetime 就不凭空补一列全 null, 试拉预览与实际返回的列集
+            # 与上游给的数据保持一致 (main 既有的路由用例断言 preview 逐键相等)。
+            present = [k for k in _DEPTH_COLUMNS if any(k in r for r in renamed)]
+            mapped: list[dict] = [{k: r.get(k) for k in present} for r in renamed]
+            # 逐列显式 dtype: timestamp 浮点、datetime 字符串各自成列, 任一列
+            # 类型不合规也不会报废整批 (评审 2026-12-22 P2)。
+            return pl.DataFrame(
+                {k: _depth_column(k, mapped) for k in present},
+                schema={k: _DEPTH_COLUMN_SCHEMA[k] for k in present},
+                strict=False,
+            )
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
 
-def _normalize_depth_levels(value: Any) -> list[list[float]]:
+# depth5 允许输出的列与逐列显式 dtype (顺序即列顺序)。asks/bids 是 [价, 量]
+# 嵌套数组, 缺量时用 None 占位, 因此元素类型固定成 Float64; timestamp 浮点、
+# datetime 字符串各自成列, 不共用一个推断, 避免某一列类型不合规报废整批。
+_DEPTH_COLUMN_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "asks": pl.List(pl.List(pl.Float64)),
+    "bids": pl.List(pl.List(pl.Float64)),
+    "ask_prices": pl.List(pl.Float64),
+    "ask_volumes": pl.List(pl.Float64),
+    "bid_prices": pl.List(pl.Float64),
+    "bid_volumes": pl.List(pl.Float64),
+    "timestamp": pl.Float64,
+    "datetime": pl.Utf8,
+}
+_DEPTH_COLUMNS: tuple[str, ...] = tuple(_DEPTH_COLUMN_SCHEMA)
+
+
+def _depth_column(key: str, rows: list[dict]) -> list[Any]:
+    """取 depth5 某一列的值: 每列走各自的规整函数, 保证 dtype 稳定。
+
+    asks/bids 按档位规整 (价/量缺失或非法保留占位 None, 不丢档: 一只股票卖一量
+    为 null 不得把卖二顶到卖一, 也不得让整批一起失败)。
+    """
+    if key == "symbol":
+        return [_depth_symbol(r.get("symbol")) for r in rows]
+    if key == "datetime":
+        return [_depth_datetime(r.get("datetime")) for r in rows]
+    if key == "timestamp":
+        return [_depth_number(r.get("timestamp")) for r in rows]
+    if key in ("asks", "bids"):
+        return [_normalize_depth_levels(r.get(key)) for r in rows]
+    return [_depth_numbers(r.get(key)) for r in rows]
+
+
+def _depth_number(value: Any) -> float | None:
+    """挂单价格/量: 缺失或非法返回 None, 数值原样保留 (含小数)。
+
+    缺失量不得写成 0, 真实 0 保持 0.0; 空串、NaN/inf、非数值一律按未知处理。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    return number if math.isfinite(number) else None
+
+
+def _depth_numbers(value: Any) -> list[float | None] | None:
+    """并列数值列 (ask_prices/ask_volumes): 缺失保持 None, 不塞 0 不截断。"""
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [_depth_number(item) for item in value]
+
+
+def _depth_symbol(value: Any) -> str | None:
+    """symbol 统一成字符串, 缺失保持 None (None 不能变 "None")。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _depth_datetime(value: Any) -> str | None:
+    """datetime 作为字符串透传 (源给字符串或 epoch 都保留可读形式)。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    return str(value)
+
+
+def _normalize_depth_levels(value: Any) -> list[list[float | None]]:
+    """把 [[价, 量], ...] 按原始位置规整为同序档位, 缺失档位/分量保留占位 None。
+
+    档位顺序与个数严格保持: 卖一整档缺失 (``None`` / ``[]``) 占位 ``[None, None]``,
+    卖二不得顶到卖一; 只有价格 (``[11.0]``) 占位 ``[11.0, None]``; 缺失量不写成 0
+    (真实 0 保持 0.0, 小数 125.5 不截断); 多于 2 个元素只取前两个; 非 list/tuple
+    的 value 仍返回 ``[]``。
+    """
     if not isinstance(value, (list, tuple)):
         return []
-    levels: list[list[float]] = []
+    levels: list[list[float | None]] = []
     for item in value:
-        if not isinstance(item, (list, tuple)) or len(item) < 2:
+        if not isinstance(item, (list, tuple)):
+            # 整档缺失 (如 null): 保留占位, 不能让后续档位往前挤
+            levels.append([None, None])
             continue
-        try:
-            levels.append([float(item[0]), float(item[1])])
-        except (TypeError, ValueError):
-            continue
+        price = _depth_number(item[0]) if len(item) > 0 else None
+        volume = _depth_number(item[1]) if len(item) > 1 else None
+        levels.append([price, volume])
     return levels
 
 

@@ -52,6 +52,19 @@ def test_normalize_preserves_null_detail_values():
     assert out["dividend"][0] is None
 
 
+def test_normalize_cash_only_dividend_keeps_event():
+    """纯现金分红: 送转/配股字段为空, 事件仍保留且金额可读。"""
+    raw = pl.DataFrame([
+        _detail_row(symbol="600000.SH", f=1.03, dividend=0.5,
+                    bonus=None, allot=None, allot_price=None, prev_close=10.0)
+    ])
+    out = _normalize_adj_factor(raw)
+    assert out.height == 1
+    row = out.row(0, named=True)
+    assert row["dividend"] == pytest.approx(0.5)
+    assert row["bonus"] is None and row["allot"] is None
+
+
 # ── _align / _merge: 存量三列 schema 兼容与明细回填 ─────────────────
 
 
