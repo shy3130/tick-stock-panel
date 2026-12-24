@@ -1,0 +1,316 @@
+"""自定义源分钟增量覆盖回归 (#619 第二轮评审)。
+
+评审复现: 两只正常交易的股票从 10:00 到 10:05 连续刷新 6 轮, 两种情况都会让
+``600000.SH`` 更新到 10:05、``000001.SZ`` 停在 10:00, 服务不报错、下一轮仍选增量:
+- A: 首轮全量有两只股票, 后续 instruments 接口只返回其中一只 (provider 宇宙缓存
+  被更小的列表覆盖);
+- B: 股票列表完整, 但上游把 ``count=3`` 理解为整批共 3 行, 全部来自第一只股票。
+
+另覆盖: 上游对带 count 的请求返回 HTTP 400 时应降级为全量修复, 而不是反复
+「两轮增量失败 + 一轮全量修复」。
+
+测试用真实 GenericHTTPProvider + MockTransport + 真实 KlineRepository 落盘,
+只替换时钟与偏好存储, 6 轮后断言落盘分区两只股票的最新分钟时间都推进到 10:05。
+"""
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+
+import httpx
+import polars as pl
+from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
+
+from app.data_providers.custom import provider as provider_module
+from app.data_providers.custom.provider import GenericHTTPProvider
+from app.market_time import CN_TZ
+from app.repository import DataStore, KlineRepository
+from app.services import kline_sync, minute_refresh, preferences
+from app.services.minute_refresh import MinuteRefreshService
+
+DAY = date(2026, 12, 4)
+TRADE_SYMBOLS = ["600000.SH", "000001.SZ"]
+MINUTE_FIELD_MAP = {
+    "symbol": "symbol", "datetime": "datetime",
+    "open": "open", "high": "high", "low": "low", "close": "close", "volume": "volume",
+}
+INSTRUMENT_FIELD_MAP = {"code": "symbol", "name": "name", "exchange": "exchange"}
+
+
+class _Clock:
+    """可推进的北京时间时钟 (朴素 datetime 供落盘, 带时区供 cn_now)。"""
+
+    def __init__(self, moment: datetime) -> None:
+        self.now = moment.replace(tzinfo=CN_TZ)
+
+    def set(self, moment: datetime) -> None:
+        self.now = moment.replace(tzinfo=CN_TZ)
+
+
+class _Repo(KlineRepository):
+    def __init__(self, data_dir, symbols: list[str]) -> None:
+        super().__init__(DataStore(data_dir))
+        self._inst = pl.DataFrame({"symbol": symbols})
+
+    def get_instruments(self) -> pl.DataFrame:
+        return self._inst
+
+
+def _bars(symbols: list[str], now: datetime, limit: int | None = None) -> list[dict]:
+    """09:30 到当前分钟的分钟K; limit 给定时每只只留末尾 limit 根。"""
+    end = now.replace(tzinfo=None).replace(second=0, microsecond=0)
+    start = datetime.combine(DAY, datetime.min.time()) + timedelta(hours=9, minutes=30)
+    rows: list[dict] = []
+    for symbol in symbols:
+        moment = start
+        bars: list[dict] = []
+        while moment <= end:
+            bars.append({
+                "symbol": symbol,
+                "datetime": moment.strftime("%Y-%m-%d %H:%M:%S"),
+                "open": 10.0, "high": 10.1, "low": 9.9, "close": 10.05, "volume": 1000,
+            })
+            moment += timedelta(minutes=1)
+        rows.extend(bars[-limit:] if limit else bars)
+    return rows
+
+
+def _instrument_rows(symbols: list[str]) -> list[dict]:
+    return [
+        {"code": symbol, "name": f"名称{symbol[:6]}", "exchange": symbol.split(".")[1]}
+        for symbol in symbols
+    ]
+
+
+def _config() -> CustomSourceConfig:
+    return CustomSourceConfig(
+        name="tdxapi",
+        display_name="自建行情",
+        datasets={
+            "full_minute": DatasetConfig(
+                url="https://quote.example/api/minute",
+                response_path="data",
+                batch=100,
+                rpm=60000,
+                field_map=dict(MINUTE_FIELD_MAP),
+            ),
+            "instruments": DatasetConfig(
+                url="https://quote.example/api/instruments",
+                response_path="data",
+                field_map=dict(INSTRUMENT_FIELD_MAP),
+            ),
+        },
+    )
+
+
+def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
+             count_mode: str) -> httpx.MockTransport:
+    """模拟 HTTP: count_mode = "per_symbol" | "batch_total" | "reject400"。"""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "/api/instruments" in url:
+            calls["instruments"] = calls.get("instruments", 0) + 1
+            return httpx.Response(200, json={"data": list(instruments_rows)})
+        params = dict(request.url.params)
+        requested = [s for s in str(params.get("symbols", "")).split(",") if s]
+        count_raw = params.get("count")
+        if count_mode == "reject400" and count_raw is not None:
+            calls["count_rejected"] = calls.get("count_rejected", 0) + 1
+            return httpx.Response(400, json={"detail": "unknown param count"})
+        if count_raw is None:
+            calls["minute_full"] = calls.get("minute_full", 0) + 1
+            return httpx.Response(200, json={"data": _bars(requested, clock.now)})
+        calls["minute_increment"] = calls.get("minute_increment", 0) + 1
+        count = int(count_raw)
+        if count_mode == "batch_total":
+            # 上游把 count 当整批总行数: 只回第一只股票 (固定 600000.SH) 的 count 行
+            only = "600000.SH" if "600000.SH" in requested else requested[:1]
+            return httpx.Response(200, json={"data": _bars(only, clock.now, limit=count)})
+        rows = []
+        for symbol in requested:
+            rows.extend(_bars([symbol], clock.now, limit=count))
+        return httpx.Response(200, json={"data": rows})
+
+    return httpx.MockTransport(handle)
+
+
+def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTransport):
+    """组装真实 provider/repo/preferences 的 MinuteRefreshService。"""
+    pref_path = tmp_path / "preferences.json"
+    monkeypatch.setattr(preferences, "_path", lambda: pref_path)
+    preferences._invalidate_cache()
+    preferences.save({
+        "minute_refresh_enabled": True,
+        "full_minute_data_provider": "tdxapi",
+    })
+    monkeypatch.setattr(preferences, "get_full_minute_data_provider", lambda: "tdxapi")
+    monkeypatch.setattr(minute_refresh, "cn_now", lambda: clock.now)
+    monkeypatch.setattr(minute_refresh, "cn_today", lambda: clock.now.date())
+    monkeypatch.setattr(provider_module, "cn_now", lambda: clock.now)
+
+    provider = GenericHTTPProvider(_config())
+    provider._client = httpx.Client(transport=transport)
+    monkeypatch.setattr(
+        kline_sync, "_resolve_full_minute_provider", lambda name: (provider, False, None),
+    )
+    panel_dir = tmp_path / "panel"
+    repo = _Repo(panel_dir, list(TRADE_SYMBOLS))
+    svc = MinuteRefreshService(repo)
+    return svc, provider, panel_dir
+
+
+def _run_six_rounds(svc) -> list[datetime]:
+    moments = [
+        datetime(2026, 12, 4, 10, minute) for minute in range(6)
+    ]
+    clock = getattr(svc, "_test_clock", None)
+    assert clock is not None
+    for moment in moments:
+        clock.set(moment)
+        svc._run_round(force_flush=True)
+    return moments
+
+
+def _latest_by_symbol(panel_dir) -> dict[str, datetime]:
+    part = panel_dir / "kline_minute" / f"date={DAY.isoformat()}" / "part.parquet"
+    df = pl.read_parquet(part)
+    return {
+        str(symbol): moment
+        for symbol, moment in df.group_by("symbol").agg(pl.col("datetime").max()).iter_rows()
+    }
+
+
+def _make_scene(tmp_path, monkeypatch, *, instruments_rows, count_mode):
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(clock, calls, instruments_rows=instruments_rows, count_mode=count_mode)
+    svc, provider, panel_dir = _service(tmp_path, monkeypatch, clock, transport)
+    svc._test_clock = clock  # 测试注入: 由 _run_six_rounds 推进时钟
+    return svc, provider, panel_dir, calls
+
+
+def test_partial_instruments_after_full_round_still_advances_both_stocks(tmp_path, monkeypatch):
+    """场景 A: 后续 instruments 只返回 600000.SH, 两只股票 6 轮后都更新到 10:05。"""
+    svc, provider, panel_dir, calls = _make_scene(
+        tmp_path, monkeypatch,
+        instruments_rows=_instrument_rows(["600000.SH"]),
+        count_mode="per_symbol",
+    )
+    _run_six_rounds(svc)
+
+    latest = _latest_by_symbol(panel_dir)
+    assert set(latest) == set(TRADE_SYMBOLS)
+    assert latest["600000.SH"] == datetime(2026, 12, 4, 10, 5)
+    assert latest["000001.SZ"] == datetime(2026, 12, 4, 10, 5)
+    # 服务用全量修复确认的标的池 (两只) 传给增量轮: 无需靠 provider 自查股票池,
+    # 唯一一次 instruments 请求不会再让 000001.SZ 从增量里消失。
+    assert calls.get("instruments", 0) == 0
+    assert provider.supports_intraday_latest() is True
+    assert svc.status()["last_expected_symbols"] == 2
+    assert svc.status()["last_covered_symbols"] == 2
+
+
+def test_upstream_count_as_batch_total_still_advances_both_stocks(tmp_path, monkeypatch):
+    """场景 B: count=3 被当整批总行数只回 600000.SH, 服务补拉缺失股票并回到全量。"""
+    svc, provider, panel_dir, calls = _make_scene(
+        tmp_path, monkeypatch,
+        instruments_rows=_instrument_rows(TRADE_SYMBOLS),
+        count_mode="batch_total",
+    )
+    _run_six_rounds(svc)
+
+    latest = _latest_by_symbol(panel_dir)
+    assert latest["600000.SH"] == datetime(2026, 12, 4, 10, 5)
+    assert latest["000001.SZ"] == datetime(2026, 12, 4, 10, 5)
+    # 缺失股票被补拉 (get_intraday_batch 无 count 的全量窗口), 且后续轮次回到全量修复
+    assert calls.get("minute_increment", 0) >= 1
+    assert calls.get("minute_full", 0) >= 2
+    assert svc.status()["last_mode"] == "increment"
+    assert provider.supports_intraday_latest() is True
+
+
+def test_http_400_on_count_degrades_to_full_repair_rounds(tmp_path, monkeypatch):
+    """场景 C: 上游拒绝 count (HTTP 400) → 降级标记置位, 后续直接走全量修复。"""
+    svc, provider, panel_dir, calls = _make_scene(
+        tmp_path, monkeypatch,
+        instruments_rows=_instrument_rows(TRADE_SYMBOLS),
+        count_mode="reject400",
+    )
+    _run_six_rounds(svc)
+
+    assert provider.supports_intraday_latest() is False
+    # count 只被拒绝一次: 确认不支持后永久降级, 不再每两轮增量失败一次
+    assert calls.get("count_rejected", 0) == 1
+    # 首轮全量 + 第 2 轮确认 400 后降级, 后续 4 轮直接全量修复 (无 count 参数)
+    assert calls.get("minute_full", 0) == 5
+    assert calls.get("minute_increment", 0) == 0
+    assert svc.status()["last_mode"] == "full"
+    assert svc.status()["last_error"] is None
+    latest = _latest_by_symbol(panel_dir)
+    assert latest["600000.SH"] == datetime(2026, 12, 4, 10, 5)
+    assert latest["000001.SZ"] == datetime(2026, 12, 4, 10, 5)
+
+
+def test_universe_symbols_keeps_larger_cache_when_enumeration_shrinks():
+    """provider 侧: 更小的非空股票列表不得覆盖已有更大的缓存 (合并保留旧代码)。"""
+    responses = iter([
+        _instrument_rows(["600000.SH", "000001.SZ"]),
+        _instrument_rows(["600000.SH"]),
+    ])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": next(responses)})
+
+    provider = GenericHTTPProvider(_config())
+    provider._client = httpx.Client(transport=httpx.MockTransport(handle))
+    provider._universe_ttl_s = 0.0  # 每次强制重新枚举
+
+    assert set(provider._universe_symbols()) == {"600000.SH", "000001.SZ"}
+    merged = provider._universe_symbols()
+    assert merged == ["600000.SH", "000001.SZ"]
+    assert provider._universe_cache is not None
+    assert provider._universe_cache[1] == ["600000.SH", "000001.SZ"]
+
+
+class _OldPluginProvider:
+    """老插件契约: get_intraday_latest 只接受 count。"""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+
+    def get_intraday_latest(self, count: int = 3):
+        self.calls.append({"count": count})
+        return pl.DataFrame({"symbol": ["600000.SH"], "datetime": [datetime(2026, 12, 4, 10, 0)]})
+
+
+def test_fetch_latest_accepts_old_plugin_without_symbols_param():
+    """老插件不接受 symbols 参数时回退只传 count, 不被 TypeError 打断。"""
+    provider = _OldPluginProvider()
+    result = kline_sync.fetch_intraday_custom_latest(
+        provider, "old", count=3, symbols=["600000.SH", "000001.SZ"],
+    )
+    assert result is not None
+    df, requests = result
+    assert df.height == 1 and requests == 1
+    assert provider.calls == [{"count": 3}]
+
+
+def test_fetch_latest_passes_confirmed_symbols_to_provider():
+    """服务确认的 symbols 传到 provider, 不再依赖其内部 TTL 缓存自查股票池。"""
+    seen: list[list[str]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        params = dict(request.url.params)
+        requested = [s for s in str(params.get("symbols", "")).split(",") if s]
+        seen.append(requested)
+        return httpx.Response(200, json={"data": _bars(["600000.SH","000001.SZ"], datetime(2026, 12, 4, 10, 1), limit=3)})
+
+    provider = GenericHTTPProvider(_config())
+    provider._client = httpx.Client(transport=httpx.MockTransport(handle))
+    result = kline_sync.fetch_intraday_custom_latest(
+        provider, "tdxapi", count=3, symbols=["600000.SH", "000001.SZ"],
+    )
+    assert result is not None
+    df, _requests = result
+    assert df.height == 6
+    assert seen == [["600000.SH", "000001.SZ"]]

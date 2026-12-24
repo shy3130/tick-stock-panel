@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import shutil
@@ -1471,17 +1472,39 @@ def fetch_intraday_custom_batch(
     return (df, max(requests, 1))
 
 
+def _accepts_symbols_kwarg(method) -> bool:
+    """判断 get_intraday_latest 是否接受 symbols 关键字参数。
+
+    ManagedProvider 代理包装后签名是 ``(*args, **kwargs)``, 无法据签名否决,
+    返回 True 让调用方先带 symbols 试; 真正的老插件 (只接受 count) 在调用时
+    抛 TypeError 再由调用方回退, 二者兼容。
+    """
+    try:
+        params = inspect.signature(method).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD or p.name == "symbols"
+        for p in params
+    )
+
+
 def fetch_intraday_custom_latest(
     provider: object,
     provider_name: str,
     *,
     count: int = 3,
+    symbols: list[str] | None = None,
 ) -> tuple[pl.DataFrame, int] | None:
     """自定义源全量分钟稳态增量轮 (不落盘)。
 
     provider 可选实现 get_intraday_latest(symbols=None, count) → 每只标的最新
     count 根分钟K, 尽量单请求/低请求量 (TickFlow 的 intraday.universe 同义)。
     未实现返回 None — 调用方降级为仅修复轮模式。失败返回 (空 df, 0) 按空轮处理。
+
+    symbols 为服务侧「最近一次完整同步确认的股票范围」(可选): 传了就按它取数,
+    避免 provider 内网缓存不完整时静默漏掉股票; 不支持 symbols 参数的老插件
+    自动回退只传 count (兼容既有契约)。
     """
     method = getattr(provider, "get_intraday_latest", None)
     if not callable(method):
@@ -1494,8 +1517,21 @@ def fetch_intraday_custom_latest(
                 return None
         except Exception:  # noqa: BLE001 — 声明异常按不支持处理
             return None
+    targets = [str(s) for s in symbols if s] if symbols else None
     try:
-        df = method(count=count)
+        if targets and _accepts_symbols_kwarg(method):
+            try:
+                df = method(count=count, symbols=targets)
+            except TypeError as e:
+                if "symbols" not in str(e):
+                    raise
+                logger.warning(
+                    "custom full_minute latest via %s 不支持 symbols 参数, 回退只传 count: %s",
+                    provider_name, e,
+                )
+                df = method(count=count)
+        else:
+            df = method(count=count)
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute latest via %s failed: %s", provider_name, e)
         return (pl.DataFrame(), 0)
