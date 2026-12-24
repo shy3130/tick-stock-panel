@@ -66,6 +66,8 @@ def build_default_request(repo: Any, profile: str) -> dict[str, Any]:
         "start": None,
         "end": end,
         "budget_profile": profile,
+        # 周度调度固定 5 日 y; 与 runtime 默认一致, 显式落盘便于 run 摘要区分。
+        "forward_horizon": 5,
         "require_regime": True,
     }
 

@@ -24,6 +24,12 @@ from app.backtest.fundamentals import (
     attach_fundamental_factors,
     load_fundamental_snapshot,
 )
+from app.backtest.labels import (
+    DAILY_FORWARD_HORIZONS,
+    LabelSpec,
+    attach_labels,
+    calc_period_return,
+)
 from app.backtest.shared_research import HAS_SHARED_RESEARCH
 from app.factors.registry import (
     RAW_CLOSE_FACTORS,
@@ -50,7 +56,8 @@ FACTOR_COLUMNS: list[dict] = _factor_columns_view()
 
 FACTOR_WARMUP_DAYS = 120
 FACTOR_METHODOLOGY_VERSION = "factor_v2"
-_DAILY_FORWARD_HORIZONS = (1, 3, 5)
+# 兼容别名: 标签列集合的单一权威在 app.backtest.labels。
+_DAILY_FORWARD_HORIZONS = DAILY_FORWARD_HORIZONS
 
 
 @dataclass
@@ -528,83 +535,14 @@ class FactorBacktestService:
             trading_dates: list[date] | None = None,
         ) -> pl.DataFrame:
             """Prepare returns once on the complete price axis before factor filtering."""
-            forward_columns = [f"_forward_return_{horizon}d" for horizon in _DAILY_FORWARD_HORIZONS]
-            prepared_columns = ["_next_return", *forward_columns]
-            if all(column in panel.columns for column in prepared_columns):
-                return panel
-            existing_columns = [column for column in prepared_columns if column in panel.columns]
-            if existing_columns:
-                panel = panel.drop(existing_columns)
-
-            base = (
-                panel.filter((pl.col("date") >= config.start) & (pl.col("date") <= config.end))
-                .filter(pl.col("close").is_not_null() & (pl.col("close") > 0))
-                .select(["symbol", "date", "close"])
-                .unique(subset=["symbol", "date"], keep="last")
-                .sort(["symbol", "date"])
-            )
-            if base.is_empty():
-                return panel.with_columns(
-                    [pl.lit(None).cast(pl.Float64).alias(column) for column in forward_columns]
-                    + [pl.lit(None).cast(pl.Float64).alias("_next_return")]
-                )
-
-            all_dates = sorted(
-                value
-                for value in (
-                    trading_dates if trading_dates is not None else base["date"].unique().to_list()
-                )
-                if config.start <= value <= config.end
-            )
-            date_dtype = base.schema["date"]
-            for horizon, return_column in zip(
-                _DAILY_FORWARD_HORIZONS,
-                forward_columns,
-                strict=True,
-            ):
-                if len(all_dates) <= horizon:
-                    base = base.with_columns(
-                        pl.lit(None).cast(pl.Float64).alias(return_column)
-                    )
-                    continue
-                target_column = f"_target_date_{horizon}d"
-                target_close_column = f"_target_close_{horizon}d"
-                date_map = pl.DataFrame({
-                    "date": all_dates[:-horizon],
-                    target_column: all_dates[horizon:],
-                }).with_columns(
-                    pl.col("date").cast(date_dtype),
-                    pl.col(target_column).cast(date_dtype),
-                )
-                price_lookup = base.select(
-                    "symbol",
-                    pl.col("date").alias(target_column),
-                    pl.col("close").alias(target_close_column),
-                )
-                base = (
-                    base.join(date_map, on="date", how="left")
-                    .join(price_lookup, on=["symbol", target_column], how="left")
-                    .with_columns(
-                        pl.when(pl.col(target_close_column).is_not_null())
-                        .then(pl.col(target_close_column) / pl.col("close") - 1.0)
-                        .otherwise(None)
-                        .cast(pl.Float64)
-                        .alias(return_column)
-                    )
-                    .drop([target_column, target_close_column])
-                )
-
-            if config.rebalance == "daily":
-                base = base.with_columns(
-                    pl.col("_forward_return_1d").alias("_next_return")
-                )
-            else:
-                base = FactorBacktestService._calc_period_return(base, config.rebalance)
-
-            return panel.join(
-                base.select(["symbol", "date", "_next_return", *forward_columns]),
-                on=["symbol", "date"],
-                how="left",
+            # 标签口径与计算统一在 app.backtest.labels; 因子分析固定用 1 日 y 做
+            # `_next_return` 的日频列, 周/月频由 rebalance 决定。
+            return attach_labels(
+                panel,
+                LabelSpec(horizon=1, rebalance=config.rebalance),
+                trading_dates=trading_dates,
+                start=config.start,
+                end=config.end,
             )
 
     def _evaluate_panel(
@@ -963,95 +901,8 @@ class FactorBacktestService:
 
         @staticmethod
         def _calc_period_return(panel: pl.DataFrame, rebalance: str) -> pl.DataFrame:
-            """计算到下个调仓日的收益。
-
-            weekly: 下个周调仓日 close / 今日 close - 1
-            monthly: 下个月调仓日 close / 今日 close - 1
-            只在调仓日标记行有效，其他行为 null。
-            """
-            all_dates = sorted(panel["date"].unique().to_list())
-            if rebalance == "weekly":
-                rebalance_dates = set()
-                seen_weeks: set[tuple[int, int]] = set()
-                for current_date in all_dates:
-                    normalized_date = (
-                        current_date
-                        if hasattr(current_date, "isocalendar")
-                        else date.fromisoformat(str(current_date)[:10])
-                    )
-                    iso_year, iso_week, _ = normalized_date.isocalendar()
-                    week = (iso_year, iso_week)
-                    if week not in seen_weeks:
-                        seen_weeks.add(week)
-                        rebalance_dates.add(current_date)
-            else:  # monthly
-                # 调仓日 = 每月首个交易日
-                seen_months: set[str] = set()
-                rebalance_dates = set()
-                for d in sorted(all_dates):
-                    m = str(d)[:7]  # "YYYY-MM"
-                    if m not in seen_months:
-                        seen_months.add(m)
-                        rebalance_dates.add(d)
-
-            if not rebalance_dates:
-                panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("_next_return"))
-                return panel
-
-            # 对每个调仓日，找到下一个调仓日 (仅在 unique 日期上做, 成本极低)
-            sorted_rebalance = sorted(rebalance_dates)
-            reb_dates: list = []
-            next_dates: list = []
-            for i, d in enumerate(sorted_rebalance):
-                if i + 1 < len(sorted_rebalance):
-                    reb_dates.append(d)
-                    next_dates.append(sorted_rebalance[i + 1])
-                # 最后一个调仓日没有下一个，不计算收益
-
-            if not reb_dates:
-                panel = panel.with_columns(pl.lit(None).cast(pl.Float64).alias("_next_return"))
-                return panel
-
-            panel = panel.sort(["symbol", "date"])
-            date_dtype = panel.schema["date"]
-
-            # 调仓日 → 下一调仓日 的映射表 (向量化 JOIN, 替代 Python 逐行 price_map 循环)
-            rebal_df = pl.DataFrame(
-                {"date": reb_dates, "_next_reb_date": next_dates}
-            ).with_columns(
-                pl.col("date").cast(date_dtype),
-                pl.col("_next_reb_date").cast(date_dtype),
-            )
-
-            # (symbol, 下一调仓日) → 该日 close 的查找表 (等价于原 price_map, 重复取 last)
-            price_lookup = (
-                panel.select(
-                    pl.col("symbol"),
-                    pl.col("date").alias("_next_reb_date"),
-                    pl.col("close").alias("_next_close"),
-                )
-                .unique(subset=["symbol", "_next_reb_date"], keep="last")
-            )
-
-            # 只在调仓日标记行有效: 下一调仓日该股 close / 当日 close - 1; 缺价或非调仓日为 null
-            panel = (
-                panel.join(rebal_df, on="date", how="left")
-                .join(price_lookup, on=["symbol", "_next_reb_date"], how="left")
-                .with_columns(
-                    pl.when(
-                        pl.col("_next_reb_date").is_not_null()
-                        & pl.col("_next_close").is_not_null()
-                        & (pl.col("close") > 0)
-                    )
-                    .then(pl.col("_next_close") / pl.col("close") - 1.0)
-                    .otherwise(None)
-                    .cast(pl.Float64)
-                    .alias("_next_return")
-                )
-                .drop(["_next_reb_date", "_next_close"])
-                .sort(["symbol", "date"])
-            )
-            return panel
+            """计算到下个调仓日的收益 (实现在 app.backtest.labels)。"""
+            return calc_period_return(panel, rebalance)
 
         # ── 分组 ──
 
