@@ -273,7 +273,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="daily")
             df = normalize_daily(df, source=self.name)
             if not df.is_empty():
                 yield df
@@ -315,7 +315,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="adj_factor")
             df = normalize_adj_factors(df, source=self.name)
             if not df.is_empty():
                 frames.append(df)
@@ -333,7 +333,7 @@ class GenericHTTPProvider(CheckedDailyClient):
     def get_realtime(self) -> list[dict]:
         cfg = self._dataset("realtime")
         rows = self._request_rows(cfg)
-        df = self._mapped_frame(cfg, rows)
+        df = self._mapped_frame(cfg, rows, dataset="realtime")
         # 单位归一: 显式 pct_unit 声明优先; 未声明时 amplitude/turnover_rate
         # fail-closed 置 None(交下游重算), change_pct 保留截面判定
         df = _normalize_pct_units(
@@ -360,7 +360,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                     i + 1, len(chunks), len(chunk), e,
                 )
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="depth5")
             for row in df.to_dicts():
                 symbol = row.get("symbol")
                 if not symbol:
@@ -414,7 +414,7 @@ class GenericHTTPProvider(CheckedDailyClient):
         if not rows:
             return pl.DataFrame()
         df = (
-            self._mapped_frame(cfg, rows)
+            self._mapped_frame(cfg, rows, dataset="instruments")
             if cfg.field_map
             else pl.DataFrame(rows, infer_schema_length=None)
         )
@@ -504,7 +504,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 )
             except Exception as exc:  # history failures must reach the task
                 raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset=ds_name)
             df = self._normalize_minute(df)
             yield df
             if on_chunk_done:
@@ -536,7 +536,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 cfg, symbols=chunk,
                 override_params=extra_params, override_body=extra_body,
             )
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="financial")
             if not df.is_empty():
                 frames.append(df)
         if not frames:
@@ -634,7 +634,7 @@ class GenericHTTPProvider(CheckedDailyClient):
             # 显示 0 列 0 行, 看起来像没拉到数据。这里直接展示原始行。
             df = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
         else:
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset=dataset)
         return {
             "provider": self.name,
             "dataset": dataset,
@@ -644,11 +644,18 @@ class GenericHTTPProvider(CheckedDailyClient):
         }
 
 
-    def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
-        # depth5: tdxapi 嵌套挂单量是 JSON int 形态(double 最短表示去掉 .0),
-        # 与价格 float 同数组混合, 泛型推断的 List/Int64 builder 冲突 →
-        # depth5 走显式 schema 特化构造
-        if rows and isinstance(rows[0], dict) and "asks" in rows[0]:
+    def _mapped_frame(
+        self, cfg: DatasetConfig, rows: list[dict], dataset: str | None = None,
+    ) -> pl.DataFrame:
+        """按数据集类型构造映射后的帧。
+
+        depth5 走显式 schema 特化 (tdxapi 嵌套挂单量是 JSON int 形态, 与价格
+        float 同数组混合, 泛型推断的 List/Int64 builder 冲突), 且特化只按调用方
+        显式传入的 ``dataset == "depth5"`` 判定 —— 不能猜原始行里有没有 ``asks``:
+        realtime 附带盘口时 (评审 2026-12-23 P1) 会被误当五档, 按五档列白名单
+        裁剪后价格/成交量等报价字段全部丢失。
+        """
+        if dataset == "depth5" and rows and isinstance(rows[0], dict):
             # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
             # 会因取不到 symbol 而被丢弃。
             rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
@@ -752,18 +759,24 @@ def _depth_datetime(value: Any) -> str | None:
 
 
 def _normalize_depth_levels(value: Any) -> list[list[float | None]]:
-    """把 [[价, 量], ...] 规整为同序档位, 缺失/非法分量保留占位 None。
+    """把 [[价, 量], ...] 按原始位置规整为同序档位, 缺失档位/分量保留占位 None。
 
-    档位顺序与个数严格保持: 卖一量为 null 不能把卖二顶到卖一, 缺失量不写成 0
-    (真实 0 保持 0.0, 小数 125.5 不截断)。非二元组的条目无法占位, 仍然丢弃。
+    档位顺序与个数严格保持: 卖一整档缺失 (``None`` / ``[]``) 占位 ``[None, None]``,
+    卖二不得顶到卖一; 只有价格 (``[11.0]``) 占位 ``[11.0, None]``; 缺失量不写成 0
+    (真实 0 保持 0.0, 小数 125.5 不截断); 多于 2 个元素只取前两个; 非 list/tuple
+    的 value 仍返回 ``[]``。
     """
     if not isinstance(value, (list, tuple)):
         return []
     levels: list[list[float | None]] = []
     for item in value:
-        if not isinstance(item, (list, tuple)) or len(item) < 2:
+        if not isinstance(item, (list, tuple)):
+            # 整档缺失 (如 null): 保留占位, 不能让后续档位往前挤
+            levels.append([None, None])
             continue
-        levels.append([_depth_number(item[0]), _depth_number(item[1])])
+        price = _depth_number(item[0]) if len(item) > 0 else None
+        volume = _depth_number(item[1]) if len(item) > 1 else None
+        levels.append([price, volume])
     return levels
 
 

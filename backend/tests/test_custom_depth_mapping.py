@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import httpx
 import polars as pl
+import pytest
 from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
 
 from app.data_providers.custom.provider import GenericHTTPProvider
@@ -245,3 +246,158 @@ def test_depth_http_to_service_and_parquet_keeps_null_zero_and_fraction(tmp_path
     assert persisted["000001.SZ"]["bid1_vol"] == 125.5  # 小数不截断
     # 卖一量未知 → 封单状态待确认(None), 不能误判成「未封」(False)
     assert service._sealed_cache["600000.SH"]["sealed_up"] is None
+
+
+# ---------- realtime 附带盘口不得被误当五档 (评审 2026-12-23 P1) ----------
+
+_REALTIME_FIELD_MAP = {
+    "symbol": "symbol",
+    "last_price": "last_price",
+    "prev_close": "prev_close",
+    "open": "open",
+    "high": "high",
+    "low": "low",
+    "volume": "volume",
+    "asks": "asks",
+    "bids": "bids",
+}
+
+
+def _realtime_provider(payload: list[dict]) -> GenericHTTPProvider:
+    cfg = CustomSourceConfig(
+        name="tdxapi",
+        display_name="自建行情",
+        datasets={
+            "realtime": DatasetConfig(
+                url="https://quote.example/api/realtime",
+                response_path="data",
+                batch=100,
+                rpm=6000,
+                field_map=dict(_REALTIME_FIELD_MAP),
+            ),
+        },
+    )
+    provider = GenericHTTPProvider(cfg)
+    provider._client = httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": payload}))
+    )
+    return provider
+
+
+def _quote_row(**extra) -> dict:
+    row = {
+        "symbol": "600000.SH",
+        "last_price": 10.25,
+        "prev_close": 10.0,
+        "open": 10.1,
+        "high": 10.3,
+        "low": 10.05,
+        "volume": 1234567,
+    }
+    row.update(extra)
+    return row
+
+
+def _assert_quote_fields(row: dict) -> None:
+    assert row["symbol"] == "600000.SH"
+    assert row["last_price"] == pytest.approx(10.25)
+    assert row["prev_close"] == pytest.approx(10.0)
+    assert row["open"] == pytest.approx(10.1)
+    assert row["high"] == pytest.approx(10.3)
+    assert row["low"] == pytest.approx(10.05)
+    assert row["volume"] == pytest.approx(1234567.0)
+
+
+def test_realtime_with_order_book_keeps_all_quote_fields():
+    """评审原样本: realtime 响应里附带 asks/bids, 7 个报价字段不能被五档白名单裁掉。"""
+    provider = _realtime_provider([
+        _quote_row(asks=[[10.26, 100]], bids=[[10.25, 125.5]]),
+    ])
+    rows = provider.get_realtime()
+
+    assert len(rows) == 1
+    row = rows[0]
+    _assert_quote_fields(row)
+    assert row["asks"] == [[10.26, 100.0]]
+    assert row["bids"] == [[10.25, 125.5]]
+
+
+def test_realtime_without_order_book_keeps_all_quote_fields():
+    """不带盘口的响应同样保留全部映射字段(与 main 口径一致)。"""
+    provider = _realtime_provider([_quote_row()])
+    rows = provider.get_realtime()
+
+    assert len(rows) == 1
+    row = rows[0]
+    _assert_quote_fields(row)
+    assert "asks" not in row
+    assert "bids" not in row
+
+
+def test_test_dataset_realtime_with_order_book_keeps_fields():
+    """试拉走同一个 _mapped_frame: realtime 带 asks 也不能退化成五档列。"""
+    provider = _realtime_provider([
+        _quote_row(asks=[[10.26, 100]], bids=[[10.25, 125.5]]),
+    ])
+    preview = provider.test_dataset("realtime")
+
+    assert "last_price" in preview["columns"]
+    assert "volume" in preview["columns"]
+    assert preview["preview"][0]["last_price"] == pytest.approx(10.25)
+
+
+def test_test_dataset_depth5_still_uses_depth_columns():
+    """depth5 试拉仍走五档特化(只输出实际存在的列)。"""
+    provider = _provider({"code": "symbol"}, [_book("600000.SH", 100, 200)])
+    preview = provider.test_dataset("depth5")
+
+    assert preview["columns"] == ["symbol", "asks", "bids", "timestamp"]
+    assert preview["preview"][0]["asks"] == [[10.01, 100.0]]
+
+
+# ---------- 整档缺失按位置占位 (评审 2026-12-23 P2) ----------
+
+def test_missing_whole_level_keeps_placeholder_through_to_parquet(tmp_path):
+    """卖一整档缺失 (None / [] / 只有价格) 时卖二不得顶到卖一, 不能误判真封。"""
+    payload = [
+        {"code": "600000.SH", "asks": [None, [11.1, 0]], "bids": [[10.0, 100]],
+         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+        {"code": "000002.SZ", "asks": [], "bids": [[9.0, 50]],
+         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+        {"code": "000003.SZ", "asks": [[11.0]], "bids": [[9.5, 10]],
+         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+        {"code": "000001.SZ", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+    ]
+    provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
+                          "timestamp": "timestamp", "datetime": "datetime"}, payload)
+    depth_data = provider.get_depth_batch(["600000.SH", "000002.SZ", "000003.SZ", "000001.SZ"])
+
+    assert set(depth_data) == {"600000.SH", "000002.SZ", "000003.SZ", "000001.SZ"}
+    # 卖一整档缺失占位, 卖二仍停在第二档(价 11.1 / 量 0)
+    assert depth_data["600000.SH"]["asks"] == [[None, None], [11.1, 0.0]]
+    assert depth_data["600000.SH"]["ask_volumes"] == [None, 0.0]
+    # 整档为空 → 无档位; 只有价格 → 量占位 None
+    assert depth_data["000002.SZ"]["asks"] == []
+    assert depth_data["000002.SZ"]["ask_volumes"] == []
+    assert depth_data["000003.SZ"]["asks"] == [[11.0, None]]
+    assert depth_data["000003.SZ"]["ask_volumes"] == [None]
+
+    service = _service(tmp_path)
+    service._seal_locked(
+        depth_data,
+        ["600000.SH", "000002.SZ", "000003.SZ"],
+        ["000001.SZ"],
+        _cn_today(),
+        persist=True,
+    )
+
+    persisted = _persisted(tmp_path)
+    for sym in ("600000.SH", "000002.SZ", "000003.SZ"):
+        # 卖一量未知 → 落盘 null, 不能写成 0; 涨停候选不能误判真封 True
+        assert persisted[sym]["ask1_vol"] is None
+        assert persisted[sym]["sealed_up"] is None
+    # 同批正常股票不受影响
+    assert persisted["000001.SZ"]["ask1_vol"] == 100.0
+    assert persisted["000001.SZ"]["bid1_vol"] == 200.0
+    assert service._sealed_cache["000001.SZ"]["sealed_down"] is False
