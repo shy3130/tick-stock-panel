@@ -8,6 +8,7 @@ from app.api import (
     abnormal,
     alerts,
     analysis,
+    auction,
     backtest,
     chart_indicators,
     config_backup,
@@ -60,6 +61,7 @@ CORE_ROUTERS = (
     chart_indicators.router,
     watchlist.router,
     intraday.router,
+    auction.router,
     indices.router,
     overview.router,
     # 选股、回测、因子与挖掘
