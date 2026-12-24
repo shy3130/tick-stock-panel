@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import polars as pl
+from tivelo_data._http_request import retry_after
 from tivelo_data.http import config as research_config
 from tivelo_data.http.client import DAILY_FIELDS, CheckedDailyClient
 
@@ -56,6 +57,45 @@ _REQUIRED = {
 _PCT_FRACTION_MAX = 0.31
 
 _PCT_COLUMNS = ("change_pct", "amplitude", "turnover_rate")
+
+# 429 限流退避: 上游(如 TdxSharp /api/adj_factor)过载时返回 429 + retry_after。
+# 单批最多按 retry_after 退避重试 N 次, 累计等待封顶, 仍失败交给上层隔离/汇总。
+_RATE_LIMIT_MAX_RETRIES = 4
+_RATE_LIMIT_MAX_WAIT_S = 60.0
+_RATE_LIMIT_DEFAULT_WAIT_S = 2.0
+_RATE_LIMIT_MIN_WAIT_S = 0.2
+_RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+
+
+def _rate_limit_wait(exc: Exception) -> float | None:
+    """429 响应给出建议等待秒数; 非 429 返回 None。
+
+    优先 Retry-After 头, 其次 JSON 响应体的 retry_after 字段(TdxSharp 只给 body),
+    都没有时用默认值; 避免旧行为 1s 硬重发把已过载的上游再次打满。
+    """
+    response = getattr(exc, "response", None)
+    if response is None or getattr(response, "status_code", None) != 429:
+        return None
+    wait: float | None = None
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        raw_header = headers.get("Retry-After")
+        if raw_header:
+            wait = retry_after(raw_header)
+    if wait is None:
+        try:
+            body = response.json()
+        except Exception:  # noqa: BLE001 — 非 JSON 响应体
+            body = None
+        if isinstance(body, dict):
+            raw = body.get("retry_after")
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+                wait = float(raw)
+            elif isinstance(raw, str):
+                wait = retry_after(raw)
+    if wait is None:
+        wait = _RATE_LIMIT_DEFAULT_WAIT_S
+    return min(max(wait, _RATE_LIMIT_MIN_WAIT_S), _RATE_LIMIT_MAX_SINGLE_WAIT_S)
 
 
 def _normalize_pct_units(
@@ -160,21 +200,41 @@ class GenericHTTPProvider(CheckedDailyClient):
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1,
         asset_type: str = "stock",
     ) -> list[dict]:
-        """单批请求 + 短退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。"""
+        """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
+
+        普通异常短退避(1s 起)最多重试 retries 次; 429 限流按 retry_after(响应头或
+        JSON body)退避, 独立配额: 最多 _RATE_LIMIT_MAX_RETRIES 次且累计等待不超过
+        _RATE_LIMIT_MAX_WAIT_S, 耗尽后照常抛出由上层隔离。
+        """
         scope = {cfg.asset_type_param: asset_type} if cfg.asset_type_param else None
-        last: Exception | None = None
-        for attempt in range(retries + 1):
+        ordinary = 0
+        rate_retries = 0
+        rate_waited = 0.0
+        while True:
             try:
                 return self._request_rows(
                     cfg, symbols=symbols, start_time=start_time, end_time=end_time,
                     override_params=scope, override_body=scope,
                 )
-            except Exception as e:  # noqa: BLE001
-                last = e
-                if attempt < retries:
-                    time.sleep(1.0 * (attempt + 1))
-        assert last is not None
-        raise last
+            except Exception as e:
+                # 每条路径都 raise 或退避后重试, 不会吞掉异常 —— 无需 BLE001 豁免
+                wait = _rate_limit_wait(e)
+                if wait is not None:
+                    if (rate_retries >= _RATE_LIMIT_MAX_RETRIES
+                            or rate_waited + wait > _RATE_LIMIT_MAX_WAIT_S):
+                        raise
+                    rate_retries += 1
+                    rate_waited += wait
+                    logger.warning(
+                        "custom %s: 429 限流, 按 retry_after 等待 %.1fs 后重试(%d/%d)",
+                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES,
+                    )
+                    time.sleep(wait)
+                    continue
+                if ordinary >= retries:
+                    raise
+                ordinary += 1
+                time.sleep(1.0 * ordinary)
 
     def get_daily(
         self,
@@ -335,6 +395,48 @@ class GenericHTTPProvider(CheckedDailyClient):
         parts = [frame for frame in frames if not frame.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
+    def _instrument_frame(self, asset_type: str = "stock") -> pl.DataFrame:
+        """instruments 数据集的全表取数与规整: 请求 → 映射/透传 → 股票过滤。
+
+        试拉 (``test_dataset``) 与正式同步 (``get_instruments``) 共用这一条路径:
+        - 都不带 symbols 过滤参数(维表是全表接口, 带 symbols 会只拿到 1 行);
+        - 都走同一 field_map: 声明了映射就映射成标准列名, 没声明则行结构原样
+          透传(instruments 按设计不强制 field_map);
+        - 都做同一个 asset_type 过滤(把 ETF/指数行挡在维表之外)。
+        因此试拉看到的行数/列/内容就是同步落库的规模(评审 2026-12-22 P2)。
+        """
+        if "instruments" not in self.config.datasets:
+            raise LookupError("数据源未声明 instruments 数据集")
+        cfg = self._dataset("instruments")
+        # symbols=[] → 请求不带代码过滤参数, 与生产同步的全表口径一致
+        rows = self._request_rows_retry(cfg, symbols=[])
+        if not rows:
+            return pl.DataFrame()
+        df = (
+            self._mapped_frame(cfg, rows)
+            if cfg.field_map
+            else pl.DataFrame(rows, infer_schema_length=None)
+        )
+        if not asset_type or df.is_empty() or "type" not in df.columns:
+            # 没有 type 列时全部按股票看待(与 _flatten_instruments 的缺省口径一致)
+            return df
+        kind = pl.col("type").cast(pl.Utf8)
+        normalized = (
+            pl.when(kind.is_null() | (kind.str.strip_chars() == ""))
+            .then(pl.lit("stock"))
+            .otherwise(kind.str.strip_chars())
+        )
+        return df.filter(normalized == asset_type)
+
+    def get_instruments(self, asset_type: str = "stock") -> list[dict] | None:
+        """声明式数据源的标的维表: 读 instruments 数据集, 返回扁平行。
+
+        未声明 instruments 数据集时抛错, 调用方(instrument_sync)捕获后换下一个源;
+        没有有效行时返回 None, 同样让调用方继续尝试下一个源。
+        """
+        df = self._instrument_frame(asset_type)
+        return df.to_dicts() if not df.is_empty() else None
+
     def iter_minute(
         self, symbols: list[str], start_time: datetime | None, end_time: datetime | None,
         asset_type: AssetType = "stock", freq: str = "1m", on_chunk_done=None,
@@ -482,6 +584,17 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
         cfg = self._dataset(dataset)
+        if dataset == "instruments":
+            # 维表是全表接口: 试拉走与正式同步完全相同的路径(不带 symbols 过滤
+            # 参数、同一 field_map 与股票过滤), 保证试拉行数/内容 = 落库规模。
+            df = self._instrument_frame()
+            return {
+                "provider": self.name,
+                "dataset": dataset,
+                "rows": df.height,
+                "columns": df.columns,
+                "preview": df.head(5).to_dicts() if not df.is_empty() else [],
+            }
         test_symbols = symbols or ["000001.SZ"]
         end_time = datetime.now()
         start_time = end_time - timedelta(days=7)
@@ -514,7 +627,13 @@ class GenericHTTPProvider(CheckedDailyClient):
             )
         else:
             rows = self._request_rows(cfg, symbols=test_symbols)
-        df = self._mapped_frame(cfg, rows)
+        if not cfg.field_map:
+            # 无 field_map 的数据集(instruments: 行结构原样透传, 无需映射)没有
+            # 可过滤的目标列集, map_rows 对空 field_map 返回空表, 试拉面板会
+            # 显示 0 列 0 行, 看起来像没拉到数据。这里直接展示原始行。
+            df = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
+        else:
+            df = self._mapped_frame(cfg, rows)
         return {
             "provider": self.name,
             "dataset": dataset,
