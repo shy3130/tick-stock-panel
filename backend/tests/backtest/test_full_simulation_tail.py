@@ -122,7 +122,7 @@ def test_run_full_simulation_distributes_forward_returns_across_active_days():
     ])
     entries = pl.Series([i < 15 for i in range(n_days)], dtype=pl.Boolean)
     svc = StrategyBacktestService(engine=BacktestEngine(repo=None), strategy_engine=SimpleNamespace())  # type: ignore[arg-type]
-    svc._build_benchmark_curve = lambda _s, _e: []  # type: ignore[method-assign]
+    svc.engine.repo = SimpleNamespace(get_index_daily=lambda *args, **kwargs: pl.DataFrame())
 
     res = svc._run_full_simulation(panel, entries, holding_days=5)
     assert (1.01**18) - 1.0 - 1e-4 <= res.stats["total_return"] <= (1.01**19) - 1.0 + 1e-4

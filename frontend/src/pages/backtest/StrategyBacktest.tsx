@@ -1538,19 +1538,10 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     return null
   }
 
-  const benchmarkReturn = useMemo(() => {
-    // 旧记录只有曲线。新版显式返回 null 时，不能用残缺区间重新计算。
-    if (result?.stats && 'benchmark_return' in result.stats) return result.stats.benchmark_return
-    const values = (result?.benchmark_curve ?? [])
-      .map(r => Number(r.close ?? r.value))
-      .filter(v => Number.isFinite(v) && v > 0)
-    if (values.length < 2) return null
-    return values[values.length - 1] / values[0] - 1
-  }, [result?.benchmark_curve, result?.stats])
-
+  // 指标使用引擎返回的值。旧报告只有曲线时，不用前端估算缺失的收益。
   const strategyReturn = pick('total_return') as number | null
-  const excessReturn = s && 'excess_return' in s ? s.excess_return
-    : strategyReturn != null && benchmarkReturn != null ? strategyReturn - benchmarkReturn : null
+  const benchmarkReturn = s?.benchmark_return
+  const excessReturn = s && 'excess_return' in s ? s.excess_return : s?.excess
   const alpha = pick('alpha') as number | null
 
   /** 导出回测结果 CSV (带 BOM, Excel 可直接打开): 概要 + 净值曲线 + 交易明细 + 分标的统计 */
@@ -2983,7 +2974,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <Stat label={<MetricLabel label="中位数" metric="medianReturn" />} value={fmtPct(result.stats.median_return)} color={statValueColor(result.stats.median_return)} />
               <Stat label={<MetricLabel label="胜率" metric="winRate" />} value={fmtPct(result.stats.win_rate)} color={statValueColor(result.stats.win_rate)} />
               <Stat label={<MetricLabel label="盈亏比" metric="profitFactor" />} value={result.stats.profit_factor != null ? Number(result.stats.profit_factor).toFixed(2) : '—'} />
-              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={fmtPct(result.stats.excess)} color={statValueColor(result.stats.excess)} />
+              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={excessReturn != null ? fmtPct(excessReturn) : '—'} color={statValueColor(excessReturn)} />
               <Stat label={<MetricLabel label="夏普" metric="sharpe" />} value={result.stats.sharpe != null ? Number(result.stats.sharpe).toFixed(2) : '—'} />
               <Stat label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={fmtPct(result.stats.max_drawdown)} color={statValueColor(result.stats.max_drawdown)} />
               <Stat label={<MetricLabel label="累计收益" metric="totalReturn" />} value={fmtPct(result.stats.total_return)} color={statValueColor(result.stats.total_return)} />
@@ -2995,7 +2986,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <span>日均候选 <b className="text-foreground num">{result.stats.avg_daily_candidates ?? 0}</b></span>
               <span>最佳 <b className={`num ${priceColorClass(result.stats.best)}`}>{fmtPct(result.stats.best)}</b></span>
               <span>最差 <b className={`num ${priceColorClass(result.stats.worst)}`}>{fmtPct(result.stats.worst)}</b></span>
-              <span>基准(上证) <b className="text-foreground num">{fmtPct(result.stats.benchmark_return)}</b></span>
+              <span>基准(上证) <b className="text-foreground num">{benchmarkReturn != null ? fmtPct(benchmarkReturn) : '—'}</b></span>
             </div>
 
             {/* 累计超额曲线 (复用 StrategyNavChart) */}

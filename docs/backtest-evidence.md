@@ -36,7 +36,7 @@ ETF 分钟限价回测可在 `entry_fills`、`exit_fills` 逐笔核对时间、�
 
 ## 同期基准与年化 Alpha
 
-正式策略回测的 `stats` 和证据报告的 `result_summary` 都提供基准指标。收益以小数表示，`0.04` 表示 4%。回测页面、CSV 和助手工具使用相同口径。
+TSP 读取净值区间内已收盘的上证指数日线，交给 [Tivelo Backtest](https://github.com/Tivelo/tivelo-backtest/blob/v0.1.0a9/README.md#候选排序与同期基准) 计算。正式策略回测的 `stats` 和证据报告的 `result_summary` 都提供基准指标。旧报告中未保存的指标显示为缺失，重新回测后可获取。收益以小数表示，`0.04` 表示 4%。回测页面、CSV 和助手工具使用相同口径。
 
 - `benchmark_symbol` 为上证指数 `000001.SH`。`benchmark_return` 按策略实际净值首尾交易日的指数收盘价计算。任一端缺失或不足两个交易日时，基准和超额收益均为 `null`。
 - `excess_return` 等于策略总收益减去同期基准收益。回测结果保留兼容字段 `stats.excess`。

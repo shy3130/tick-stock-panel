@@ -22,10 +22,13 @@ import numpy as np
 import polars as pl
 from tivelo_backtest.legacy import minute_strategy
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
-from tivelo_backtest.research.panel_selection import apply_panel_score, panel_signal_mask
+from tivelo_backtest.research.panel_selection import (
+    apply_panel_score,
+    panel_score_descending,
+    panel_signal_mask,
+)
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
-from app.backtest.benchmark import BENCHMARK_SYMBOL, benchmark_stats
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.engine import (
     BacktestEngine,
@@ -86,6 +89,7 @@ from app.strategy.scoring import (
 
 logger = logging.getLogger(__name__)
 
+BENCHMARK_SYMBOL = "000001.SH"
 _EXECUTION_COLUMNS = frozenset({
     "symbol", "date", "open", "high", "low", "close", "volume",
     "name", "score", "signal_limit_up", "signal_limit_down",
@@ -1861,11 +1865,10 @@ class StrategyBacktestService:
                          "phase": "dynamic_signals"})
 
         position_policy_compute, position_policy_params = _resolve_position_policy(config)
-        # Fused and weighted scores retain their numerical value for thresholds and attribution.
-        # Matrix strategies and unweighted panel order_by already encode their sort direction.
-        use_strategy_order = s.execution_backend == "composite" or (
-            _panel_backend(s.execution_backend) and any(effective_scoring(s.meta.get("scoring"), overrides).values())
-        )
+        descending = bool(s.meta.get("descending", True))
+        score_descending = descending if s.execution_backend == "composite" else True
+        if _panel_backend(s.execution_backend):
+            score_descending = panel_score_descending(effective_scoring(s.meta.get("scoring"), overrides), descending)
         matcher_config = MatcherConfig(
             matching=config.matching,
             entry_fill=config.entry_fill,
@@ -1890,7 +1893,7 @@ class StrategyBacktestService:
             position_policy_params=position_policy_params,
             minute_fill=config.minute_fill,
             asset_type=config.asset_type,
-            score_descending=bool(s.meta.get("descending", True)) if use_strategy_order else True,
+            score_descending=score_descending,
             hold_limit_up=hold_limit_up,
             take_profit_mode=take_profit_mode,
         )
@@ -3281,51 +3284,21 @@ class StrategyBacktestService:
     _build_signal_mask = staticmethod(panel_signal_mask)
 
     def _attach_benchmark(self, result: SimResult) -> list[dict]:
-        # 全量模式可能在信号窗口结束后才平仓，基准要覆盖实际净值区间。
-        equity = result.equity_curve
-        curve = self._build_benchmark_curve(
-            date.fromisoformat(str(equity[0]["date"])[:10]),
-            date.fromisoformat(str(equity[-1]["date"])[:10]),
-        ) if equity else []
-        result.stats.update(benchmark_stats(equity, curve, result.stats.get("total_return")))
-        return curve
-
-    def _build_benchmark_curve(self, start: date, end: date) -> list[dict]:
-        try:
-            df = self.engine.repo.get_index_daily(
-                BENCHMARK_SYMBOL, start, end, columns=["date", "close"], include_live=False,
-            )
-            if df.is_empty() or not {"date", "close"}.issubset(df.columns):
-                return []
-            evidence = getattr(self.engine, "_evidence", None)
-            if evidence is not None:
-                evidence.record_frame("benchmark", df)
-
-            # 基准是可选数据。相同报价去重，同日收盘价冲突时按缺日处理。
-            df = (
-                df.select(
-                    pl.col("date").cast(pl.String).str.slice(0, 10).cast(pl.Date, strict=False),
-                    pl.col("close").cast(pl.Float64, strict=False),
+        # 全量模式可能在信号窗口结束后才平仓，按实际净值区间读取已收盘的指数日线。
+        prices = pl.DataFrame()
+        if result.equity_curve:
+            start = date.fromisoformat(str(result.equity_curve[0]["date"])[:10])
+            end = date.fromisoformat(str(result.equity_curve[-1]["date"])[:10])
+            try:
+                prices = self.engine.repo.get_index_daily(
+                    BENCHMARK_SYMBOL, start, end, columns=["date", "close"], include_live=False,
                 )
-                .filter(pl.col("date").is_between(start, end), pl.col("close").is_finite(), pl.col("close") > 0)
-                .unique()
-                .filter(pl.col("date").is_unique())
-                .sort("date")
-            )
-        except Exception as e:  # noqa: BLE001 — 记录可选分析或用户表达式失败
-            logger.warning("load benchmark %s failed: %s", BENCHMARK_SYMBOL, e)
-            return []
-
-        return [
-            {
-                "date": str(row["date"])[:10],
-                "value": round(float(row["close"]), 4),
-                "close": round(float(row["close"]), 4),
-                "name": "上证指数",
-                "symbol": BENCHMARK_SYMBOL,
-            }
-            for row in df.iter_rows(named=True)
-        ]
+            except Exception as exc:  # noqa: BLE001 — 基准行情缺失不影响策略回测
+                logger.warning("load benchmark %s failed: %s", BENCHMARK_SYMBOL, exc)
+            evidence = getattr(self.engine, "_evidence", None)
+            if evidence is not None and not prices.is_empty():
+                evidence.record_frame("benchmark", prices)
+        return result.attach_benchmark(prices, symbol=BENCHMARK_SYMBOL, name="上证指数")
 
     # ── 工具 ──
 
@@ -3516,35 +3489,11 @@ class StrategyBacktestService:
         factor_snapshot: dict | None = None,
     ) -> pl.DataFrame:
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
-        order_by = s.meta.get("order_by")
         descending = bool(s.meta.get("descending", True))
-        weighted = any(scoring.values())
-        text_order = (
-            order_by and order_by != "score" and order_by in panel.columns
-            and panel.schema[order_by].base_type() in (pl.String, pl.Categorical, pl.Enum, pl.Null)
-        )
-        if text_order and weighted:
-            # 有可执行的因子时优先使用加权评分。缺列时仍要安全回退到文本排序。
-            work = materialize_scoring_columns(panel, scoring.keys())
-            if any(w and scoring_value_expr(work.columns, name) is not None for name, w in scoring.items()):
-                return apply_panel_score(
-                    panel, scoring, effective_scoring_directions(overrides),
-                    universe_mask=universe_mask, factor_snapshot=factor_snapshot,
-                    materialize=lambda *_: work, value_expr=scoring_value_expr,
-                )
-        if text_order:
-            # 0.1.0a8 会把文本乘以排序方向。撮合优先高分，按当日候选反向排名，空值排末尾。
-            value = pl.col(order_by)
-            if universe_mask is not None:
-                value = pl.when(universe_mask).then(value)
-            rank = pl.col("score").rank("dense", descending=not descending).over("date").fill_null(0)
-            if weighted and not descending:
-                # 有配置权重时撮合器会按策略方向再排序，抵消这一次反向。
-                rank = -rank.cast(pl.Float64)
-            return panel.with_columns(value.alias("score")).with_columns(rank.alias("score"))
         return apply_panel_score(
             panel, scoring, effective_scoring_directions(overrides),
-            order_by=order_by, descending=weighted or descending,
+            order_by=s.meta.get("order_by"), descending=descending,
+            score_descending=panel_score_descending(scoring, descending),
             universe_mask=universe_mask, factor_snapshot=factor_snapshot,
             materialize=materialize_scoring_columns, value_expr=scoring_value_expr,
         )

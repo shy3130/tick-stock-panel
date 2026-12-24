@@ -9,7 +9,7 @@ dependencies = [
     "tivelo-contracts[signatures]>=0.1.0a1,<0.2",
     "tivelo-data[cn-fuyao,cn-tickflow]>=0.1.0a1,<0.2",
     "tivelo-market-cn>=0.1.0a1,<0.2",
-    "tivelo-backtest>=0.1.0a8,<0.2",
+    "tivelo-backtest>=0.1.0a9,<0.2",
     "keyring>=25,<27; sys_platform == 'darwin' or sys_platform == 'win32'",
     # Web
     "fastapi>=0.115",

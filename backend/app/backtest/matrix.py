@@ -2299,20 +2299,6 @@ def build_matrix_score(
     directions: Mapping[str, str] | None = None,
     resolve_feature=None,
 ) -> np.ndarray:
-    if order_by in ("symbol", "name") and not any(scoring.values()):
-        # 代码和名称在资产轴上。只排序一次，再按当日候选压紧名次，与面板排序一致。
-        labels = market.symbols if order_by == "symbol" else market.names
-        codes = (
-            pl.Series(labels, dtype=pl.String).replace("", None)
-            .rank("dense", descending=not descending).fill_null(0).to_numpy()
-        )
-        scores = np.zeros(market.shape, dtype=np.float32)
-        for row, active in zip(scores, universe, strict=True):
-            selected = codes[active]
-            present = np.bincount(selected, minlength=1) > 0
-            present[0] = False
-            row[active] = present.cumsum()[selected]
-        return scores
     return _scoring.build_matrix_score(
         market,universe,scoring,order_by,descending,fallback=fallback,
         directions=directions,resolve_feature=resolve_feature or matrix_feature,

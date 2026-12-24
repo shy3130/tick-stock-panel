@@ -102,8 +102,9 @@ function runButton(): HTMLButtonElement | undefined {
 it.each([
   [{ benchmark_return: .04, excess_return: .08, alpha: .252 }, ['+4.00%', '+8.00%', '+25.20%']],
   [{ benchmark_return: null, excess_return: null, alpha: null }, ['年化 Alpha', '同期上证']],
-  [{}, ['+20.00%', '-8.00%']],
-] as const)('优先使用服务端基准指标并兼容旧曲线 %o', async (stats, expected) => {
+  [{ benchmark_return: .03, excess: .09 }, ['+3.00%', '+9.00%']],
+  [{}, ['年化 Alpha', '同期上证']],
+] as const)('使用引擎指标并保留历史报告的已存超额收益 %o', async (stats, expected) => {
   const { api } = await import('@/lib/api')
   vi.mocked(api.dataStatus).mockResolvedValue(busy)
   vi.mocked(useBacktestTask).mockReturnValue({
@@ -117,7 +118,8 @@ it.each([
   })
   await renderPage()
   for (const label of expected) expect(host.textContent).toContain(label)
-  if ('benchmark_return' in stats) expect(host.textContent).not.toContain('+20.00%')
+  expect(host.textContent).not.toContain('+20.00%')
+  expect(host.textContent).not.toContain('-8.00%')
 })
 
 it('叠加条件为空时隐藏回测过滤摘要', async () => {

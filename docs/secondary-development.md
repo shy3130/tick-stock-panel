@@ -448,7 +448,9 @@ TSP 现有外置数据源继续使用 `plugin.yaml` 和原有 Provider 接口。
 
 独立回测通过 `tivelo-backtest` 接收准备好的数据和策略。接入前复权或后复权时，应明确数据价格口径、因子和锚点，并用固定样本核对回测结果。
 
-当前源码锁定 Tivelo Backtest 0.1.0a8。分钟回测使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`。TSP 提供逐日行情、选股回调、市场规则、限价参数和证据记录。引擎控制历史窗口、确认成交、执行仓位或全量模拟。动态复权把同一个已授权的价格视图传给引擎，盘中使用原价，历史价格按交易日换算。
+当前源码锁定 Tivelo Backtest 0.1.0a9。日线候选的文本排序由引擎统一处理。TSP 按策略净值区间读取上证指数收盘价，调用引擎的 `SimResult.attach_benchmark` 获取基准曲线和统计结果，页面和导出直接读取 `stats`。
+
+分钟回测使用 `tivelo_backtest.legacy.minute_strategy.run_minute_backtest`。TSP 提供逐日行情、选股回调、市场规则、限价参数和证据记录。引擎控制历史窗口、确认成交、执行仓位或全量模拟。动态复权把同一个已授权的价格视图传给引擎，盘中使用原价，历史价格按交易日换算。
 
 本地联合开发时，使用与 TSP 后端操作系统和处理器架构匹配的引擎 wheel。标准 CPython 3.11 至 3.14 可复用同一份 `cp311-abi3` 安装包。在 `backend` 目录同步依赖，再用 `uv pip install --no-deps --python .venv <wheel 路径>` 安装本机构建，执行 `uv pip check --python .venv` 检查依赖。运行时使用 `uv run --no-sync`，避免覆盖本机构建。通过回测报告中的 `runtime.tivelo_backtest` 核对实际版本。TSP 运行时不依赖引擎源码目录。
 
