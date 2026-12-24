@@ -120,19 +120,39 @@ def _flatten_instruments(
 
 
 def _instrument_declaring_sources() -> list[str]:
-    """可用作维表的声明式源: 声明了 instruments 数据集的自定义源(按注册顺序)。"""
+    """可用作维表的声明源: 可用插件 + YAML 源里声明了 instruments 数据集的那些。
+
+    与设置页能力表 (``capabilities._declared_sources``) 同一口径: 只扫
+    ``list_sources()`` 会漏掉插件 (``builtin=True`` 被 list_sources 过滤) ——
+    外部/内置插件声明了 instruments 且被显式选为维表源时, 候选列表为空会让
+    同步静默回退去请求 TickFlow (评审 2026-12-23 复现)。不可用插件
+    (``available=False``) 不得进候选。
+    """
     from app.data_providers import custom as custom_sources
 
     names: list[str] = []
+
+    def _append(name: str) -> None:
+        if not name or name in names:
+            return
+        if not custom_sources.is_custom_provider(name):
+            return
+        names.append(name)
+
+    for plugin in custom_sources.list_plugins():
+        name = plugin.get("name")
+        if not name or not plugin.get("available"):
+            continue
+        if "instruments" not in (plugin.get("datasets") or []):
+            continue
+        _append(name)
     for src in custom_sources.list_sources():
         name = src.get("name")
-        if not name or name in names:
+        if not name:
             continue
         if "instruments" not in (src.get("datasets") or []):
             continue
-        if not custom_sources.is_custom_provider(name):
-            continue
-        names.append(name)
+        _append(name)
     return names
 
 
@@ -142,10 +162,11 @@ def _instrument_source_candidates() -> list[str]:
     - 显式选 tickflow → 返回空: 直接走 TickFlow 直连。旧实现仍会扫描声明了
       instruments 的 YAML 源并把它们排在 tickflow 之前, 用户选的 tickflow 并
       没有生效(评审 2026-12-22 P2);
-    - 显式选某个具备维表能力的 YAML 源 → 它排第一并被直接调用, 其后才是其他
-      声明了 instruments 的源(空响应/报错时按空源回退继续试下一个);
+    - 显式选某个具备维表能力的源 (YAML 源或可用插件) → 它排第一并被直接调用,
+      其后才是其他声明了 instruments 的源(空响应/报错时按空源回退继续试下一个);
     - 选中的源没有维表能力(日K走插件源 fuyao 等, 或偏好落在一个未声明
-      instruments 的 YAML 源) → 只能自动回退到其他声明了 instruments 的源。
+      instruments 的 YAML 源/不可用插件上) → 只能自动回退到其他声明了
+      instruments 的源。
 
     候选逐个尝试, 空行/抛错/无有效股票都继续下一个; 全部落空才回退 TickFlow。
     """
@@ -158,7 +179,7 @@ def _instrument_source_candidates() -> list[str]:
     if preferred in declaring:
         return [preferred, *(name for name in declaring if name != preferred)]
     logger.info(
-        "维表偏好源 %s 未声明 instruments 数据集, 自动回退到 %s",
+        "维表偏好源 %s 不可提供维表能力(未声明 instruments 或不可用), 自动回退到 %s",
         preferred, "/".join(declaring) or "TickFlow",
     )
     return declaring
@@ -168,12 +189,18 @@ def _fetch_instruments_via_provider() -> list[dict] | None:
     """按候选顺序拉标的维表, 返回 flatten 行列表; 全部未命中返回 None(走 tickflow)。
 
     首个候选抛错、返回空行、或没有任何有效股票时继续下一个 —— 空响应不能被当成
-    「这个源就是空的」而提前终止。
+    「这个源就是空的」而提前终止。插件路径同样经 ``get_provider`` (ManagedProvider
+    代理): 代理属性抛错 / 不可用插件的 ``_UnavailableProvider`` 抛
+    ``ProviderRequestError`` 都会被下面的 try/except 捕获并回退到下一候选。
     """
     from app.data_providers import custom as custom_sources
 
     for name in _instrument_source_candidates():
-        provider = custom_sources.get_provider(name)
+        try:
+            provider = custom_sources.get_provider(name)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("维表候选源 %s 取 provider 失败: %s", name, e)
+            continue
         if not hasattr(provider, "get_instruments"):
             continue
         try:
