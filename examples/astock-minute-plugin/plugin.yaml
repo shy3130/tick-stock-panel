@@ -1,0 +1,24 @@
+name: astock_minute
+version: 1.0.0
+plugin_api_version: 1
+display_name: a-stock-data 分钟 K
+author: Simon Lin（上游）/ Tick Stock Panel（适配）
+runtime: none
+entry: provider:Provider
+requires_app: '>=0.5.3'
+requires_python: '>=3.11'
+requires:
+  - 'httpx>=0.27,<1'
+  - 'polars>=1.44,<1.45'
+platforms: [any]
+datasets: [minute]
+homepage: 'https://github.com/simonlin1212/a-stock-data'
+homepage_label: 上游项目与接口说明
+description: |
+  基于 a-stock-data V3.11.2 §1.9 的同花顺接口，为工作台增加沪深北股票、ETF 和指数的 1 分钟 K。
+  无需 API Key；返回不复权原始价、成交量（手）和成交额（元）。
+usage_notes:
+  - 只声明 **minute**，不接管日 K、实时行情、复权因子或 full_minute。
+  - 1 分钟历史约近两个月；更早日期的可用性以来源实际返回为准。
+  - 上游量额约有 8 位有效数字，量由股/份换算为手；不支持跨源静默降级。
+  - 接口为公开非官方服务，可用性和限流策略可能变化，请先用设置页试拉。
