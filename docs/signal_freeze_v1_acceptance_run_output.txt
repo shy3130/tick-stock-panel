@@ -1,0 +1,14 @@
+# 命令: python backend/scripts/acceptance_run.py
+# 工作目录: 仓库根目录
+# 退出码: 0
+
+[bootstrap] 当前解释器缺少依赖，切换到 D:\developer\apps\tickflow-stock-panel\backend\.venv\Scripts\python.exe
+STEP 1/8 PASS | 建冻结 A（回测 evidence + 信号） | freeze_id=2a84a669ae3f… signal_sha256=eec1a533fad4… rows=3 | 0.007s
+STEP 2/8 PASS | 静态 verify A → identical | status=identical runtime_match=True | 0.010s
+STEP 3/8 PASS | 修改一个数据点 → data_drift + differences.changed=1 | status=data_drift differences.changed=1 | 0.005s
+STEP 4/8 PASS | 修改策略文件 → code_diff | status=code_diff code_match=False | 0.011s
+STEP 5/8 PASS | 修改配置字段 → config_diff | status=config_diff config_match=False | 0.006s
+STEP 6/8 PASS | 还原数据与策略 → identical | status=identical data_match=True code_match=True | 0.005s
+STEP 7/8 PASS | 对 A 执行 rerun=1 复现 → identical + reproduce.jsonl 新增一行 | status=identical rerun_source=worker reproduce_lines=5→6 | 0.030s
+STEP 8/8 PASS | 审计扫描干净冻结 B → 无 Issue | freeze_id=52adc30359a1… issues=0 | 0.027s
+ALL 8 STEPS PASSED

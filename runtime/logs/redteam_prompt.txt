@@ -1,0 +1,1 @@
+Review the Python file at backend/app/backtest/audit_bridge.py and write a report to runtime/logs/red_team_report_v2.md. Cite file:line evidence. Do not modify any files.
