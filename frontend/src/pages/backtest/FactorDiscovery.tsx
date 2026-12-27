@@ -196,8 +196,8 @@ function BatchDiscovery({
   const [signalFrom, setSignalFrom] = useState<FactorBatchItem | null>(null)
 
   const columns = useQuery({
-    queryKey: QK.factorColumns,
-    queryFn: api.factorColumns,
+    queryKey: QK.factorColumnsFor(assetType),
+    queryFn: () => api.factorColumnsFor(assetType),
   })
   const watchlist = useQuery({
     queryKey: QK.watchlist,
@@ -476,6 +476,7 @@ function BatchDiscovery({
                           className="h-3.5 w-3.5 shrink-0 accent-accent"
                         />
                         <span className="min-w-0 truncate" title={`${item.label} (${item.id}) · ${item.desc}`}>{definitionOptionLabel(item)}</span>
+                        {item.data_hint && <span className="ml-auto max-w-[50%] shrink-0 text-[10px] text-warning">{item.data_hint}</span>}
                       </label>
                     )
                   })}

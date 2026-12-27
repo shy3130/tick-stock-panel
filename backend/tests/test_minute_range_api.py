@@ -113,6 +113,15 @@ def test_sync_minute_single_uses_requested_days(monkeypatch):
     refresh.assert_called_once_with(repo, "kline_minute")
 
 
+@pytest.mark.parametrize("symbol", [None, 600000, [], "  "])
+def test_sync_minute_single_rejects_invalid_symbol_before_fetch(symbol):
+    repo = MagicMock()
+    with pytest.raises(HTTPException) as error:
+        asyncio.run(kline_api.sync_minute_single(_request(repo), {"symbol": symbol}))
+    assert error.value.status_code == 400
+    repo.resolve_asset_type.assert_not_called()
+
+
 def test_sync_minute_single_rejects_invalid_days():
     with pytest.raises(HTTPException, match="days 必须在 1 到 30 之间"):
         asyncio.run(kline_api.sync_minute_single(

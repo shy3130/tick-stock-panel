@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import time
 from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 
@@ -78,6 +79,24 @@ def test_minute_loop_timeout_keeps_heartbeat(monkeypatch):
         )
     assert [b[0] for b in beats] == [1, 2]  # 每个超时分块都推进心跳
     assert beats[0][1] == 2
+
+
+@pytest.mark.parametrize("date_range", [False, True])
+def test_daily_delayed_workers_keep_their_own_chunk(monkeypatch, date_range):
+    client = Mock()
+    monkeypatch.setattr(kline_sync, "get_client", lambda: client)
+    workers = []
+
+    def defer(call):
+        workers.append(call)
+        raise SDKCallTimeoutError("timeout")
+
+    monkeypatch.setattr(kline_sync, "_sdk_call_with_deadline", defer)
+    dates = {"start_time": datetime(2026, 8, 3), "end_time": datetime(2026, 8, 7)} if date_range else {}
+    kline_sync.sync_daily_batch(["600000.SH", "000001.SZ"], batch_size=1, **dates)
+    for worker in workers:
+        worker()
+    assert [call.args[0] for call in client.klines.batch.call_args_list] == [["600000.SH"], ["000001.SZ"]]
 
 
 def test_daily_loop_timeout_marks_failed(monkeypatch):

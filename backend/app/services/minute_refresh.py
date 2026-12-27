@@ -417,25 +417,49 @@ class MinuteRefreshService:
         """选轮次模式: 稳态增量 (universe 单请求) vs 全天修复 (burst 脉冲)。
 
         当日已有数据且覆盖滞后 ≤ _REPAIR_LAG_MINUTES (≈ 3 根余量) → 增量;
-        冷启动 / 断档超阈值 / 连续空轮 / 上轮覆盖不足要求全量修复 → 全天修复。
+        冷启动 / 断档超阈值 / 连续空轮 / 上轮覆盖不足要求全量修复 → 全天修复;
+        缺少确认标的范围 (盘中重启后维表也为空, 无从恢复) → 先做一次全量修复
+        重新确认范围, 确认后才允许增量 (评审 2026-12-27)。
         """
         if self._empty_rounds >= _EMPTY_ROUNDS_TO_REPAIR:
             return "full"
         if self._force_full:
+            return "full"
+        if not self._confirmed_symbols:
             return "full"
         lag = self._today_coverage_lag_minutes()
         if lag is None or lag > _REPAIR_LAG_MINUTES:
             return "full"
         return "increment"
 
+    def _restore_confirmed_scope(self) -> None:
+        """重启后内存里的确认范围丢失: 从仓库维表 (instruments) 重新确认标的池。
+
+        增量轮把确认范围当 symbols 传给数据源; 范围为空时只能传 None, 由数据源
+        自查股票池 —— 数据源 instruments 结果不完整时, 缺失的股票既不会被请求,
+        也判不出覆盖不足, 盘中重启后会静默停更 (评审 2026-12-27)。维表为空时不
+        臆造范围 (保持空, 由 ``_repair_increment_coverage`` 报告覆盖不足并安排
+        下一轮全量修复)。
+        """
+        if self._confirmed_symbols:
+            return
+        scope = self._universe()
+        if scope:
+            self._confirmed_symbols = scope
+            self._state.last_expected_symbols = len(scope)
+
     def _increment_coverage_gap(self, df: pl.DataFrame) -> tuple[set[str], set[str], float]:
         """增量轮覆盖校验: 返回 (确认范围缺失, 其中仍在活跃的股票, 覆盖率)。
 
-        确认范围为空 (尚无全量修复轮确认) 时返回空集合与 1.0, 不做判断。
+        确认范围为空 (盘中重启后内存范围丢失, 或新交易日还没跑过全量修复轮) 时
+        覆盖率记 0.0 而不是 1.0: 「没确认范围」不等于「全覆盖」, 否则缺失股票既
+        不会被请求也判不出覆盖不足, 会静默停更 (评审 2026-12-27)。
         """
         expected = set(self._confirmed_symbols or ())
         if not expected:
-            return set(), set(), 1.0
+            self._state.last_expected_symbols = 0
+            self._state.last_covered_symbols = 0
+            return set(), set(), 0.0
         returned: set[str] = set()
         if not df.is_empty() and "symbol" in df.columns:
             returned = {
@@ -468,6 +492,20 @@ class MinuteRefreshService:
         from app.services import kline_sync
 
         missing, active_missing, ratio = self._increment_coverage_gap(df)
+        if not self._confirmed_symbols:
+            # 没有确认范围 (盘中重启后内存范围丢失, 或维表为空无法恢复): 覆盖率
+            # 记 0.0, 明确报告覆盖不足并让下一轮回到全量修复重新确认标的池。
+            self._coverage_failures += 1
+            self._force_full = True
+            returned = (
+                df["symbol"].n_unique() if not df.is_empty() and "symbol" in df.columns else 0
+            )
+            logger.warning(
+                "全量分钟[增量] 覆盖不足: 缺少确认标的范围 (重启后尚未重新确认 / 维表为空), "
+                "本轮返回 %d 只, 下一轮回到全量修复重新确认范围",
+                returned,
+            )
+            return df, 0
         if not missing and ratio >= _INCREMENT_MIN_COVERAGE:
             return df, 0
         insufficient = bool(active_missing) or ratio < _INCREMENT_MIN_COVERAGE
@@ -514,6 +552,8 @@ class MinuteRefreshService:
         with self._round_lock:
             if stop.is_set():
                 return
+            # 盘中重启: 内存确认范围为空, 先用仓库维表恢复, 避免增量轮传 symbols=None
+            self._restore_confirmed_scope()
             mode = self._select_mode()
             if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
                 mode = "full"

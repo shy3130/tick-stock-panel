@@ -103,8 +103,11 @@ def test_service_records_minute_basis_state(tmp_path, monkeypatch):
     svc._run_round()
 
     assert svc._state.minute_basis_raw is False   # tmp_path 无 .raw_basis 标记
-    assert len(warnings) == 1                     # 只警告一次
-    assert "raw 基准" in warnings[0]
+    # 本用例只关心基准警告次数: 服务在「无确认标的范围 + 空维表」下会额外报覆盖不足,
+    # 那是另一条守卫 (见 test_custom_minute_increment_coverage.py), 不算基准警告。
+    basis_warnings = [msg for msg in warnings if "raw 基准" in msg]
+    assert len(basis_warnings) == 1               # 只警告一次
+    assert "raw 基准" in basis_warnings[0]
 
 
 def test_atomic_write_tmp_names_unique(tmp_path, monkeypatch):

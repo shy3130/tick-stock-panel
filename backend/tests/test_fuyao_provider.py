@@ -136,6 +136,14 @@ def test_missing_change_amount_derived_from_prices(monkeypatch):
     assert r["change_amount"] == pytest.approx(1480.0 - 1455.0)
 
 
+def test_snapshot_with_zero_last_price_does_not_invent_a_loss(monkeypatch):
+    row = _row(last_price=0, price_change=None, price_change_ratio_pct=None)
+    provider, _ = _provider_with(monkeypatch, [[row]])
+    record = provider.get_realtime()[0]
+    assert record["change_amount"] is None
+    assert record["change_pct"] is None
+
+
 def test_row_without_thscode_dropped(monkeypatch):
     provider, _ = _provider_with(monkeypatch, [[_row(), {"last_price": 1.0}, _row("000001.SZ")]])
     records = provider.get_realtime()
@@ -295,11 +303,14 @@ def _index_provider_with(monkeypatch, **kwargs):
     return FuyaoProvider(), fake
 
 
-def test_realtime_indices_maps_and_keeps_volume_unit(monkeypatch):
-    """指数快照 → realtime record; volume 无股→手口径, 直接透传。"""
+@pytest.mark.parametrize(("volume", "lots"), [
+    (53_684_841_000, 536_848_410), (12345, 123), (0, 0), (None, None), ("NaN", None), ("Infinity", None),
+])
+def test_realtime_indices_convert_shares_to_lots(monkeypatch, volume, lots):
+    """#538 指数和 A 股共用 PriceSnapshotItem。成交量从股转手，金额仍为元。"""
     provider, fake = _index_provider_with(
         monkeypatch,
-        rows=[_row("000001.SH", volume=576656606, price_change_ratio_pct=0.86)],
+        rows=[_row("000001.SH", volume=volume, turnover=8e11, price_change_ratio_pct=0.86)],
         server_ts=1787542612000,
     )
     records = provider.get_realtime_indices(["000001.SH", "399001.SZ"])
@@ -309,7 +320,8 @@ def test_realtime_indices_maps_and_keeps_volume_unit(monkeypatch):
     assert r["symbol"] == "000001.SH"
     assert r["change_pct"] == pytest.approx(0.0086)
     assert r["timestamp"] == 1787542612000
-    assert r["volume"] == 576656606  # 不做 /100
+    assert r["volume"] == lots
+    assert r["amount"] == 8e11
 
 
 def test_realtime_indices_skips_bj_symbols(monkeypatch):

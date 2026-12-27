@@ -22,7 +22,11 @@ import numpy as np
 import polars as pl
 from tivelo_backtest.legacy import minute_strategy
 from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
-from tivelo_backtest.research.panel_selection import apply_panel_score, panel_signal_mask
+from tivelo_backtest.research.panel_selection import (
+    apply_panel_score,
+    panel_score_descending,
+    panel_signal_mask,
+)
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
@@ -74,6 +78,7 @@ from app.indicators.pipeline import (
 from app.services.engine_jobs.daily_snapshot import DailySnapshotRef
 from app.strategy.engine import StrategyDataContext, StrategyDef, StrategyEngine
 from app.strategy.scoring import (
+    MA_BIAS_FACTORS,
     effective_scoring,
     effective_scoring_directions,
     materialize_scoring_columns,
@@ -255,6 +260,9 @@ class StrategyDependencyResolver:
         required_features.update(_basic_filter_dependencies(basic_filter))
         filter_features, filter_resolved = _filter_dependencies(strategy, params)
         required_features.update(filter_features)
+        bias_fields = MA_BIAS_FACTORS.intersection(required_features)
+        if bias_fields:
+            required_features.update(factor_dependencies(bias_fields))
         embedded_signals = {
             feature
             for feature in required_features
@@ -311,7 +319,7 @@ class StrategyDependencyResolver:
         )
         return ResolvedFeaturePlan(
             base_columns=base_columns,
-            intermediate_columns=frozenset(),
+            intermediate_columns=bias_fields,
             indicator_columns=indicator_columns,
             signal_columns=plan.required_signals,
             matrix_columns=frozenset(matrix_columns),
@@ -1857,11 +1865,10 @@ class StrategyBacktestService:
                          "phase": "dynamic_signals"})
 
         position_policy_compute, position_policy_params = _resolve_position_policy(config)
-        # Fused and weighted scores retain their numerical value for thresholds and attribution.
-        # Matrix strategies and unweighted panel order_by already encode their sort direction.
-        use_strategy_order = s.execution_backend == "composite" or (
-            _panel_backend(s.execution_backend) and bool(effective_scoring(s.meta.get("scoring"), overrides))
-        )
+        descending = bool(s.meta.get("descending", True))
+        score_descending = descending if s.execution_backend == "composite" else True
+        if _panel_backend(s.execution_backend):
+            score_descending = panel_score_descending(effective_scoring(s.meta.get("scoring"), overrides), descending)
         matcher_config = MatcherConfig(
             matching=config.matching,
             entry_fill=config.entry_fill,
@@ -1886,7 +1893,7 @@ class StrategyBacktestService:
             position_policy_params=position_policy_params,
             minute_fill=config.minute_fill,
             asset_type=config.asset_type,
-            score_descending=bool(s.meta.get("descending", True)) if use_strategy_order else True,
+            score_descending=score_descending,
             hold_limit_up=hold_limit_up,
             take_profit_mode=take_profit_mode,
         )
@@ -2184,6 +2191,9 @@ class StrategyBacktestService:
                 if evidence is not None:
                     evidence.record_frame("post_auction_order_inputs", opening_orders)
             else:
+                # 传递本次参数解析出的虚拟列，逐日和批量过滤共享同一计划，不修改缓存的策略。
+                if feature_plan.intermediate_columns:
+                    s = replace(s, required_features=s.required_features | feature_plan.intermediate_columns)
                 try:
                     panel, candidate_mask, entry_mask, raw_exit_mask = self._evaluate_panel_decisions(
                         panel, s, params, overrides, basic_filter, entry_signals, exit_signals,
@@ -2413,11 +2423,7 @@ class StrategyBacktestService:
             result.stats["shared_prepare_timing_ms"] = prepared.prepare_timing_ms
             result.stats["matrix_compute_cache"] = prepared.compute_cache.snapshot()
 
-        benchmark_curve = (
-            self._build_benchmark_curve(config.start, config.end)
-            if result_policy.include_benchmark
-            else []
-        )
+        benchmark_curve = self._attach_benchmark(result) if result_policy.include_benchmark else []
 
         # 构建策略信息
         strategy_info = {
@@ -2768,11 +2774,7 @@ class StrategyBacktestService:
             "dropped_axis_hits": run.dropped_axis_hits,
         }
 
-        benchmark_curve = (
-            self._build_benchmark_curve(config.start, config.end)
-            if result_policy.include_benchmark
-            else []
-        )
+        benchmark_curve = self._attach_benchmark(result) if result_policy.include_benchmark else []
         strategy_info = {
             "id": s.meta.get("id", config.strategy_id),
             "name": s.meta.get("name", config.strategy_id),
@@ -2922,18 +2924,6 @@ class StrategyBacktestService:
             })
             drawdown_curve.append({"date": d_str, "value": round(dd, 4)})
 
-        # 同期上证收益 (用 benchmark close 算)
-        benchmark_curve = (
-            self._build_benchmark_curve(daily["date"].min(), daily["date"].max())
-            if daily.height > 0
-            else []
-        )
-        benchmark_return = 0.0
-        if benchmark_curve:
-            closes = [b["close"] for b in benchmark_curve if b.get("close")]
-            if len(closes) >= 2 and closes[0] > 0:
-                benchmark_return = closes[-1] / closes[0] - 1
-
         total_return = equity - 1.0
         max_dd = min((d["value"] for d in drawdown_curve), default=0.0)
 
@@ -2971,18 +2961,18 @@ class StrategyBacktestService:
             "total_return": round(float(total_return), 4),
             "max_drawdown": round(float(max_dd), 4),
             "sharpe": round(sharpe, 2),
-            "benchmark_return": round(float(benchmark_return), 4),
-            "excess": round(float(total_return - benchmark_return), 4),
             "return_distribution": dist,
         }
 
-        return SimResult(
+        result = SimResult(
             equity_curve=equity_curve,
             drawdown_curve=drawdown_curve,
             trades=[],
             per_symbol_stats=[],
             stats=stats,
         )
+        self._attach_benchmark(result)
+        return result
 
     # ── 向量化信号生成 ──
 
@@ -3077,6 +3067,14 @@ class StrategyBacktestService:
                 candidate_filter=self._build_candidate_filter_mask,
                 factor_snapshot=factor_snapshot,
             )
+        # 与选股一致，允许策略在过滤阶段直接读取评分或排序用的均线乖离率。
+        # 仅提前算逐行因子，归一化评分仍只在筛选通过的候选集上进行。
+        scoring = effective_scoring(strategy.meta.get("scoring"), overrides)
+        fields = {name for name, weight in scoring.items() if weight}
+        fields.add(strategy.meta.get("order_by"))
+        temporary = MA_BIAS_FACTORS.intersection(fields).difference(panel.columns)
+        if temporary:
+            panel = materialize_scoring_columns(panel, temporary)
         basic_mask = None
         if basic_filter and basic_filter.get("enabled", True):
             expr = StrategyEngine._basic_filter_expr(panel, basic_filter)
@@ -3093,6 +3091,8 @@ class StrategyBacktestService:
         panel = self._apply_score(
             panel, strategy, overrides, universe_mask=candidate, factor_snapshot=factor_snapshot,
         )
+        if temporary:
+            panel = panel.drop(temporary, strict=False)
         entry = self._build_entry_mask_from_candidate(panel, candidate, strategy, entry_signals)
         exits = self._build_signal_mask(panel, exit_signals, "_exit")
         return panel, candidate, entry, exits
@@ -3122,6 +3122,8 @@ class StrategyBacktestService:
 
         keys = ["symbol", "date"]
         try:
+            if bias_fields := s.required_features & MA_BIAS_FACTORS:
+                panel = materialize_scoring_columns(panel, bias_fields)
             candidates = s.filter_history_fn(panel, params) if s.filter_history_fn else panel
             if basic_mask is not None:
                 if candidates is panel:
@@ -3135,7 +3137,7 @@ class StrategyBacktestService:
                 elif s.filter_fn:
                     # Plugins may read the DataFrame eagerly. Pass the same daily snapshot as scan.
                     daily_keys = [
-                        day.filter(s.filter_fn(day, params)).select(keys)
+                        StrategyEngine._apply_daily_filter(day, s.filter_fn, params).select(keys)
                         for _, day in candidates.group_by("date", maintain_order=True)
                     ]
                     candidates = pl.concat(daily_keys)
@@ -3281,37 +3283,22 @@ class StrategyBacktestService:
 
     _build_signal_mask = staticmethod(panel_signal_mask)
 
-    def _build_benchmark_curve(self, start: date, end: date) -> list[dict]:
-        try:
-            df = self.engine.repo.get_index_daily(
-                BENCHMARK_SYMBOL, start, end, columns=["date", "close"], include_live=False,
-            )
-        except Exception as e:  # noqa: BLE001 — 记录可选分析或用户表达式失败
-            logger.warning("load benchmark %s failed: %s", BENCHMARK_SYMBOL, e)
-            return []
-
-        evidence = getattr(self.engine, "_evidence", None)
-        if evidence is not None:
-            evidence.record_frame("benchmark", df)
-
-        if df.is_empty() or "close" not in df.columns:
-            return []
-
-        df = df.filter(pl.col("close").is_not_null() & (pl.col("close") > 0)).sort("date")
-        if df.is_empty():
-            return []
-
-        return [
-            {
-                "date": str(row["date"])[:10],
-                "value": round(float(row["close"]), 4),
-                "close": round(float(row["close"]), 4),
-                "name": "上证指数",
-                "symbol": BENCHMARK_SYMBOL,
-            }
-            for row in df.iter_rows(named=True)
-            if row["close"] is not None
-        ]
+    def _attach_benchmark(self, result: SimResult) -> list[dict]:
+        # 全量模式可能在信号窗口结束后才平仓，按实际净值区间读取已收盘的指数日线。
+        prices = pl.DataFrame()
+        if result.equity_curve:
+            start = date.fromisoformat(str(result.equity_curve[0]["date"])[:10])
+            end = date.fromisoformat(str(result.equity_curve[-1]["date"])[:10])
+            try:
+                prices = self.engine.repo.get_index_daily(
+                    BENCHMARK_SYMBOL, start, end, columns=["date", "close"], include_live=False,
+                )
+            except Exception as exc:  # noqa: BLE001 — 基准行情缺失不影响策略回测
+                logger.warning("load benchmark %s failed: %s", BENCHMARK_SYMBOL, exc)
+            evidence = getattr(self.engine, "_evidence", None)
+            if evidence is not None and not prices.is_empty():
+                evidence.record_frame("benchmark", prices)
+        return result.attach_benchmark(prices, symbol=BENCHMARK_SYMBOL, name="上证指数")
 
     # ── 工具 ──
 
@@ -3502,9 +3489,11 @@ class StrategyBacktestService:
         factor_snapshot: dict | None = None,
     ) -> pl.DataFrame:
         scoring = effective_scoring(s.meta.get("scoring"), overrides)
+        descending = bool(s.meta.get("descending", True))
         return apply_panel_score(
             panel, scoring, effective_scoring_directions(overrides),
-            order_by=s.meta.get("order_by"), descending=bool(scoring or s.meta.get("descending", True)),
+            order_by=s.meta.get("order_by"), descending=descending,
+            score_descending=panel_score_descending(scoring, descending),
             universe_mask=universe_mask, factor_snapshot=factor_snapshot,
             materialize=materialize_scoring_columns, value_expr=scoring_value_expr,
         )

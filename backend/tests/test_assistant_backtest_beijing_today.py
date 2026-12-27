@@ -48,6 +48,10 @@ def _patch_worker(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]) -> 
         return {
             "stats": {
                 "total_return": 0.12,
+                "benchmark_symbol": "000001.SH",
+                "benchmark_return": 0.04,
+                "excess_return": 0.08,
+                "alpha": None,
                 "annual_return": 0.25,
                 "max_drawdown": -0.08,
                 "sharpe": 1.1,
@@ -67,6 +71,10 @@ def test_run_backtest_default_end_is_beijing_today(
     _patch_worker(monkeypatch, captured)
 
     result = tool_catalog.run_backtest(tmp_path, strategy_id="demo_a")
+    assert result["stats"]["benchmark_symbol"] == "000001.SH"
+    assert result["stats"]["benchmark_return"] == 0.04
+    assert result["stats"]["excess_return"] == 0.08
+    assert result["stats"]["alpha"] is None
 
     assert captured["end"] == BJ, (
         f"回测缺省结束日必须是北京日期 {BJ}, 实际 {captured.get('end')} "

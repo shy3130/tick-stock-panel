@@ -642,8 +642,8 @@ def get_depth5_data_provider() -> str:
 
 
 def get_realtime_data_provider() -> str:
-    provider = str(load().get("realtime_data_provider", "tickflow") or "tickflow").lower()
-    return _validated_provider(provider, "realtime_data_provider")
+    # 实时行情禁止跨源回退。已卸载的源保留原选择，能力检查和取数都按不可用处理。
+    return str(load().get("realtime_data_provider") or "").strip().lower() or "tickflow"
 
 
 def get_financial_provider() -> str:

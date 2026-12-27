@@ -216,7 +216,8 @@ def _rewrite_meta_id(code: str, strategy_id: str, meta: dict) -> str:
     new_meta = dict(meta)
     new_meta["id"] = strategy_id
 
-    lines = code.splitlines(keepends=True)
+    # AST 的列偏移以 UTF-8 字节计。按字符切片会吞掉中文标签后的注释或换行。
+    lines = code.encode("utf-8").splitlines(keepends=True)
     start_line = target.lineno - 1
     start_col = target.col_offset
     end_line = (value.end_lineno or value.lineno) - 1
@@ -225,10 +226,10 @@ def _rewrite_meta_id(code: str, strategy_id: str, meta: dict) -> str:
     replacement = f"META = {pformat(new_meta, width=100, sort_dicts=False)}"
     first = lines[start_line]
     last = lines[end_line]
-    lines[start_line] = first[:start_col] + replacement + last[end_col:]
+    lines[start_line] = first[:start_col] + replacement.encode("utf-8") + last[end_col:]
     if start_line != end_line:
         del lines[start_line + 1 : end_line + 1]
-    return "".join(lines)
+    return b"".join(lines).decode("utf-8")
 
 
 def _last_assistant_content(messages: list[dict]) -> str:

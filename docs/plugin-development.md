@@ -206,7 +206,10 @@ class MyProvider:
         """财务数据(声明 financial 数据集时实现, table 见 financial_sync 调用)。"""
 
     def get_instruments(self, asset_type="stock") -> list[dict]:
-        """(可选)标的维表: 返回 tickflow Instrument 形状的行, 供 instrument_sync 复用 flatten"""
+        """（可选）按 TickFlow Instrument 格式返回完整股票名单。
+        单次响应须覆盖 .SH、.SZ、.BJ 三市，深市须含 00 和 30 两段。
+        symbol 使用六位数字和市场后缀，每只股票一行。请求失败或名单不完整时，
+        主程序会重试整份名单两次，仍失败则保留原文件并提示，不切换数据源。"""
 
     def test_dataset(self, dataset: str, symbols=None) -> dict:
         """(强烈建议)设置页"试拉"按钮。

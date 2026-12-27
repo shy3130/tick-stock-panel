@@ -23,6 +23,9 @@ def quote_api(monkeypatch, tmp_path):
     monkeypatch.setattr(preferences, "load", lambda: saved.copy())
     monkeypatch.setattr(preferences, "save", lambda updates: saved.update(updates))
     monkeypatch.setattr(custom, "names", lambda: {"fuyao"})
+    monkeypatch.setattr(custom, "list_plugins", lambda: [
+        {"name": "fuyao", "datasets": ["realtime"], "available": True},
+    ])
     service = QuoteService()
     # 真实运行 enable/disable 与持久化流程, 隔离后台网络和交易日探测。
     monkeypatch.setattr(service, "_poll_loop", lambda: None)
@@ -59,6 +62,20 @@ def test_fuyao_enables_without_tickflow_paid_key(quote_api, monkeypatch, tier):
     assert service.status()["enabled"] is False
     assert service.status()["running"] is False
     assert saved["realtime_quotes_enabled"] is False
+
+
+def test_source_lost_while_enabling_does_not_start_depth_or_save_true(quote_api, monkeypatch):
+    client, service, saved, _ = quote_api
+    depth = []
+    client.app.state.depth_service = SimpleNamespace(
+        start_polling=lambda: depth.append(True), stop_polling=lambda: depth.append(False),
+    )
+    allowed = iter([True, False])
+    monkeypatch.setattr(service, "is_realtime_allowed", lambda: next(allowed))
+    response = client.put(ENDPOINT, json={"realtime_quotes_enabled": True})
+    assert response.json() == {"realtime_quotes_enabled": False, "realtime_allowed": False}
+    assert saved["realtime_quotes_enabled"] is False
+    assert depth == [False]
 
 
 def test_fuyao_still_requires_local_data(quote_api):

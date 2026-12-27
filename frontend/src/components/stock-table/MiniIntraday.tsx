@@ -24,8 +24,8 @@
 - 配置了量字段或 volume 开启且有分钟量时整幅图上下分区 (仿同花顺详情分时):
   上部 ~64% 为价格区 (两栏共用同一 yScale, 对齐不破坏), 下部为独立量带 —
   价格线不再穿进量柱区。
-  窄栏量带画竞价量双层: 匹配量(金色)自带底正立 + 未匹配量(红/绿=买卖剩余)
-  自带顶倒挂, 中间 2px 空巷互不接触, 桶内聚合后每层独立归一; 量柱与价格点
+  窄栏量带画竞价量双层: 匹配量从底部向上，未匹配量从顶部向下，两层均按
+  买方剩余红、卖方剩余绿、无方向灰着色。中间留 2px，每层独立归一，量柱与价格点
   同用桶中心。右侧量带画分钟成交量柱 (按分钟涨跌红绿, 分桶防亚像素);
   分钟量柱仅 volume 开启时出现, 竞价量柱不受 volume 开关控制
 - 只配价格无量字段且 volume 关 (或量数据缺失) 时, 保持全幅价格渲染 (与无竞价逐像素一致)
@@ -36,7 +36,8 @@ React.memo: rows 引用由上游收敛 (Watchlist 的 minuteData 出口 reuseUnc
 */
 import { memo, useId } from 'react'
 import type { MinuteKlineRow } from '@/lib/api'
-import { computeIntradayAverage, FULL_DAY_TIMES, formatMinuteTime } from '@/lib/intraday-chart'
+import { auctionVolumeTone, computeIntradayAverage, FULL_DAY_TIMES, formatMinuteTime } from '@/lib/intraday-chart'
+import { CHART_COLORS } from '@/lib/lightweight-model'
 import { AUCTION_WIDTH_RATIOS, type AuctionBarWidth } from '@/lib/list-columns'
 
 export type MiniIntradayYMode = 'adaptive' | 'limit'
@@ -48,6 +49,7 @@ export interface MiniIntradayComparisonPoint {
   pct: number
 }
 
+const { up: BULL, down: BEAR, flat: FLAT } = CHART_COLORS
 const FULL_DAY_SLOTS = FULL_DAY_TIMES.filter(t => t !== '11:30')
 const FULL_DAY_SLOT_INDEX = new Map(FULL_DAY_SLOTS.map((t, idx) => [t, idx]))
 FULL_DAY_SLOT_INDEX.set('11:30', FULL_DAY_SLOT_INDEX.get('13:00') ?? 120)
@@ -78,6 +80,7 @@ export interface MiniIntradayAuctionSeries {
 /** 竞价墙钟窗 [09:15:00, 09:25:00] (当日秒数): 固定时间轴 */
 const AUCTION_T0 = 9 * 3600 + 15 * 60
 const AUCTION_T1 = 9 * 3600 + 25 * 60
+const MIN_AUCTION_BAR_HEIGHT = 2
 
 /** 解析竞价时间戳尾部的 H:MM[:SS] 为当日秒 ('9:15:30'→33330, '2026-10-19 09:15:40'→33340,
  * '14:57'→53820)。只查格式不查时/分/秒范围 — '25:00:00'→90000 流入窗外机制, 永不 NaN;
@@ -138,49 +141,50 @@ function buildAuctionAxis(series: AuctionPt[][], paneW: number): AuctionAxis {
 
 interface AuctionBar { x: number; y: number; w: number; h: number; fill: string; opacity: number }
 
-/** 竞价量柱双层: 匹配量(金)自带底正立、未匹配量(红/绿=买卖剩余)自带顶倒挂, 各占
- * 量带一层、中间 2px 空巷互不接触; 只配一套时该套占满整带 (单字段退化)。
- * 桶内聚合: 匹配量取桶内 max|v|、未匹配量取桶内末值(末值符号定色); 每层按自身
+/** 匹配量取桶内 max|v|，未匹配量取桶内末值，末值符号决定两层颜色。每层按自身
  * 桶聚合的全局 max 独立归一 (两套量纲可差百倍)。注: 三序列来自用户自配扩展表
  * 字段, 累计/增量口径组件无从感知 — 累计口径下末桶恒满格是可预期视觉特征非 bug。 */
 function buildAuctionBars(axis: AuctionAxis, match: AuctionPt[], unmatched: AuctionPt[], opts: {
-  volBandH: number; bandTop: number; bottomY: number; gold: string; bull: string; bear: string
+  volBandH: number; bandTop: number; bottomY: number
 }): AuctionBar[] {
   const bars: AuctionBar[] = []
   const hasM = match.length > 0
   const hasU = unmatched.length > 0
   if (!hasM && !hasU) return bars
   const barW = axis.slot * 0.66
-  // 双层: 匹配层锚带底、未匹配层锚带顶, 中间留 2px 空巷; 单字段退化时占满整带
-  const matchLayerH = hasM ? (hasU ? Math.ceil(opts.volBandH / 2) : opts.volBandH) : 0
-  const unmatchedLayerH = hasU ? (hasM ? opts.volBandH - 2 - matchLayerH : opts.volBandH) : 0
-  if (hasM && matchLayerH > 0) {
-    const agg = new Map<number, number>()  // 桶 → max|v|
-    match.forEach(p => {
-      const b = axis.bucketIndex(p.t)
-      agg.set(b, Math.max(agg.get(b) ?? 0, Math.abs(p.v)))
-    })
+  let matchLayerH = opts.volBandH
+  let unmatchedLayerH = opts.volBandH
+  if (hasM && hasU) {
+    // 留出 2px 间隔。最小行高下量带只有 7px，给上层留足 2px，下层仍可用 3px。
+    const available = opts.volBandH - 2
+    matchLayerH = Math.min(Math.ceil(opts.volBandH / 2), available - MIN_AUCTION_BAR_HEIGHT)
+    unmatchedLayerH = available - matchLayerH
+  }
+  // 点列已按时间升序，同桶后写覆盖。末值为零时也要覆盖此前的方向。
+  const lastUnmatched = new Map<number, number>()
+  unmatched.forEach(p => lastUnmatched.set(axis.bucketIndex(p.t), p.v))
+  const peakMatch = new Map<number, number>()
+  match.forEach(p => {
+    const b = axis.bucketIndex(p.t)
+    peakMatch.set(b, Math.max(peakMatch.get(b) ?? 0, Math.abs(p.v)))
+  })
+  const addLayer = (values: Map<number, number>, layerH: number, anchor: 'top' | 'bottom') => {
+    if (layerH <= 0) return
     let layerMax = 0
-    agg.forEach(a => { layerMax = Math.max(layerMax, a) })
-    layerMax = layerMax || 1
-    agg.forEach((val, b) => {
-      const h = (val / layerMax) * matchLayerH
-      if (h <= 0) return  // 聚合值 0 桶跳过
-      bars.push({ x: axis.xAt(b) - barW / 2, y: opts.bottomY - h, w: barW, h, fill: opts.gold, opacity: 0.85 })
+    values.forEach(v => { layerMax = Math.max(layerMax, Math.abs(v)) })
+    if (!layerMax) return
+    const minH = Math.min(MIN_AUCTION_BAR_HEIGHT, layerH)
+    values.forEach((val, b) => {
+      if (val === 0) return
+      // 先确定可见高度再定位，避免小量柱越过底边或挤入另一层。
+      const h = Math.max(minH, (Math.abs(val) / layerMax) * layerH)
+      const y = anchor === 'bottom' ? opts.bottomY - h : opts.bandTop
+      const fill = CHART_COLORS[auctionVolumeTone(lastUnmatched.get(b))]
+      bars.push({ x: axis.xAt(b) - barW / 2, y, w: barW, h, fill, opacity: 0.85 })
     })
   }
-  if (hasU && unmatchedLayerH > 0) {
-    const agg = new Map<number, number>()  // 桶 → 末值 (点列已按时间升序, 后写覆盖)
-    unmatched.forEach(p => agg.set(axis.bucketIndex(p.t), p.v))
-    let layerMax = 0
-    agg.forEach(v => { layerMax = Math.max(layerMax, Math.abs(v)) })
-    layerMax = layerMax || 1
-    agg.forEach((val, b) => {
-      const h = (Math.abs(val) / layerMax) * unmatchedLayerH
-      if (h <= 0) return
-      bars.push({ x: axis.xAt(b) - barW / 2, y: opts.bandTop, w: barW, h, fill: val >= 0 ? opts.bull : opts.bear, opacity: 0.55 })
-    })
-  }
+  addLayer(peakMatch, matchLayerH, 'bottom')
+  addLayer(lastUnmatched, unmatchedLayerH, 'top')
   return bars
 }
 
@@ -197,11 +201,7 @@ function AuctionOnly({ rows, prevClose, match, unmatched, width, height, auction
   height: number
   auctionWidth?: AuctionBarWidth
 }) {
-  const BULL = '#C74040'
-  const BEAR = '#2D9B65'
-  const FLAT = '#A1A1AA'
   const LINE_PREV_CLOSE = '#7A7A85'
-  const LINE_MATCH = '#E0B84A'
   const padY = 3
   const W = width
   const H = height
@@ -227,7 +227,7 @@ function AuctionOnly({ rows, prevClose, match, unmatched, width, height, auction
   const volTop = hasVol ? priceBottom + 2 : bottomY
   const volBandH = bottomY - volTop
   const axis = buildAuctionAxis([rows, m, u], auctionW)
-  const bars = buildAuctionBars(axis, m, u, { volBandH, bandTop: volTop, bottomY, gold: LINE_MATCH, bull: BULL, bear: BEAR })
+  const bars = buildAuctionBars(axis, m, u, { volBandH, bandTop: volTop, bottomY })
   // 价格点 x = 所在桶中心 (与量柱逐点对齐; 末点 circle 同映射)
   const xAtT = (t: number) => axis.xAt(axis.bucketIndex(t))
   return (
@@ -289,9 +289,6 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   /** 是否绘制内部分时累计均线（默认 true；指数单线模式可传 false 关闭） */
   showAvgLine?: boolean
 }) {
-  const BULL = '#C74040'
-  const BEAR = '#2D9B65'
-  const FLAT = '#A1A1AA'              // 压线 (平盘): 灰, 与 EChartsIntraday 一致
   const LINE_PREV_CLOSE = '#7A7A85'   // 昨收基准线: 深灰实线
   const LINE_AVG = '#E0B84A'          // 均线 / 领先黄线: 暖黄
   const LINE_WHITE = 'hsl(var(--fg-primary))' // 白线主色: 暗色近白、亮色深墨，双主题均清晰
@@ -460,12 +457,9 @@ export const MiniIntraday = memo(function MiniIntraday({ rows, prevClose, change
   const bottomY = H - padY
   const volTop = volActive ? priceBottom + 2 : bottomY
   const volBandH = volActive ? bottomY - volTop : 0
-  // 竞价量柱: 双层 (匹配量金/自带底正立, 未匹配量红绿/自带顶倒挂, 2px 空巷),
-  // 桶内聚合 + 每层独立归一 — 细节见 buildAuctionBars
+  // 盘前和开盘后共用竞价量柱的分桶、配色与高度计算。
   const auctionBars: AuctionBar[] = auctionAxis && volActive
-    ? buildAuctionBars(auctionAxis, auctionMatch, auctionUnmatched, {
-        volBandH, bandTop: volTop, bottomY, gold: LINE_AVG, bull: BULL, bear: BEAR,
-      })
+    ? buildAuctionBars(auctionAxis, auctionMatch, auctionUnmatched, { volBandH, bandTop: volTop, bottomY })
     : []
   // 右侧量带: 分钟成交量柱 (同花顺分时副图同构), 按分钟涨跌红绿、桶内取 max 量、
   // 末分钟涨跌定色; 分桶防亚像素 (plotW ~91px / 240 分钟 ≈ 0.4px/根)

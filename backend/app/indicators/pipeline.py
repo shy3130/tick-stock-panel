@@ -2096,6 +2096,7 @@ def compute_enriched_today(
         pl.col("high").alias("raw_high"),
         pl.col("low").alias("raw_low"),
     ])
+    af = pl.lit(1.0)
     if "_adj_factor" in df.columns:
         af = pl.col("_adj_factor").fill_null(1.0)
         df = df.with_columns([
@@ -2112,28 +2113,32 @@ def compute_enriched_today(
     df = df.with_columns(pl.lit(False).alias("ex_rights"))
 
     # ---- 基础涨跌 ----
-    # prev_close: 有则直接用 (来自 API quote_extra, raw), 需要乘 adj_factor 对齐复权价
-    if "prev_close" not in df.columns:
-        prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
-        df = df.with_columns(prev_close.alias("prev_close"))
-    else:
-        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
-        df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        if "_adj_factor" in df.columns:
-            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+    # 同一批快照可能仅部分股票有参考价。历史收盘价已复权，只用于补算指标，
+    # 不能代替行情源的原始参考价来推断当日涨跌停。
+    def positive_price(column: str) -> pl.Expr:
+        if column not in df.columns:
+            return pl.lit(None, dtype=pl.Float64)
+        price = pl.col(column).cast(pl.Float64, strict=False)
+        return pl.when(price.is_finite() & (price > 0)).then(price)
 
-    # change_pct / change_amount / amplitude: 有则直接用, 无则计算
-    if "change_pct" not in df.columns:
-        df = df.with_columns((pl.col("close") / pl.col("prev_close") - 1).alias("change_pct"))
-    if "change_amount" not in df.columns:
-        df = df.with_columns((pl.col("close") - pl.col("prev_close")).alias("change_amount"))
-    if "amplitude" not in df.columns:
-        df = df.with_columns(
-            pl.when(pl.col("prev_close") > 0)
-              .then((pl.col("high") - pl.col("low")) / pl.col("prev_close"))
-              .otherwise(None)
-              .alias("amplitude"),
-        )
+    raw_prev = positive_price("prev_close")
+    df = df.with_columns(
+        raw_prev.alias("_prev_close_raw"),
+        pl.coalesce(raw_prev * af, positive_price("close_right")).alias("prev_close"),
+    )
+    prev = pl.col("prev_close")
+    close = positive_price("close")
+    changes = []
+    for field, computed in (
+        ("change_pct", close / prev - 1),
+        ("change_amount", close - prev),
+        ("amplitude", pl.when(close.is_not_null()).then((pl.col("high") - pl.col("low")) / prev)),
+    ):
+        if field in df.columns:
+            value = pl.col(field).cast(pl.Float64, strict=False)
+            computed = pl.when(value.is_finite()).then(value).otherwise(computed)
+        changes.append(computed.alias(field))
+    df = df.with_columns(changes)
 
     # ---- EMA (递推) ----
     df = df.with_columns([
@@ -2401,14 +2406,14 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
     if "float_shares" in df.columns and "volume" in df.columns:
         computed = (
-            pl.when(pl.col("float_shares") > 0)
+            pl.when(pl.col("float_shares").is_finite() & (pl.col("float_shares") > 0))
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
         )
         if "turnover_rate" in df.columns:
+            supplied = pl.col("turnover_rate").cast(pl.Float64, strict=False)
             df = df.with_columns(
-                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
-                  .alias("turnover_rate")
+                pl.when(supplied.is_finite()).then(supplied).otherwise(computed).alias("turnover_rate")
             )
         else:
             df = df.with_columns(computed.alias("turnover_rate"))

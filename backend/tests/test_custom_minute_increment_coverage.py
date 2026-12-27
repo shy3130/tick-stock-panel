@@ -14,10 +14,12 @@
 """
 from __future__ import annotations
 
+import logging
 from datetime import date, datetime, timedelta
 
 import httpx
 import polars as pl
+import pytest
 from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
 
 from app.data_providers.custom import provider as provider_module
@@ -124,18 +126,27 @@ def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
         count = int(count_raw)
         if count_mode == "batch_total":
             # 上游把 count 当整批总行数: 只回第一只股票 (固定 600000.SH) 的 count 行
-            only = "600000.SH" if "600000.SH" in requested else requested[:1]
-            return httpx.Response(200, json={"data": _bars(only, clock.now, limit=count)})
-        rows = []
-        for symbol in requested:
-            rows.extend(_bars([symbol], clock.now, limit=count))
+            # (必须传列表, 传单个字符串会被 _bars 逐字符遍历股票代码)
+            only = ["600000.SH"] if "600000.SH" in requested else requested[:1]
+            rows = _bars(only, clock.now, limit=count)
+        else:
+            rows = []
+            for symbol in requested:
+                rows.extend(_bars([symbol], clock.now, limit=count))
+        # 记录增量轮实际返回的标的集合, 供用例断言 (如 batch_total 只回了 600000.SH)
+        calls.setdefault("increment_returned", set()).update(str(row["symbol"]) for row in rows)
         return httpx.Response(200, json={"data": rows})
 
     return httpx.MockTransport(handle)
 
 
-def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTransport):
-    """组装真实 provider/repo/preferences 的 MinuteRefreshService。"""
+def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTransport,
+             panel_dir=None):
+    """组装真实 provider/repo/preferences 的 MinuteRefreshService。
+
+    ``panel_dir`` 复用同一数据目录时模拟「盘中重启」: 保留当日分区与仓库名单,
+    service / repository / provider 全部重新创建 (内存状态清空)。
+    """
     pref_path = tmp_path / "preferences.json"
     monkeypatch.setattr(preferences, "_path", lambda: pref_path)
     preferences._invalidate_cache()
@@ -153,9 +164,10 @@ def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTranspor
     monkeypatch.setattr(
         kline_sync, "_resolve_full_minute_provider", lambda name: (provider, False, None),
     )
-    panel_dir = tmp_path / "panel"
+    panel_dir = panel_dir if panel_dir is not None else tmp_path / "panel"
     repo = _Repo(panel_dir, list(TRADE_SYMBOLS))
     svc = MinuteRefreshService(repo)
+    svc._test_clock = clock  # 测试注入: 由用例推进时钟
     return svc, provider, panel_dir
 
 
@@ -225,6 +237,8 @@ def test_upstream_count_as_batch_total_still_advances_both_stocks(tmp_path, monk
     # 缺失股票被补拉 (get_intraday_batch 无 count 的全量窗口), 且后续轮次回到全量修复
     assert calls.get("minute_increment", 0) >= 1
     assert calls.get("minute_full", 0) >= 2
+    # 增量响应本身只回了 600000.SH (模拟上游把 count 当整批总行数)
+    assert calls["increment_returned"] == {"600000.SH"}
     assert svc.status()["last_mode"] == "increment"
     assert provider.supports_intraday_latest() is True
 
@@ -249,6 +263,139 @@ def test_http_400_on_count_degrades_to_full_repair_rounds(tmp_path, monkeypatch)
     latest = _latest_by_symbol(panel_dir)
     assert latest["600000.SH"] == datetime(2026, 12, 4, 10, 5)
     assert latest["000001.SZ"] == datetime(2026, 12, 4, 10, 5)
+
+
+@pytest.mark.parametrize(
+    ("restart", "instrument_symbols"),
+    [
+        (False, ["600000.SH"]),        # 不重启, 插件名单缺一只
+        (True, list(TRADE_SYMBOLS)),   # 重启, 插件名单完整
+        (True, ["600000.SH"]),         # 重启, 插件名单缺一只 (评审复现场景)
+    ],
+    ids=["no-restart-partial", "restart-full", "restart-partial"],
+)
+def test_restart_mid_session_still_advances_both_stocks(
+    tmp_path, monkeypatch, restart, instrument_symbols,
+):
+    """#619 第三轮评审 [P1]: 盘中重启后不得有一只股票静默停更。
+
+    10:00 跑一轮全量确认两只都写到了 10:00; 之后 (可选) 丢弃 service/repository/
+    provider 内存状态模拟重启, 时钟 10:01..10:06 每分钟一轮 ``_run_round``。
+    三组场景最后两只股票都必须更新到 10:06:
+    重启后 ``_confirmed_symbols`` 为空, 必须先从仓库维表恢复确认范围, 否则增量轮
+    传 symbols=None 由插件自查股票池 (只回 600000.SH), 缺失的 000001.SZ 既不
+    被请求也判不出覆盖不足。
+    """
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(
+        clock, calls,
+        instruments_rows=_instrument_rows(instrument_symbols),
+        count_mode="per_symbol",
+    )
+    svc, _provider, panel_dir = _service(tmp_path, monkeypatch, clock, transport)
+    svc._run_round(force_flush=True)
+    assert _latest_by_symbol(panel_dir) == {
+        "600000.SH": datetime(2026, 12, 4, 10, 0),
+        "000001.SZ": datetime(2026, 12, 4, 10, 0),
+    }
+    if restart:
+        svc, _provider, restarted_dir = _service(
+            tmp_path, monkeypatch, clock, transport, panel_dir=panel_dir,
+        )
+        assert restarted_dir == panel_dir
+        assert svc._confirmed_symbols is None  # 新进程: 内存状态为空
+
+    for minute in range(1, 7):
+        clock.set(datetime(2026, 12, 4, 10, minute))
+        svc._run_round(force_flush=True)
+
+    latest = _latest_by_symbol(panel_dir)
+    assert set(latest) == set(TRADE_SYMBOLS)
+    assert latest["600000.SH"] == datetime(2026, 12, 4, 10, 6)
+    assert latest["000001.SZ"] == datetime(2026, 12, 4, 10, 6)
+    assert svc.status()["last_error"] is None
+    # 重启后确认范围从仓库维表恢复 (两只), 不再传 symbols=None 给插件
+    assert set(svc._confirmed_symbols or ()) == set(TRADE_SYMBOLS)
+    if restart:
+        assert svc.status()["last_expected_symbols"] == 2
+        assert calls.get("minute_full", 0) == 1  # 重启后 6 轮全是增量, 0 次额外全量修复
+
+
+def test_increment_coverage_gap_without_confirmed_scope_is_not_full_coverage(tmp_path, monkeypatch):
+    """没有确认范围时覆盖率不得是 1.0 (否则缺失股票静默停更)。"""
+    svc, _provider, _panel_dir, _calls = _make_scene(
+        tmp_path, monkeypatch,
+        instruments_rows=_instrument_rows(TRADE_SYMBOLS),
+        count_mode="per_symbol",
+    )
+    assert svc._confirmed_symbols is None
+    df = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "datetime": [datetime(2026, 12, 4, 10, 1)],
+    })
+    missing, active_missing, ratio = svc._increment_coverage_gap(df)
+    assert (missing, active_missing, ratio) == (set(), set(), 0.0)
+    assert svc.status()["last_expected_symbols"] == 0
+    assert svc.status()["last_covered_symbols"] == 0
+
+
+def test_unconfirmed_increment_reports_gap_and_schedules_full_repair(
+    tmp_path, monkeypatch, caplog,
+):
+    """确认范围缺失 (重启后维表也为空) 时要明确报告覆盖不足并安排下一轮全量修复。"""
+    svc, provider, panel_dir, _calls = _make_scene(
+        tmp_path, monkeypatch,
+        instruments_rows=_instrument_rows(TRADE_SYMBOLS),
+        count_mode="per_symbol",
+    )
+    svc._confirmed_symbols = None
+    df = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "datetime": [datetime(2026, 12, 4, 10, 1)],
+    })
+    with caplog.at_level(logging.WARNING, logger="app.services.minute_refresh"):
+        out, requests = svc._repair_increment_coverage(
+            provider, "tdxapi", df, DAY, panel_dir / "kline_minute",
+        )
+    assert out.height == 1 and requests == 0
+    assert svc._force_full is True
+    assert svc._coverage_failures == 1
+    assert any("覆盖不足" in record.getMessage() for record in caplog.records)
+
+
+def test_restarted_service_without_repo_universe_falls_back_to_full_repair(
+    tmp_path, monkeypatch, caplog,
+):
+    """重启后仓库维表也为空: 不允许增量, 明确报告覆盖不足 (标的池为空) 而非静默停更。"""
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(
+        clock, calls, instruments_rows=_instrument_rows(TRADE_SYMBOLS), count_mode="per_symbol",
+    )
+    svc, _provider, panel_dir = _service(tmp_path, monkeypatch, clock, transport)
+    svc._run_round(force_flush=True)
+    assert set(svc._confirmed_symbols or ()) == set(TRADE_SYMBOLS)
+
+    # 重启 + 仓库维表为空 (无法恢复确认范围)
+    svc2, _provider2, _same_dir = _service(
+        tmp_path, monkeypatch, clock, transport, panel_dir=panel_dir,
+    )
+    _repo_inst = pl.DataFrame({"symbol": []})
+    svc2._repo.get_instruments = lambda: _repo_inst  # type: ignore[method-assign]
+    increments_before = calls.get("minute_increment", 0)
+
+    clock.set(datetime(2026, 12, 4, 10, 1))
+    with caplog.at_level(logging.WARNING, logger="app.services.minute_refresh"):
+        svc2._run_round(force_flush=True)
+
+    # 缺确认范围时不进入增量 (增量传 symbols=None 会让缺失股票静默停更), 改走全量修复;
+    # 维表为空 → 本轮明确报错而不是静默成功。
+    assert svc2._confirmed_symbols is None
+    assert calls.get("minute_increment", 0) == increments_before
+    assert "empty universe" in (svc2.status()["last_error"] or "")
+    assert svc2.status()["last_expected_symbols"] == 0
+    assert svc2._select_mode() == "full"
 
 
 def test_universe_symbols_keeps_larger_cache_when_enumeration_shrinks():

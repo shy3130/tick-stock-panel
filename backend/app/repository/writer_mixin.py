@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 
 import polars as pl
@@ -145,13 +146,26 @@ class WriterMixin:
             self._optimistic_upsert_partition(out, date_df, publication)
 
     @staticmethod
-    def _partition_fingerprint(path: Path) -> tuple[int, int] | None:
-        """分区文件的修改指纹 (mtime_ns, size); 不存在返回 None。"""
+    def _partition_fingerprint(path: Path | int) -> tuple[int, ...] | None:
+        """修补按路径检查，合并读取时按已打开的文件描述符检查。"""
         try:
-            st = path.stat()
+            st = os.fstat(path) if isinstance(path, int) else path.stat()
         except FileNotFoundError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        # 文件身份可区分大小和修改时间均相同的原子替换。
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+    def _read_partition_snapshot(self, path: Path) -> tuple[pl.DataFrame, tuple[int, ...] | None]:
+        """从同一个已打开的日分区读取版本和内容。文件缺失才视为空分区。"""
+        try:
+            source = path.open("rb")
+        except FileNotFoundError:
+            return pl.DataFrame(), None
+        with source:
+            version = self._partition_fingerprint(source.fileno())
+            data = source.read()
+        # 先释放文件句柄。解析期间即使路径被原子替换，页头和数据仍来自同一份文件。
+        return pl.read_parquet(data, glob=False), version
 
     def _optimistic_upsert_partition(
         self,
@@ -177,8 +191,7 @@ class WriterMixin:
             ).sort(["symbol", "date"])
 
         for _ in range(retries):
-            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
-            base_fp = self._partition_fingerprint(out)
+            existing, base_fp = self._read_partition_snapshot(out)
             merged = _merge(existing)
             with self._write_lock:
                 if self._partition_fingerprint(out) != base_fp:
@@ -187,7 +200,7 @@ class WriterMixin:
             return
         # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
         with self._write_lock:
-            existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+            existing, _ = self._read_partition_snapshot(out)
             self._write_partition_locked(out, _merge(existing), existing, publication)
 
     def _write_partition_locked(
@@ -355,6 +368,6 @@ class WriterMixin:
             return
         # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
         # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
-        existing = pl.read_parquet(out, glob=False) if out.exists() else pl.DataFrame()
+        existing, _ = self._read_partition_snapshot(out)
         with self._write_lock:
             self._write_partition_locked(out, df_storage, existing, publication)

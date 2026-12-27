@@ -10,6 +10,7 @@ import tempfile
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from app.strategy.monitor import MonitorRuleEngine
 from tests.signal_seeds import materialize_data_root
@@ -73,6 +74,20 @@ def test_message_falls_back_to_conditions_when_no_truth_hit():
     msg = _fire(eng, rule, _df())
     assert "收盘价>=2500" in msg
     assert "现价 3000.0" in msg
+
+
+@pytest.mark.parametrize(("price", "op", "threshold", "trigger"), [
+    (10.35, ">=", 0.035, True), (9.65, "<=", -0.035, True),
+    (10.35, "<", 0.035, False), (9.65, ">", -0.035, False),
+    (10.34999, ">=", 0.035, False), (9.65001, "<=", -0.035, False),
+    (float("nan"), ">=", 0.035, False), (float("inf"), ">", 0.035, False),
+])
+def test_change_pct_comparison_at_calculated_boundaries(price, op, threshold, trigger):
+    eng = _engine()
+    eng.set_rules([_rule(type="price", conditions=[
+        {"field": "change_pct", "op": op, "value": threshold},
+    ])])
+    assert bool(eng.evaluate(_df(change_pct=[price / 10 - 1]))) is trigger
 
 
 def test_message_resolves_custom_signal_cn_name(tmp_path):

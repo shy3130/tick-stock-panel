@@ -1628,7 +1628,13 @@ export interface BacktestResult {
 }
 
 // ===== Factor Backtest =====
-export interface FactorColumn {
+export interface FactorDataStatus {
+  /** 本地数据源可用性，独立于生命周期。旧版本可能没有该字段。 */
+  data_ready?: boolean | null
+  data_hint?: string | null
+}
+
+export interface FactorColumn extends FactorDataStatus {
   id: string
   label: string
   group: string
@@ -1640,7 +1646,7 @@ export interface FactorColumn {
 export type FactorKind = 'base' | 'virtual' | 'composite' | 'custom'
 export type FactorStability = 'stable' | 'experimental' | 'deprecated'
 
-export interface FactorLibraryItem {
+export interface FactorLibraryItem extends FactorDataStatus {
   id: string
   label: string
   group: string
@@ -2165,7 +2171,7 @@ export interface BacktestEvidence {
     examples: { symbol: string; side: string; signal_date: string; fill_date: string }[]
   }
   limitations: string[]
-  result_summary?: Record<string, number | null>
+  result_summary?: Record<string, number | string | null>
   performance?: {
     phase_ms: Record<string, number>
     lookahead_check_ms: number
@@ -2185,7 +2191,14 @@ export interface EtfOpenPosition extends Pick<StrategyBacktestTrade, 'symbol' | 
 export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
-  stats: Record<string, any> & { etf_open_positions?: EtfOpenPosition[] }
+  stats: Record<string, any> & {
+    etf_open_positions?: EtfOpenPosition[]
+    benchmark_symbol?: string
+    benchmark_return?: number | null
+    excess_return?: number | null
+    /** 上证指数日收益回归截距 × 252，无风险利率为 0。 */
+    alpha?: number | null
+  }
   equity_curve: { date: string; value: number; cash?: number; receivable?: number; positions?: number; exposure?: number }[]
   drawdown_curve: { date: string; value: number }[]
   benchmark_curve?: { date: string; value: number; close?: number; name?: string; symbol?: string }[]
@@ -2427,6 +2440,7 @@ export interface PluginDataSourceItem {
 /** 数据源路由偏好字段 (每个能力一个, 与后端能力注册表一一对应) */
 export type ProviderField =
   | 'daily_data_provider'
+  | 'instruments_data_provider'
   | 'adj_factor_provider'
   | 'minute_data_provider'
   | 'full_minute_data_provider'
@@ -4258,6 +4272,8 @@ export const api = {
 
   factorColumns: () =>
     request<{ columns: FactorColumn[] }>('/api/backtest/factor/columns'),
+  factorColumnsFor: (assetType: 'stock' | 'etf') =>
+    request<{ columns: FactorColumn[] }>(`/api/backtest/factor/columns?asset_type=${assetType}`),
 
   factorLibrary: (assetType?: 'stock' | 'etf') =>
     request<{ factors: FactorLibraryItem[] }>(

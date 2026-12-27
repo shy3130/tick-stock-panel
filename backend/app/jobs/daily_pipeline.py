@@ -126,8 +126,10 @@ class PipelineStageError(RuntimeError):
     不再"部分失败却报成功"。
     """
 
-    def __init__(self, errors: list[str]) -> None:
+    def __init__(self, errors: list[str], *, instrument_error: str | None = None) -> None:
         self.errors = errors
+        self.instrument_error = instrument_error
+        self.failed_stage = "sync_instruments" if instrument_error else None
         super().__init__("盘后管道部分阶段失败: " + "; ".join(errors))
 
 
@@ -211,11 +213,20 @@ def run_now(
 
     # Step 0: 先同步个股维表, 再解析标的池 — 确保标的池基于最新 instruments
     emit("sync_instruments", 2, "同步个股维表…")
-    inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
-    if inst_rows > 0:
-        _refresh_instruments_view(repo)
-    emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
-    _invalidate("instruments")
+    instrument_error = None
+    try:
+        inst_rows = instrument_sync.sync_instruments(repo.store.data_dir)
+    except instrument_sync.InstrumentSyncError as exc:
+        if not exc.can_reuse:
+            raise  # 不用残缺名单或仅自选股跑全市场任务
+        instrument_error = str(exc)
+        stage_errors.append(instrument_error)
+        emit("sync_instruments", 8, instrument_error)
+    else:
+        if inst_rows > 0:
+            _refresh_instruments_view(repo)
+        emit("sync_instruments", 8, f"个股维表同步完成,{inst_rows} 只标的")
+        _invalidate("instruments")
 
     emit("resolve_universe", 9, "解析标的池…")
     universe = _resolve_universe(capset, repo)
@@ -885,7 +896,7 @@ def run_now(
     # 有阶段软失败: 进度协议已走完(done/100, 前端进度条正常收尾), 但数据可能陈旧,
     # 抛出让上层 job_store 把终态标记为 failed —— 不再"部分失败却报成功"。
     if stage_errors:
-        raise PipelineStageError(stage_errors)
+        raise PipelineStageError(stage_errors, instrument_error=instrument_error)
 
     return result
 
@@ -1124,6 +1135,13 @@ def _run_tracked(fn, job_label: str) -> bool:
     except JobCancelledError:
         # 已由 terminate() 标记失败(卡死/手动取消), 拉取线程在分块回调处自行退出
         logger.warning("scheduled %s cancelled: job_id=%s", job_label, job_id)
+    except instrument_sync.InstrumentSyncError as exc:
+        logger.warning("scheduled %s failed: %s", job_label, exc)
+        job_store.fail(job_id, str(exc))
+    except PipelineStageError as exc:
+        # 仅透传已脱敏的名单提示，其他阶段可能含第三方原始异常。
+        logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
+        job_store.fail(job_id, exc.instrument_error or f"scheduled {job_label} failed", stage=exc.failed_stage)
     except Exception:
         logger.exception("scheduled %s failed: job_id=%s", job_label, job_id)
         job_store.fail(job_id, f"scheduled {job_label} failed")
