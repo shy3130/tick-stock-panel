@@ -55,6 +55,27 @@ def test_resolver_merges_signals_scoring_filter_and_execution_columns():
     assert plan.full_feature_fallback is False
 
 
+@pytest.mark.parametrize("use_history", [False, True])
+def test_ma20_bias_filter_loads_its_inputs_without_a_scoring_weight(use_history):
+    strategy = _strategy(
+        meta={"id": "bias", "scoring": {}},
+        filter_fn=lambda df, params: pl.col("ma20_bias") > 0,
+    )
+    if use_history:
+        strategy.filter_fn = None
+        strategy.filter_history_fn = lambda df, params: df.filter(pl.col("ma20_bias") > 0)
+        strategy.required_features = frozenset({"ma20_bias"})
+
+    plan = StrategyDependencyResolver().resolve(
+        strategy, params={}, basic_filter={}, entry_signals=[], exit_signals=[],
+    )
+    assert "close" in plan.base_columns
+    assert "ma20" in plan.indicator_columns
+    assert plan.intermediate_columns == {"ma20_bias"}
+    assert "ma20_bias" not in plan.indicator_columns
+    assert not plan.full_feature_fallback
+
+
 def test_resolver_includes_raw_low_for_limit_signal_family():
     """回归: 翘板信号 (signal_limit_down_recovery) 依赖不复权 raw_low。
 

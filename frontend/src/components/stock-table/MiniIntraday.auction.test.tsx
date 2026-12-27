@@ -8,7 +8,7 @@ import type { MinuteKlineRow } from '@/lib/api'
 
 const BULL = '#C74040'
 const BEAR = '#2D9B65'
-const GOLD = '#E0B84A'
+const FLAT = '#A1A1AA'
 const BG = '#7A7A85'
 
 function mkRows(closes: number[], open?: number): MinuteKlineRow[] {
@@ -34,15 +34,11 @@ function polylines(host: HTMLElement) {
   return Array.from(host.querySelectorAll('polyline'))
 }
 
-/** 评审8: rect 断言先按 fill 过滤 (金 #E0B84A / 红绿 {#C74040,#2D9B65}),
- * 排除窄栏底色 #7A7A85, 再计数/求交 */
-function barsByFill(host: HTMLElement, fills: string[]) {
-  return Array.from(host.querySelectorAll('rect')).filter(r => fills.includes(r.getAttribute('fill') ?? ''))
-}
-
+const rectFill = (r: Element) => r.getAttribute('fill')
 const rectCenterX = (r: Element) => Number(r.getAttribute('x')) + Number(r.getAttribute('width')) / 2
+const rectHeight = (r: Element) => Number(r.getAttribute('height'))
 const rectTopY = (r: Element) => Number(r.getAttribute('y'))
-const rectBottomY = (r: Element) => Number(r.getAttribute('y')) + Number(r.getAttribute('height'))
+const rectBottomY = (r: Element) => rectTopY(r) + rectHeight(r)
 
 /** polyline 的 x 经 toFixed(1) 量化, 与桶中心 (未量化 float) 比较容差取半步 0.05+ε */
 const expectNear = (actual: number, expected: number) => {
@@ -65,11 +61,10 @@ function bandGeom(H: number) {
   return { volBandH: (H - padY) - volTop, bandTop: volTop, bottomY: H - padY }
 }
 
-/** 竞价栏量柱: fill 过滤后再按 x 落在窄栏内筛 (右侧分钟量柱同为红/绿, 必须排除);
- * W → auctionW 与组件同式 (paneGap=4), 比例取共享真值表 (不镜像公式) */
-function auctionBarsByFill(host: HTMLElement, fills: string[], W: number, width: AuctionBarWidth = 'standard') {
+/** 竞价两层量柱同色，按位置排除右侧分钟量柱及窄栏底色。 */
+function auctionBars(host: HTMLElement, W: number, width: AuctionBarWidth = 'standard') {
   const auctionW = Math.max(24, Math.round((W - 4) * AUCTION_WIDTH_RATIOS[width]))
-  return barsByFill(host, fills).filter(r => rectCenterX(r) <= auctionW)
+  return Array.from(host.querySelectorAll('rect')).filter(r => rectFill(r) !== BG && rectCenterX(r) <= auctionW)
 }
 
 it('配置竞价后渲染左栏: 多一条竞价价格线 + 分隔线', () => {
@@ -135,11 +130,14 @@ it('量柱: 匹配量与未匹配量各画一组 rect (双层各锚带底/带顶
     },
   })
   // 默认 W=100 → paneW=29/B=10: 竞价栏 4 根量柱 (右侧另有分钟量柱, 用窄栏筛排除)
-  expect(host.querySelectorAll('rect').length).toBeGreaterThanOrEqual(4)
-  const gold = auctionBarsByFill(host, [GOLD], 100)
-  const rg = auctionBarsByFill(host, [BULL, BEAR], 100)
-  expect(gold).toHaveLength(2)
-  expect(rg).toHaveLength(2)
+  const bars = auctionBars(host, 100)
+  const { bandTop, bottomY } = bandGeom(56)
+  const matched = bars.filter(r => Math.abs(rectBottomY(r) - bottomY) < 0.01)
+  const unmatched = bars.filter(r => rectTopY(r) === bandTop)
+  expect(bars).toHaveLength(4)
+  expect(matched.map(rectFill)).toEqual([BULL, BEAR])
+  expect(unmatched.map(rectFill)).toEqual([BULL, BEAR])
+  expect(matched.map(rectCenterX)).toEqual(unmatched.map(rectCenterX))
   // 窄栏底色 #7A7A85 不参与量柱计数。
   // jsdom 只锁存在性与数值; 明暗两主题下 0.08 可辨性为设计声明的唯一目检项,
   // 属实现后待办: 需带竞价数据的应用实例截图复验, 不可辨升至 0.10 封顶
@@ -147,15 +145,62 @@ it('量柱: 匹配量与未匹配量各画一组 rect (双层各锚带底/带顶
   // #7A7A85@0.08 在两主题 surface/base 上 ΔL*≈3.2~3.9, 均过 ~2-3 可辨阈
   expect(host.querySelectorAll(`rect[fill="${BG}"]`)).toHaveLength(1)
   expect(host.querySelector(`rect[fill="${BG}"]`)?.getAttribute('opacity')).toBe('0.08')
-  // 方向性: 金柱自带底正立 (底边=H-3), 红绿柱自带顶倒挂 (顶边=bandTop)
-  const { bandTop, bottomY } = bandGeom(56)
-  for (const r of gold) expect(rectBottomY(r)).toBeCloseTo(bottomY, 5)
-  for (const r of rg) expect(rectTopY(r)).toBeCloseTo(bandTop, 5)
   // 双层包围盒不相交 (中间 2px 空巷)
-  expect(Math.min(...gold.map(rectTopY))).toBeGreaterThan(Math.max(...rg.map(rectBottomY)))
+  expect(Math.min(...matched.map(rectTopY))).toBeGreaterThan(Math.max(...unmatched.map(rectBottomY)))
   // 数据末点 09:25:00 → 末桶 clamp: 柱中心=(B-0.5)/B×paneW
-  const centers = [...gold, ...rg].map(rectCenterX)
+  const centers = bars.map(rectCenterX)
   expect(centers.some(c => Math.abs(c - ((10 - 0.5) / 10) * 29) < 0.01)).toBe(true)
+})
+
+it.each([
+  { phase: '盘前', rows: [] },
+  { phase: '开盘后', rows: mkRows([10.0, 10.1]) },
+])('$phase 同一时间段按末笔有效未匹配量定色，归零或缺失时匹配量用灰色', ({ rows }) => {
+  const host = render({
+    rows, width: 100, height: 80, prevClose: 10,
+    auction: {
+      price: [['09:15:00', 10], ['09:25:00', 10.1]],
+      match: [['09:15:00', 400], ['09:15:30', 100], ['09:16:00', 200], ['09:17:00', 100], ['09:18:00', 100]],
+      unmatched: [
+        ['09:15:40', -20], ['09:15:00', 100], ['09:15:50', NaN],
+        ['09:16:10', 50], ['09:17:00', -30], ['09:17:40', 0],
+      ],
+    },
+  })
+  const bars = auctionBars(host, 100)
+  const { bandTop } = bandGeom(80)
+  const matched = bars.filter(r => rectTopY(r) > bandTop)
+  const unmatched = bars.filter(r => rectTopY(r) === bandTop)
+  expect(matched.map(rectFill)).toEqual([BEAR, BULL, FLAT, FLAT])
+  expect(unmatched.map(rectFill)).toEqual([BEAR, BULL])
+  // 同段匹配量仍取峰值 400，末笔 100 只影响时间顺序。
+  expect(Number(matched[0].getAttribute('height'))).toBe(2 * Number(matched[1].getAttribute('height')))
+})
+
+it.each([
+  { phase: '盘前', rows: [], height: 80 },
+  { phase: '开盘后', rows: mkRows([10, 10.1]), height: 80 },
+  { phase: '最小行高', rows: mkRows([10, 10.1]), height: 32 },
+])('$phase 竞价小量柱至少 2px，零量留空，双层各自对齐且保留间隔', ({ rows, height }) => {
+  const host = render({
+    rows, width: 100, height, prevClose: 10,
+    auction: {
+      price: [['09:15:00', 10], ['09:25:00', 10.1]],
+      match: [['09:15:00', 1], ['09:16:00', 0], ['09:25:00', 100000]],
+      unmatched: [['09:15:00', -1], ['09:16:00', 0], ['09:25:00', 50000]],
+    },
+  })
+  const { bandTop, bottomY } = bandGeom(height)
+  const bars = auctionBars(host, 100)
+  const matched = bars.filter(r => rectBottomY(r) === bottomY)
+  const unmatched = bars.filter(r => rectTopY(r) === bandTop)
+  expect(bars).toHaveLength(4)
+  for (const layer of [matched, unmatched]) {
+    expect(layer.map(rectFill)).toEqual([BEAR, BULL])
+    expect(rectHeight(layer[0])).toBe(2)
+    expect(rectHeight(layer[1])).toBeGreaterThanOrEqual(2)
+  }
+  expect(rectTopY(matched[1]) - rectBottomY(unmatched[1])).toBe(2)
 })
 
 it('复权口径自动对齐: 分钟首根 open 与竞价末价不等时缩放竞价价格', () => {
@@ -239,7 +284,7 @@ it('分桶: 60 均匀时间戳聚进 ≤30 根柱 (W=150→paneW44/B=15, 2×15=3
       unmatched: times.map((t, i) => [t, i % 2 ? -50 : 60] as [string, number]),
     },
   })
-  const bars = [...auctionBarsByFill(host, [GOLD], 150), ...auctionBarsByFill(host, [BULL, BEAR], 150)]
+  const bars = auctionBars(host, 150)
   expect(bars.length).toBeGreaterThan(0)
   // 60 均匀点每桶必有值 → 恰 2×15=30; 必须用 ≤ (等号可达), 逐点画柱 (120 根) 会被抓住
   expect(bars.length).toBeLessThanOrEqual(30)
@@ -274,9 +319,9 @@ it('窄栏 snap: 同桶价格点 x 相等且=桶中心, 末点锁末桶 clamp (�
   expect(xs[2]).toBeGreaterThan(27)
   expect(xs[2]).toBeLessThan(28)
   // 与量柱对称: 同桶价格点 x = 柱 x (match 09:15:05 同在桶 0)
-  const gold = barsByFill(host, [GOLD])
-  expect(gold).toHaveLength(1)
-  expect(rectCenterX(gold[0])).toBeCloseTo((0.5 / 10) * 29, 6)
+  const matched = auctionBars(host, 100)
+  expect(matched).toHaveLength(1)
+  expect(rectCenterX(matched[0])).toBeCloseTo((0.5 / 10) * 29, 6)
 })
 
 it('固定轴按墙钟布点: 09:16:00 落在 15% 处而非 3 点中点 (50%)', () => {
@@ -319,9 +364,9 @@ it('盘前 AuctionOnly: 竞价占左侧窄栏不铺满, 右侧留「暂无分时
   const cx = Number(host.querySelector('circle')?.getAttribute('cx'))
   expect(cx).toBeCloseTo(((B - 0.5) / B) * auctionW, 6)
   // 与量柱对称: 同桶价格点 x = 柱中心
-  const gold = barsByFill(host, [GOLD])
-  expect(gold).toHaveLength(1)
-  expectNear(rectCenterX(gold[0]), xs[1])
+  const matched = auctionBars(host, 146)
+  expect(matched.map(rectFill)).toEqual([FLAT])
+  expectNear(rectCenterX(matched[0]), xs[1])
 })
 
 it('盘前脏时间戳: 尾部可解析的非标准格式照常用, 不可解析点跳过且无 NaN', () => {
@@ -357,7 +402,7 @@ it('全窗外回退: 三序列并集全在 14:57-15:00 → 数据轴铺满, 首�
       unmatched: [['14:57:00', 200], ['15:00:00', -300]],
     },
   })
-  const bars = [...auctionBarsByFill(host, [GOLD], 100), ...auctionBarsByFill(host, [BULL, BEAR], 100)]
+  const bars = auctionBars(host, 100)
   expect(bars.length).toBeGreaterThanOrEqual(2)
   const centers = bars.map(rectCenterX).sort((a, b) => a - b)
   // 数据轴 [14:57,15:00] → 首末桶中心 1.45/27.55, 差 26.1 ≥ paneW/2=14.5
@@ -376,10 +421,10 @@ it('部分窗外不回退 (既定行为): 窗外点 clamp 进首桶', () => {
   })
   // 并集含窗内点 → 不回退: 价格首点仍在首桶中心 (数据轴下会移到 b=3 → x=10.15)
   expectNear(lineXs(polylines(host)[0])[0], (0.5 / 10) * 29)
-  // 09:10/09:12 (窗前) 均被 clamp 进首桶 → 1 根金柱, 中心=首桶中心
-  const gold = barsByFill(host, [GOLD])
-  expect(gold).toHaveLength(1)
-  expect(rectCenterX(gold[0])).toBeCloseTo((0.5 / 10) * 29, 6)
+  // 09:10/09:12 (窗前) 均被 clamp 进首桶 → 1 根匹配柱, 中心=首桶中心
+  const matched = auctionBars(host, 100)
+  expect(matched).toHaveLength(1)
+  expect(rectCenterX(matched[0])).toBeCloseTo((0.5 / 10) * 29, 6)
 })
 
 it('双点同戳 (全窗外): (span)||1 兜底, 仍渲染不产生 NaN', () => {
@@ -395,13 +440,13 @@ it('双点同戳 (全窗外): (span)||1 兜底, 仍渲染不产生 NaN', () => {
   const pts = (polylines(host)[0].getAttribute('points') ?? '').trim().split(/\s+/)
   expect(pts).toHaveLength(2)
   expect(pts.join(' ')).not.toContain('NaN')
-  const gold = barsByFill(host, [GOLD])
-  expect(gold).toHaveLength(1)
-  expect(Number(gold[0].getAttribute('height'))).toBeGreaterThan(0)
-  expect(Number(gold[0].getAttribute('x'))).toBeGreaterThanOrEqual(0)
+  const matched = auctionBars(host, 100)
+  expect(matched).toHaveLength(1)
+  expect(Number(matched[0].getAttribute('height'))).toBeGreaterThan(0)
+  expect(Number(matched[0].getAttribute('x'))).toBeGreaterThanOrEqual(0)
 })
 
-it('单字段退化: 只配 match → 全金锚底, 占满整带', () => {
+it('单字段退化: 只配 match → 灰色锚底, 占满整带', () => {
   const host = render({
     rows: mkRows([10.0, 10.1], 10.0),
     prevClose: 10,
@@ -409,16 +454,15 @@ it('单字段退化: 只配 match → 全金锚底, 占满整带', () => {
     height: 80,
     auction: {
       price: [['09:15:00', 10.0], ['09:25:00', 10.1]],
-      match: [['09:15:00', 100], ['09:25:00', 500]],
+      match: [['09:15:00', 1], ['09:25:00', 500]],
     },
   })
-  expect(auctionBarsByFill(host, [BULL, BEAR], 100)).toHaveLength(0)
-  const gold = auctionBarsByFill(host, [GOLD], 100)
-  expect(gold).toHaveLength(2)
+  const matched = auctionBars(host, 100)
+  expect(matched.map(rectFill)).toEqual([FLAT, FLAT])
   const { volBandH, bottomY } = bandGeom(80)
   // 最大桶满格 = 占满整带 (无 2px 空巷分层); 全部自带底正立
-  expect(Math.max(...gold.map(r => Number(r.getAttribute('height'))))).toBeCloseTo(volBandH, 5)
-  for (const r of gold) expect(rectBottomY(r)).toBeCloseTo(bottomY, 5)
+  expect(matched.map(rectHeight)).toEqual([2, volBandH])
+  for (const r of matched) expect(rectBottomY(r)).toBeCloseTo(bottomY, 5)
 })
 
 it('单字段退化: 只配 unmatched → 全红/绿锚带顶, 占满整带', () => {
@@ -429,15 +473,14 @@ it('单字段退化: 只配 unmatched → 全红/绿锚带顶, 占满整带', ()
     height: 80,
     auction: {
       price: [['09:15:00', 10.0], ['09:25:00', 10.1]],
-      unmatched: [['09:15:00', 300], ['09:25:00', -200]],
+      unmatched: [['09:15:00', 300], ['09:25:00', -1]],
     },
   })
-  expect(auctionBarsByFill(host, [GOLD], 100)).toHaveLength(0)
-  const rg = auctionBarsByFill(host, [BULL, BEAR], 100)
-  expect(rg).toHaveLength(2)
+  const unmatched = auctionBars(host, 100)
+  expect(unmatched.map(rectFill)).toEqual([BULL, BEAR])
   const { volBandH, bandTop } = bandGeom(80)
-  expect(Math.max(...rg.map(r => Number(r.getAttribute('height'))))).toBeCloseTo(volBandH, 5)
-  for (const r of rg) expect(rectTopY(r)).toBeCloseTo(bandTop, 5)
+  expect(unmatched.map(rectHeight)).toEqual([volBandH, 2])
+  for (const r of unmatched) expect(rectTopY(r)).toBeCloseTo(bandTop, 5)
 })
 
 // ── 栏宽三档 (R3): 档位只改窄栏占宽, 分桶数沿用按 paneW 自适应 ──

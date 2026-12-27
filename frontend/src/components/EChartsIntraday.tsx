@@ -183,7 +183,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
     },
     grid: [
       { left: 60, right: 55, top: 24, bottom: '34%' },
-      { left: 60, right: 55, top: '69%', bottom: 20 },
+      { left: 60, right: 55, top: '74%', bottom: 8 },
     ],
     xAxis: [
       {
@@ -211,6 +211,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         axisLabel: {
           color: ct.text,
           fontSize: 10,
+          margin: 4,
           fontFamily: 'JetBrains Mono, monospace',
           formatter: xAxisLabelFormatter,
           interval: 0,
@@ -498,9 +499,9 @@ export function EChartsIntraday({
   const priceClr = isFlat ? '#A1A1AA' : isUp ? '#C74040' : '#2D9B65'
 
   return (
-    <div className="w-full">
+    <div className="flex min-h-0 w-full flex-col" style={{ height }}>
       {/* 按钮行: 切换式按钮组, 居右 */}
-      {showLimitLines && assetType !== 'index' && <div className="flex items-center justify-end px-1 pb-0.5">
+      {showLimitLines && assetType !== 'index' && <div className="flex shrink-0 items-center justify-end px-1 pb-0.5">
         <div className="inline-flex items-center rounded bg-elevated overflow-hidden">
           <button
             onClick={() => setYMode('adaptive')}
@@ -526,7 +527,7 @@ export function EChartsIntraday({
           </button>
         </div>
       </div>}
-      <div style={{ backgroundColor: ct.infoBarBg }}>
+      <div className="shrink-0" style={{ backgroundColor: ct.infoBarBg }}>
         {/* 第一行: 日期 + OHLC */}
         <div className="flex items-center gap-x-2 px-2 font-mono text-[11px] select-none flex-wrap" style={{ minHeight: 20 }}>
           {!d && <span className="text-muted">—</span>}
@@ -534,14 +535,10 @@ export function EChartsIntraday({
             <>
               {date && <span className="text-muted">{date}</span>}
               <span className="text-muted">{hovered ? `${formatMinuteTime(hovered.datetime)} 分钟` : daily ? '日K（前复权）' : '分时汇总'}</span>
-              <span className="text-muted">开</span>
-              <span style={{ color: priceClr }}>{ohlc.open != null ? ohlc.open.toFixed(digits) : '—'}</span>
-              <span className="text-muted">高</span>
-              <span style={{ color: priceClr }}>{ohlc.high.toFixed(digits)}</span>
-              <span className="text-muted">低</span>
-              <span style={{ color: priceClr }}>{ohlc.low.toFixed(digits)}</span>
-              <span className="text-muted">收</span>
-              <span style={{ color: priceClr }} className="font-semibold">{ohlc.close.toFixed(digits)}</span>
+              <span className="flex gap-1 text-muted">开<span style={{ color: priceClr }}>{ohlc.open?.toFixed(digits) ?? '—'}</span></span>
+              <span className="flex gap-1 text-muted">高<span style={{ color: priceClr }}>{ohlc.high.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">低<span style={{ color: priceClr }}>{ohlc.low.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">收<span style={{ color: priceClr }} className="font-semibold">{ohlc.close.toFixed(digits)}</span></span>
             </>
           )}
         </div>
@@ -557,15 +554,13 @@ export function EChartsIntraday({
                 <span style={{ display: 'inline-block', width: 14, height: 2, background: THEME.avgLine }} />
                 <span style={{ color: THEME.avgLine }}>{avg != null ? avg.toFixed(digits) : '—'}</span>
               </span>}
-              <span className="text-muted">{hovered ? '量' : '累计量'}</span>
-              <span className="text-secondary">{d.volume.toFixed(0)}</span>
-              <span className="text-muted">{hovered ? '额' : '累计额'}</span>
-              <span className="text-secondary">{fmtAmt(d.amount)}</span>
+              <span className="flex gap-1 text-muted">{hovered ? '量' : '累计量'}<span className="text-secondary">{d.volume.toFixed(0)}</span></span>
+              <span className="flex gap-1 text-muted">{hovered ? '额' : '累计额'}<span className="text-secondary">{fmtAmt(d.amount)}</span></span>
             </>
           )}
         </div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 42, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="min-h-0 w-full flex-1" style={{ cursor: 'crosshair' }} />
     </div>
   )
 }

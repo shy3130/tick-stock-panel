@@ -27,8 +27,11 @@ def _flat_rows(n_sh: int = 3200, n_sz: int = 2000, n_bj: int = 400, *, type_: st
         rows.append({"symbol": f"60{i:04d}.SH", "name": f"沪{i}", "code": f"60{i:04d}",
                      "exchange": "SH", "region": "CN", "type": type_})
     for i in range(n_sz):
-        rows.append({"symbol": f"00{i:04d}.SZ", "name": f"深{i}", "code": f"00{i:04d}",
-                     "exchange": "SZ", "region": "CN", "type": type_})
+        # 深市样本必须同时覆盖 00(主板) 与 30(创业板) 两段, 否则完整性校验会判残缺
+        prefix = "30" if i >= n_sz * 2 // 3 else "00"
+        rows.append({"symbol": f"{prefix}{i:04d}.SZ", "name": f"深{i}",
+                     "code": f"{prefix}{i:04d}", "exchange": "SZ", "region": "CN",
+                     "type": type_})
     for i in range(n_bj):
         rows.append({"symbol": f"83{i:04d}.BJ", "name": f"京{i}", "code": f"83{i:04d}",
                      "exchange": "BJ", "region": "CN", "type": type_})
@@ -204,6 +207,7 @@ def _patch_sources(monkeypatch, *, preferred: str, providers: dict, declared: li
         "app.services.preferences.get_instruments_data_provider", lambda: preferred
     )
     monkeypatch.setattr(custom_sources, "is_custom_provider", lambda n: n in providers)
+    monkeypatch.setattr(custom_sources, "list_plugins", lambda: [])
     monkeypatch.setattr(
         custom_sources, "list_sources",
         lambda: [{"name": n, "datasets": ["instruments"]} for n in declared],
@@ -353,8 +357,14 @@ def _seed_rows(path: Path, rows: list[dict]) -> None:
 def test_incomplete_sync_keeps_existing_table(tmp_path, monkeypatch):
     _seed(tmp_path)
     before = (tmp_path / "instruments" / "instruments.parquet").read_bytes()
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _flat_rows(n_sh=2000, n_sz=800, n_bj=0))
-    assert isync.sync_instruments(tmp_path) == 0
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
+    monkeypatch.setattr(
+        isync, "_fetch_instruments_via_provider",
+        lambda: _flat_rows(n_sh=2000, n_sz=800, n_bj=0),
+    )
+    with pytest.raises(isync.InstrumentSyncError) as failure:
+        isync.sync_instruments(tmp_path)
+    assert failure.value.can_reuse is False  # 原表只有 600000.SH, 覆盖不全不可沿用
     assert (tmp_path / "instruments" / "instruments.parquet").read_bytes() == before
 
 
@@ -383,9 +393,12 @@ def test_repeated_rows_cannot_overwrite_existing_table(tmp_path, monkeypatch):
         _stock("830000.BJ", "BJ", "北交所样本"),
     ] * 1000
     assert len(repeated) == 3000  # 行数已到下限, 唯一代码只有 3 个
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
     monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: repeated)
 
-    assert isync.sync_instruments(tmp_path) == 0
+    with pytest.raises(isync.InstrumentSyncError) as failure:
+        isync.sync_instruments(tmp_path)
+    assert failure.value.can_reuse is True  # 旧表三市两段齐全, 可沿用
     assert table.read_bytes() == before
 
 

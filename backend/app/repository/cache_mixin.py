@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from datetime import date
 
@@ -1035,8 +1035,10 @@ class CacheMixin:
         end: date,
         symbols: list[str] | None = None,
         columns: list[str] | None = None,
+        *,
+        include_previous: bool = False,
     ) -> pl.DataFrame | None:
-        """从预计算 enriched 历史缓存返回完整区间；缓存不覆盖时返回 None。"""
+        """从预计算缓存返回完整区间，可附带前一交易日。缓存不覆盖时返回 None。"""
         self._assert_daily_usable(symbols=symbols, end=end)
         if self._enriched_history_cache is None:
             if self._enriched_warming:
@@ -1065,6 +1067,12 @@ class CacheMixin:
         cache_max = cache["date"].max()
         if cache_min > start or cache_max < end:
             return None
+
+        if include_previous:
+            dates = self._history_trading_dates(cache)
+            pos = bisect_left(dates, start)
+            if pos:
+                start = dates[pos - 1]
 
         df = cache
         if columns:

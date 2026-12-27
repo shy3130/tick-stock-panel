@@ -17,7 +17,7 @@
 }
 
 .assistant-promo-track {
-  animation: assistant-promo-marquee 26s linear infinite;
+  animation: assistant-promo-marquee 16s linear infinite;
 }
 
 .assistant-promo:is(:hover, :focus-within) .assistant-promo-track {

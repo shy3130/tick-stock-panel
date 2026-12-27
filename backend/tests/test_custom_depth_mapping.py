@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ from app.data_providers.custom.provider import GenericHTTPProvider
 from app.services.depth_service import DepthService
 
 
-def _config(field_map: dict[str, str]) -> CustomSourceConfig:
+def _config(field_map: dict[str, str], transforms: dict[str, str] | None = None) -> CustomSourceConfig:
     return CustomSourceConfig(
         name="tdxapi",
         display_name="自建行情",
@@ -29,6 +30,7 @@ def _config(field_map: dict[str, str]) -> CustomSourceConfig:
                 batch=100,
                 rpm=6000,
                 field_map=field_map,
+                transforms=dict(transforms or {}),
             ),
         },
     )
@@ -43,8 +45,12 @@ def _book(code: str, ask_vol: float, bid_vol: float) -> dict:
     }
 
 
-def _provider(field_map: dict[str, str], payload: list[dict]) -> GenericHTTPProvider:
-    provider = GenericHTTPProvider(_config(field_map))
+def _provider(
+    field_map: dict[str, str],
+    payload: list[dict],
+    transforms: dict[str, str] | None = None,
+) -> GenericHTTPProvider:
+    provider = GenericHTTPProvider(_config(field_map, transforms))
     provider._client = httpx.Client(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json={"data": payload}))
     )
@@ -401,3 +407,143 @@ def test_missing_whole_level_keeps_placeholder_through_to_parquet(tmp_path):
     assert persisted["000001.SZ"]["ask1_vol"] == 100.0
     assert persisted["000001.SZ"]["bid1_vol"] == 200.0
     assert service._sealed_cache["000001.SZ"]["sealed_down"] is False
+
+
+# ---------- 显式映射优先, 与 JSON 键顺序无关 (评审 2026-12-27 P1) ----------
+
+# 显式把 sells→asks / buys→bids, 源响应里同时还带原始 asks/bids。
+_ALIAS_WITH_RAW_FIELD_MAP = {"code": "symbol", "sells": "asks", "buys": "bids"}
+
+# 同一份盘口的两种键顺序: 显式映射的源字段 (sells/buys) 与原始同名键 (asks/bids)
+# 同时出现, 原始 asks 的 [[10, 0]] 绝不能覆盖显式 sells 的 [[10, 110]]。
+_SELLS_AFTER_ASKS = {
+    "code": "600000.SH", "sells": [[10, 110]], "buys": [[9.99, 55]], "asks": [[10, 0]],
+}
+_ASKS_BEFORE_SELLS = {
+    "asks": [[10, 0]], "buys": [[9.99, 55]], "sells": [[10, 110]], "code": "600000.SH",
+}
+
+
+@pytest.mark.parametrize(
+    ("label", "row"),
+    [("sells_after_asks", _SELLS_AFTER_ASKS), ("asks_before_sells", _ASKS_BEFORE_SELLS)],
+)
+def test_explicit_depth_mapping_wins_regardless_of_key_order(tmp_path, label, row):
+    """显式映射目标字段优先: 两种键顺序都读到 sells=[[10,110]] → ask1_vol=110、未封板。"""
+    provider = _provider(dict(_ALIAS_WITH_RAW_FIELD_MAP), [row])
+    depth_data = provider.get_depth_batch(["600000.SH"])
+
+    book = depth_data["600000.SH"]
+    assert book["asks"] == [[10.0, 110.0]]      # 显式 sells 胜出, 原始 asks 不覆盖
+    assert book["bids"] == [[9.99, 55.0]]       # 买一同样按显式 buys 取值
+    assert book["ask_volumes"] == [110.0]
+    assert book["bid_volumes"] == [55.0]
+
+    service = _service(tmp_path / label)
+    service._seal_locked(depth_data, ["600000.SH"], ["600000.SH"], _cn_today(), persist=True)
+    persisted = _persisted(tmp_path / label)["600000.SH"]
+    assert persisted["ask1_vol"] == 110.0
+    assert persisted["sealed_up"] is False      # 卖一仍有 110 手 → 未封板
+    assert persisted["bid1_vol"] == 55.0
+    assert persisted["sealed_down"] is False
+
+
+def test_ambiguous_depth_mapping_rejects_row_instead_of_picking_by_order(caplog):
+    """两个显式源指向同一目标列且同时出现 → 无法消歧, 拒绝该条而不是按键顺序取值。"""
+    field_map = {"code": "symbol", "sells": "asks", "ask_alt": "asks", "buys": "bids"}
+    ambiguous = {
+        "code": "600000.SH", "sells": [[10, 110]], "ask_alt": [[10, 0]],
+        "buys": [[9.99, 55]],
+    }
+    clean = {"code": "000001.SZ", "sells": [[11, 7]], "buys": [[10.9, 3]]}
+    provider = _provider(field_map, [ambiguous, clean])
+
+    with caplog.at_level("WARNING", logger="app.data_providers.custom.provider"):
+        books = provider.get_depth_batch(["600000.SH", "000001.SZ"])
+
+    assert set(books) == {"000001.SZ"}          # 歧义行被拒绝, 不猜值
+    assert books["000001.SZ"]["asks"] == [[11.0, 7.0]]
+    assert any("无法消歧" in record.getMessage() for record in caplog.records)
+
+
+# ---------- 五档特化必须保留 apply_transforms 与显式字段筛选 (评审 2026-12-27 P2) ----------
+
+def _live_books_for(provider, monkeypatch, symbols: list[str]) -> list[dict]:
+    """经 get_depth_batch → etf_books.live_books 取盘口行。"""
+    from app.data_providers import custom as custom_pkg
+    from app.data_providers import etf_books
+    from app.services import preferences
+
+    monkeypatch.setattr(preferences, "configured_depth5_data_provider", lambda: "tdxapi")
+    monkeypatch.setattr(custom_pkg, "provider_has_dataset", lambda name, dataset: True)
+    monkeypatch.setattr(custom_pkg, "get_provider", lambda name: provider)
+    return etf_books.live_books("route", symbols, approved_provider="tdxapi")
+
+
+def test_depth5_applies_parse_datetime_transform(monkeypatch):
+    """time→datetime + parse_datetime('%Y/%m/%d %H:%M:%S') 的五档配置必须被解析。"""
+    from app.services import etf_depth
+
+    field_map = {"code": "symbol", "asks": "asks", "bids": "bids", "time": "datetime"}
+    provider = _provider(
+        field_map,
+        [{
+            "code": "510300.SH", "asks": [[4.101, 100]], "bids": [[4.099, 200]],
+            "time": "2026/12/21 10:00:00",
+        }],
+        transforms={"datetime": "parse_datetime('%Y/%m/%d %H:%M:%S')"},
+    )
+
+    book = provider.get_depth_batch(["510300.SH"])["510300.SH"]
+    assert book["datetime"] == datetime(2026, 12, 21, 10, 0)   # 已解析, 不是原始字符串
+
+    rows = _live_books_for(provider, monkeypatch, ["510300.SH"])
+    assert len(rows) == 1
+    stamp = rows[0]["datetime"]
+    assert stamp == datetime(2026, 12, 21, 10, 0)
+    assert etf_depth.local_time(stamp) == datetime(2026, 12, 21, 10, 0)
+
+
+def test_depth5_ignores_unmapped_datetime_when_only_ts_is_mapped(monkeypatch):
+    """时间只映射 ts→timestamp 时, 响应里未映射的 datetime 不得被读到。"""
+    from app.services import etf_depth
+
+    field_map = {"code": "symbol", "asks": "asks", "bids": "bids", "ts": "timestamp"}
+    provider = _provider(
+        field_map,
+        [{
+            "code": "510300.SH", "asks": [[4.101, 100]], "bids": [[4.099, 200]],
+            "ts": 1797818400000,                     # 北京时间 2026-12-21 10:00
+            "datetime": "2026-12-18 14:55:00",       # 未映射, 不能进结果
+        }],
+    )
+
+    book = provider.get_depth_batch(["510300.SH"])["510300.SH"]
+    assert "datetime" not in book
+    assert book["timestamp"] == 1797818400000.0
+
+    rows = _live_books_for(provider, monkeypatch, ["510300.SH"])
+    assert rows[0]["datetime"] == datetime(2026, 12, 21, 10, 0)
+    assert etf_depth.local_time(rows[0]["datetime"]) == datetime(2026, 12, 21, 10, 0)
+
+
+def test_depth5_drops_unmapped_extra_fields_and_keeps_legacy_configs():
+    """额外未映射字段被丢弃 (显式筛选); 旧配置 (无 field_map / 只映射 symbol) 照常透传。"""
+    extra_payload = [{
+        "code": "600000.SH", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+        "timestamp": 1764820800000, "name": "浦发银行", "seq": 7,
+    }]
+    mapped = _provider({"code": "symbol", "asks": "asks", "bids": "bids", "timestamp": "timestamp"},
+                       extra_payload)
+    assert mapped.test_dataset("depth5")["columns"] == ["symbol", "asks", "bids", "timestamp"]
+    assert "seq" not in mapped.get_depth_batch(["600000.SH"])["600000.SH"]
+
+    legacy_payload = [{
+        "symbol": "600000.SH", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
+        "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11",
+    }]
+    legacy = _provider({}, legacy_payload)
+    book = legacy.get_depth_batch(["600000.SH"])["600000.SH"]
+    assert book["ask_volumes"] == [100.0]
+    assert book["timestamp"] == 1764820800000.0
+    assert book["datetime"] == "2026-11-12 14:32:11"   # 旧配置没声明时间映射 → 两者都透传

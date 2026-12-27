@@ -28,7 +28,10 @@ it('沿用已绑定字段，自动识别过程盘和常见竞价字段，跳过�
   expect(rows[1]).toMatchObject({
     latestDate: '2026-12-04', config: { priceField: 'auction_price', matchField: 'auction_volume' }, units: { price: '元', match: '手' },
   })
-  expect(rows[2]).toMatchObject({ config: { priceField: 'series_price', matchField: 'series_volume', unmatchedField: 'auction_unmatched' } })
+  expect(rows[2]).toMatchObject({
+    config: { priceField: 'series_price', matchField: 'series_volume', unmatchedField: 'auction_unmatched' },
+    metrics: ['price', 'unmatched', 'match'],
+  })
 })
 
 it('按秒对齐同一张表的价格和数量，缺失留空，保留 09:25 分钟内的归档', () => {

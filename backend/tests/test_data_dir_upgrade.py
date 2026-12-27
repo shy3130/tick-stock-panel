@@ -23,6 +23,8 @@ def installed(tmp_path, monkeypatch):
     target.mkdir()
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "platform", "win32")
+    # 桌面启动会读写独立的存储配置和锁，测试不能使用真实用户目录。
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "AppData" / "Local"))
     monkeypatch.setattr(sys, "executable", str(exe))
     monkeypatch.setattr(settings, "data_dir", target)
     monkeypatch.setattr(secrets_store, "_cache", None)

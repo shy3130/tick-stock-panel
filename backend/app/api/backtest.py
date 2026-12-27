@@ -130,15 +130,20 @@ class FactorColumnsResponse(BaseModel):
 
 
 @router.get("/factor/columns")
-def factor_columns(request: Request):
+def factor_columns(request: Request, asset_type: Literal["stock", "etf"] | None = None):
     """返回可用的因子列列表 (含运行期注册的自定义/复合因子)。"""
     from app.factors import store
-    from app.factors.registry import factor_columns_view
+    from app.factors.readiness import factor_readiness
+    from app.factors.registry import all_factors
 
+    data_dir = request.app.state.repo.store.data_dir
+    # 保留已选因子，切换资产后对不适用的因子显示原因。
+    specs = all_factors()
+    readiness = factor_readiness(specs, data_dir, asset_type)
     archived = {item["id"]: item.get("archived") is True
-                for item in store.load_all(request.app.state.repo.store.data_dir)}
-    return {"columns": [{**item, "archived": archived.get(item["id"], False)}
-                        for item in factor_columns_view()]}
+                for item in store.load_all(data_dir)}
+    return {"columns": [{**spec.column_view(), "archived": archived.get(spec.id, False), **readiness[spec.id]}
+                        for spec in specs]}
 
 
 class FactorBacktestRequest(BaseModel):
@@ -830,13 +835,14 @@ async def strategy_stream(
             yield f"event: error\ndata: {json.dumps({'message': BACKTEST_SERVER_GUARD_MESSAGE}, ensure_ascii=False)}\n\n"
             return
 
-        # 分钟K精确回测: Pro+ 门控 + 数据范围检查
+        # 精确回测需要分钟 K 能力和足够的本地历史。
         if minute_fill:
             capset = request.app.state.capabilities
-            from app.data_providers.capability_set import Cap
+            from app.data_providers.capability_set import Cap, capability_hint
             if not capset.has(Cap.KLINE_MINUTE_BATCH):
                 _discard_unstarted_job(job)
-                yield f"event: error\ndata: {json.dumps({'message': '分钟K精确回测需要 Pro+ 权限 (kline.minute.batch)'}, ensure_ascii=False)}\n\n"
+                msg = "精确回测" + capability_hint(Cap.KLINE_MINUTE_BATCH)
+                yield f"event: error\ndata: {json.dumps({'message': msg}, ensure_ascii=False)}\n\n"
                 return
             # 检查本地分钟K历史是否覆盖回测区间
             repo = request.app.state.repo

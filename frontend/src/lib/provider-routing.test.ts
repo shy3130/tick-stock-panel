@@ -5,6 +5,7 @@ import { DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
 /** 与后端能力注册表同形的路由能力 (id = 数据集名, field = 偏好字段)。 */
 const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
   { id: 'daily', field: 'daily_data_provider' },
+  { id: 'instruments', field: 'instruments_data_provider' },
   { id: 'adj_factor', field: 'adj_factor_provider' },
   { id: 'realtime', field: 'realtime_data_provider' },
   { id: 'minute', field: 'minute_data_provider' },
@@ -15,6 +16,7 @@ const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
 
 const ALL_FIELDS: ProviderField[] = [
   'daily_data_provider',
+  'instruments_data_provider',
   'adj_factor_provider',
   'realtime_data_provider',
   'minute_data_provider',
@@ -84,5 +86,28 @@ describe('buildProviderRouting', () => {
   it('默认路由覆盖全部字段且均为 tickflow', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
     expect(new Set(Object.values(DEFAULT_ROUTING))).toEqual(new Set(['tickflow']))
+    // 恢复默认必须带上标的维表字段, 否则保存接口只更新收到的字段, 旧维表源会被保留
+    expect(DEFAULT_ROUTING.instruments_data_provider).toBe('tickflow')
+  })
+
+  it('恢复默认把标的维表重置为默认源', () => {
+    // 「恢复默认」= 提交 DEFAULT_ROUTING 全量字段
+    const payload = { ...DEFAULT_ROUTING }
+    expect(Object.keys(payload)).toContain('instruments_data_provider')
+    expect(payload.instruments_data_provider).toBe('tickflow')
+  })
+
+  it('一键套用仅声明日K的源: 维表回到默认源', () => {
+    const routing = buildProviderRouting(DEMO, ['daily'], CAPS)
+    expect(routing.daily_data_provider).toBe(DEMO)
+    // 只声明 daily 的源不接管维表 → 维表必须回到 tickflow, 不能残留上一个数据源
+    expect(routing.instruments_data_provider).toBe('tickflow')
+    expect(Object.keys(routing)).toContain('instruments_data_provider')
+  })
+
+  it('声明了 instruments 的源会接管标的维表', () => {
+    const routing = buildProviderRouting(DEMO, ['daily', 'instruments'], CAPS)
+    expect(routing.daily_data_provider).toBe(DEMO)
+    expect(routing.instruments_data_provider).toBe(DEMO)
   })
 })

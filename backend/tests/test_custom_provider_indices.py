@@ -51,6 +51,27 @@ def _index_rec(symbol: str) -> dict:
     return {"symbol": symbol, "last_price": 3986.3, "prev_close": 3952.2, "change_pct": 0.0086}
 
 
+def test_index_cache_fills_only_missing_values_in_mixed_snapshots():
+    quotes = qs.QuoteService._build_index_quotes([
+        {"symbol": "000001.SH", "last_price": 110, "prev_close": 100,
+         "change_pct": 0.0901, "change_amount": 9},
+        {"symbol": "399001.SZ", "last_price": 98, "prev_close": 100},
+        {"symbol": "399006.SZ", "last_price": 99, "prev_close": 0},
+        {"symbol": "000300.SH", "last_price": 0, "prev_close": 100},
+        {"symbol": "000905.SH", "last_price": 97, "prev_close": 100,
+         "change_pct": float("nan"), "change_amount": float("inf")},
+    ])
+    assert quotes["change_pct"].to_list() == [9.01, -2.0, None, None, -3.0]
+    assert quotes["change_amount"].to_list() == [9, -2, None, None, -3]
+
+
+def test_index_cache_keeps_fields_first_seen_late_in_snapshot():
+    rows = [{"symbol": f"{i:06}.SH", "last_price": 101, "prev_close": 100} for i in range(101)]
+    rows[-1]["change_pct"] = 0.009
+    quotes = qs.QuoteService._build_index_quotes(rows)
+    assert round(quotes["change_pct"][-1], 6) == 0.9
+
+
 def _service_with_provider(
     monkeypatch, provider,
 ) -> tuple[qs.QuoteService, list[list[dict]], list[bool]]:

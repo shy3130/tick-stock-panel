@@ -4,10 +4,10 @@ import logging
 import math
 import re
 import threading
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Iterable
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # 查询参数式鉴权 (auth.type=query) 的参数名不固定, 由调用方通过 extra_keys 补充;

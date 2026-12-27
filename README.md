@@ -32,9 +32,22 @@
   <strong>感谢 <a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">ModelGo</a> 赞助本项目！</strong> ModelGo 是一站式 AI 模型聚合平台，一个 API Key 即可调用 Claude、GPT、Gemini、DeepSeek 等热门模型和最新的图片、语音、视频多模态模型。兼容 OpenAI 和 Anthropic 协议，无缝接入 Claude Code、Codex、Cursor 等工具。服务可用性 99.99%，提供 7×24 小时技术支持。调用费用逐笔可查，提供可视化看板，支持预算与消费上限管理。🎁 <strong><a href="https://modelgo.ai/?utm_source=tick-stock-panel&amp;utm_medium=sponsorship&amp;utm_content=readme&amp;campaign_id=tick-stock-panel&amp;ad_group_id=readme">注册即享 DeepSeek V4.1 Flash 1214 最新版 5 折，首次充值最高还可享 25 美元奖励&nbsp;→</a></strong>
 </p>
 
+<p id="runninghub" align="center">
+  <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" target="_blank" rel="sponsored noopener noreferrer">
+    <picture>
+      <source media="(max-width: 600px)" srcset="docs/sponsors/runninghub-banner-v9-mobile.svg">
+      <img src="docs/sponsors/runninghub-banner-v9.svg" alt="RunningHub API，400+ 主流模型、8,000+ 个版本。Seedance 2.6 720p 在线工具低至 0.15 元/秒，节省成本 60%–80%。支持对话、生图和视频，可申请免费测试。" width="100%">
+    </picture>
+  </a><br>
+  <strong>本项目由 <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">RunningHub</a> 赞助。</strong>支持国际版权限，随用随充、按量计费，无需绑定套餐。<br>
+  无限画布、ComfyUI、Agent 等在线工具从剧本到成片全链路制作。<br>
+  平台已服务数千家企业，个人月活用户达 <strong>700&nbsp;万</strong>。<br>
+  <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格&nbsp;→</a></strong>
+</p>
+
 <p id="x6-ai" align="center">
   <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/x6-ai-banner-zh.png" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
+    <img src="docs/sponsors/x6-ai-banner-zh.svg" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
   </a><br>
   <strong>合作伙伴 x6.ai</strong> · 一个 Key 直连 Claude、GPT、Gemini、Grok 及国产主流模型等 100+ 模型，缓存命中率保底 91%。<br>
   专用客户端一键下载登录，免配置。会员 US$5/月起，支持支付宝、Visa 和万事达卡。<br>
@@ -42,22 +55,6 @@
 </p>
 
 <table width="100%" aria-label="合作伙伴与服务简介">
-  <tr id="modelflare">
-    <td width="26%" height="68" align="center" valign="middle">
-      <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="sponsored noopener noreferrer">
-        <img src="docs/sponsors/modelflare-logo.svg" alt="Modelflare" width="178">
-      </a>
-    </td>
-    <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
-  </tr>
-  <tr id="runninghub">
-    <td width="26%" height="68" align="center" valign="middle">
-      <a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" target="_blank" rel="sponsored noopener noreferrer">
-        <img src="docs/sponsors/runninghub-logo.svg" alt="RunningHub" width="161">
-      </a>
-    </td>
-    <td>一个 API&nbsp;Key 直连 400+ 主流大模型，覆盖 8,000+ 个版本。平台提供 322 款视频生成与处理模型，国内站 Seedance&nbsp;2.5 在线工具会员价低至 0.15&nbsp;元/秒。</td>
-  </tr>
   <tr id="opendesign-go">
     <td width="26%" height="68" align="center" valign="middle">
       <a href="https://go.open-design.ai/?utm_source=affiliate&amp;utm_medium=creator&amp;utm_campaign=affiliate_evergreen&amp;utm_content=aff_034&amp;ref=61341905f15d4d15b32e225810ddfc7a" target="_blank" rel="sponsored noopener noreferrer">
@@ -65,6 +62,14 @@
       </a>
     </td>
     <td>首次按月订阅 Go，首月 US$8，续费 US$10/月。按 DeepSeek V4.1 Flash&nbsp;Eco 计算，团队每月共享额度最高折合 US$220，相当于首月费用的 27.5&nbsp;倍。</td>
+  </tr>
+  <tr id="modelflare">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://modelflare.dev/sign-up?partner=CFYSN0AM2APC" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/modelflare-logo.svg" alt="Modelflare" width="178">
+      </a>
+    </td>
+    <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
   </tr>
 </table>
 
@@ -142,7 +147,7 @@
 ### 自研 Tivelo 引擎
 
 - **Tivelo Data** 负责采集、校验和发布数据版本，可把日 K 与复权因子固定为快照，供策略复跑和归档研究使用。[数据引擎](./packages/tivelo-data/README.md)
-- **Tivelo Backtest** 为工作台的日线、分钟策略和组合回测提供撮合与记账，按 A 股 T+1、涨跌停和交易费用等约束模拟成交。[回测引擎](https://pypi.org/project/tivelo-backtest/0.1.0a8/)
+- **Tivelo Backtest** 为工作台的日线、分钟策略和组合回测提供撮合与记账，按 A 股 T+1、涨跌停和交易费用等约束模拟成交。[回测引擎](https://pypi.org/project/tivelo-backtest/0.1.0a9/)
 
 两个引擎都提供 Python 库和命令行入口。工作台普通回测支持前复权和后复权，启用并授权 Tivelo Pro 后，A 股日线策略和支持历史回放的分钟策略还可直接选择动态复权。[快照回测](./docs/engine-platform/workbench-research-jobs.md#用本地日k生成快照并回测) · [动态复权](./docs/engine-platform/workbench-research-jobs.md#动态复权扩展)
 
@@ -306,7 +311,7 @@ git fetch origin && git reset --hard origin/main
 <summary>交流群与微信赞赏</summary>
 
 <a id="community-group"><img src="./community-qr-code.jpg" alt="TSP 交流群二维码" width="163" height="180"></a>
-<img src="./assets/support/wechat-appreciation.jpg" alt="TSP 微信赞赏码" width="180" height="180">
+<a href="./assets/support/wechat-appreciation.jpg"><img src="./assets/support/wechat-appreciation.jpg" alt="Shy. 的微信赞赏码" width="360"></a>
 
 赞助用于 TSP 的日常维护，包括修复问题、审查 PR、完善测试和文档，以及支付持续集成和网站托管等基础设施费用。感谢支持让开源可持续。
 

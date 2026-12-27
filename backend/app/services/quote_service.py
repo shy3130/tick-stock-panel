@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -375,12 +376,13 @@ class QuoteService:
         # 轮询放量 (volume_delta 规则): 上一轮全市场股票快照的 (累计成交量[手], 累计成交额[元])。
         # 每轮全量快照后更新 (含非连续竞价时段, 保证 13:00 恢复时 prev 是 12:59
         # 而非 11:30); 跨交易日清空; cur < prev (数据源重置) 时丢弃该轮差值。
-        self._prev_stock_volume: dict[str, tuple[float, float]] | None = None
+        self._prev_stock_volume: dict[str, tuple[float, float | None]] | None = None
+        self._prev_volume_provider: str | None = None
         self._prev_volume_fetched_at: float | None = None   # epoch 毫秒
         self._prev_volume_date: date | None = None
         # 最近一轮的有效差值 (vol_delta[手], amt_delta[元]) - 仅连续竞价时段内、
         # prev 不早于本时段开盘时计算
-        self._volume_delta: dict[str, tuple[float, float]] = {}
+        self._volume_delta: dict[str, tuple[float, float | None]] = {}
         self._volume_delta_span_s: float = 0.0
         self._etf_history_cache: tuple[tuple, pl.DataFrame] | None = None
         self._index_history_cache: tuple[tuple, pl.DataFrame] | None = None
@@ -419,6 +421,7 @@ class QuoteService:
             thread.join(timeout=10)
         if self._fetch_lock.acquire(timeout=10):
             try:
+                self._prev_stock_volume = None
                 self._flush_pending_to_disk(force=True)
             finally:
                 self._fetch_lock.release()
@@ -432,13 +435,9 @@ class QuoteService:
         logger.info("行情服务已停止")
 
     def enable(self) -> bool:
-        """开启自动行情 (不立即启动线程，等下一个交易时段)。
-
-        none 档无实时行情权限,拒绝开启并返回 False;
-        free 档开启自选实时,starter+ 开启全市场实时。返回值表示是否真正开启。
-        """
+        """仅在当前数据源可以提供实时行情时启动轮询。"""
         if not self.is_realtime_allowed():
-            logger.warning("实时行情开启被拒:当前档位(none)无实时行情权限")
+            logger.warning("实时行情开启被拒，当前实时数据源不可用")
             return False
         self._enabled = True
         self._save_enabled(True)
@@ -473,6 +472,8 @@ class QuoteService:
         with self._fetch_lock:
             if not self._flush_pending_to_disk(force=True):
                 raise OSError("盘中日 K 尚未落盘，无法启动数据修复或盘后管道")
+            # 恢复后从第一份新快照重新计量，避免把暂停期间的交易当成单轮放量。
+            self._prev_stock_volume = None
             self._pause_depth += 1
             self._paused = True
         logger.info("行情轮询已临时暂停 (管道/修正运行中)")
@@ -520,6 +521,8 @@ class QuoteService:
             return
         if preferences.get_realtime_quotes_enabled():
             self.start()
+        else:
+            logger.info("实时行情未启动，用户已关闭自动行情")
 
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
@@ -654,24 +657,18 @@ class QuoteService:
     @staticmethod
     def _current_tier() -> str:
         """获取当前档位名（小写）。"""
-        from app.tickflow.policy import tier_label
-        return tier_label().split()[0].split("+")[0].strip().lower()
+        from app.tickflow.policy import base_tier_name
+        return base_tier_name()
 
     @classmethod
     def realtime_mode(cls) -> str:
-        """当前实时行情模式: none / full_market。
-
-        TickFlow 免费档不再提供"自选前 5 只"降级实时(自定义源 fuyao 的全市场
-        快照已全面覆盖且免费); TickFlow 免费档 = 无实时, 接入自定义实时源
-        (如 fuyao)或升级 TickFlow 后恢复全市场模式。
-        """
+        """按当前生效源判断，未配置完成的插件不能启动轮询。"""
+        from app.data_providers.capabilities import capability_gate
         from app.services import preferences
-        if preferences.get_realtime_data_provider() != "tickflow":
-            return "full_market"
-        tier = cls._current_tier()
-        if tier in ("none", "free"):
-            return "none"
-        return "full_market"
+
+        tier = cls._current_tier() if preferences.get_realtime_data_provider() == "tickflow" else "none"
+        usable, _ = capability_gate("realtime", tier)
+        return "full_market" if usable else "none"
 
     @classmethod
     def is_realtime_allowed(cls) -> bool:
@@ -921,9 +918,10 @@ class QuoteService:
 
         source_stamp = preferences.data_source_stamp()
         provider_name = preferences.get_realtime_data_provider()
-        configured = str(preferences.load().get("realtime_data_provider") or "").strip().lower()
-        if configured and configured != "tickflow" and provider_name == "tickflow":
-            provider_name = configured
+        if provider_name != self._prev_volume_provider:
+            # 切换源后累计量可能有延迟或口径差异，首轮只建立基线。
+            self._prev_stock_volume = None
+            self._prev_volume_provider = provider_name
         demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
@@ -1089,9 +1087,9 @@ class QuoteService:
             prev_close = q.get("prev_close")
             change_amount = ext.get("change_amount")
             change_pct = ext.get("change_pct")
-            if change_amount is None and last_price is not None and prev_close is not None:
+            if change_amount is None and float(last_price or 0) > 0 and float(prev_close or 0) > 0:
                 change_amount = float(last_price) - float(prev_close)
-            if change_pct is None and change_amount is not None and prev_close not in (None, 0):
+            if change_pct is None and change_amount is not None and float(prev_close or 0) > 0:
                 # 与 API ext.change_pct 同为小数制 (0.0366 = 3.66%),
                 # enriched 全项目约定小数 (见 pipeline.py), 此处不可乘 100
                 change_pct = float(change_amount) / float(prev_close)
@@ -1287,12 +1285,12 @@ class QuoteService:
         return out
 
     @staticmethod
-    @staticmethod
     def _build_daily(records: list[dict]) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        # 部分插件的时间戳等字段可能在前 100 条之后才出现，不能漏掉旧日过滤。
+        df = pl.DataFrame(records, infer_schema_length=None)
         cols_map = {
             "symbol": "symbol",
             "last_price": "close",
@@ -1350,16 +1348,14 @@ class QuoteService:
         """
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "prev_close", "change_pct", "change_amount",
             "amplitude", "turnover_rate",
         ] if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
-        # 整列 null = 数据源未提供该字段 (如 fuyao 的 turnover_rate/amplitude 显式置 None),
-        # 必须丢弃: 下游 compute_enriched_today 对这些列是「列存在即直接采用」,
-        # 转发全空列会跳过回退计算, 当日换手/振幅将永远为空且每轮实时覆写自锁
+        # 整列 null 表示源未提供该字段，部分缺失由增量指标逐行补算。
         keep = [c for c in keep if c == "symbol" or df[c].null_count() < len(df)]
         out = df.select(keep)
         # 实时 API 的 turnover_rate 入口契约为小数制(0.05 = 5%).
@@ -1378,7 +1374,7 @@ class QuoteService:
         """
         if not records:
             return pl.DataFrame()
-        df = pl.DataFrame(records)
+        df = pl.DataFrame(records, infer_schema_length=None)
         keep = [c for c in [
             "symbol", "name", "last_price", "prev_close", "open", "high", "low",
             "volume", "amount", "change_pct", "change_amount", "amplitude", "timestamp", "session",
@@ -1386,20 +1382,16 @@ class QuoteService:
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
         df = df.select(keep)
-        # 自定义源可能不提供 change_pct/change_amount, 按 last_price/prev_close 补算
-        # (TickFlow 路径在 _fetch_full_market_quotes 已算好, 此处只补缺失的)
-        if "change_pct" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
-            # prev_close=0 → inf (非合法 JSON), prev_close=null → null; 用 when 守护
-            df = df.with_columns(
-                pl.when(pl.col("prev_close") != 0)
-                .then((pl.col("last_price") - pl.col("prev_close")) / pl.col("prev_close"))
-                .otherwise(None)
-                .alias("change_pct")
-            )
-        if "change_amount" not in df.columns and "last_price" in df.columns and "prev_close" in df.columns:
-            df = df.with_columns(
-                (pl.col("last_price") - pl.col("prev_close")).alias("change_amount")
-            )
+        # 同一批里可能只有部分指数缺字段，逐行补算并保留源提供的有效值。
+        if "last_price" in df.columns and "prev_close" in df.columns:
+            prev = pl.col("prev_close").cast(pl.Float64, strict=False)
+            last = pl.col("last_price").cast(pl.Float64, strict=False)
+            delta = pl.when(prev.is_finite() & (prev > 0) & last.is_finite() & (last > 0)).then(last - prev)
+            for field, fallback in (("change_pct", delta / prev), ("change_amount", delta)):
+                if field in df.columns:
+                    value = pl.col(field).cast(pl.Float64, strict=False)
+                    fallback = pl.when(value.is_finite()).then(value).otherwise(fallback)
+                df = df.with_columns(fallback.alias(field))
         # change_pct / amplitude: 小数 → 百分比 (统一指数展示口径)
         for col in ("change_pct", "amplitude"):
             if col in df.columns:
@@ -1940,17 +1932,16 @@ class QuoteService:
             self._prev_volume_date = today
             self._volume_delta = {}
 
-        cur: dict[str, tuple[float, float]] = {}
+        cur: dict[str, tuple[float, float | None]] = {}
         for r in stock_records:
             sym = r.get("symbol")
             vol = r.get("volume")
             amt = r.get("amount")
-            if not sym or not isinstance(vol, (int, float)):
+            if not sym or type(vol) not in (int, float) or not math.isfinite(vol) or vol < 0:
                 continue
-            cur[str(sym)] = (
-                float(vol),
-                float(amt) if isinstance(amt, (int, float)) else 0.0,
-            )
+            # 缺成交额仍可比较成交量，但不能把缺失当成累计成交额为零。
+            valid_amount = type(amt) in (int, float) and math.isfinite(amt) and amt >= 0
+            cur[str(sym)] = (float(vol), float(amt) if valid_amount else None)
 
         prev = self._prev_stock_volume
         prev_ts = self._prev_volume_fetched_at
@@ -1960,11 +1951,17 @@ class QuoteService:
             and self._is_continuous_trading()
             and prev_ts >= self._continuous_session_start_ms()
         ):
-            delta = {
-                sym: (v - prev[sym][0], a - prev[sym][1])
-                for sym, (v, a) in cur.items()
-                if sym in prev and v >= prev[sym][0] and a >= prev[sym][1] and v - prev[sym][0] > 0
-            }
+            delta = {}
+            for sym, (volume, amount) in cur.items():
+                old = prev.get(sym)
+                if old is None or volume <= old[0]:
+                    continue
+                change = None
+                if amount is not None and old[1] is not None:
+                    if amount < old[1]:
+                        continue
+                    change = amount - old[1]
+                delta[sym] = (volume - old[0], change)
             self._volume_delta = delta
             self._volume_delta_span_s = max((fetched_at_ms - prev_ts) / 1000.0, 0.001)
         else:
@@ -1979,6 +1976,9 @@ class QuoteService:
         _volume_delta (手) / _volume_delta_amount (元) / _volume_delta_span (秒, 快照间隔)。
         无有效差值 (首轮/开盘保护/暂停后恢复) 时返回原 df, 规则安全降级不触发。
         """
+        enriched_today = enriched_today.drop(
+            "_volume_delta", "_volume_delta_amount", "_volume_delta_span", strict=False,
+        )
         try:
             delta = self._volume_delta
             if not delta:
@@ -1990,12 +1990,7 @@ class QuoteService:
                 "_volume_delta_amount": [a for _, a in delta.values()],
                 "_volume_delta_span": [span] * len(delta),
             })
-            drop_cols = [
-                c for c in ("_volume_delta", "_volume_delta_amount", "_volume_delta_span")
-                if c in enriched_today.columns
-            ]
-            df = enriched_today.drop(drop_cols) if drop_cols else enriched_today
-            return df.join(delta_df, on="symbol", how="left")
+            return enriched_today.join(delta_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("快照差值注入失败 (volume_delta 规则将不触发): %s", e)
             return enriched_today
@@ -2006,6 +2001,8 @@ class QuoteService:
         涨停封单(买一量) + 跌停封单(卖一量)合并, 供 ladder 规则评估。
         depth 未就绪时返回原 df (不注入, ladder 规则安全降级不触发)。
         """
+        columns = ["_sealed_vol", "_sealed_direction"]
+        enriched_today = enriched_today.drop(columns, strict=False)
         try:
             depth_svc = getattr(self._app_state, "depth_service", None)
             if not depth_svc:
@@ -2013,25 +2010,17 @@ class QuoteService:
             # enriched_date 可能是 date 或字符串, 统一为 date
             from datetime import date as date_cls
             target_date = enriched_date if isinstance(enriched_date, date_cls) else date_cls.fromisoformat(str(enriched_date))
-            # 取涨停 + 跌停封单, 合并 {symbol: vol}
-            up_map = depth_svc.get_sealed_map(target_date, is_down=False)
-            down_map = depth_svc.get_sealed_map(target_date, is_down=True)
-            sealed: dict[str, int] = {}
-            for m in (up_map, down_map):
-                for sym, info in m.items():
-                    vol = (info or {}).get("vol")
-                    if vol and vol > 0:
-                        sealed[sym] = vol  # 后者覆盖前者 (同 symbol 不可能在涨跌停都封单)
+            # 两个方向的 map 都包含全部标的，普通买一/卖一有量不代表已经封板。
+            sealed = []
+            for direction in ("up", "down"):
+                snapshot = depth_svc.get_sealed_map(target_date, is_down=direction == "down")
+                for sym, info in snapshot.items():
+                    if info and info.get("sealed") is True and (info.get("vol") or 0) > 0:
+                        sealed.append((sym, info["vol"], direction))
             if not sealed:
                 return enriched_today
-            # 构造 (symbol, _sealed_vol) DataFrame, join 到 enriched 副本
-            sealed_df = pl.DataFrame({
-                "symbol": list(sealed.keys()),
-                "_sealed_vol": list(sealed.values()),
-            })
-            # 若已有残留列先移除 (避免重复 join 报错)
-            df = enriched_today.drop("_sealed_vol") if "_sealed_vol" in enriched_today.columns else enriched_today
-            return df.join(sealed_df, on="symbol", how="left")
+            sealed_df = pl.DataFrame(sealed, schema=["symbol", *columns], orient="row")
+            return enriched_today.join(sealed_df, on="symbol", how="left")
         except Exception as e:  # noqa: BLE001
             logger.debug("封单注入失败 (ladder 规则将不触发): %s", e)
             return enriched_today

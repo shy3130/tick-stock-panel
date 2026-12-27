@@ -656,24 +656,31 @@ class GenericHTTPProvider(CheckedDailyClient):
         裁剪后价格/成交量等报价字段全部丢失。
         """
         if dataset == "depth5" and rows and isinstance(rows[0], dict):
-            # 先按 field_map 改名再构造: 源用 code 命名时若不映射, 整只股票
-            # 会因取不到 symbol 而被丢弃。
-            rename = {src: dst for src, dst in cfg.field_map.items() if src != dst}
-            renamed: list[dict] = [
-                {rename.get(k, k): v for k, v in r.items()} if rename else r for r in rows
-            ]
-            # 只输出输入数据里实际存在的列 (改名后的键集合 ∩ 允许列集合): 源没给
-            # timestamp/datetime 就不凭空补一列全 null, 试拉预览与实际返回的列集
-            # 与上游给的数据保持一致 (main 既有的路由用例断言 preview 逐键相等)。
-            present = [k for k in _DEPTH_COLUMNS if any(k in r for r in renamed)]
-            mapped: list[dict] = [{k: r.get(k) for k in present} for r in renamed]
+            # 字段映射与筛选统一走 _depth_map_rows: 显式映射 (含 code→symbol,
+            # 源用 code 命名时不映射整只股票会被丢弃) 优先于原始同名键, 元数据
+            # 歧义的行直接拒绝, 不按键顺序选值 (评审 2026-12-27 P1)。
+            mapped, rejected = _depth_map_rows(rows, cfg.field_map)
+            if rejected:
+                logger.warning(
+                    "custom %s depth5: %d/%d 条盘口因字段映射无法消歧被拒绝 "
+                    "(多个源字段同时映射到同一目标列: %s)",
+                    self.name, rejected, len(rows), "、".join(_depth_ambiguous_targets(cfg.field_map)),
+                )
+            # 只输出上游实际给了的列 (不凭空补全 null 列): 试拉预览与正式返回的
+            # 列集与响应一致; 未显式选用的同族字段不会混进来。
+            present = [k for k in _DEPTH_COLUMNS if any(k in r for r in mapped)]
+            selected: list[dict] = [{k: r.get(k) for k in present} for r in mapped]
             # 逐列显式 dtype: timestamp 浮点、datetime 字符串各自成列, 任一列
             # 类型不合规也不会报废整批 (评审 2026-12-22 P2)。
-            return pl.DataFrame(
-                {k: _depth_column(k, mapped) for k in present},
+            df = pl.DataFrame(
+                {k: _depth_column(k, selected) for k in present},
                 schema={k: _DEPTH_COLUMN_SCHEMA[k] for k in present},
                 strict=False,
             )
+            # 显式配置的转换照常执行 (评审 2026-12-27 P2): 特化只负责把嵌套盘口
+            # 规整成稳定 dtype, 不能绕开 transforms —— 否则 map(time→datetime) +
+            # parse_datetime 的配置对五档失效, datetime 会原样返回字符串。
+            return apply_transforms(df, cfg.transforms)
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
@@ -693,6 +700,87 @@ _DEPTH_COLUMN_SCHEMA: dict[str, pl.DataType] = {
     "datetime": pl.Utf8,
 }
 _DEPTH_COLUMNS: tuple[str, ...] = tuple(_DEPTH_COLUMN_SCHEMA)
+
+# 五档列的语义族: 同族列是同一信息的替代表示 (完整档位数组 / 拆开的价格量 /
+# 两种时间表示)。显式映射命中族内任一列时, 该族其余「原始同名键」不再原样
+# 透传 —— 否则未选用的字段会混进结果 (评审 2026-12-27 P2: 时间只映射
+# ts→timestamp 时, 响应里额外的 datetime 会被 etf_books 优先读走)。
+_DEPTH_FAMILY: dict[str, str] = {
+    "symbol": "symbol",
+    "asks": "asks",
+    "ask_prices": "asks",
+    "ask_volumes": "asks",
+    "bids": "bids",
+    "bid_prices": "bids",
+    "bid_volumes": "bids",
+    "timestamp": "time",
+    "datetime": "time",
+}
+
+
+def _depth_explicit_targets(field_map: dict[str, str]) -> dict[str, list[str]]:
+    """field_map 里显式改名 (src != dst) 的目标列 → 源字段列表。"""
+    targets: dict[str, list[str]] = {}
+    for src, dst in field_map.items():
+        src_key, dst_key = str(src), str(dst)
+        if src_key == dst_key:
+            continue
+        targets.setdefault(dst_key, []).append(src_key)
+    return targets
+
+
+def _depth_ambiguous_targets(field_map: dict[str, str]) -> list[str]:
+    """被多个显式源字段指向的目标列 (配置层面即无法消歧)。"""
+    return sorted(
+        dst for dst, sources in _depth_explicit_targets(field_map).items() if len(sources) > 1
+    )
+
+
+def _depth_map_rows(rows: list[dict], field_map: dict[str, str]) -> tuple[list[dict], int]:
+    """五档行的字段映射: 显式映射优先, 原始同名键按键语义族透传。
+
+    规则 (评审 2026-12-27 P1/P2):
+    - 显式映射 ``src→dst`` 的值优先; 源字段缺省时才退回原始同名键 ``dst``。
+      同一目标列被多个显式源映射时, 只有恰好一个源出现在该行才可采用, 两个都在
+      即无法消歧 → 整条拒绝, 绝不按键顺序选值 (否则同一份盘口换个 JSON 键顺序
+      读写结果就不同, 封板判断随之反转)。
+    - 被显式改名消耗掉的源字段不再按原名保留; 同一语义族已有显式映射时该族其余
+      原始键不透传 (未选用的字段不能混进结果)。
+    - 没有显式映射的原始五档列 (旧配置如 ``field_map={}`` 或只映射 symbol) 仍
+      按原名透传, 老配置照常工作。
+
+    返回 ``(映射后的行, 被拒绝条数)``。
+    """
+    explicit = _depth_explicit_targets(field_map)
+    consumed = {src for sources in explicit.values() for src in sources}
+    mapped_families = {_DEPTH_FAMILY.get(dst, dst) for dst in explicit}
+    mapped_rows: list[dict] = []
+    rejected = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        values: dict[str, Any] = {}
+        ambiguous = False
+        for dst, sources in explicit.items():
+            available = [src for src in sources if src in row]
+            if len(sources) > 1 and len(available) > 1:
+                ambiguous = True
+                break
+            if available:
+                values[dst] = row[available[0]]
+            elif dst in row:
+                values[dst] = row[dst]
+        if ambiguous:
+            rejected += 1
+            continue
+        for key, value in row.items():
+            if key in consumed or key in explicit or key not in _DEPTH_COLUMNS:
+                continue
+            if _DEPTH_FAMILY[key] in mapped_families:
+                continue
+            values[key] = value
+        mapped_rows.append(values)
+    return mapped_rows, rejected
 
 
 def _depth_column(key: str, rows: list[dict]) -> list[Any]:

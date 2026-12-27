@@ -196,7 +196,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 | open, high, low, close | float | OHLCV 开高低收 (前复权) |
 | raw_close, raw_high, raw_low | float | 原始未复权价 |
 | prev_close | float | 昨收价 |
-| change_pct | float | 涨跌幅小数，0.04 表示 4%。change_pct_min 和 change_pct_max 使用小数，默认步长 0.01。标注 % 的输入 4 只在比较前除以 100 一次 |
+| change_pct | float | 涨跌幅小数，0.04 表示 4%。change_pct_min 和 change_pct_max 建议声明 `"unit": "ratio"`，默认步长 0.01，直接比较。沿用百分数输入（4 表示 4%）时只在比较前除以 100 一次 |
 | change_amount | float | 涨跌额 |
 | amount | float | 成交额 |
 | amplitude | float | 振幅 |
@@ -241,7 +241,7 @@ REQUIRED_FEATURES = {"ma20", "momentum_20d", "vol_ratio_5d"}
 
 | 列名 | 说明 |
 |------|------|
-| ma20_bias | `close / ma20 - 1`，仅在内存中计算，不写入数据表 |
+| ma20_bias | `close / ma20 - 1`，仅在内存中计算。评分可直接使用，日线筛选建议用 `pl.col("close") / pl.col("ma20") - 1`，排除均线为空或非正的行 |
 
 ### 涨跌停
 

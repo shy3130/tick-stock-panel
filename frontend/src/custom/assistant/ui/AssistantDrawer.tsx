@@ -35,6 +35,7 @@ import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { getPageScale } from '@/lib/pageZoom'
+import { RUNNINGHUB_API_URL, RUNNINGHUB_PROMO, useDeepSeekFlashOffer } from '@/lib/sponsor-discount'
 import { usePreferences } from '@/lib/useSharedQueries'
 import {
   fetchAssistantStatus,
@@ -60,7 +61,6 @@ const EASE_SMOOTH: [number, number, number, number] = [0.16, 1, 0.3, 1]
 const WIDTH_STORAGE_KEY = 'assistant.width.v2'
 const MIN_WIDTH = 480
 
-const MODELFLARE_PROMO_URL = 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC'
 // 沿用已有的关闭记录，切换赞助内容时也遵循用户选择的隐藏时长。
 const PROMO_DISMISS_KEY = 'assistant.rh_promo.dismissed_at.v1'
 const PROMO_SNOOZE_MS = 7 * 24 * 60 * 60 * 1000
@@ -249,8 +249,11 @@ function DrawerPanel({
   )
 }
 
-/** 只滚动链接文案，广告标识和关闭按钮固定。沿用原有的一周隐藏设置。 */
+const PROMO_HIGHLIGHT = 'font-medium text-amber-600 dark:text-amber-400'
+
+/** 只滚动链接文案，礼物图标和关闭按钮固定。 */
 function AssistantPromoBanner() {
+  const offer = useDeepSeekFlashOffer()
   const [dismissed, setDismissed] = useState(() => {
     try {
       const ts = Number(localStorage.getItem(PROMO_DISMISS_KEY))
@@ -264,25 +267,23 @@ function AssistantPromoBanner() {
   }
   return (
     <div className="assistant-promo flex min-w-0 flex-1 items-center gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/15 py-1 pl-2 pr-1 dark:border-amber-400/25 dark:bg-amber-400/10">
-      <span className="shrink-0 text-[11px] font-medium text-amber-800 dark:text-amber-300">广告</span>
-      <Gift aria-hidden="true" className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+      <Gift role="img" aria-label="推广" className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
       <a
-        href={MODELFLARE_PROMO_URL}
+        href={RUNNINGHUB_API_URL}
         target="_blank"
         rel="noopener noreferrer sponsored"
-        title="前往 Modelflare 注册"
-        className="min-w-0 flex-1 overflow-hidden text-[11px] text-secondary transition-colors hover:text-foreground"
+        title="前往 RunningHub 查看对话、生图和视频模型。Seedance 报价适用于 720p 在线工具，价格和优惠时段以官网为准。"
+        className="min-w-0 flex-1 overflow-clip text-[11px] text-secondary transition-colors hover:text-foreground focus-visible:-outline-offset-2"
       >
-        <span className="assistant-promo-track flex w-max min-w-[200%] whitespace-nowrap">
-          {[0, 1, 2, 3].map(index => (
-            <span key={index} aria-hidden={index > 0} className="flex flex-auto items-center gap-1 pr-10">
-              <strong className="font-medium text-amber-600 dark:text-amber-400">Modelflare</strong>
-              <span>· 单笔充值满 US$20 解锁</span>
-              <strong className="font-medium text-amber-600 dark:text-amber-400">GPT 0.015x</strong>
-              <span>，满 US$50 解锁</span>
-              <strong className="font-medium text-amber-600 dark:text-amber-400">Claude 0.1x</strong>
-              <span>· 指定 OpenAI 分组每日缓存保障 65% / 75% / 85%</span>
-              <span>· 前往注册</span>
+        <span className="assistant-promo-track flex motion-safe:w-max motion-safe:min-w-[200%] motion-safe:whitespace-nowrap">
+          {[0, 1].map(index => (
+            <span key={index} aria-hidden={index > 0} className="flex-auto text-center motion-safe:px-3 motion-reduce:text-balance">
+              <strong className={PROMO_HIGHLIGHT}>RunningHub</strong>
+              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.videoTool}低至 <strong className={PROMO_HIGHLIGHT}>{RUNNINGHUB_PROMO.videoPrice}</strong></span>
+              {offer && <> · <strong className={`${PROMO_HIGHLIGHT} inline-block`}>{offer}</strong></>}
+              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.image}</span>
+              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.catalog}</span>{' · '}
+              <strong className={`${PROMO_HIGHLIGHT} whitespace-nowrap`}>官网体验 ↗</strong>
             </span>
           ))}
         </span>

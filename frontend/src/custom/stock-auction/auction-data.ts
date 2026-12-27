@@ -1,11 +1,13 @@
 import type { ExtDataConfig } from '@/lib/api'
 import type { MiniIntradayAuctionSeries } from '@/components/stock-table/MiniIntraday'
+import { auctionVolumeTone } from '@/lib/intraday-chart'
 import type { IntradayAuctionConfig } from '@/lib/list-columns'
 
-const METRICS = ['price', 'match', 'unmatched'] as const
+// 读数、图层和明细统一按竞价图从上到下的顺序排列。
+const METRICS = ['price', 'unmatched', 'match'] as const
 export type AuctionMetric = typeof METRICS[number]
 export type AuctionRow = { time: number } & Partial<Record<AuctionMetric, number>>
-export const AUCTION_LABELS: Record<AuctionMetric, string> = { price: '竞价价', match: '匹配量', unmatched: '未匹配量' }
+export const AUCTION_LABELS: Record<AuctionMetric, string> = { price: '竞价价格', match: '匹配量', unmatched: '未匹配量' }
 
 export interface AuctionSource {
   id: string
@@ -93,6 +95,17 @@ export function auctionClock(time: number, seconds = true): string {
 }
 
 const quantityFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+
+const VOLUME_TEXT = {
+  up: 'text-red-700 dark:text-bull',
+  down: 'text-green-700 dark:text-bear',
+  flat: 'text-foreground',
+}
+
+export function volumeTextClass(row: AuctionRow, metric: AuctionMetric): string {
+  if (row[metric] === undefined) return 'text-muted'
+  return metric === 'price' ? '' : VOLUME_TEXT[auctionVolumeTone(row.unmatched)]
+}
 
 export function auctionValue(metric: AuctionMetric, value: number | undefined, units: AuctionSource['units']): string {
   if (value === undefined) return '—'

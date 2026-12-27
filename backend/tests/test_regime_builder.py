@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 import time
-from datetime import date
+from datetime import date, timedelta
 
 import polars as pl
 import pytest
@@ -147,6 +147,64 @@ def test_aggregate_empty_returns_empty():
     assert regime_builder._aggregate_daily(pl.DataFrame()).is_empty()
 
 
+def test_zero_breadth_is_not_missing_breadth():
+    zero = regime_builder._compute_subscores({"above_ma20_pct": 0.0})
+    missing = regime_builder._compute_subscores({"above_ma20_pct": None})
+    assert zero["trend"] == 25
+    assert missing["trend"] == regime_builder._compute_subscores({})["trend"] > zero["trend"]
+
+
+def test_cached_single_day_keeps_previous_trading_day_for_promotion(monkeypatch):
+    from app.repository.cache_mixin import CacheMixin
+    from app.services import preferences
+
+    class Repo(CacheMixin):
+        def _assert_daily_usable(self, **kwargs):
+            pass
+
+    repo = Repo()
+    repo._enriched_history_cache = _enriched_df()
+    monkeypatch.setattr(preferences, "get_sentiment_exclude_st", lambda: False)
+    monkeypatch.setattr(regime_builder, "_load_index_pct", lambda *a, **k: {})
+    day = date(2026, 1, 3)
+    single = regime_builder.run_regime_batch(repo, day, day)
+    both = regime_builder.run_regime_batch(repo, date(2026, 1, 2), day)
+    assert single["promo_pool"].to_list() == [1]
+    assert_frame_equal(single, both.tail(1))
+
+
+def test_fallback_rebuilds_ladder_from_adjusted_daily_files(tmp_path, monkeypatch):
+    from app.indicators import pipeline
+
+    dates = [date(2026, 1, i) for i in (5, 6, 7)]
+    df = pl.DataFrame({
+        "date": dates, "symbol": ["600000.SH"] * 3, "close": [10., 11., 12.1],
+        "volume": [100.] * 3, "amount": [100000.] * 3,
+    }).with_columns(pl.col("close").alias(c) for c in (
+        "open", "high", "low", "raw_close", "raw_high", "raw_low",
+    ))
+    df.write_parquet(tmp_path / "part.parquet")
+    instruments = pl.DataFrame({"symbol": ["600000.SH"], "name": ["浦发银行"]})
+    monkeypatch.setattr(pipeline, "_custom_signal_exprs", {
+        "signal_limit_up": pl.col("raw_close") >= pl.col("limit_up_price"),
+    })
+    daily = regime_builder._compute_batch(None, tmp_path, instruments, None, dates[2], dates[2], 40)
+    row = regime_builder._aggregate_daily(daily).row(0, named=True)
+    assert (row["limit_up"], row["max_consecutive"], row["ge2_count"], row["promo_pool"]) == (1, 2, 1, 1)
+
+
+def test_promo_rate_can_first_appear_after_more_than_100_days():
+    df = pl.DataFrame({
+        "symbol": [str(i) for i in range(10)] * 102,
+        "date": [date(2026, 1, 1) + timedelta(days=i) for i in range(102) for _ in range(10)],
+        "change_pct": [0.0] * 1020,
+        "consecutive_limit_ups": [0] * 1000 + [1] * 10 + [2] * 10,
+    })
+    result = regime_builder._aggregate_daily(df)
+    assert result["promo_rate"].null_count() == 101
+    assert result["promo_rate"][-1] == 1.0
+
+
 def test_run_regime_batch_excludes_st(tmp_path, monkeypatch):
     """run_regime_batch 默认剔除风险警示股: A(*ST) 的涨停/涨幅不进入统计。
 
@@ -166,7 +224,7 @@ def test_run_regime_batch_excludes_st(tmp_path, monkeypatch):
         class store:
             data_dir = tmp_path
 
-        def get_enriched_range(self, start, end):
+        def get_enriched_range(self, start, end, *, include_previous=False):
             return _enriched_df()
 
     out = regime_builder.run_regime_batch(_FakeRepo(), date(2026, 1, 2), date(2026, 1, 3))
@@ -201,7 +259,7 @@ def test_run_regime_batch_aggregates_fallback_per_batch(tmp_path, monkeypatch):
     class _FakeRepo:
         store = _Store
 
-        def get_enriched_range(self, start, end):
+        def get_enriched_range(self, start, end, *, include_previous=False):
             return None
 
         def get_instruments(self):
