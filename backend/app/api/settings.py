@@ -1340,15 +1340,16 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
                         "也可到 数据→修正数据 手动执行"
                     ))
 
-    preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
-    if qs:
-        if req.realtime_quotes_enabled:
-            qs.enable()
-        else:
-            qs.disable()
-    _sync_depth_polling(req.realtime_quotes_enabled)
+    enabled = req.realtime_quotes_enabled
+    # 完整性检查期间数据源可能被切换或卸载，最终以服务启动结果为准。
+    if enabled and qs and qs.enable() is False:
+        enabled = allowed = False
+    if qs and not enabled:
+        qs.disable()
+    preferences.save({"realtime_quotes_enabled": enabled})
+    _sync_depth_polling(enabled)
 
-    return {"realtime_quotes_enabled": req.realtime_quotes_enabled, "realtime_allowed": allowed}
+    return {"realtime_quotes_enabled": enabled, "realtime_allowed": allowed}
 
 
 @router.put("/preferences/realtime-quote-scope")

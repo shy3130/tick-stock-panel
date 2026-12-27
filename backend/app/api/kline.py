@@ -243,7 +243,7 @@ def search_instruments(
     repo = request.app.state.repo
     import polars as pl
 
-    types = [t.strip() for t in asset_types.split(",") if t.strip()]
+    types = dict.fromkeys(t.strip() for t in asset_types.split(",") if t.strip())
     parts: list[pl.DataFrame] = []
     for t in types:
         df_t = repo.get_instruments_asset(t)
@@ -292,7 +292,7 @@ def search_instruments(
                     if len(pinyin_rows) >= remaining:
                         break
             if pinyin_rows:
-                collected.append(pl.DataFrame(pinyin_rows))
+                collected.append(pl.DataFrame(pinyin_rows, schema=df.schema))
                 seen.update(r["symbol"] for r in pinyin_rows)
                 remaining -= len(pinyin_rows)
 
@@ -1757,9 +1757,10 @@ async def sync_minute_single(request: Request, body: dict):
     """
     from app.services.preferences import get_minute_sync_days
 
-    symbol = body.get("symbol", "").strip()
-    if not symbol:
+    symbol = body.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
         raise HTTPException(status_code=400, detail="symbol 不能为空")
+    symbol = symbol.strip()
 
     requested_days = body.get("days")
     if requested_days is not None:

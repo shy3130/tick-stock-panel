@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { api, type MinuteKlineRow } from '@/lib/api'
+import type { MinuteKlineRow } from '@/lib/api'
 import { chartSourceKey } from '@/lib/chartIndicatorQuery'
-import { QK } from '@/lib/queryKeys'
+import { useMinuteSync } from '@/lib/useMinuteSync'
 import { cnToday, klineMinuteQueryOptions, minuteRefetchInterval } from '@/lib/kline'
 import type { DailySummary } from '@/lib/intraday-chart'
 import type { ChartPriceLine, ChartRenderer } from '@/lib/chart-types'
@@ -52,7 +52,6 @@ export function StockIntradayChart({
   priceLines,
   refetchIntervalMs,
 }: Props) {
-  const qc = useQueryClient()
   const [minuteDismissed, setMinuteDismissed] = useState(false)
   const historical = !!date && date < cnToday()
   const reviewingHistory = strategyReview && historical
@@ -65,15 +64,7 @@ export function StockIntradayChart({
     refetchInterval: historical ? false : minuteRefetchInterval(refetchIntervalMs),
   })
 
-  const fetchMinute = useMutation({
-    mutationFn: () => api.syncMinuteSingle(symbol),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['kline-minute', symbol] })
-      qc.invalidateQueries({ queryKey: QK.klineMinute(symbol, date ?? '') })
-      qc.resetQueries({ queryKey: QK.minuteBatch() })
-      setMinuteDismissed(false)
-    },
-  })
+  const fetchMinute = useMinuteSync(symbol)
 
   const minuteRows: MinuteKlineRow[] = useMemo(
     () => minute.data?.rows.filter(row => row.datetime.slice(0, 10) === date) ?? [],
@@ -90,7 +81,7 @@ export function StockIntradayChart({
   const partialNotice = minute.data?.source === 'local_partial' ? (
     <div className={`${customChart ? '' : 'mb-1'} flex flex-wrap items-center gap-2 rounded border border-warning/30 bg-warning/5 px-2 py-1 text-[10px] text-warning`}>
       <span>该日分钟数据不完整：{minute.data.covered_bars ?? minute.data.actual ?? minuteRows.length}/{minute.data.expected ?? 240} 根</span>
-      {reviewingHistory ? <span>可在数据页补齐该交易日</span> : <button type="button" onClick={() => fetchMinute.mutate()} disabled={fetchMinute.isPending}
+      {reviewingHistory ? <span>可在数据页补齐该交易日</span> : <button type="button" onClick={fetchMinute.sync} disabled={fetchMinute.isPending}
         className="ml-auto shrink-0 rounded border border-warning/40 px-1.5 py-0.5 hover:bg-warning/10 disabled:opacity-50">
         {fetchMinute.isPending ? '补齐中…' : '尝试补齐'}
       </button>}
@@ -100,7 +91,7 @@ export function StockIntradayChart({
   useEffect(() => {
     setMinuteDismissed(false)
     onPriceHover?.(null)
-  }, [date, onPriceHover])
+  }, [symbol, date, onPriceHover])
 
   if (!symbol || !date) return null
 
@@ -132,7 +123,7 @@ export function StockIntradayChart({
             <div className="flex flex-col items-center justify-center h-full gap-3">
               <div className="text-xs text-muted">该日暂无分钟数据（数据源未提供）</div>
               <button
-                onClick={() => fetchMinute.mutate()}
+                onClick={fetchMinute.sync}
                 className="px-4 py-1.5 rounded-btn bg-elevated text-secondary text-xs font-medium hover:bg-elevated/80 transition-colors duration-150"
               >
                 重新获取
@@ -153,7 +144,7 @@ export function StockIntradayChart({
               <div className="text-sm text-foreground">是否立即获取最近5日分钟K？</div>
               <div className="flex items-center gap-3">
                 <button
-                  onClick={() => fetchMinute.mutate()}
+                  onClick={fetchMinute.sync}
                   className="px-4 py-1.5 rounded-btn bg-accent/90 text-white text-xs font-medium hover:bg-accent transition-colors duration-150"
                 >
                   确定
@@ -171,7 +162,7 @@ export function StockIntradayChart({
       )}
       </div>}
       {minuteRows.length > 0 && (
-        <div className={alignedLayout ? 'stock-chart-stack' : undefined}>
+        <div className={renderer === 'echarts' ? 'flex h-full min-h-0 flex-col' : alignedLayout ? 'stock-chart-stack' : undefined}>
           {!customChart && partialNotice}
           <Suspense fallback={<>
             {toolbarStart && <div className="flex min-h-10 items-center border-b border-border/50 bg-elevated/20 px-3 py-1.5">{toolbarStart}</div>}

@@ -103,6 +103,39 @@ def test_volume_delta_metric_amount():
     assert "万元" in events[0]["message"]
 
 
+def test_amount_rule_never_compares_volume_instead():
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(metric="amount", threshold_amount=5e6)])
+    assert eng.evaluate(_df([{"symbol": "S1.SH", "_volume_delta": 20000.0}])
+                        .drop("_volume_delta_amount")) == []
+
+
+@pytest.mark.parametrize("amount", [None, False, -1.0, float("nan"), float("inf")])
+def test_missing_amount_does_not_turn_the_day_total_into_a_single_delta(monkeypatch, amount):
+    qs = _qs(monkeypatch)
+    qs._update_volume_delta([{"symbol": "S1.SH", "volume": 100, "amount": amount}], 1000)
+    qs._update_volume_delta([{"symbol": "S1.SH", "volume": 10000, "amount": 8e6}], 7000)
+    frame = qs._inject_volume_delta(pl.DataFrame({"symbol": ["S1.SH"], "close": [10.0]}))
+    eng = MonitorRuleEngine()
+    eng.set_rules([_rule(), _rule(id="amount", metric="amount", threshold_amount=1e6)])
+    assert [e["rule_id"] for e in eng.evaluate(frame)] == ["vd1"]
+    qs._update_volume_delta([{"symbol": "S1.SH", "volume": 11000, "amount": 9e6}], 13000)
+    assert qs._volume_delta["S1.SH"] == (1000.0, 1e6)
+
+
+def test_resume_does_not_count_all_paused_trading_as_one_poll(monkeypatch):
+    from app.services.quote_service import QuoteService
+
+    qs = QuoteService()
+    monkeypatch.setattr(qs, "_is_continuous_trading", lambda: True)
+    monkeypatch.setattr(qs, "_continuous_session_start_ms", lambda: 0)
+    qs._update_volume_delta([{"symbol": "S1.SH", "volume": 100, "amount": 500}], 1000)
+    with qs.paused():
+        pass
+    qs._update_volume_delta([{"symbol": "S1.SH", "volume": 10000, "amount": 8e6}], 61000)
+    assert qs._volume_delta == {}
+
+
 def test_volume_delta_basic_filter_price_and_amount():
     eng = MonitorRuleEngine()
     eng.set_rules([_rule(basic_filter={
@@ -237,7 +270,7 @@ def test_delta_open_protection(monkeypatch):
     assert qs._volume_delta == {}
     # 之后一轮 prev 已在时段内 → 恢复计算
     qs._update_volume_delta([{"symbol": "S1.SH", "volume": 109999}], session_start + 66_000)
-    assert qs._volume_delta == {"S1.SH": (10000.0, 0.0)}
+    assert qs._volume_delta == {"S1.SH": (10000.0, None)}
 
 
 def test_delta_not_continuous_trading(monkeypatch):
@@ -246,7 +279,7 @@ def test_delta_not_continuous_trading(monkeypatch):
     qs._update_volume_delta([{"symbol": "S1.SH", "volume": 99999}], 7000.0)
     # 非连续竞价 (如午休) 不产差值, 但 prev 持续更新
     assert qs._volume_delta == {}
-    assert qs._prev_stock_volume == {"S1.SH": (99999.0, 0.0)}
+    assert qs._prev_stock_volume == {"S1.SH": (99999.0, None)}
 
 
 def test_inject_volume_delta_join():
@@ -263,6 +296,7 @@ def test_inject_volume_delta_join():
     # 空差值原样返回
     qs._volume_delta = {}
     assert qs._inject_volume_delta(base).columns == ["symbol", "close"]
+    assert qs._inject_volume_delta(out).columns == ["symbol", "close"]
 
 
 def test_session_start_ms_matches_clock():

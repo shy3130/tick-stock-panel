@@ -13,7 +13,9 @@ vi.mock('./EChartsMultiDayIntraday', () => ({
 }))
 
 it.each([
+  { status: 400, detail: '指数分钟K不支持落库同步', attempts: 1 },
   { status: 403, detail: '需要数据源支持分钟 K，请在「设置 → 数据源」中配置', attempts: 1 },
+  { status: 429, detail: '请求过于频繁', attempts: 1 },
   { status: 502, detail: '分钟数据源连接中断', attempts: 2 },
 ])('补齐失败 $status 时每次请求只提示一次，仅临时故障自动重试', async ({ status, detail, attempts }) => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

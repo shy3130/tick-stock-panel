@@ -44,8 +44,9 @@ def test_realtime_turnover_rate_uses_api_value_directly_after_entry_normalizatio
     assert out["turnover_rate"][0] == pytest.approx(0.8)
 
 
-def test_realtime_turnover_rate_falls_back_to_float_shares_when_missing():
-    out = pipeline._compute_limit_signals_today(_today_rows(), _instruments())
+@pytest.mark.parametrize("missing", [None, float("nan"), float("inf")])
+def test_realtime_turnover_rate_falls_back_to_float_shares_when_missing(missing):
+    out = pipeline._compute_limit_signals_today(_today_rows(missing), _instruments())
 
     assert out["turnover_rate"][0] == pytest.approx(0.8)
 

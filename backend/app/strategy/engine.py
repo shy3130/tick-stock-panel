@@ -1149,6 +1149,10 @@ class StrategyEngine:
         bf = dict(s.basic_filter) if s.basic_filter else {}
         if overrides and overrides.get("basic_filter"):
             bf.update(overrides["basic_filter"])
+        if context.asset_type != "stock":
+            # 与矩阵策略、回测保持一致，ETF 不使用股票板块、价格和股本限制。
+            from app.backtest.strategy import _basic_filter_for_asset
+            bf = _basic_filter_for_asset(bf, context.asset_type)
 
         # Stage 1: 基础过滤（enabled 默认开启; 显式 enabled=false 才跳过）
         if bf and bf.get("enabled", True):

@@ -1,9 +1,9 @@
-import { useEffect, useState, useCallback, useMemo, useRef, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useState, useCallback, useMemo, type ReactNode } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useIsPresent } from 'framer-motion'
 import { X } from 'lucide-react'
-import { api, type KlineRow } from '@/lib/api'
-import { QK } from '@/lib/queryKeys'
+import type { KlineRow } from '@/lib/api'
+import { useMinuteSync } from '@/lib/useMinuteSync'
 import { klineDailyQueryOptions, klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval, cnToday } from '@/lib/kline'
 import type { ChartPeriodSpec } from '@/lib/kline-periods'
 import { resampleDailyBars, sliceDailyRowsWithWarmup, type ResampledDailyRow } from '@/lib/kline-resample'
@@ -236,6 +236,7 @@ export function StockPanel({
   const isNativeDaily = !period || (period.unit === 'day' && period.multiplier === 1)
   const legacyIntraday = showIntraday && !sidePanel && !embedded
   const queryRange = historyDateRange ?? dateRange
+  const qc = useQueryClient()
 
   // 日K查询由本组件持有 (与 StockDailyKChart 共享同一 cache key/配置, 只发一次请求)。
   // 信息条直接读 query data: 切股到已预取邻股时首帧即有数据, 配合 StockInfoBar 加载态占位,
@@ -270,24 +271,6 @@ export function StockPanel({
     enabled: !!symbol && isMinutePeriod && !infoBarOnly && minuteUsable,
     refetchInterval: minuteRefetchInterval(minuteAsOf ? undefined : refetchIntervalMs),
   })
-  const qc = useQueryClient()
-  const autoSyncRef = useRef<string | null>(null)
-  const autoSyncFailsRef = useRef<Map<string, number>>(new Map())
-  const syncMinute = useMutation({
-    mutationFn: () => api.syncMinuteSingle(symbol, minuteQueryDays),
-    onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ['kline-minute-range', symbol] }),
-        qc.invalidateQueries({ queryKey: ['kline-minute', symbol] }),
-        qc.resetQueries({ queryKey: QK.minuteBatch() }),
-      ])
-    },
-    onError: () => {
-      const failKey = `${symbol}:${minuteQueryDays}`
-      autoSyncFailsRef.current.set(failKey, (autoSyncFailsRef.current.get(failKey) ?? 0) + 1)
-      autoSyncRef.current = null
-    },
-  })
   const isMinuteIndex = minuteHistory.data?.asset_type === 'index' || minuteLatest.data?.asset_type === 'index'
   const minuteSessions = useMemo(
     () => isMinutePeriod ? mergeMinuteSessions(minuteHistory.data?.sessions, minuteLatest.data, minuteDays, minuteAsOf) : [],
@@ -296,15 +279,10 @@ export function StockPanel({
 
   const localMinuteCount = minuteHistory.data?.sessions?.length ?? 0
   const minuteLoading = isMinutePeriod && minuteSessions.length === 0 && (minuteHistory.isLoading || minuteLatest.isLoading)
-  useEffect(() => {
-    if (!symbol || !isMinutePeriod || !minuteUsable || minuteAsOf || isMinuteIndex || infoBarOnly || skipMinuteAutoSync) return
-    if (!minuteHistory.isSuccess || minuteHistory.isPlaceholderData || minuteLoading || localMinuteCount >= minuteQueryDays) return
-    if (syncMinute.isPending) return
-    const key = `${symbol}:${minuteQueryDays}`
-    if (autoSyncRef.current === key || (autoSyncFailsRef.current.get(key) ?? 0) >= 2) return
-    autoSyncRef.current = key
-    syncMinute.mutate()
-  }, [symbol, isMinutePeriod, minuteUsable, minuteAsOf, isMinuteIndex, infoBarOnly, skipMinuteAutoSync, minuteHistory.isSuccess, minuteHistory.isPlaceholderData, minuteLoading, localMinuteCount, minuteQueryDays, syncMinute.isPending])
+  useMinuteSync(symbol, minuteQueryDays,
+    !!isMinutePeriod && minuteUsable && !minuteAsOf && !isMinuteIndex && !infoBarOnly && !skipMinuteAutoSync
+    && minuteHistory.isSuccess && !minuteHistory.isPlaceholderData && !minuteLoading && localMinuteCount < minuteQueryDays,
+  )
 
   const resampledRows = useMemo<ResampledDailyRow[] | undefined>(() => {
     if (isMinutePeriod) {
