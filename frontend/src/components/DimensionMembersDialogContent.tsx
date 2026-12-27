@@ -385,7 +385,7 @@ function DimensionIntradaySection({ configId, field, value, date, kind }: {
         <div className="mx-4 mb-2 mt-1 flex h-[96px] flex-col items-center justify-center gap-1 rounded-md border border-dashed border-border">
           <Database className="h-4 w-4 text-muted" />
           <p className="text-[11px] text-muted">分钟数据未落盘, 暂无分时走势</p>
-          <p className="text-[10px] text-muted/70">需 TickFlow Pro+ 盘后分钟同步 / Expert 盘中增量, 或自定义分钟源</p>
+          <p className="text-[10px] text-muted/70">盘后同步需要分钟 K，盘中更新需要全量分钟</p>
           <Link to="/data" className="text-[10px] text-accent hover:text-accent/80">前往数据页 →</Link>
         </div>
       ) : !data || data.status === 'empty' || data.points.length < 2 ? (

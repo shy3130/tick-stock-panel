@@ -1,11 +1,10 @@
 import { lazy, Suspense, useEffect, useMemo, useRef } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Download, Loader2, RefreshCw } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, ApiError } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { mergeMinuteSessions, minuteSource } from '@/lib/previewChartData'
 import { klineMinuteQueryOptions, klineMinuteRangeQueryOptions, minuteRefetchInterval } from '@/lib/kline'
-import { toast } from '@/components/Toast'
 import type { ChartRenderer } from '@/lib/chart-types'
 
 const EChartsMultiDayIntraday = lazy(() => import('./EChartsMultiDayIntraday').then(m => ({ default: m.EChartsMultiDayIntraday })))
@@ -70,15 +69,11 @@ export function StockMultiDayIntradayChart({
       ])
     },
     onError: (e: Error) => {
+      // 请求层已提示错误。缺少能力时等待用户配置后手动重试。
+      if (e instanceof ApiError && e.status === 403) return
       const failKey = `${symbol}:${days}`
       autoSyncFailsRef.current.set(failKey, (autoSyncFailsRef.current.get(failKey) ?? 0) + 1)
-      autoSyncRef.current = null  // 失败清标记, 允许上限内自动重试
-      const msg = e.message || ''
-      if (msg.includes('403') || msg.includes('Pro')) {
-        toast('分钟K(批量)数据不可用', 'error')
-      } else {
-        toast(`补齐数据失败: ${msg}`, 'error')
-      }
+      autoSyncRef.current = null
     },
   })
 
@@ -99,7 +94,7 @@ export function StockMultiDayIntradayChart({
     .map(session => session.date)
 
   // 自动补齐: 本地落库天数不足且非指数时, 自动触发同步
-  // 用 ref 记录已触发的 symbol:days, 避免重复; 失败后清标记, 允许上限内自动重试
+  // 用 ref 记录已触发的 symbol:days，临时故障允许上限内自动重试。
   const autoSyncRef = useRef<string | null>(null)
   const autoSyncFailsRef = useRef<Map<string, number>>(new Map())
   useEffect(() => {

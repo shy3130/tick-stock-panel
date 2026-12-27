@@ -79,10 +79,26 @@ class CapabilitySet:
         }
 
 
+_SOURCE_SETUP = "请在「设置 → 数据源」中配置"
+_DATA_NAMES = {
+    Cap.KLINE_DAILY_BATCH: "批量日 K",
+    Cap.KLINE_MINUTE_BATCH: "分钟 K",
+    Cap.INTRADAY_UNIVERSE: "全量分钟",
+    Cap.DEPTH5_BATCH: "批量五档盘口",
+    Cap.FINANCIAL: "财务数据",
+}
+
+
+def capability_hint(*caps: Cap, suggestion: str = _SOURCE_SETUP) -> str:
+    """列出能满足当前操作的数据能力，多个能力表示任选其一。"""
+    names = " 或".join(_DATA_NAMES.get(cap, str(cap)) for cap in caps)
+    return f"需要数据源支持{names}，{suggestion}"
+
+
 class CapabilityDenied(Exception):
     """请求的 capability 当前不可用。"""
 
     def __init__(self, cap: Cap, suggestion: str | None = None) -> None:
         self.cap = cap
-        self.suggestion = suggestion or f"加购『{cap}』能力可解锁"
-        super().__init__(f"capability not available: {cap}; {self.suggestion}")
+        self.suggestion = suggestion or _SOURCE_SETUP
+        super().__init__(capability_hint(cap, suggestion=self.suggestion))
