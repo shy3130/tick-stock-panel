@@ -311,7 +311,7 @@ git fetch origin && git reset --hard origin/main
 <summary>交流群与微信赞赏</summary>
 
 <a id="community-group"><img src="./community-qr-code.jpg" alt="TSP 交流群二维码" width="163" height="180"></a>
-<img src="./assets/support/wechat-appreciation.jpg" alt="TSP 微信赞赏码" width="180" height="180">
+<a href="./assets/support/wechat-appreciation.jpg"><img src="./assets/support/wechat-appreciation.jpg" alt="Shy. 的微信赞赏码" width="360"></a>
 
 赞助用于 TSP 的日常维护，包括修复问题、审查 PR、完善测试和文档，以及支付持续集成和网站托管等基础设施费用。感谢支持让开源可持续。
 
