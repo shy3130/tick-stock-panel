@@ -1369,15 +1369,16 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
                         "也可到 数据→修正数据 手动执行"
                     ))
 
-    preferences.save({"realtime_quotes_enabled": req.realtime_quotes_enabled})
-    if qs:
-        if req.realtime_quotes_enabled:
-            qs.enable()
-        else:
-            qs.disable()
-    _sync_depth_polling(req.realtime_quotes_enabled)
+    enabled = req.realtime_quotes_enabled
+    # 完整性检查期间数据源可能被切换或卸载，最终以服务启动结果为准。
+    if enabled and qs and qs.enable() is False:
+        enabled = allowed = False
+    if qs and not enabled:
+        qs.disable()
+    preferences.save({"realtime_quotes_enabled": enabled})
+    _sync_depth_polling(enabled)
 
-    return {"realtime_quotes_enabled": req.realtime_quotes_enabled, "realtime_allowed": allowed}
+    return {"realtime_quotes_enabled": enabled, "realtime_allowed": allowed}
 
 
 @router.put("/preferences/realtime-quote-scope")
@@ -2408,7 +2409,7 @@ def update_limit_ladder_monitor(req: LimitLadderMonitorIn, request: Request) -> 
 
 @router.post("/preferences/limit-ladder-monitor/run")
 def run_limit_ladder_fix(request: Request) -> dict:
-    """立即手动修正一次真假板(拉取五档盘口 + 更新缓存)。需 Pro+。"""
+    """立即手动修正一次真假板并更新缓存。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     capset = request.app.state.capabilities
     capset.require(Cap.DEPTH5_BATCH)  # 无能力抛 CapabilityDenied(403)
@@ -2430,7 +2431,7 @@ class DepthPollingIntervalIn(BaseModel):
 
 @router.put("/preferences/depth-polling-interval")
 def update_depth_polling_interval(req: DepthPollingIntervalIn, request: Request) -> dict:
-    """保存五档盘口盘中轮询间隔(秒)。需 Pro+。"""
+    """保存五档盘口盘中轮询间隔(秒)。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 
@@ -2446,7 +2447,7 @@ class DepthFinalizeTimeIn(BaseModel):
 
 @router.put("/preferences/depth-finalize-time")
 def update_depth_finalize_time(req: DepthFinalizeTimeIn, request: Request) -> dict:
-    """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需 Pro+。"""
+    """保存盘后 sealed 定版时间(范围15:01~18:00)并立即 reschedule。需要批量五档盘口数据。"""
     from app.data_providers.capability_set import Cap
     request.app.state.capabilities.require(Cap.DEPTH5_BATCH)
 

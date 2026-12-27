@@ -630,6 +630,11 @@ const METRIC_HELP = {
     description: '策略总收益率减去同期上证指数收益率。',
     note: '正值表示跑赢基准，负值表示跑输基准。',
   },
+  alpha: {
+    title: '年化 Alpha',
+    description: '将策略日收益对上证指数日收益做线性回归，截距乘以 252，无风险利率取 0。',
+    note: '交易日不齐、日收益样本少于两个或基准日收益无波动时无法计算。短期结果可能波动较大。',
+  },
   sharpe: {
     title: '夏普比率 (Sharpe Ratio)',
     description: '收益序列的平均收益 ÷ 总波动，并按 252 期年化。',
@@ -1537,18 +1542,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     return null
   }
 
-  const benchmarkReturn = useMemo(() => {
-    const values = (result?.benchmark_curve ?? [])
-      .map(r => Number(r.close ?? r.value))
-      .filter(v => Number.isFinite(v) && v > 0)
-    if (values.length < 2) return null
-    return values[values.length - 1] / values[0] - 1
-  }, [result?.benchmark_curve])
-
+  // 指标使用引擎返回的值。旧报告只有曲线时，不用前端估算缺失的收益。
   const strategyReturn = pick('total_return') as number | null
-  const excessReturn = strategyReturn != null && benchmarkReturn != null
-    ? strategyReturn - benchmarkReturn
-    : null
+  const benchmarkReturn = s?.benchmark_return
+  const excessReturn = s && 'excess_return' in s ? s.excess_return : s?.excess
+  const alpha = pick('alpha') as number | null
 
   /** 导出回测结果 CSV (带 BOM, Excel 可直接打开): 概要 + 净值曲线 + 交易明细 + 分标的统计 */
   const exportResultCsv = () => {
@@ -1579,6 +1577,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     lines.push(`年化收益,${pct(s.annual_return)}`)
     lines.push(`同期基准,${pct(benchmarkReturn)}`)
     lines.push(`超额收益,${pct(excessReturn)}`)
+    lines.push(`年化 Alpha,${pct(alpha)}`)
     for (const [label, key] of [
       ['夏普比率', 'sharpe'], ['索提诺', 'sortino'], ['最大回撤', 'max_drawdown'],
       ['胜率', 'win_rate'], ['平均收益', 'avg_return'], ['中位数收益', 'median_return'],
@@ -2979,7 +2978,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <Stat label={<MetricLabel label="中位数" metric="medianReturn" />} value={fmtPct(result.stats.median_return)} color={statValueColor(result.stats.median_return)} />
               <Stat label={<MetricLabel label="胜率" metric="winRate" />} value={fmtPct(result.stats.win_rate)} color={statValueColor(result.stats.win_rate)} />
               <Stat label={<MetricLabel label="盈亏比" metric="profitFactor" />} value={result.stats.profit_factor != null ? Number(result.stats.profit_factor).toFixed(2) : '—'} />
-              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={fmtPct(result.stats.excess)} color={statValueColor(result.stats.excess)} />
+              <Stat label={<MetricLabel label="超额(vs基准)" metric="excessReturn" />} value={excessReturn != null ? fmtPct(excessReturn) : '—'} color={statValueColor(excessReturn)} />
               <Stat label={<MetricLabel label="夏普" metric="sharpe" />} value={result.stats.sharpe != null ? Number(result.stats.sharpe).toFixed(2) : '—'} />
               <Stat label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={fmtPct(result.stats.max_drawdown)} color={statValueColor(result.stats.max_drawdown)} />
               <Stat label={<MetricLabel label="累计收益" metric="totalReturn" />} value={fmtPct(result.stats.total_return)} color={statValueColor(result.stats.total_return)} />
@@ -2991,7 +2990,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               <span>日均候选 <b className="text-foreground num">{result.stats.avg_daily_candidates ?? 0}</b></span>
               <span>最佳 <b className={`num ${priceColorClass(result.stats.best)}`}>{fmtPct(result.stats.best)}</b></span>
               <span>最差 <b className={`num ${priceColorClass(result.stats.worst)}`}>{fmtPct(result.stats.worst)}</b></span>
-              <span>基准(上证) <b className="text-foreground num">{fmtPct(result.stats.benchmark_return)}</b></span>
+              <span>基准(上证) <b className="text-foreground num">{benchmarkReturn != null ? fmtPct(benchmarkReturn) : '—'}</b></span>
             </div>
 
             {/* 累计超额曲线 (复用 StrategyNavChart) */}
@@ -3131,9 +3130,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 <Stat featured label={<MetricLabel label="最大回撤" metric="maxDrawdown" />} value={pick('max_drawdown') != null ? fmtPct(pick('max_drawdown') as number) : '—'}
                   color="hsl(var(--bear))" />
               </div>
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <Stat label={<MetricLabel label="同期上证" metric="benchmarkReturn" />} value={benchmarkReturn != null ? fmtPct(benchmarkReturn) : '—'}
                   color={statValueColor(benchmarkReturn)} />
+                <Stat label={<MetricLabel label="年化 Alpha" metric="alpha" />} value={alpha != null ? fmtPct(alpha) : '—'}
+                  color={statValueColor(alpha)} />
                 <Stat label={<MetricLabel label="夏普" metric="sharpe" />} value={pick('sharpe') != null ? Number(pick('sharpe')).toFixed(2) : '—'} />
                 <Stat label={<MetricLabel label="索提诺" metric="sortino" />} value={pick('sortino') != null ? Number(pick('sortino')).toFixed(2) : '—'} />
                 <Stat
@@ -3155,6 +3156,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 )}
               </div>
             </div>
+
+            {result.stats.benchmark_return === null && (
+              <p className="text-xs text-secondary">
+                {result.equity_curve.length < 2
+                  ? '至少需要两个交易日才能对比同期上证指数。'
+                  : '上证指数日线未覆盖回测首尾，请补齐指数日线后重新回测。'}
+              </p>
+            )}
 
             {selectionStages.length > 0 && (
               <div className="flex flex-wrap items-center gap-x-2 gap-y-2 rounded-card border border-border bg-surface px-3.5 py-2.5 text-[11px] text-secondary">

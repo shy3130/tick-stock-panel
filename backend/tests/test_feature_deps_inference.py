@@ -34,6 +34,13 @@ def test_infer_cols_and_drop_intermediates():
     assert infer_filter_history_features(filter_history) == frozenset({"ma5", "ma10"})
 
 
+def test_infer_virtual_ma_bias_in_history_filter():
+    def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+        return df.filter(pl.col("ma20_bias") > 0)
+
+    assert infer_filter_history_features(filter_history) == frozenset({"ma20_bias"})
+
+
 def test_infer_dynamic_column_name_is_uninferable():
     def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
         col_name = str(params.get("col", "close"))

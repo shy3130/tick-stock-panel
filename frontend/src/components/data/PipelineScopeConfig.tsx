@@ -75,9 +75,6 @@ export function PipelineScopeConfig() {
           <Loader2 className="h-3 w-3 animate-spin" />保存中…
         </div>
       )}
-      <div className="text-[10px] text-muted leading-relaxed pt-1">
-        数据通道基于免费接口,所有档位均可拉取。
-      </div>
     </div>
   )
 }

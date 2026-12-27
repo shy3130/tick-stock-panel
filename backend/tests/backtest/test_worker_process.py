@@ -367,6 +367,69 @@ def test_extension_entry_filters_use_market_predecessor_and_replay_locked_inputs
         assert "2025-07-04 在 2025-07-07 入场前可用" in failure["message"]
 
 
+@pytest.mark.parametrize(("mode", "strategy_id"), [
+    ("position", "worker_always_entry"), ("full", "worker_always_entry"), ("position", "text_order"),
+])
+def test_backtest_api_includes_matched_benchmark_and_alpha(tmp_path, monkeypatch, mode, strategy_id):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import backtest
+
+    start = date(2025, 7, 7)
+    if strategy_id == "text_order":
+        # 通过实际子进程加载插件，覆盖旧版回测包对 symbol 做数值运算的报错路径。
+        from tests.signal_seeds import materialize_data_root
+
+        materialize_data_root(tmp_path)
+        directory = tmp_path / "strategies" / "custom"
+        directory.mkdir(parents=True)
+        (directory / "text_order.py").write_text(
+            """import polars as pl
+
+META = {"id": "text_order", "name": "Text order", "order_by": "symbol",
+        "descending": False, "params": [], "scoring": {}, "basic_filter": {"enabled": False}}
+MAX_HOLD_DAYS = 1
+ENTRY_SIGNALS = []
+EXIT_SIGNALS = []
+
+def filter(df, params):
+    return pl.col("close") > 0
+""",
+            encoding="utf-8",
+        )
+    else:
+        _write_worker_strategy(tmp_path)
+    _write_market_data(tmp_path, start, days=5)
+    for offset, close in enumerate([100., 103., 101., 102., 104.]):
+        day = start + timedelta(days=offset)
+        partition = tmp_path / "kline_index_enriched" / f"date={day}"
+        partition.mkdir(parents=True)
+        pl.DataFrame({"symbol": ["000001.SH"], "date": [day], "close": [close]}).write_parquet(
+            partition / "part.parquet"
+        )
+    monkeypatch.setattr(backtest.settings, "data_dir", tmp_path)
+    app = FastAPI()
+    app.include_router(backtest.router)
+    with TestClient(app) as client:
+        response = client.post("/api/backtest/strategy/run", json={
+            "strategy_id": strategy_id, "mode": mode,
+            "symbols": ["600000.SH"], "start": str(start), "end": str(day),
+            "matching": "close_t", "overrides": {"basic_filter": {"enabled": False}},
+        })
+    assert response.status_code == 200
+    body = response.json()
+    assert body["error"] is None
+    if strategy_id == "text_order":
+        assert body["trades"][0]["symbol"] == "600000.SH"
+    stats = body["stats"]
+    assert len(body["benchmark_curve"]) == 5
+    assert stats["benchmark_return"] == pytest.approx(0.04)
+    assert stats["excess_return"] == stats["excess"] == pytest.approx(stats["total_return"] - 0.04)
+    assert isinstance(stats["alpha"], float)
+    assert body["evidence"]["result_summary"]["alpha"] == stats["alpha"]
+
+
 def test_spawn_worker_returns_compact_result_and_memory_metrics(tmp_path):
     start = date(2024, 1, 1)
     data_dir = tmp_path / "data"
@@ -388,6 +451,9 @@ def test_spawn_worker_returns_compact_result_and_memory_metrics(tmp_path):
 
     assert result["error"] is None
     assert result["stats"]["execution_backend"] == "matrix_native"
+    assert result["stats"]["benchmark_return"] is None
+    assert result["stats"]["excess_return"] is None
+    assert result["stats"]["alpha"] is None
     from app.backtest.evidence import load_evidence
 
     assert result["evidence"]["lookahead"]["status"] == "passed"

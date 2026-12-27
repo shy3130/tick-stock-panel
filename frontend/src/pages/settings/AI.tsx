@@ -10,7 +10,10 @@ import { api, type SettingsState, type SponsorModelItem } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { copyText } from '@/lib/clipboard'
-import { bandDiscountLabel, loadSponsorModelItems } from '@/lib/sponsor-discount'
+import {
+  bandDiscountLabel, fmtFold, loadSponsorModelItems, MODELFLARE_PROMO_URL,
+  RUNNINGHUB_MEDIA_URL, RUNNINGHUB_MODELS_URL, RUNNINGHUB_PROMO, useDeepSeekFlashOffer,
+} from '@/lib/sponsor-discount'
 import codexLogo from './ai-logos/codex.svg'
 import deepseekLogo from './ai-logos/deepseek.svg'
 import glmLogo from './ai-logos/glm.png'
@@ -20,12 +23,6 @@ import openDesignLogo from './ai-logos/opendesign.svg'
 import qwenLogo from './ai-logos/qwen.svg'
 import runningHubLogo from './ai-logos/runninghub.png'
 import x6Logo from './ai-logos/x6.png'
-
-// 折扣率 → 中文折数: 0.6→"6折", 0.35→"3.5折", 0.2→"2折"
-const fmtDiscount = (rate: number) => {
-  const fold = Math.round(rate * 100) / 10
-  return `${Number.isInteger(fold) ? fold : fold.toFixed(1)}折`
-}
 
 // 上下文长度 → 紧凑显示: 1050000→"1M", 262144→"256K"
 const fmtContext = (n?: number | null) => {
@@ -112,30 +109,54 @@ const presetMeta = (p: AiPreset) => {
   }
 }
 
-/** Modelflare 优惠码: 点击一键复制, 保持 code 节点纯文本便于选中与测试。 */
-function ModelflareCoupon({ code }: { code: string }) {
-  const [copied, setCopied] = useState(false)
-  const handleCopy = async () => {
-    if (await copyText(code)) {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1800)
-    }
-  }
+function RunningHubIntro() {
+  const offer = useDeepSeekFlashOffer()
   return (
-    <span className="mt-2 inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+    <>
+      赞助商 RunningHub · <span className="inline-block">{RUNNINGHUB_PROMO.catalog}</span>
+      {offer && <> · <strong className="inline-block font-medium text-amber-600 dark:text-amber-400">{offer}</strong></>}
+      <span className="mt-1 block">
+        <a
+          href={RUNNINGHUB_MEDIA_URL}
+          target="_blank"
+          rel="noopener noreferrer sponsored"
+          className="inline-flex items-center gap-1 font-medium text-amber-600 hover:underline dark:text-amber-400"
+        >
+          官网生图与视频<ExternalLink aria-hidden="true" className="h-3 w-3" />
+        </a>
+        {' · '}{RUNNINGHUB_PROMO.image}，<span className="inline-block">
+          {RUNNINGHUB_PROMO.videoTool}低至 <strong className="font-medium text-amber-600 dark:text-amber-400">{RUNNINGHUB_PROMO.videoPrice}</strong>
+        </span>
+      </span>
+    </>
+  )
+}
+
+function ModelflareCoupon({ code }: { code: string }) {
+  const [copied, setCopied] = useState<boolean | null>(null)
+  useEffect(() => {
+    if (copied === null) return
+    const timer = window.setTimeout(() => setCopied(null), 1800)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  return (
+    <span className="mt-2 inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1">
       <span className="font-medium text-foreground/80">优惠码</span>
       <button
         type="button"
-        onClick={handleCopy}
+        onClick={async () => setCopied(await copyText(code))}
         title="点击复制优惠码"
-        className="inline-flex items-center gap-1.5 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 transition-colors hover:border-amber-500/45 hover:bg-amber-500/15"
+        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 transition-colors hover:border-amber-500/45 hover:bg-amber-500/15"
       >
-        <code className="max-w-full select-all break-all font-mono text-[11px] text-amber-600 dark:text-amber-400">{code}</code>
+        <code className="min-w-0 select-all break-all font-mono text-[11px] text-amber-600 dark:text-amber-400">{code}</code>
         {copied
           ? <Check className="h-3 w-3 shrink-0 text-bear" />
           : <Copy className="h-3 w-3 shrink-0 text-amber-600/70 dark:text-amber-400/70" />}
       </button>
-      <span className="text-[11px] text-muted">{copied ? '已复制' : '使用条件以服务商页面为准'}</span>
+      <span aria-live="polite" className="text-[11px] text-muted">
+        {copied === null ? '使用条件以服务商页面为准' : copied ? '已复制' : '复制失败，请手动复制'}
+      </span>
     </span>
   )
 }
@@ -168,12 +189,23 @@ const PRESETS: AiPreset[] = [
     ),
   },
   {
+    label: 'RunningHub',
+    logo: runningHubLogo,
+    url: 'https://llm.runninghub.ai/v1',
+    model: 'openai/gpt-6-astra-saver',
+    website: RUNNINGHUB_MODELS_URL,
+    websiteLabel: '查看模型价格与折扣',
+    sponsorBadge: '优惠',
+    modelCatalog: 'runninghub',
+    description: <RunningHubIntro />,
+  },
+  {
     label: 'Modelflare',
     logo: modelflareLogo,
     url: 'https://modelflare.dev/v1',
     model: 'gpt-5.6-sol',
     protocol: 'chat_completions',
-    website: 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC',
+    website: MODELFLARE_PROMO_URL,
     websiteLabel: 'modelflare.dev · 赞助',
     sponsorBadge: '优惠',
     description: (
@@ -186,7 +218,6 @@ const PRESETS: AiPreset[] = [
       </>
     ),
   },
-  { label: 'RunningHub', logo: runningHubLogo, url: 'https://llm.runninghub.ai/v1', model: 'openai/gpt-6-astra-saver', website: 'https://www.runninghub.ai/zh-cn/call-api/llm/models?source=github&inviteCode=edt5wh7c', websiteLabel: 'www.runninghub.ai · 赞助', sponsorBadge: '优惠', modelCatalog: 'runninghub', description: '赞助商的模型中转服务。点击获取模型列表后才查询服务商目录，模型权限、折扣与实际费用以服务商结算为准。' },
   {
     label: 'x6.ai',
     logo: x6Logo,
@@ -810,7 +841,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
                                     </span>
                                   ) : discounted && (
                                     <span className="rounded-full bg-amber-400/15 px-1.5 py-px text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                                      {fmtDiscount(m.discount_rate!)}
+                                      {fmtFold(m.discount_rate!)}
                                     </span>
                                   )}
                                 </span>

@@ -121,13 +121,13 @@ def _live(root, cfg, symbols, report, emit):
     batch, rpm = 60, 30
     if cfg.live_source == "route":
         from app.data_providers.capabilities import capability_gate
-        from app.data_providers.capability_set import Cap
+        from app.data_providers.capability_set import Cap, capability_hint
         from app.data_providers.rate_limits import resolve_limit
         from app.tickflow.policy import detect_capabilities
 
-        ok, label = capability_gate("depth5")
+        ok, _ = capability_gate("depth5")
         if not ok:
-            raise EtfDataError(f"{label} 不可用，请检查五档路由和授权")
+            raise EtfDataError(capability_hint(Cap.DEPTH5_BATCH))
         limit = resolve_limit(
             detect_capabilities(), Cap.DEPTH5_BATCH, default_batch=100, default_rpm=30
         )

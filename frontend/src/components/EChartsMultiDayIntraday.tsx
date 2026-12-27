@@ -298,7 +298,7 @@ export function EChartsMultiDayIntraday({
       axisPointer: { link: [{ xAxisIndex: 'all' }] },
       grid: [
         { left: 58, right: 18, top: 16, bottom: '34%' },
-        { left: 58, right: 18, top: '69%', bottom: 22 },
+        { left: 58, right: 18, top: '74%', bottom: 8 },
       ],
       xAxis: [
         {
@@ -312,6 +312,7 @@ export function EChartsMultiDayIntraday({
             color: theme.text,
             fontFamily: 'JetBrains Mono, monospace',
             fontSize: 10,
+            margin: 4,
             interval: 0,
             hideOverlap: true,
             formatter: (_value: string, index: number) => model.dayLabelByIndex.get(index) ?? '',
@@ -405,28 +406,28 @@ export function EChartsMultiDayIntraday({
   const rowCount = sessions.reduce((total, session) => total + session.rows.length, 0)
 
   return (
-    <div className="w-full overflow-hidden">
-      <div className="flex min-h-10 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-2 py-1 font-mono text-[11px]" style={{ backgroundColor: theme.infoBarBg }}>
+    <div className="flex min-h-0 w-full flex-col overflow-hidden" style={{ height }}>
+      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-1 px-2 py-1 font-mono text-[11px]" style={{ backgroundColor: theme.infoBarBg }}>
         <div className="flex min-w-0 flex-wrap items-center gap-x-2">
           {info ? (
             <>
               <span className="text-muted">{info.date} {formatMinuteTime(info.row.datetime)}</span>
-              <span className="text-muted">开</span><span style={{ color: infoColor }}>{info.row.open != null ? info.row.open.toFixed(digits) : '—'}</span>
-              <span className="text-muted">高</span><span style={{ color: infoColor }}>{info.row.high.toFixed(digits)}</span>
-              <span className="text-muted">低</span><span style={{ color: infoColor }}>{info.row.low.toFixed(digits)}</span>
-              <span className="text-muted">收</span><span className="font-semibold" style={{ color: infoColor }}>{info.row.close.toFixed(digits)}</span>
+              <span className="flex gap-1 text-muted">开<span style={{ color: infoColor }}>{info.row.open?.toFixed(digits) ?? '—'}</span></span>
+              <span className="flex gap-1 text-muted">高<span style={{ color: infoColor }}>{info.row.high.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">低<span style={{ color: infoColor }}>{info.row.low.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">收<span className="font-semibold" style={{ color: infoColor }}>{info.row.close.toFixed(digits)}</span></span>
               {changePct != null && (
                 <span style={{ color: infoColor }}>{changePct >= 0 ? '+' : ''}{changePct.toFixed(2)}%</span>
               )}
-              {assetType !== 'index' && <><span className="text-muted">均价</span><span style={{ color: COLORS.average }}>{info.average != null ? info.average.toFixed(digits) : '—'}</span></>}
-              <span className="text-muted">量</span><span className="text-secondary">{info.row.volume.toFixed(0)}</span>
-              <span className="text-muted">额</span><span className="text-secondary">{formatAmount(info.row.amount)}</span>
+              {assetType !== 'index' && <span className="flex gap-1 text-muted">均价<span style={{ color: COLORS.average }}>{info.average?.toFixed(digits) ?? '—'}</span></span>}
+              <span className="flex gap-1 text-muted">量<span className="text-secondary">{info.row.volume.toFixed(0)}</span></span>
+              <span className="flex gap-1 text-muted">额<span className="text-secondary">{formatAmount(info.row.amount)}</span></span>
             </>
           ) : <span className="text-muted">—</span>}
         </div>
         <div className="shrink-0 text-[10px] text-muted">{sessions.length} 个交易日 · {rowCount} 分钟</div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 40, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="min-h-0 w-full flex-1" style={{ cursor: 'crosshair' }} />
     </div>
   )
 }

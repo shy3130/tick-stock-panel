@@ -12,6 +12,7 @@ export const DAILY_DATA_QUERY_PREFIXES = new Set([
   'screener-cached', 'screener-kline-batch', 'screener-trading-dates', 'market-snapshot', 'overview-market',
   'index-quotes', 'index-daily', 'watchlist-enriched', 'kline-batch', 'kline', 'kline-latest', 'stock-levels',
   'regime-history', 'regime-latest', 'regime-states', 'regime-coverage', 'regime-phases', 'regime-mainline',
+  'factors-library', 'backtest-factor-columns',
 ])
 
 /** 分钟落盘补拉后的体检与直接消费查询, 不影响日K/财务或独立的指数分钟数据。 */
@@ -24,6 +25,7 @@ export const EXT_DATA_QUERY_PREFIXES = new Set([
   'ext-data', 'ext-data-rows', 'ext-data-schema-all', 'ext-schema-all', 'ext-series',
   'watchlist-enriched', 'screener-cached', 'screener-result-ext', 'dimension-members', 'dimension-intraday',
   'table-schema', 'custom-signals-options',
+  'factors-library', 'backtest-factor-columns',
 ])
 
 const screenerCachedPrefix = ['screener-cached'] as const
@@ -120,6 +122,7 @@ export const QK = {
   backtestStatus:       ['backtest-status'] as const,
   backtestCandidates:   ['backtest-candidates'] as const,
   factorColumns:        ['backtest-factor-columns'] as const,
+  factorColumnsFor:     (assetType: 'stock' | 'etf') => ['backtest-factor-columns', assetType] as const,
   factorLibrary:        (assetType: string) => ['factors-library', assetType] as const,
   /** 统一定义目录 (信号+因子, P4) — 定义选择器数据源 */
   definitions:          ['definitions'] as const,

@@ -15,6 +15,7 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 
 from app.data_providers.base import ProviderRequestError
+from app.data_providers.capability_set import Cap, capability_hint
 from app.db_safe import is_valid_ext_ident
 from app.indicators.pipeline import compute_enriched_single
 from app.market_time import cn_now, cn_today, in_continuous_session
@@ -168,7 +169,6 @@ def _batch_frames_json(parts, dt_col: str, dt_fmt: str, extra=None) -> bytes:
 
 def _minute_allowed(capset) -> bool:
     """仅当前分钟数据源确实可用时开放分钟 K 接口。"""
-    from app.data_providers.capability_set import Cap
     provider = kline_sync._selected_minute_provider_name()
     if provider == "tickflow":
         return capset.has(Cap.KLINE_MINUTE_BATCH)
@@ -243,7 +243,7 @@ def search_instruments(
     repo = request.app.state.repo
     import polars as pl
 
-    types = [t.strip() for t in asset_types.split(",") if t.strip()]
+    types = dict.fromkeys(t.strip() for t in asset_types.split(",") if t.strip())
     parts: list[pl.DataFrame] = []
     for t in types:
         df_t = repo.get_instruments_asset(t)
@@ -292,7 +292,7 @@ def search_instruments(
                     if len(pinyin_rows) >= remaining:
                         break
             if pinyin_rows:
-                collected.append(pl.DataFrame(pinyin_rows))
+                collected.append(pl.DataFrame(pinyin_rows, schema=df.schema))
                 seen.update(r["symbol"] for r in pinyin_rows)
                 remaining -= len(pinyin_rows)
 
@@ -886,13 +886,11 @@ def get_minute_batch(request: Request, body: dict):
 
     - 本地优先: 先从 kline_minute parquet 读, 完整的直接用
     - 缺失补拉: 本地不完整的 symbol 用 sync_minute_batch 批量实时拉 (不落库)
-    - 需 Pro+ 权限 (kline.minute.batch)
+    - 分钟 K 可用于补拉，全量分钟可用于读取本地数据
     """
     from datetime import datetime
 
     import polars as pl
-
-    from app.data_providers.capability_set import Cap
 
     symbols: list[str] = body.get("symbols", [])
     trade_date_str: str | None = body.get("date")
@@ -921,7 +919,7 @@ def get_minute_batch(request: Request, body: dict):
     repo = request.app.state.repo
     capset = request.app.state.capabilities
 
-    # 权限守卫: 分钟K批量补拉是 Pro+ 能力; 但本地读不消耗 provider 配额 ——
+    # 本地读不消耗 provider 配额 ——
     # 具备全量分钟能力 (intraday.universe) 或全量分钟服务健康时放行本地读,
     # 避免"只有全量分钟 / 数据在盘上却在午休、盘后或上游抖动时 403"。
     # 无 kline.minute.batch 时下方 _pull 会直接跳过实时补拉, 只返回本地分区。
@@ -930,7 +928,7 @@ def get_minute_batch(request: Request, body: dict):
     if not has_minute_batch and not has_full_minute:
         svc = getattr(request.app.state, "minute_refresh", None)
         if svc is None or not svc.is_healthy():
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (kline.minute.batch)")
+            raise HTTPException(status_code=403, detail=capability_hint(Cap.KLINE_MINUTE_BATCH, Cap.INTRADAY_UNIVERSE))
 
     trade_date = date.fromisoformat(trade_date_str) if trade_date_str else cn_today()
 
@@ -1587,9 +1585,7 @@ async def trigger_minute_sync(
     targeted = repair_symbols is not None or reload_target is not None
     explicit_request = targeted or date_range is not None
     if not _minute_allowed(capset):
-        if explicit_request:
-            raise HTTPException(status_code=403, detail="当前分钟数据源不可用, 请先在设置中配置可用数据源")
-        raise HTTPException(status_code=403, detail="需要 Pro+ 权限")
+        raise HTTPException(status_code=403, detail=capability_hint(Cap.KLINE_MINUTE_BATCH))
     # 分钟K全市场同步是长任务(数据量是日K的 ~240 倍),用更宽松的卡死阈值
     job_id, is_new = job_store.create(long_running=True)
     if not is_new:
@@ -1761,9 +1757,10 @@ async def sync_minute_single(request: Request, body: dict):
     """
     from app.services.preferences import get_minute_sync_days
 
-    symbol = body.get("symbol", "").strip()
-    if not symbol:
+    symbol = body.get("symbol")
+    if not isinstance(symbol, str) or not symbol.strip():
         raise HTTPException(status_code=400, detail="symbol 不能为空")
+    symbol = symbol.strip()
 
     requested_days = body.get("days")
     if requested_days is not None:
@@ -1782,7 +1779,7 @@ async def sync_minute_single(request: Request, body: dict):
         raise HTTPException(status_code=400, detail="指数分钟K不支持落库同步 (指数分钟数据走 /api/index/minute 实时读取)")
 
     if not _minute_allowed(capset):
-        raise HTTPException(status_code=403, detail="需要 Pro+ 权限")
+        raise HTTPException(status_code=403, detail=capability_hint(Cap.KLINE_MINUTE_BATCH))
 
     days = requested_days if requested_days is not None else get_minute_sync_days()
     from app.services.minute_shared_pull import sync_history
@@ -2076,9 +2073,8 @@ async def repair_daily(request: Request):
         repo = request.app.state.repo
         capset = request.app.state.capabilities
 
-        from app.data_providers.capability_set import Cap
         if not capset.has(Cap.KLINE_DAILY_BATCH):
-            raise HTTPException(status_code=403, detail="需要 Pro+ 权限 (batch K-line)")
+            raise HTTPException(status_code=403, detail=capability_hint(Cap.KLINE_DAILY_BATCH))
 
         from app.api.data import invalidate_storage_cache
         from app.services.pipeline_jobs import (

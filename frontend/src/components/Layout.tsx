@@ -504,24 +504,33 @@ export function Layout() {
     refetchInterval: (query) => (query.state.data?.active_id ? 2000 : 15000),
   })
   const isDataSyncing = !!pipelineJobs?.active_id
+  const hasJobList = !!pipelineJobs
+  const latestDataJob = pipelineJobs?.jobs?.[0]
 
-  // 数据同步完成的"瞬时反馈": isDataSyncing 从 true→false 时显示绿色对勾,
-  // 闪烁约 3 秒后自动消失。
+  // 初次加载不重放历史提示。名单失败可能在两次轮询之间发生，按任务 ID 去重。
   const [dataSyncJustDone, setDataSyncJustDone] = useState(false)
-  const prevSyncingRef = useRef(false)
+  const previousSync = useRef<{ active: boolean; id?: string } | null>(null)
   useEffect(() => {
-    // 仅在"刚结束"(true→false)且非首次挂载时触发
-    if (prevSyncingRef.current && !isDataSyncing) {
+    if (!hasJobList) return
+    const previous = previousSync.current
+    previousSync.current = { active: isDataSyncing, id: latestDataJob?.id }
+    if (isDataSyncing || !previous || !latestDataJob) {
+      setDataSyncJustDone(false)
+      return
+    }
+    if (previous.active && latestDataJob.status === 'succeeded') {
       setDataSyncJustDone(true)
       const t = setTimeout(() => setDataSyncJustDone(false), 3000)
-      prevSyncingRef.current = isDataSyncing
       return () => clearTimeout(t)
     }
-    prevSyncingRef.current = isDataSyncing
-  }, [isDataSyncing])
+    setDataSyncJustDone(false)
+    if ((previous.active || previous.id !== latestDataJob.id) && latestDataJob.status === 'failed'
+      && latestDataJob.stage === 'sync_instruments' && latestDataJob.error) {
+      toast(latestDataJob.error, 'error')
+    }
+  }, [hasJobList, isDataSyncing, latestDataJob])
 
   const qc = useQueryClient()
-  const latestDataJob = pipelineJobs?.jobs?.[0]
   const refreshedMinuteJob = useRef<string | null>(null)
   useEffect(() => {
     if (!latestDataJob || !['succeeded', 'failed'].includes(latestDataJob.status)) return
