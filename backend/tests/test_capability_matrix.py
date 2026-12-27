@@ -348,3 +348,51 @@ def test_api_endpoint_full_minute_usable_follows_preference(monkeypatch):
     assert fm["effective"] == "eltdx"
     assert fm["usable"] is True
     assert fm["tf_available"] is False
+
+
+def test_data_providers_routing_payload_resets_instruments_route(tmp_path, monkeypatch):
+    """[评审 2026-12-27 P2] 「恢复默认」「一键套用仅日K源」都要把标的维表重置回默认源。
+
+    保存接口按「只更新收到的字段」落盘 (exclude_none), 因此 7 字段的旧负载会保留
+    旧的维表选源 —— 前端 DEFAULT_ROUTING 必须带上 instruments_data_provider。
+    这里用接口回读断言: 8 字段默认负载 → 维表回 tickflow; 7 字段旧负载 → 保留旧值。
+    """
+    from types import SimpleNamespace
+
+    from app.api import settings as settings_api
+    from app.config import settings as app_settings
+    from app.services import preferences
+
+    monkeypatch.setattr(app_settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings_api, "detect_capabilities", lambda: None)
+    preferences._invalidate_cache()
+    _fake_sources(monkeypatch, [])
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(capabilities=None)))
+
+    # 前置: 维表指向插件/自定义源 (仅维表一项非默认)
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    assert preferences.configured_instruments_data_provider() == "stock_plugin"
+
+    # 1) 恢复默认 / 一键套用仅日K源 → 前端提交 DEFAULT_ROUTING 的 8 个字段
+    result = settings_api.update_data_providers(
+        settings_api.DataProvidersIn(**DEFAULT_CURRENT), request,
+    )
+    assert result["instruments_data_provider"] == "tickflow"
+    assert preferences.configured_instruments_data_provider() == "tickflow"
+
+    # 2) 一键套用只声明 daily 的源 B: 维表不随日K走, 必须回默认源
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    routing = {
+        **{k: "tickflow" for k in DEFAULT_CURRENT},
+        "daily_data_provider": "src_b",
+        "instruments_data_provider": "tickflow",
+    }
+    settings_api.update_data_providers(settings_api.DataProvidersIn(**routing), request)
+    assert preferences.configured_daily_data_provider() == "src_b"
+    assert preferences.configured_instruments_data_provider() == "tickflow"
+
+    # 3) 反例(修复前的 7 字段负载): 缺 instruments_data_provider 时旧维表选源被保留
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    legacy = {k: v for k, v in DEFAULT_CURRENT.items() if k != "instruments_data_provider"}
+    settings_api.update_data_providers(settings_api.DataProvidersIn(**legacy), request)
+    assert preferences.configured_instruments_data_provider() == "stock_plugin"

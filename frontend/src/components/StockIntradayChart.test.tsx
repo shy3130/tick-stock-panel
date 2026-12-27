@@ -9,6 +9,7 @@ const fixture = vi.hoisted(() => ({ data: {
   source: 'local_partial', actual: 1, expected: 243, covered_bars: undefined as number | undefined, asset_type: 'stock',
 } }))
 vi.mock('@tanstack/react-query', () => ({
+  useIsMutating: () => 0,
   useQuery: () => ({ data: fixture.data }), useQueryClient: () => ({}), useMutation: () => ({ mutate: vi.fn(), isPending: false }),
 }))
 vi.mock('./charts/CustomChart', () => ({ CustomIntraday: ({ height, chartNotice, alignedLayout }: any) =>

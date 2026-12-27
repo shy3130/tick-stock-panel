@@ -13,8 +13,10 @@
 """
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
+import httpx
 import polars as pl
 import pytest
 
@@ -22,10 +24,12 @@ from app.services import instrument_sync as isync
 
 PLUGIN_NAME = "stock_plugin"
 BACKUP_NAME = "backup_plugin"
+# 虚构的测试标记: 只用于断言日志脱敏, 不是任何真实凭据。
+LEAK_MARKER = "fake-credential-7d41c9ae"
 
 
 def _plugin_rows(n_sh: int = 3200, n_sz: int = 2000, n_bj: int = 400) -> list[dict]:
-    """覆盖 SH/SZ/BJ 的规律样本: 5600 个唯一有效股票代码。"""
+    """覆盖 SH/SZ(00+30 两段)/BJ 的规律样本: 5600 个唯一有效股票代码。"""
     rows: list[dict] = []
     for i in range(n_sh):
         rows.append({
@@ -33,8 +37,10 @@ def _plugin_rows(n_sh: int = 3200, n_sz: int = 2000, n_bj: int = 400) -> list[di
             "exchange": "SH", "region": "CN", "type": "stock",
         })
     for i in range(n_sz):
+        # 深市必须同时有 00(主板) 与 30(创业板) 两段, 否则完整性校验判残缺
+        prefix = "30" if i >= n_sz * 2 // 3 else "00"
         rows.append({
-            "symbol": f"00{i:04d}.SZ", "name": f"深{i}", "code": f"00{i:04d}",
+            "symbol": f"{prefix}{i:04d}.SZ", "name": f"深{i}", "code": f"{prefix}{i:04d}",
             "exchange": "SZ", "region": "CN", "type": "stock",
         })
     for i in range(n_bj):
@@ -204,3 +210,138 @@ def test_plugin_without_valid_stocks_falls_back_to_tickflow(
     assert plugin_calls == ["stock"]
     assert {exchange for exchange, _ in tf_calls} == {"SH", "SZ", "BJ"}
     assert written == 5600
+
+
+# ---------- 评审 2026-12-27 [P0]: 插件异常文本不得进日志 ----------
+
+
+def _status_error_with_fake_credential() -> httpx.HTTPStatusError:
+    """构造 500 响应的 ``httpx.HTTPStatusError``: URL 与请求头都带虚构测试标记。"""
+    request = httpx.Request(
+        "GET",
+        f"https://quote.example/api/instruments?token={LEAK_MARKER}",
+        headers={"Authorization": f"Bearer {LEAK_MARKER}"},
+    )
+    response = httpx.Response(500, request=request, text=f"<html>{LEAK_MARKER}</html>")
+    try:
+        response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        return exc
+    raise AssertionError("500 响应必须让 raise_for_status() 抛错")  # pragma: no cover
+
+
+def test_plugin_http_failure_log_omits_exception_text(
+    monkeypatch, tmp_path, register_plugin, caplog
+):
+    """[P0] 插件请求失败时日志只留 数据源 + 失败阶段 + 异常类型, 不留异常文本。"""
+    from app.services import preferences
+
+    calls: list = []
+    register_plugin(PLUGIN_NAME, _plugin_provider(calls, error=_status_error_with_fake_credential()))
+    register_plugin(BACKUP_NAME, _plugin_provider([], items=_plugin_rows()))
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    _forbid_tickflow(monkeypatch)
+
+    with caplog.at_level(logging.WARNING, logger="app.services.instrument_sync"):
+        written = isync.sync_instruments(tmp_path / "panel")
+
+    warnings = "\n".join(
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+    )
+    assert LEAK_MARKER not in caplog.text
+    assert LEAK_MARKER not in warnings
+    assert PLUGIN_NAME in warnings           # 数据源
+    assert "get_instruments" in warnings     # 失败阶段
+    assert "HTTPStatusError" in warnings     # 异常类型
+    assert calls == ["stock"]                # 抛错后只尝试一次即回退下一个候选
+    assert written == 5600
+
+
+# ---------- 评审 2026-12-27 [P1]: 深市 30 代码段整体缺失不得覆盖名单 ----------
+
+
+def _rows_with_extra_chinext(n_extra: int = 1000) -> list[dict]:
+    """``_plugin_rows()`` + ``n_extra`` 只唯一 30xxxx.SZ: 共 5600 + n_extra 只。"""
+    rows = _plugin_rows()
+    rows += [
+        {
+            "symbol": f"30{i:04d}.SZ", "name": f"创业{i}", "code": f"30{i:04d}",
+            "exchange": "SZ", "region": "CN", "type": "stock",
+        }
+        for i in range(2000, 2000 + n_extra)
+    ]
+    return rows
+
+
+def _rows_without_chinext() -> list[dict]:
+    """三市都在、但深市只剩 00 段的残缺名单: 5600 只, 缺整个 30(创业板) 代码段。"""
+    return [
+        {
+            "symbol": f"00{i:04d}.SZ", "name": f"深{i}", "code": f"00{i:04d}",
+            "exchange": "SZ", "region": "CN", "type": "stock",
+        }
+        for i in range(2000)
+    ] + [
+        row for row in _plugin_rows(n_sz=0)
+    ]
+
+
+def test_chinext_gap_is_rejected_on_first_sync(
+    monkeypatch, tmp_path, register_plugin, caplog
+):
+    """[P1] 首次同步(无旧表)时深市只有 00 段 → 重试后抛错且不产生维表文件。"""
+    from app.services import preferences
+
+    register_plugin(PLUGIN_NAME, _plugin_provider([], items=_rows_without_chinext()))
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    _forbid_tickflow(monkeypatch)
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
+
+    data_dir = tmp_path / "panel"
+    with pytest.raises(isync.InstrumentSyncError) as failure:
+        isync.sync_instruments(data_dir)
+
+    assert failure.value.can_reuse is False
+    assert "深市" in str(failure.value) and "30" in str(failure.value)
+    assert not (data_dir / "instruments" / "instruments.parquet").exists()
+
+
+def test_chinext_gap_keeps_full_table_after_grown_sync(
+    monkeypatch, tmp_path, register_plugin
+):
+    """[P1] 首轮 6600 只(含 1000 只 30xxxx.SZ) 落盘; 第二轮深市只剩 00 段 5600 只。
+
+    预期: 重试 2 次后抛 ``InstrumentSyncError(can_reuse=True)``, 磁盘仍是 6600 只。
+    """
+    from app.services import preferences
+
+    calls: list = []
+    replies: list[list[dict]] = [_rows_with_extra_chinext(), _rows_without_chinext()]
+
+    def get_instruments(_asset_type: str = "stock"):
+        calls.append(_asset_type)
+        return replies.pop(0) if replies else _rows_without_chinext()
+
+    register_plugin(PLUGIN_NAME, SimpleNamespace(
+        get_instruments=get_instruments, close=lambda: None,
+    ))
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    _forbid_tickflow(monkeypatch)
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
+
+    data_dir = tmp_path / "panel"
+    table = data_dir / "instruments" / "instruments.parquet"
+    assert isync.sync_instruments(data_dir) == 6600
+    before = table.read_bytes()
+
+    with pytest.raises(isync.InstrumentSyncError) as failure:
+        isync.sync_instruments(data_dir)
+
+    assert failure.value.can_reuse is True
+    assert "深市" in str(failure.value) and "30" in str(failure.value)
+    assert calls == ["stock"] * 4  # 首轮 1 次 + 第二轮 1 次 + 2 次重试
+    assert table.read_bytes() == before
+    saved = pl.read_parquet(table)
+    assert saved.height == 6600
+    expected_thirty = sum(1 for row in _rows_with_extra_chinext() if row["symbol"].startswith("30"))
+    assert saved.filter(pl.col("symbol").str.starts_with("30")).height == expected_thirty

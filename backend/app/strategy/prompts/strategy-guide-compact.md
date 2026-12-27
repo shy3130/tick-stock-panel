@@ -175,7 +175,7 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 通用：`symbol`, `date`, `name`
 
-日线涨跌幅 change_pct 为小数（0.04 表示 4%），换手率 turnover_rate 为百分点（5 表示 5%）。change_pct_min/max 参数建议设小数，步长 0.01，标签注明小数。若输入 4 代表 4%，只把参数除以 100 一次。切勿按数值大小猜测单位。
+日线涨跌幅 change_pct 为小数（0.04 表示 4%），换手率 turnover_rate 为百分点（5 表示 5%）。change_pct_min/max 建议声明 `"unit": "ratio"`，步长 0.01，标签可写「涨幅下限（小数，0.03 表示 3%）」，用参数直接比较。若沿用百分数输入（4 代表 4%），只把参数除以 100 一次。切勿按数值大小猜测单位。
 
 价格：`open`, `high`, `low`, `close`, `raw_close`, `raw_high`, `raw_low`, `prev_close`, `change_pct`, `change_amount`, `amount`, `amplitude`
 
@@ -187,7 +187,7 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 动量与波动：`momentum_5d`, `momentum_10d`, `momentum_20d`, `momentum_30d`, `momentum_60d`, `annual_vol_20d`, `high_60d`, `low_60d`
 
-虚拟评分：`ma20_bias = close / ma20 - 1`（仅内存计算）。
+虚拟评分：`ma20_bias = close / ma20 - 1` 仅在内存计算。评分可直接用 `ma20_bias`，日线筛选建议用 `pl.col("close") / pl.col("ma20") - 1`，排除均线为空或非正的行。
 
 涨跌停：`consecutive_limit_ups`, `consecutive_limit_downs`
 

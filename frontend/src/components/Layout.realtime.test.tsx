@@ -355,6 +355,33 @@ it('当前源已不可用时不复用旧可用状态开启', async () => {
   expect(toast).toHaveBeenCalledWith(expect.stringContaining('数据源'), 'error')
 })
 
+it('名单同步失败只提示一次，且不显示成功勾选', async () => {
+  const key = QK.pipelineJobsList(1)
+  const error = '股票名单同步失败，深市（SZ）返回空名单，已重试 2 次。已保留原名单。'
+  const job = { id: 'sync', status: 'failed', stage: 'sync_instruments', error, finished_at: new Date().toISOString() }
+  client.setQueryData(key, { active_id: null, jobs: [{ ...job, id: 'old' }] })
+  await mountGrouped()
+  expect(toast).not.toHaveBeenCalled()
+
+  async function update(active_id: string | null, latest: object) {
+    await act(async () => {
+      client.setQueryData(key, { active_id, jobs: [latest] })
+      await new Promise(r => setTimeout(r, 10))
+    })
+  }
+  await update('sync', { id: 'sync', status: 'running', stage: 'sync_instruments' })
+  await update(null, job)
+  expect(toast).toHaveBeenCalledWith(error, 'error')
+  expect(host.querySelector('[aria-label="同步完成"]')).toBeNull()
+  await update(null, { ...job, duration_s: 5 })
+  expect(toast).toHaveBeenCalledTimes(1)
+  // 快速失败的任务可能在两次轮询之间启动并结束。
+  await update(null, { ...job, id: 'retry' })
+  expect(toast).toHaveBeenCalledTimes(2)
+  await update(null, { ...job, id: 'other', stage: 'done', error: '其他步骤失败' })
+  expect(toast).toHaveBeenCalledTimes(2)
+})
+
 it.each(['succeeded', 'failed'] as const)('离开数据页后, 分钟补拉 %s 仍刷新体检和分钟缓存', async status => {
   vi.mocked(api.pipelineJobs).mockResolvedValue({ active_id: null, jobs: [{
     id: 'repair-job', status, stage: status === 'succeeded' ? 'done' : 'sync_minute', progress: 100,

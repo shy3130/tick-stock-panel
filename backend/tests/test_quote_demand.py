@@ -13,7 +13,7 @@ def market(monkeypatch, tmp_path):
     monkeypatch.setattr(watchlist, "list_symbols", lambda: [
         {"symbol": "000985.SH"}, {"symbol": "159558.SZ"}, {"symbol": "600519.SH"},
     ])
-    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "tickflow"})
     monkeypatch.setattr(preferences, "get_realtime_pull_stock", lambda: True)
     monkeypatch.setattr(preferences, "get_realtime_pull_etf", lambda: False)
     repo = SimpleNamespace(
@@ -32,6 +32,38 @@ def market(monkeypatch, tmp_path):
     )
     monkeypatch.setattr("app.tickflow.client.get_paid_realtime_client", lambda: SimpleNamespace(quotes=quotes))
     return service, quotes, captured
+
+
+def test_switching_realtime_provider_starts_a_new_volume_baseline(market, monkeypatch):
+    service, quotes, _ = market
+    monkeypatch.setattr(service, "_is_continuous_trading", lambda: True)
+    monkeypatch.setattr(service, "_continuous_session_start_ms", lambda: 0)
+    times = iter((1000, 2000, 3000))
+    monkeypatch.setattr(
+        service, "_process_full_market_records",
+        lambda records, **kw: service._update_volume_delta(records, next(times)),
+    )
+    quotes.get_by_universes.return_value = [{"symbol": "600519.SH", "volume": 100}]
+    service._fetch_full_market_quotes()
+
+    volumes = iter((900, 910))
+    provider = SimpleNamespace(get_realtime=lambda: [{"symbol": "600519.SH", "volume": next(volumes)}])
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "custom")
+    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda *_: provider)
+    service._fetch_full_market_quotes()
+    assert service._volume_delta == {}
+    service._fetch_full_market_quotes()
+    assert service._volume_delta == {"600519.SH": (10, None)}
+
+
+def test_zero_price_in_snapshot_is_not_a_full_loss(market):
+    service, quotes, captured = market
+    quotes.get_by_universes.return_value = [{"symbol": "600519.SH", "last_price": 0, "prev_close": 10}]
+    service._fetch_full_market_quotes()
+    row = next(r for r in captured[0][0] if r["symbol"] == "600519.SH")
+    assert row["change_amount"] is None
+    assert row["change_pct"] is None
 
 
 def test_watchlist_indices_and_etfs_join_shared_poll_without_repulling_stock(market):

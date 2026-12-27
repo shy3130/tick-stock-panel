@@ -84,6 +84,16 @@ def test_validate_rejects_sector_scope():
         monitor_rules.validate(_base_price_rule("sector"))
 
 
+@pytest.mark.parametrize("value", [True, float("nan"), float("inf"), float("-inf")])
+def test_monitor_thresholds_must_be_finite_numbers(value):
+    price = _base_price_rule("all")
+    price["conditions"][0]["value"] = value
+    with pytest.raises(ValueError, match="value"):
+        monitor_rules.validate(price)
+    with pytest.raises(ValueError, match="threshold"):
+        monitor_rules.validate(dict(price, type="ladder", threshold=value))
+
+
 def test_validate_accepts_symbols_scope():
     rule = _base_price_rule("symbols")
     rule["symbols"] = ["600000.SH"]

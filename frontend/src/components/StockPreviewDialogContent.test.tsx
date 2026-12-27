@@ -94,11 +94,14 @@ vi.mock('./monitor/RuleEditor', () => ({ RuleEditor: () => <div data-testid="moc
 
 const first = { symbol: '600000.SH', name: '浦发银行' }
 const second = { symbol: '000001.SZ' }
+const today = '2026-11-06'
 let host: HTMLDivElement, root: Root, client: QueryClient
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+  // 预填缓存与组件使用同一时钟，避免回拨时间后刷新定时器溢出。
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(today + 'T04:00:00Z'))
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -190,8 +193,6 @@ async function mockPreferenceSave() {
 
 it('策略详情的日 K 覆盖较早的策略日并延伸到最新，切股和切换标签后分时仍使用策略日', async () => {
   const date = '2025-11-04'
-  const today = '2026-11-06'
-  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(today + 'T04:00:00Z'))
   const render = await setup([], date)
   expect(panel().querySelector('[data-end]')?.getAttribute('data-end')).toBe(today)
   const start = panel().querySelector('[data-end]')!.textContent!.match(/\d{4}-\d{2}-\d{2}/)![0]
@@ -225,8 +226,7 @@ it('策略详情的日 K 覆盖较早的策略日并延伸到最新，切股和�
 })
 
 it('当天策略默认打开当日分时，并可切换 5 日和 10 日', async () => {
-  const date = '2026-11-06'
-  vi.spyOn(Date, 'now').mockReturnValue(Date.parse(date + 'T04:00:00Z'))
+  const date = today
   await setup([], date)
   expect(button('半年').getAttribute('aria-pressed')).toBe('true')
   expect(panel().textContent).toContain(first.symbol + ' 2026-05-06')

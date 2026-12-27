@@ -31,7 +31,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.data_providers.capability_set import Cap
+from app.data_providers.capability_set import Cap, capability_hint
 from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
@@ -205,7 +205,7 @@ class DepthService:
         返回 {"ok": bool, "count": int, "msg": str}
         """
         if not self._has_capability():
-            return {"ok": False, "count": 0, "msg": f"{self._capability_label()} 不可用"}
+            return {"ok": False, "count": 0, "msg": capability_hint(Cap.DEPTH5_BATCH)}
         try:
             self._fetch_and_seal(persist=True)  # 落盘, 刷新页面不丢
             with self._lock:

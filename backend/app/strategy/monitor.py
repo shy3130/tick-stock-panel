@@ -308,7 +308,15 @@ def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) 
         if op == "truth":
             parts.append(pl.col(field).fill_null(False))
         elif op in _OP_BUILDERS:
-            parts.append(_OP_BUILDERS[op](pl.col(field), c["value"]))
+            column, value = pl.col(field), c["value"]
+            is_float = df.get_column(field).dtype.is_float()
+            if is_float and field == "change_pct":
+                # close / prev_close - 1 可能让恰好 3.5% 落在阈值下方几个浮点位。
+                column, value = column.round(12), round(value, 12)
+            condition = _OP_BUILDERS[op](column, value)
+            if is_float:
+                condition = column.is_finite() & condition
+            parts.append(condition)
         else:
             return df.head(0)
     if not parts:
@@ -1572,7 +1580,9 @@ class MonitorRuleEngine:
             return []  # 无差值数据 (首轮/开盘保护/非全市场轮询), 安全降级
 
         metric = rule.get("metric", "volume")
-        if metric == "amount" and "_volume_delta_amount" in scoped.columns:
+        if metric == "amount":
+            if "_volume_delta_amount" not in scoped.columns:
+                return []
             cmp_col, threshold = "_volume_delta_amount", rule.get("threshold_amount", 1e6)
             th_text = f"{threshold / 1e4:,.0f} 万元"
         else:
@@ -1595,7 +1605,7 @@ class MonitorRuleEngine:
                 candidate = candidate.filter(mask)
 
         hit = candidate.filter(
-            pl.col(cmp_col).is_not_null() & (pl.col(cmp_col) >= threshold)
+            pl.col(cmp_col).is_finite() & (pl.col(cmp_col) >= threshold)
         ).sort(cmp_col, descending=True)
         if hit.is_empty():
             return []
@@ -1670,7 +1680,7 @@ class MonitorRuleEngine:
         命中条件: 封单比较值 <= threshold (且封单 > 0, 排除无 depth 数据的股票)。
         涨停(direction=up) → 炸板预警; 跌停(direction=down) → 翘板预警。
         """
-        if "_sealed_vol" not in scoped.columns:
+        if "_sealed_vol" not in scoped.columns or "_sealed_direction" not in scoped.columns:
             return []  # 无封单数据 (depth 未拉取), 安全降级
 
         metric = rule.get("metric", "sealed_vol")
@@ -1679,20 +1689,22 @@ class MonitorRuleEngine:
         cooldown = rule.get("cooldown_seconds", 600)
         severity = rule.get("severity", "warn")
 
-        # 比较值: sealed_vol 直接用 (手), sealed_amount = 手 × 100股 × close
+        # 封单金额按原价计算。老快照可能只有 close。
+        price_col = "raw_close" if "raw_close" in scoped.columns else "close"
+        vol = pl.col("_sealed_vol")
         if metric == "sealed_amount":
-            cmp_expr = pl.col("_sealed_vol") * 100 * pl.col("close")
+            cmp_expr = vol * 100 * pl.col(price_col)
             unit = "元"
         else:
-            cmp_expr = pl.col("_sealed_vol")
+            cmp_expr = vol
             unit = "手"
 
-        # 命中: 封单 > 0 (有数据) 且 比较值 <= 阈值
-        hit = scoped.filter(
-            pl.col("_sealed_vol").is_not_null()
-            & (pl.col("_sealed_vol") > 0)
-            & (cmp_expr <= threshold)
-        )
+        # 盘口与行情独立更新。最新报价已开板时不沿用上一轮的封单。
+        mask = (pl.col("_sealed_direction") == direction) & (cmp_expr > 0) & (cmp_expr <= threshold)
+        limit = f"signal_limit_{direction}"
+        if limit in scoped.columns:
+            mask &= pl.col(limit).fill_null(False)
+        hit = scoped.filter(mask)
         if hit.is_empty():
             return []
 
@@ -1707,7 +1719,7 @@ class MonitorRuleEngine:
             self._last_fire[key] = now
 
             name = row.get("name") or self._name_map.get(sym) or sym
-            price = row.get("close")
+            price = row.get(price_col)
             pct = row.get("change_pct")
             sealed_vol = row.get("_sealed_vol")
             # 预警封单值 (展示用)

@@ -666,5 +666,7 @@ def base_tier_name() -> str:
 
     供 client 层判断"是否走 free-api 服务器"(none/free → free 服务器)。
     """
-    label = tier_label()
+    label = (tier_label() or "").strip()
+    if not label:
+        return "none"
     return label.split()[0].split("+")[0].strip().lower()

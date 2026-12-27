@@ -4,25 +4,42 @@
 获取全量标的元数据，flatten ext 字段，写入 instruments.parquet。
 
 Starter+ 盘后可用 quotes.get(universes) 顺便补充 name。
+
+取数路径两条(互相独立, 由「标的维表数据源」偏好 ``instruments_data_provider`` 决定):
+- 显式选择了声明 ``instruments`` 数据集的可用插件 / 声明式 YAML 源(或偏好沿用日 K 源):
+  逐个候选源拉取全量快照(见 ``_instrument_source_candidates``), 抛错/空响应/无有效股票
+  继续下一个候选;
+- 显式选 TickFlow(或候选源全部落空): 走 TickFlow 直连, 三市分别请求并各自重试。
+
+两条路径最后都过同一道完整性门禁(唯一有效股票代码下限 + 三市覆盖 + 深市 00/30
+分段校验), 不达标重试, 重试耗尽抛 ``InstrumentSyncError`` 且绝不覆盖既有维表。
 """
 from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable, Iterable
+from functools import partial
 from pathlib import Path
+from time import sleep
 
 import polars as pl
 
 from app.market_time import cn_today
 from app.services.fs_utils import atomic_write_parquet
 from app.tickflow import client as tf_client
-from app.tickflow.client import get_client
+from app.tickflow.client import get_single_attempt_client as get_client
 
 logger = logging.getLogger(__name__)
 
-_EXCHANGES = ["SH", "SZ", "BJ"]
+# 交易所 → 中文名: 覆盖校验、错误文案与日志共用同一份口径
+_EXCHANGES = {"SH": "沪市", "SZ": "深市", "BJ": "北交所"}
 # 完整性要求覆盖的交易所 (缺任一即视为上游部分失败)
-_REQUIRED_EXCHANGES = ("SH", "SZ", "BJ")
+_REQUIRED_EXCHANGES = tuple(_EXCHANGES)
+# 深市必须同时覆盖的两个代码段: 只剩 00 段说明 30(创业板)整体丢了
+_SZ_RANGES = {"00", "30"}
+# 失败重试间隔(秒): 共 len(_RETRY_DELAYS) 次重试
+_RETRY_DELAYS = (1, 2)
 # 全市场唯一有效股票代码数下限: 上游部分失败时(如 2826/5584)拒绝写盘保护既有维表
 _MIN_VALID_ROWS = 3000
 # 涨跌停价的交易日字段: 只有带日期且等于目标交易日的限价才算当日权威价
@@ -32,6 +49,22 @@ _LIMIT_DATE_FIELDS = ("limit_date", "trade_date", "date")
 _SUFFIX_SYMBOL_RE = re.compile(r"^(\d{6})[-_.]?(SH|SZ|BJ)$")
 _PREFIX_SYMBOL_RE = re.compile(r"^(SH|SZ|BJ)[-_.]?(\d{6})$")
 _BARE_CODE_RE = re.compile(r"^\d{6}$")
+
+
+class InstrumentSyncError(RuntimeError):
+    """名单更新失败。只有原表仍覆盖三市时，盘后任务才能沿用原表。"""
+
+    def __init__(self, reason: str, *, can_reuse: bool) -> None:
+        self.can_reuse = can_reuse
+        action = "已保留原名单" if can_reuse else "本次未写入，本地暂无完整名单"
+        super().__init__(
+            f"股票名单同步失败，{reason}。{action}。请在数据页点击「立即同步」重试。"
+        )
+
+
+def _market_names(markets: Iterable[str]) -> str:
+    """把交易所代码翻成「沪市（SH）」这种带代码的文案, 便于用户与日志对照。"""
+    return "、".join(f"{_EXCHANGES[ex]}（{ex}）" for ex in markets)
 
 
 def _normalize_symbol(raw: object, exchange: object = None) -> str:
@@ -185,41 +218,6 @@ def _instrument_source_candidates() -> list[str]:
     return declaring
 
 
-def _fetch_instruments_via_provider() -> list[dict] | None:
-    """按候选顺序拉标的维表, 返回 flatten 行列表; 全部未命中返回 None(走 tickflow)。
-
-    首个候选抛错、返回空行、或没有任何有效股票时继续下一个 —— 空响应不能被当成
-    「这个源就是空的」而提前终止。插件路径同样经 ``get_provider`` (ManagedProvider
-    代理): 代理属性抛错 / 不可用插件的 ``_UnavailableProvider`` 抛
-    ``ProviderRequestError`` 都会被下面的 try/except 捕获并回退到下一候选。
-    """
-    from app.data_providers import custom as custom_sources
-
-    for name in _instrument_source_candidates():
-        try:
-            provider = custom_sources.get_provider(name)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("维表候选源 %s 取 provider 失败: %s", name, e)
-            continue
-        if not hasattr(provider, "get_instruments"):
-            continue
-        try:
-            items = provider.get_instruments("stock") or []
-        except Exception as e:  # noqa: BLE001
-            logger.warning("provider %s get_instruments 失败: %s", name, e)
-            continue
-        rows = _flatten_instruments(items, limit_date=cn_today().isoformat())
-        # 只有 ETF/指数的源不算命中: 与完整性校验同一「有效股票」口径;
-        # 顺手归一 symbol 并合并重复行, 让日志里的股票数与最终落库量一致。
-        valid = _unique_instrument_rows(rows)
-        if not valid:
-            logger.warning("provider %s 维表为空或无有效股票, 尝试下一个源", name)
-            continue
-        logger.info("instruments via %s: %d unique stocks", name, len(valid))
-        return valid
-    return None
-
-
 def _unique_instrument_rows(rows: list[dict], *, log: bool = True) -> list[dict]:
     """筛出有效股票行 → 归一化 symbol → 同一代码只保留一条(确定性)。
 
@@ -259,70 +257,218 @@ def _unique_instrument_rows(rows: list[dict], *, log: bool = True) -> list[dict]
     return list(best.values())
 
 
-def _coverage_error(rows: list[dict], *, log: bool = True) -> str | None:
-    """完整性校验: 唯一有效股票代码数 + 交易所覆盖。返回拒绝原因, 通过则 None。
+def _fetch_instruments_via_provider() -> list[dict] | None:
+    """按候选顺序拉标的维表, 返回 flatten+归一+去重行; 全部未命中返回 None(走 tickflow)。
+
+    首个候选抛错、返回空行、或没有任何有效股票时继续下一个 —— 空响应不能被当成
+    「这个源就是空的」而提前终止。插件路径同样经 ``get_provider`` (ManagedProvider
+    代理): 代理属性抛错 / 不可用插件的 ``_UnavailableProvider`` 抛
+    ``ProviderRequestError`` 都会被下面的 try/except 捕获并回退到下一候选。
+
+    日志只记录「源名 + 失败阶段 + 异常类型」: 第三方异常文本可能带请求 URL 与
+    凭据 (评审 2026-12-27 P0), 绝不格式化异常对象。
+    """
+    from app.data_providers import custom as custom_sources
+
+    for name in _instrument_source_candidates():
+        try:
+            provider = custom_sources.get_provider(name)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "维表候选源 %s 取 provider 失败(阶段=get_provider, 异常类型=%s), 尝试下一个源",
+                name, type(exc).__name__,
+            )
+            continue
+        if not hasattr(provider, "get_instruments"):
+            continue
+        try:
+            items = provider.get_instruments("stock") or []
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "维表候选源 %s 获取失败(阶段=get_instruments, 异常类型=%s), 尝试下一个源",
+                name, type(exc).__name__,
+            )
+            continue
+        rows = _flatten_instruments(items, limit_date=cn_today().isoformat())
+        # 只有 ETF/指数的源不算命中: 与完整性校验同一「有效股票」口径;
+        # 顺手归一 symbol 并合并重复行, 让日志里的股票数与最终落库量一致。
+        valid = _unique_instrument_rows(rows)
+        if not valid:
+            logger.warning(
+                "维表候选源 %s 返回空或无有效股票(阶段=get_instruments, 样本行数=%d), 尝试下一个源",
+                name, len(items),
+            )
+            continue
+        logger.info("instruments via %s: %d unique stocks", name, len(valid))
+        return valid
+    return None
+
+
+def _symbol_coverage_error(
+    symbols: Iterable[str | None], expected: tuple[str, ...] = _REQUIRED_EXCHANGES
+) -> str | None:
+    """逐代码校验: 代码/市场合法、无重复、覆盖 ``expected`` 各市场及深市 00/30 分段。
+
+    返回拒绝原因, 通过则 None。主线口径的「名单完整性」检查 —— 空响应、部分失败、
+    只覆盖深市一个代码段的残缺名单都在这里被拦下。
+    """
+    markets: set[str] = set()
+    sz_ranges: set[str] = set()
+    seen: set[str] = set()
+    for symbol in symbols:
+        code, _, market = (symbol or "").rpartition(".")
+        if market not in expected or len(code) != 6 or not code.isascii() or not code.isdigit():
+            return f"{_market_names(expected)}股票代码或市场异常"
+        if symbol in seen:
+            return f"{_market_names([market])}股票代码重复"
+        seen.add(symbol)
+        markets.add(market)
+        if market == "SZ":
+            sz_ranges.add(code[:2])
+    missing = [ex for ex in expected if ex not in markets]
+    if missing:
+        return f"缺少{_market_names(missing)}数据"
+    if "SZ" in expected and (missing_ranges := _SZ_RANGES - sz_ranges):
+        return f"缺少深市（SZ）{'、'.join(sorted(missing_ranges))}代码段"
+    return None
+
+
+def _coverage_error(
+    rows: list[dict], expected: tuple[str, ...] | None = None, *, log: bool = True
+) -> str | None:
+    """整表完整性校验: 归一化唯一有效股票代码数下限 + 三市覆盖 + 深市分段校验。
 
     必须按「归一化后的唯一代码」统计: 旧实现只数行数, 候选源返回 3 只股票重复
-    1000 遍(3000 行)就能通过 3000 行下限, 写完的维表只剩 3 个代码。去重后仍要求
-    SH/SZ/BJ 全覆盖 —— 行数够但整个交易所缺失的残缺响应同样视为上游部分失败。
+    1000 遍(3000 行)就能通过下限, 写完的维表只剩 3 个代码。去重后再叠主线口径的
+    结构校验 —— 行数够但整个交易所缺失、或深市只剩 00 段的残缺响应同样视为
+    上游部分失败 (评审 2026-12-27 P1)。
     """
+    scope = _REQUIRED_EXCHANGES if expected is None else expected
     valid = _unique_instrument_rows(rows, log=log)
     if len(valid) < _MIN_VALID_ROWS:
         return f"唯一有效股票代码 {len(valid)} 个 < {_MIN_VALID_ROWS}"
-    # 交易所取归一后 symbol 的后缀: symbol 与 exchange 字段不一致时以符号为准。
-    present = {r["symbol"].rpartition(".")[2] for r in valid}
-    missing = [ex for ex in _REQUIRED_EXCHANGES if ex not in present]
-    if missing:
-        return f"缺少整个交易所: {'/'.join(missing)} (共 {len(valid)} 个唯一代码)"
-    return None
+    return _symbol_coverage_error((row["symbol"] for row in valid), scope)
+
+
+def _can_reuse(path: Path) -> bool:
+    """原表是否覆盖三市且含深市 00/30 两段 —— 只有这种旧名单才允许沿用。
+
+    只走主线结构口径(不套全市场行数下限): 已在本地、此前被接受过的名单, 只要三市
+    与深市两段齐全就能继续用于全市场任务。
+    """
+    if not path.is_file():
+        return False
+    try:
+        symbols = pl.read_parquet(path, columns=["symbol"], glob=False)["symbol"].to_list()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("原股票名单无法读取: %s", type(exc).__name__)
+        return False
+    return _symbol_coverage_error(
+        (str(symbol) if symbol is not None else None for symbol in symbols),
+        _REQUIRED_EXCHANGES,
+    ) is None
+
+
+def _fetch_provider_snapshot(path: Path) -> list[dict] | None:
+    """插件/声明式候选源快照: 整表完整才返回, 不完整重试 ``_RETRY_DELAYS`` 次后抛错。
+
+    候选源一次返回全量, 不能拼接不同轮次的残缺名单, 所以重试的是「整份快照」。
+    返回 None 表示没有可用候选源(显式选 TickFlow, 或候选全部抛错/空/无效), 由调用方
+    回退 TickFlow 直连。
+    """
+    reason = ""
+    for attempt, delay in enumerate((0, *_RETRY_DELAYS), start=1):
+        if delay:
+            sleep(delay)
+        rows = _fetch_instruments_via_provider()
+        if rows is None:
+            return None
+        reason = _coverage_error(rows, log=False) or ""
+        if not reason:
+            return rows
+        logger.warning("股票名单第 %d 次同步未完成: %s", attempt, reason)
+    raise InstrumentSyncError(
+        f"{reason}，已重试 {len(_RETRY_DELAYS)} 次", can_reuse=_can_reuse(path),
+    )
+
+
+def _fetch_tickflow_snapshot(path: Path) -> list[dict]:
+    """TickFlow 直连: 三市分别拉取, 只重试失败的市场; 重试耗尽抛 InstrumentSyncError。
+
+    免费接口的限价来自历史行情, 不能盖上同步日期当作当日权威价, 故只有 api_key 档
+    才收取限价字段。
+    """
+    tf = get_client()
+    current_limits = tf_client.current_mode() == "api_key"
+    limit_date = cn_today().isoformat()
+    requests: dict[tuple[str, ...], Callable[[], list[dict]]] = {
+        (ex,): partial(tf.exchanges.get_instruments, ex, instrument_type="stock")
+        for ex in _EXCHANGES
+    }
+    complete: dict[tuple[str, ...], list[dict]] = {}
+    summary = ""
+    for attempt, delay in enumerate((0, *_RETRY_DELAYS), start=1):
+        if delay:
+            sleep(delay)
+        failures: list[str] = []
+        for expected, fetch in requests.items():
+            if expected in complete:
+                continue
+            try:
+                rows = _flatten_instruments(
+                    fetch() or [], current_limits=current_limits, limit_date=limit_date
+                )
+                reason = _symbol_coverage_error(
+                    (_normalize_symbol(row.get("symbol"), row.get("exchange")) for row in rows),
+                    expected,
+                )
+                if reason is None:
+                    complete[expected] = rows
+                    logger.info("instruments %s: %d stocks", "/".join(expected), len(rows))
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                reason = f"{_market_names(expected)}拉取失败"
+                # 第三方异常可能包含 URL 和凭证，只记录异常类型。
+                logger.warning("get_instruments(%s): %s", "/".join(expected), type(exc).__name__)
+            failures.append(reason)
+        if not failures:
+            return [row for key in requests for row in complete[key]]
+        summary = "，".join(failures)
+        logger.warning("股票名单第 %d 次同步未完成: %s", attempt, summary)
+    raise InstrumentSyncError(
+        f"{summary}，已重试 {len(_RETRY_DELAYS)} 次", can_reuse=_can_reuse(path),
+    )
+
+
+def _fetch_complete_snapshot(path: Path) -> list[dict]:
+    """一次完整名单快照: 自定义/插件候选源优先, 全部落空回退 TickFlow 直连。"""
+    snapshot = _fetch_provider_snapshot(path)
+    if snapshot is not None:
+        return snapshot
+    return _fetch_tickflow_snapshot(path)
 
 
 def sync_instruments(data_dir: Path) -> int:
     """全量同步标的维表 → data/instruments/instruments.parquet。
 
-    返回写入的行数(唯一有效股票代码数); 完整性校验不通过时返回 0 且不动原文件。
+    返回写入的行数(唯一有效股票代码数)。上游部分失败或完整性不达标时抛
+    ``InstrumentSyncError`` 且不改原文件; ``can_reuse`` 标明既有名单能否沿用。
     """
-    all_rows = _fetch_instruments_via_provider()
-    if all_rows is None:
-        # 未命中自定义源 → 走 tickflow 直连
-        tf = get_client()
-        # 免费接口的限价来自历史行情，不能盖上同步日期当作当日权威价。
-        current_limits = tf_client.current_mode() == "api_key"
-        limit_date = cn_today().isoformat()
-        all_rows = []
-        for ex in _EXCHANGES:
-            try:
-                items = tf.exchanges.get_instruments(ex, instrument_type="stock")
-                if items:
-                    all_rows.extend(
-                        _flatten_instruments(
-                            items, current_limits=current_limits, limit_date=limit_date
-                        )
-                    )
-                    logger.info("instruments %s: %d stocks", ex, len(items))
-            except Exception as e:
-                logger.warning("get_instruments(%s) failed: %s", ex, e)
-
-    if not all_rows:
-        return 0
+    out = data_dir / "instruments" / "instruments.parquet"
+    all_rows = _fetch_complete_snapshot(out)
+    # 统一 flatten 一次: 插件/声明式源返回的行形态各异(平铺或 ext 嵌套), 落盘列必须
+    # 固定 —— 股本列即使全空也要存在, 才能被 _preserve_instrument_fields 逐行补全。
     # 归一 + 去重后才拿去做完整性校验与写盘: 重复行不能凑数通过下限, 写出的
     # symbol 也保证唯一(维表是 symbol 关联键)。
-    rows = _unique_instrument_rows(all_rows)
-    # 完整性校验(fail-closed): 上游部分失败时残缺维表会污染全库
-    # (2026-12-01 实测 2826/5584 行写盘)。按唯一有效股票代码数与交易所覆盖判断 ——
-    # 只看总行数会放过「重复行凑数」与「行数够但整个交易所缺失」两类残缺响应。
-    coverage_error = _coverage_error(rows, log=False)
-    if coverage_error:
-        logger.error(
-            "instruments 同步结果异常(%s), 疑似上游部分失败 —— "
-            "拒绝写盘以保护既有维表, 请排查数据源后重试", coverage_error)
-        return 0
+    rows = _unique_instrument_rows(_flatten_instruments(all_rows), log=False)
+    reason = _coverage_error(rows, log=False)
+    if reason:
+        raise InstrumentSyncError(reason, can_reuse=_can_reuse(out))
 
     df = pl.DataFrame(rows)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
-    out = data_dir / "instruments" / "instruments.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_parquet(df, out)
 
@@ -362,8 +508,8 @@ def _preserve_instrument_fields(df: pl.DataFrame, data_dir: Path) -> pl.DataFram
         return df
     try:
         existing = pl.read_parquet(path, glob=False)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("instruments 历史维表读取失败, 无法补全股本字段: %s", e)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("instruments 历史维表读取失败, 无法补全股本字段: %s", type(exc).__name__)
         return df
     if "symbol" not in existing.columns:
         return df
@@ -371,7 +517,9 @@ def _preserve_instrument_fields(df: pl.DataFrame, data_dir: Path) -> pl.DataFram
     keep = ["symbol", *[c for c in available if c in existing.columns]]
     if len(keep) <= 1:
         return df
-    merged = df.join(existing.select(keep), on="symbol", how="left", suffix="_prev")
+    # 手工补录可能与旧行重复，不能在补齐字段时把新名单扩成多行。
+    previous = existing.select(keep).unique("symbol", keep="last")
+    merged = df.join(previous, on="symbol", how="left", suffix="_prev")
     filled: list[str] = []
     for col in keep[1:]:
         prev = f"{col}_prev"

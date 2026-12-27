@@ -148,7 +148,11 @@ def _full_market_instruments() -> list[dict]:
     ]
     rows += [
         {"symbol": f"00{i:04d}.SZ", "name": f"深{i}", "exchange": "SZ", "type": "stock"}
-        for i in range(1000)
+        for i in range(600)
+    ]
+    rows += [
+        {"symbol": f"30{i:04d}.SZ", "name": f"创{i}", "exchange": "SZ", "type": "stock"}
+        for i in range(400)
     ]
     rows += [
         {"symbol": f"83{i:04d}.BJ", "name": f"京{i}", "exchange": "BJ", "type": "stock"}

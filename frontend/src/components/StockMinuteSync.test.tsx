@@ -95,6 +95,38 @@ it.each([
   expect(api.klineMinuteBatch).toHaveBeenCalledTimes(2)
 })
 
+it.each(['single', 'multi'])('%s 切股后补齐状态和缓存刷新只属于原请求', async mode => {
+  const other = '510300.SH'
+  const invalidate = vi.spyOn(client, 'invalidateQueries')
+  vi.mocked(api.klineMinuteRange).mockImplementation(async symbol => ({
+    symbol, asset_type: 'etf', requested_days: 1, source: 'local',
+    sessions: symbol === other ? [{ date: DAY, prev_close: 0.75, rows: bars }] : [],
+  }))
+  const render = async (symbol: string) => {
+    await act(async () => root.render(<QueryClientProvider client={client}>
+      {mode === 'single' ? <StockIntradayChart symbol={symbol} date={DAY} /> : <StockMultiDayIntradayChart symbol={symbol} days={1} />}
+    </QueryClientProvider>))
+    await tick()
+  }
+
+  await render(SYMBOL)
+  if (mode === 'single') await act(async () => host.querySelector('button')!.click())
+  await tick()
+  expect(api.syncMinuteSingle).toHaveBeenCalledOnce()
+  await render(other)
+  expect.soft(host.textContent).not.toMatch(/正在补齐|正在获取/)
+  await render(SYMBOL)
+  expect.soft(host.textContent).toMatch(/正在补齐|正在获取/)
+  expect(api.syncMinuteSingle).toHaveBeenCalledOnce()
+  await render(other)
+  await act(async () => completeSync())
+  await tick()
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['kline-minute', SYMBOL] })
+  expect(invalidate).toHaveBeenCalledWith({ queryKey: ['kline-minute-range', SYMBOL] })
+  expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ['kline-minute', other] })
+  expect(api.syncMinuteSingle).toHaveBeenCalledOnce()
+})
+
 it('reloads only the strategy day when historical minutes are missing', async () => {
   vi.setSystemTime(new Date('2026-11-06T04:00:00Z'))
   vi.mocked(api.klineMinute).mockResolvedValue({
