@@ -8,7 +8,7 @@ from pathlib import Path
 
 import polars as pl
 
-from app.parquet import ENRICHED_STORAGE_SCHEMA, scan_enriched_parquet
+from app.parquet import ENRICHED_STORAGE_SCHEMA, partition_parquet_files, scan_enriched_parquet
 from app.polars_guard import guarded_collect
 from app.repository.storage import daily_dirname
 
@@ -16,6 +16,25 @@ logger = logging.getLogger(__name__)
 
 
 class DailyQueryMixin:
+    def get_daily_quote_stamps(self, asset_type: str, day: date) -> dict[str, int | None]:
+        """只读取指定日期的原始分区，冷启动保护已归档证券及其最近时点。"""
+        directory = self.store.data_dir / daily_dirname(asset_type) / f"date={day}"
+        result: dict[str, int | None] = {}
+        for path in partition_parquet_files(directory):
+            scan = pl.scan_parquet(path, glob=False)
+            schema = scan.collect_schema()
+            if "symbol" not in schema:
+                continue
+            stamp = (pl.col("quote_ts").cast(pl.Int64, strict=False)
+                     if "quote_ts" in schema and schema["quote_ts"] != pl.Boolean
+                     else pl.lit(None, dtype=pl.Int64))
+            rows = guarded_collect(scan.select("symbol", stamp.alias("quote_ts")), priority="background")
+            for symbol, seen in rows.iter_rows():
+                previous = result.get(symbol)
+                if previous is None or (seen is not None and seen > previous):
+                    result[symbol] = seen
+        return result
+
     def get_daily(
         self,
         symbol: str,

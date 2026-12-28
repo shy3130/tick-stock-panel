@@ -1,0 +1,246 @@
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import polars as pl
+import pytest
+
+from app.api.intraday import index_quotes
+from app.data_providers import custom
+from app.data_providers.custom.managed import ManagedProvider
+from app.market_time import CN_TZ
+from app.repository import DataStore, KlineRepository
+from app.services import preferences
+from app.services import quote_service as mod
+
+NOW = datetime(2026, 1, 5, 11, 30, tzinfo=CN_TZ)
+STAMP = int(NOW.timestamp() * 1000)
+DAY = NOW.date()
+INDEX, INDEX_2, STOCK, OTHER, ETF = "000001.SH", "399001.SZ", "600000.SH", "600036.SH", "510300.SH"
+
+
+def row(symbol, price=10.0, stamp=STAMP):
+    return {"symbol": symbol, "timestamp": stamp, "last_price": price,
+            "prev_close": 9.0, "open": 10.0, "high": 12.0, "low": 7.0,
+            "volume": 100.0, "amount": 1000.0}
+
+
+def plugin(stocks, indices=None):
+    item = SimpleNamespace(get_realtime=Mock(return_value=stocks), close=Mock())
+    if indices != "absent":
+        item.get_realtime_indices = Mock(return_value=indices)
+    return item
+
+
+@pytest.fixture
+def market(monkeypatch, tmp_path):
+    active, prefs_version, now, tick = ["a"], [0], [NOW], [0]
+    a = plugin([row(STOCK)], [row(INDEX, 9.0), row(INDEX_2, 9.0)])
+    b = plugin([row(OTHER, stamp=STAMP + 5000)], [row(INDEX, 12.0, STAMP + 5000)])
+    providers = {"a": a, "b": b}
+    monkeypatch.setattr(preferences, "load", lambda: {})
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: active[0])
+    monkeypatch.setattr(preferences, "data_source_stamp", lambda: (prefs_version[0],))
+    monkeypatch.setattr(mod, "cn_now", lambda: now[0])
+    monkeypatch.setattr(mod, "cn_today", lambda: now[0].date())
+    monkeypatch.setattr(mod.QuoteService, "realtime_mode", lambda self: "full_market")
+    monkeypatch.setattr("app.services.watchlist.list_symbols", lambda: [])
+    monkeypatch.setattr("app.config.settings.data_dir", tmp_path)
+    monkeypatch.setattr(mod, "_persist_last_fetch", Mock())
+    monkeypatch.setattr(mod, "time", SimpleNamespace(
+        time_ns=lambda: STAMP * 1_000_000, perf_counter=lambda: 400.0 + tick[0],
+        monotonic=lambda: 400.0 + tick[0], time=lambda: (now[0] + timedelta(seconds=tick[0])).timestamp(),
+    ))
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr(custom, "get_provider", providers.__getitem__)
+    service = mod.QuoteService()
+    repo = KlineRepository(DataStore(tmp_path))
+    service.set_repo(repo)
+    service._flush_live_enriched = Mock()
+    service._evaluate_monitors = Mock()
+    return SimpleNamespace(service=service, repo=repo, active=active, prefs_version=prefs_version,
+                           now=now, tick=tick, providers=providers, a=a, b=b)
+
+
+def api(market, symbols=None, *, with_daily=False):
+    state = SimpleNamespace(quote_service=market.service)
+    if with_daily:
+        state.repo = market.repo
+    return index_quotes(SimpleNamespace(app=SimpleNamespace(state=state)), symbols)
+
+
+def shown(market):
+    return [(item["symbol"], item["last_price"]) for item in api(market)["rows"]]
+
+
+def disk(market, asset="index", day=DAY):
+    folder = {"index": "kline_index_daily", "stock": "kline_daily"}[asset]
+    path = market.repo.store.data_dir / folder / f"date={day}" / "part.parquet"
+    data = pl.read_parquet(path).select("symbol", "close", "quote_ts").rows()
+    return {symbol: (price, stamp) for symbol, price, stamp in data}
+
+
+@pytest.mark.parametrize("outcome", ["absent", "none", "empty", "partial"])
+def test_new_route_never_reuses_old_index_rows_or_counts(market, outcome):
+    s = market.service
+    s._fetch_quotes()
+    market.repo.refresh_index_views()
+    assert s.status()["index_symbol_count"] == 2 and shown(market) == [(INDEX, 9.0), (INDEX_2, 9.0)]
+
+    market.active[0] = "b"  # Keep the generic prefs stamp constant to exercise the source itself.
+    assert s.get_index_quotes().is_empty()
+    assert s.status()["index_symbol_count"] == 0
+    fallback = api(market, INDEX_2, with_daily=True)
+    assert fallback["source"] == "index_daily"
+    assert [(item["symbol"], item["last_price"]) for item in fallback["rows"]] == [(INDEX_2, 9.0)]
+    if outcome == "absent":
+        del market.b.get_realtime_indices
+    elif outcome in {"none", "empty"}:
+        market.b.get_realtime_indices.return_value = None if outcome == "none" else []
+    market.tick[0] = 1  # Within the old route's short fetch dedupe window.
+    s._fetch_quotes()
+    market.b.get_realtime.assert_called_once()
+    assert shown(market) == ([(INDEX, 12.0)] if outcome == "partial" else [])
+    assert s.status()["index_symbol_count"] == (1 if outcome == "partial" else 0)
+    assert disk(market)[INDEX_2] == (9.0, STAMP)
+
+
+def test_same_route_soft_failure_retains_rows_without_inheriting_generic_config_stamp(market):
+    s = market.service
+    s._fetch_quotes()
+    market.prefs_version[0] += 1
+    market.tick[0] = 5
+    market.a.get_realtime_indices.return_value = None
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 9.0), (INDEX_2, 9.0)]
+    assert s.status()["index_symbol_count"] == 2
+
+
+def test_live_watermark_is_per_source_and_archive_still_does_not_regress(market):
+    s = market.service
+    s._fetch_quotes()
+    market.active[0] = "b"
+    market.tick[0] = 5
+    market.b.get_realtime_indices.return_value = [row(INDEX, 12.0, STAMP - 1000)]
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 12.0)]
+    assert disk(market)[INDEX] == (9.0, STAMP)
+    assert disk(market)[INDEX_2] == (9.0, STAMP)
+
+    market.tick[0] = 10
+    market.b.get_realtime_indices.return_value = [row(INDEX, 7.0, STAMP - 1001)]
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 12.0)]
+    market.active[0] = "a"
+    market.tick[0] = 15
+    market.a.get_realtime_indices.return_value = [row(INDEX, 8.0, STAMP - 1)]
+    s._fetch_quotes()
+    assert shown(market) == []
+    assert disk(market)[INDEX] == (9.0, STAMP)
+
+
+def test_cross_source_and_day_scope_are_both_required(market):
+    s = market.service
+    s._fetch_quotes()
+    market.active[0] = "b"
+    market.tick[0] = 5
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 12.0)]
+    market.now[0] += timedelta(days=1)
+    market.tick[0] = 6
+    assert shown(market) == []
+    assert s.status()["index_symbol_count"] == 0
+    new_stamp = STAMP + 86_400_000
+    market.b.get_realtime_indices.return_value = [row(INDEX_2, 14.0, new_stamp)]
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX_2, 14.0)]
+    assert disk(market, day=market.now[0].date()) == {INDEX_2: (14.0, new_stamp)}
+
+
+def test_inflight_switch_without_prefs_stamp_change_discards_old_round(market):
+    s = market.service
+    s._fetch_quotes()
+    market.tick[0] = 5
+
+    def switch(_symbols):
+        market.active[0] = "b"
+        return [row(INDEX, 13.0, STAMP + 5000)]
+
+    market.a.get_realtime.return_value = [row(OTHER, stamp=STAMP + 5000)]
+    market.a.get_realtime_indices.side_effect = switch
+    assert not s._fetch_quotes()
+    assert shown(market) == []
+    assert disk(market) == {INDEX: (9.0, STAMP), INDEX_2: (9.0, STAMP)}
+    assert disk(market, "stock") == {STOCK: (10.0, STAMP)}
+
+
+def test_same_name_managed_adapter_replacement_is_new_source(market):
+    s = market.service
+    wrapper = ManagedProvider(market.a)
+    market.providers["a"] = wrapper
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 9.0), (INDEX_2, 9.0)]
+    wrapper.replace(market.b)
+    market.tick[0] = 1
+    assert shown(market) == []
+    assert s.status()["index_symbol_count"] == 0
+    market.b.get_realtime_indices.return_value = [row(INDEX, 12.0, STAMP - 1)]
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX, 12.0)]
+    assert disk(market)[INDEX] == (9.0, STAMP)
+
+
+def test_same_name_adapter_replaced_mid_round_never_tags_mixed_rows_as_new(market):
+    s = market.service
+    wrapper = ManagedProvider(market.a)
+    market.providers["a"] = wrapper
+    s._fetch_quotes()
+    market.tick[0] = 5
+
+    def swap():
+        wrapper.replace(market.b)
+        return [row(OTHER, stamp=STAMP + 5000)]
+
+    market.a.get_realtime.side_effect = swap
+    assert not s._fetch_quotes()
+    assert shown(market) == []
+    assert disk(market) == {INDEX: (9.0, STAMP), INDEX_2: (9.0, STAMP)}
+    assert disk(market, "stock") == {STOCK: (10.0, STAMP)}
+
+
+def test_paid_client_reset_hides_index_without_constructing_client_on_read(market, monkeypatch):
+    from app.tickflow import client
+
+    s = market.service
+    market.active[0] = "tickflow"
+    monkeypatch.setattr(client, "_paid_realtime_identity", object())
+    monkeypatch.setattr(preferences, "get_realtime_pull_stock", lambda: True)
+    monkeypatch.setattr(preferences, "get_realtime_pull_etf", lambda: False)
+    quotes = SimpleNamespace(get_by_universes=Mock(return_value=[row(STOCK)]),
+                             get=Mock(return_value=[row(INDEX)]))
+    get_paid = Mock(return_value=SimpleNamespace(quotes=quotes))
+    monkeypatch.setattr(client, "get_paid_realtime_client", get_paid)
+    s._fetch_quotes()
+    client.reset_clients()
+    assert shown(market) == []
+    assert s.status()["index_symbol_count"] == 0
+    get_paid.assert_called_once()
+    market.tick[0] = 1
+    quotes.get.return_value = [row(INDEX_2)]
+    s._fetch_quotes()
+    assert shown(market) == [(INDEX_2, 10.0)]
+    assert get_paid.call_count == 2
+
+
+def test_zero_price_is_quarantined_at_publication_without_losing_healthy_index(market):
+    s = market.service
+    s._fetch_quotes()
+    market.tick[0] = 5
+    market.a.get_realtime.return_value = [row(OTHER, stamp=STAMP + 5000), row(ETF, stamp=STAMP + 5000)]
+    market.a.get_realtime_indices.return_value = [
+        row(INDEX, 0.0, STAMP + 5000), row(INDEX_2, 12.0, STAMP + 5000),
+    ]
+    assert s._fetch_quotes()
+    assert dict(shown(market)) == {INDEX: 9.0, INDEX_2: 12.0}
+    assert disk(market) == {INDEX: (9.0, STAMP), INDEX_2: (12.0, STAMP + 5000)}
+    assert s.status()["index_symbol_count"] == 2

@@ -88,7 +88,8 @@ def _service_with_provider(
     monkeypatch.setattr(custom_mod, "get_provider", lambda name: provider)
     monkeypatch.setattr(
         service, "_process_full_market_records",
-        lambda records, *, t0, now_ts, replace_index_cache=True, final_boundary_ms=None: (
+        lambda records, *, t0, now_ts, replace_index_cache=True, final_boundary_ms=None,
+        index_empty_confirmed=False, index_source=None: (
             captured.append(records),
             index_cache_replacements.append(replace_index_cache),
         ),
@@ -190,6 +191,7 @@ def test_failed_index_refresh_keeps_last_known_good_cache(monkeypatch):
     cached = service._build_index_quotes([_index_rec("000001.SH")])
     service._index_quotes_cache = cached
     service._index_symbol_count = cached.height
+    service._index_quote_scope = (qs.cn_today(), service._current_quote_source())
 
     service._process_full_market_records(
         [_stock_rec()],
@@ -207,11 +209,13 @@ def test_successful_empty_index_refresh_clears_cache(monkeypatch):
     _disable_record_processing_side_effects(monkeypatch, service)
     service._index_quotes_cache = service._build_index_quotes([_index_rec("000001.SH")])
     service._index_symbol_count = 1
+    service._index_quote_scope = (qs.cn_today(), service._current_quote_source())
 
     service._process_full_market_records(
         [_stock_rec()],
         t0=time.perf_counter(),
         now_ts=time.perf_counter(),
+        index_empty_confirmed=True,
     )
 
     assert service._index_symbol_count == 0

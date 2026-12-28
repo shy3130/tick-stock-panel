@@ -45,6 +45,13 @@ class ManagedProvider:
         self.builtin = builtin
         self._lock = threading.RLock()
         self._current = [with_minute_stream(provider), 0, False]
+        self._realtime_identity = object()
+
+    @property
+    def realtime_identity(self) -> object:
+        """Opaque identity of the currently bound runtime, without inspecting its credentials."""
+        with self._lock:
+            return self._realtime_identity
 
     def _release(self, entry):
         with self._lock:
@@ -64,6 +71,7 @@ class ManagedProvider:
         with self._lock:
             old = self._current
             self._current = [with_minute_stream(provider), 0, False]
+            self._realtime_identity = object()
             old[2] = True
             close = old[1] == 0
         if close:
@@ -74,6 +82,7 @@ class ManagedProvider:
             old = self._current
             if old[2]:
                 return
+            self._realtime_identity = object()
             old[2] = True
             close = old[1] == 0
         if close:

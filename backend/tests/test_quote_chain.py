@@ -25,6 +25,7 @@ def test_three_assets_share_publication_and_readers_preserve_other_symbols(tmp_p
     now = datetime(2026, 11, 6, 10, 0, 10, tzinfo=CN_TZ)
     monkeypatch.setattr("app.config.settings.data_dir", tmp_path)
     monkeypatch.setattr(quote_service, "cn_today", lambda: today)
+    monkeypatch.setattr(quote_service, "cn_now", lambda: now)
     monkeypatch.setattr(kline, "cn_today", lambda: today)
     monkeypatch.setattr("app.services.quote_freshness.cn_now", lambda: now)
     monkeypatch.setattr(preferences, "load", lambda: {"realtime_data_provider": "tickflow"})

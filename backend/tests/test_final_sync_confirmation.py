@@ -4,13 +4,14 @@
 实时源当时仍返回 14:59:5x 的竞价前快照 (海鸥住工 7.07 而非官方收盘 7.10),
 旧价被永久固化到当日分区; 且重启后的盘后手动刷新会再次写回旧价。修复后:
 
-- _process_full_market_records 收到 final_boundary_ms 时, 快照最大时间戳
-  达到边界 (含容差) 才落盘/评估监控, 否则只更新展示缓存;
+- _process_full_market_records 收到 final_boundary_ms 后逐码校验有效快照时间，
+  只写达到边界 (含容差) 的行情，股票部分达标时继续等待定版;
 - _final_boundary_ms/_past_final_deadline 提供边界与重试窗口 (收盘 15:00/15:30)。
 """
 from __future__ import annotations
 
-from datetime import datetime, time as dt_time
+from datetime import datetime
+from datetime import time as dt_time
 
 import pytest
 
@@ -58,6 +59,7 @@ def service(monkeypatch) -> tuple[QuoteService, _StubRepo, dict]:
     qs = QuoteService()
     repo = _StubRepo()
     qs._repo = repo
+    monkeypatch.setattr(qs_module, "cn_now", lambda: datetime.combine(cn_today(), dt_time(15, 1), tzinfo=CN_TZ))
     events: dict[str, int] = {"broadcast": 0, "enriched": 0}
     monkeypatch.setattr(qs_module, "_persist_last_fetch", lambda ms: None)
     monkeypatch.setattr(qs, "_update_volume_delta", lambda *a, **k: None)

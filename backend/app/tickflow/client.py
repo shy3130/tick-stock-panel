@@ -26,6 +26,7 @@ _sync_client: TickFlow | None = None
 _single_attempt_client: TickFlow | None = None
 _async_client: AsyncTickFlow | None = None
 _paid_realtime_client: TickFlow | None = None
+_paid_realtime_identity = object()
 
 
 # ===== 服务器归属判定 =====
@@ -122,13 +123,19 @@ def get_paid_realtime_client() -> TickFlow | None:
     return _paid_realtime_client
 
 
+def paid_realtime_identity() -> object:
+    """Read the paid real-time client generation without creating a client."""
+    return _paid_realtime_identity
+
+
 def reset_clients() -> None:
     """Key 变化后调用 — 让下一次 get_client() 拿新实例。"""
-    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client
+    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client, _paid_realtime_identity
     _sync_client = None
     _single_attempt_client = None
     _async_client = None
     _paid_realtime_client = None
+    _paid_realtime_identity = object()
 
 
 def current_mode() -> str:
