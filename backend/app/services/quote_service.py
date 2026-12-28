@@ -2023,7 +2023,10 @@ class QuoteService:
                     & pl.col("raw_close").is_not_null()
                     & (pl.col("raw_close") > 0)
                 ).then(
-                    pl.col("raw_close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0
+                    # round(12): 抹掉二进制浮点尾差 (10.35/10-1 = 0.03499...92),
+                    # 让「恰好等于阈值」在 >=/<= 比较下按预期命中; 与
+                    # monitor._build_condition_mask 的 change_pct 同款精度
+                    (pl.col("raw_close") / (pl.col("amount") / (pl.col("volume") * 100.0)) - 1.0).round(12)
                 )
                 .otherwise(None)
                 .cast(pl.Float64)

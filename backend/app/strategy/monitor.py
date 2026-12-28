@@ -304,6 +304,13 @@ def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) 
     parts: list[pl.Expr] = []
     for c in conditions:
         field = c["field"]
+        # 固定价条件语义: 用户输入的阈值是真实价 (界面/券商报价均为未复权价),
+        # 而评估帧的 close 是前复权价, 除权日两者不一致 → close 条件的判断列
+        # 改用未复权 raw_close, 与边沿/默认两模式的现价展示同口径
+        # (review #641 第三轮问题②)。技术指标/比值类字段保持复权口径;
+        # 无 raw_close 列的快照回退 close (兼容指数等旧帧)。
+        if field == "close" and "raw_close" in cols:
+            field = "raw_close"
         if field not in cols:
             return df.head(0)  # 字段缺失,无法判定 → 空结果
         op = c["op"]
@@ -312,8 +319,11 @@ def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) 
         elif op in _OP_BUILDERS:
             column, value = pl.col(field), c["value"]
             is_float = df.get_column(field).dtype.is_float()
-            if is_float and field == "change_pct":
-                # close / prev_close - 1 可能让恰好 3.5% 落在阈值下方几个浮点位。
+            if is_float and field in ("change_pct", "vwap_dev"):
+                # 派生比值列的浮点尾差: 现价/均价-1 可能让恰好 +3.5% 落在阈值
+                # 下方几个浮点位 (10.35/10-1 = 0.03499...92 ≥ 0.035 判假),
+                # 与 change_pct 同款 round(12) 对齐, 保留含等号/严格比较的区分
+                # (review #641 第三轮问题①)。
                 column, value = column.round(12), round(value, 12)
             condition = _OP_BUILDERS[op](column, value)
             if is_float:
@@ -634,18 +644,42 @@ class MonitorRuleEngine:
                 symbols.update(str(symbol) for symbol in rule.get("symbols", []) if symbol)
         return symbols
 
-    def uses_vwap_dev(self, asset_type: str) -> bool:
-        """是否存在引用价均偏离(vwap_dev)运行时列的启用规则。
+    @staticmethod
+    def _message_references_vwap_dev(rule: dict) -> bool:
+        """规则 message 模板是否引用 {vwap_dev} 占位符 (合法模板, 含格式规格)。
 
-        供 quote_service 判断本轮评估前是否需要注入该临时列 —— 无规则引用时
-        零成本跳过 (不进实时热路径)。
+        与条件引用互补: 只带占位符不带条件的规则同样需要注入 vwap_dev 列,
+        否则该规则的文案会因列缺失回退默认文案, 且是否回退取决于其他规则
+        的开关 (review #641 第三轮问题③)。
+        """
+        from string import Formatter
+
+        message = rule.get("message") or ""
+        if "{" not in message:
+            return False
+        try:
+            parsed = list(Formatter().parse(message))
+        except ValueError:
+            return False
+        return any(field_name == "vwap_dev" for _lit, field_name, _spec, _conv in parsed)
+
+    def uses_vwap_dev(self, asset_type: str) -> bool:
+        """是否存在需要价均偏离(vwap_dev)运行时列的启用规则。
+
+        两种引用都算: ① 条件直接比较 vwap_dev; ② message 模板引用 {vwap_dev}
+        占位符 (条件可以是涨跌幅等其他字段)。供 quote_service 判断本轮评估前
+        是否需要注入该临时列 —— 无规则引用时零成本跳过 (不进实时热路径);
+        注入后数据确实缺失 (停牌/无成交) 时仍按条回退默认文案。
         """
         return any(
             rule.get("enabled", True)
             and rule.get("asset_type", "stock") == asset_type
-            and any(
-                isinstance(c, dict) and c.get("field") == "vwap_dev"
-                for c in rule.get("conditions", [])
+            and (
+                any(
+                    isinstance(c, dict) and c.get("field") == "vwap_dev"
+                    for c in rule.get("conditions", [])
+                )
+                or self._message_references_vwap_dev(rule)
             )
             for rule in list(self._rules.values())
         )
