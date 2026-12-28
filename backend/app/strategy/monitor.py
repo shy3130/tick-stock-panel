@@ -692,24 +692,28 @@ class MonitorRuleEngine:
         if not isinstance(message, str) or "{" not in message:
             return False
 
-        def _template_fields(text: str) -> list[str]:
+        def _template_fields(text: str, depth: int = 0) -> list[str]:
             """模板里引用的全部字段, 含嵌套格式规格 (如 {price:{vwap_dev}f})。
 
             渲染器会展开嵌套规格, 门控必须覆盖同一范围 —— 否则嵌套引用
             {vwap_dev} 的规则是否拿到偏离列仍取决于其他规则开关
-            (round-4 复审 P3)。
+            (round-4 复审 P3)。下钻深度限制在渲染器可处理的级别
+            (_TEMPLATE_MAX_SPEC_DEPTH): 更深的规格视为不可渲染, 不再下钻
+            (该模板渲染时本就按条回退默认文案, 不影响门控安全性)。
             """
+            if depth > MonitorRuleEngine._TEMPLATE_MAX_SPEC_DEPTH:
+                return []
             fields: list[str] = []
             for _lit, field_name, spec, _conv in Formatter().parse(text):
                 if field_name is not None:
                     fields.append(field_name)
                 if spec and "{" in spec:
-                    fields.extend(_template_fields(spec))
+                    fields.extend(_template_fields(spec, depth + 1))
             return fields
 
         try:
             return "vwap_dev" in _template_fields(message)
-        except ValueError:
+        except (ValueError, RecursionError):
             return False
 
     def uses_vwap_dev(self, asset_type: str) -> bool:
@@ -1340,6 +1344,12 @@ class MonitorRuleEngine:
     # 消息占位符: rule.message 可引用触发时刻的行情值 (如 "偏离{vwap_dev:+.1%}")。
     # 只做受限 format, 任何未知占位符/格式错误都回退原文, 用户输入不进表达式。
     _MESSAGE_TOKEN_KEYS = ("symbol", "name", "price", "change_pct", "vwap_dev")
+    # 模板嵌套格式规格的解析深度上限: str.format 实际可用的合法嵌套 ≤1 层
+    # (如 {price:{vwap_dev}f}), 取 3 留裕量; 更深的规格按不可渲染处理 ——
+    # 门控到此为止不下钻, 渲染器对超出范围的模板本就按条回退默认文案
+    # (round-5 复审 P1: 无界递归在超深嵌套文案上抛 RecursionError,
+    #  经 quote_service 未防护的注入调用丢弃整轮告警)。
+    _TEMPLATE_MAX_SPEC_DEPTH = 3
 
     @classmethod
     def _template_uses_only_declared_tokens(cls, message: str) -> bool:

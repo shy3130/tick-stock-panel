@@ -471,3 +471,77 @@ def test_nested_template_vwap_dev_reference_is_gated(tmp_path, edge):
         events = pipe.evaluate(eng, _today_frame(10.40, prev_close=10.0))
         texts.extend(e["message"] for e in events if e["rule_id"] == "a")
     assert texts == ["10.4000"] * 3, texts
+
+
+# ══ 6. round-5 复审: 超深嵌套格式规格不丢整轮告警 ═══════════
+
+
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_overdeep_nested_template_degrades_per_rule(tmp_path, monkeypatch, edge):
+    """round-5 复审 P1: 超过渲染器支持深度的嵌套格式规格不得丢整轮告警。
+
+    门控递归限定在 _TEMPLATE_MAX_SPEC_DEPTH 内, 超深规格判为不可渲染
+    (不注入、不引用); 渲染路径按条回退默认文案 —— 同轮正常规则照常广播。
+    """
+    import sys as _sys
+    from types import SimpleNamespace
+
+    from app.services import quote_service as quote_service_module
+    from app.strategy import paper
+
+    depth = _sys.getrecursionlimit() + 20
+    bad_template = ("{price:" * depth) + "{vwap_dev}" + ("}" * depth)
+    # 渲染器对超深规格安全返回原文 (不可渲染)
+    assert MonitorRuleEngine._render_message(bad_template, {"price": 10.4}) == bad_template
+    # 门控对超深规格安全返回 False (不下钻、不误判引用)
+    assert MonitorRuleEngine._message_references_vwap_dev({"message": bad_template}) is False
+
+    checks = [{"field": "change_pct", "op": ">=", "value": 0.03}]
+    bad = _rule("a_bad", checks, edge=edge, message=bad_template)
+    good = _rule("b_good", checks, edge=edge, message="正常提醒")
+    from app.strategy import monitor_rules
+    for entry in (bad, good):
+        monitor_rules.validate(entry)
+        monitor_rules.save_one(tmp_path, entry)
+    engine = MonitorRuleEngine()
+    engine.set_rules(monitor_rules.load_all(tmp_path))
+    assert engine.uses_vwap_dev("stock") is False
+
+    pipe = _Pipeline(tmp_path)
+    miss_snapshot = pipe.enriched_with_dev(_today_frame(10.0, prev_close=10.0))
+    hit_snapshot = pipe.enriched_with_dev(_today_frame(10.40, prev_close=10.0))
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    sent: list[dict] = []
+    service = object.__new__(QuoteService)
+    service._app_state = SimpleNamespace(monitor_engine=engine, repo=repo)
+    service._repo = None
+    service._is_auction_strategy_window = lambda: False
+    service._is_continuous_trading = lambda: True
+    service._enrich_alerts_ext = lambda events: None
+    service._broadcast_alerts = sent.extend
+    service._maybe_send_system_notifications = lambda events: None
+    service._maybe_send_webhook = lambda events, engine: None
+    monkeypatch.setattr(quote_service_module, "cn_today", lambda: TODAY)
+    monkeypatch.setattr(paper, "list_account_ids", lambda data_dir: [])
+
+    # 两轮快照: 未命中 (边沿首轮只建状态) → 命中 (两种模式都应发出)
+    for frame in (miss_snapshot, hit_snapshot):
+        service.get_enriched_today = lambda frame=frame: (frame, TODAY)
+        service._evaluate_monitors(pl.DataFrame(), None)
+    assert {ev["rule_id"]: ev["message"] for ev in sent} == {
+        "a_bad": "涨跌幅>=0.03 · 现价 10.4 · +4.0%",   # 坏模板按条降级默认文案
+        "b_good": "正常提醒",                             # 无关规则照常执行
+    }
+
+
+def test_nested_template_within_depth_limit_still_gated():
+    """深度上限内的合法嵌套引用仍被门控识别 (round-4 P3 行为保留)。"""
+    assert MonitorRuleEngine._message_references_vwap_dev(
+        {"message": "{price:{vwap_dev}f}"}) is True
+    assert MonitorRuleEngine._message_references_vwap_dev(
+        {"message": "{a:{b:{c:{vwap_dev}}}}"}) is True      # 3 层 (上限内)
+    deep4 = "{a:{b:{c:{d:{vwap_dev}}}}}"                    # 4 层 (超上限) → 不识别
+    assert MonitorRuleEngine._message_references_vwap_dev({"message": deep4}) is False
+    # 超上限模板整体不可渲染 → 渲染按条回退, 不上抛
+    rendered = MonitorRuleEngine._render_message(deep4, {"a": 1, "b": 2, "c": 3, "d": 4, "vwap_dev": 0.04})
+    assert rendered == deep4 or "{" not in rendered
