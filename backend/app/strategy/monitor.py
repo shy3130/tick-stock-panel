@@ -294,21 +294,32 @@ def _is_signal_field(field: str) -> bool:
 
 
 def _is_fixed_price_rule(rule: dict) -> bool:
-    """固定价提醒的可识别业务形态: 个股弹窗 (PriceAlertDialog) 保存的规则 —
-    type=price 且条件全部为 close 与常量的阈值比较。
+    """点位提醒 (固定价) 的识别契约: 与前端实际保存/识别形态逐字段一致。
 
-    这类规则的用户阈值是真实价 (界面/券商报价均为未复权价), 判定列改用
-    未复权 raw_close (review #641 第三轮问题②)。通用条件规则 (signal/market
-    类型、close 与技术指标混排) 的 close 保留前复权语义 —— 指标计算保持
-    复权口径, 组合条件行为不变 (复审阻断项②: close<=10 AND ma5<9.95 的
-    存量信号规则不得被切成原价判定)。
+    对齐 frontend/src/lib/price-alerts.ts parsePointPriceAlert 与
+    PriceAlertDialog 保存载荷: type=price、scope=symbols、单标的、单条件、
+    field=close、op 仅 >=/<=、阈值为有限正数。用户阈值是真实价 (界面/券商
+    报价均为未复权价), 判定列改用未复权 raw_close (review #641 第三轮问题②)。
+
+    除此之外的一切 close 用法保留前复权语义 (复审阻断项: 全市场/严格比较/
+    区间等通用价格规则、signal/market 类型、close 与指标混排)—— 指标计算
+    保持复权口径, 存量规则行为不变。
     """
-    if rule.get("type") != "price":
+    if rule.get("type") != "price" or rule.get("scope") != "symbols":
         return False
+    symbols = rule.get("symbols") or []
     conditions = rule.get("conditions") or []
-    return bool(conditions) and all(
-        isinstance(c, dict) and c.get("field") == "close" and c.get("op") != "truth"
-        for c in conditions
+    if len(symbols) != 1 or len(conditions) != 1:
+        return False
+    c = conditions[0]
+    if not isinstance(c, dict) or c.get("field") != "close" or c.get("op") not in (">=", "<="):
+        return False
+    value = c.get("value")
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
     )
 
 
@@ -680,11 +691,26 @@ class MonitorRuleEngine:
         message = rule.get("message")
         if not isinstance(message, str) or "{" not in message:
             return False
+
+        def _template_fields(text: str) -> list[str]:
+            """模板里引用的全部字段, 含嵌套格式规格 (如 {price:{vwap_dev}f})。
+
+            渲染器会展开嵌套规格, 门控必须覆盖同一范围 —— 否则嵌套引用
+            {vwap_dev} 的规则是否拿到偏离列仍取决于其他规则开关
+            (round-4 复审 P3)。
+            """
+            fields: list[str] = []
+            for _lit, field_name, spec, _conv in Formatter().parse(text):
+                if field_name is not None:
+                    fields.append(field_name)
+                if spec and "{" in spec:
+                    fields.extend(_template_fields(spec))
+            return fields
+
         try:
-            parsed = list(Formatter().parse(message))
+            return "vwap_dev" in _template_fields(message)
         except ValueError:
             return False
-        return any(field_name == "vwap_dev" for _lit, field_name, _spec, _conv in parsed)
 
     def uses_vwap_dev(self, asset_type: str) -> bool:
         """是否存在需要价均偏离(vwap_dev)运行时列的启用规则。

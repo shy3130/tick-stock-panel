@@ -391,3 +391,83 @@ def test_bad_saved_message_degrades_per_rule_when_hit(tmp_path):
     assert [e["rule_id"] for e in events] == ["a_bad"]
     assert "{" not in events[0]["message"]
     assert "收盘价<11" in events[0]["message"]
+
+
+# ══ 5. round-4 复审: 点位提醒契约收窄与嵌套模板门控 ═════════
+
+
+def test_fixed_price_classifier_matches_frontend_contract():
+    """_is_fixed_price_rule 与前端 parsePointPriceAlert 契约逐字段一致:
+    仅 type=price + 单标的 + 单 close 条件 + >=/<= + 有限正阈值识别为点位提醒。"""
+    from app.strategy.monitor import _is_fixed_price_rule
+
+    def _shape(**over):
+        rule = _rule("r", [{"field": "close", "op": "<=", "value": 10.0}], edge=False)
+        rule.update(over)
+        return rule
+
+    assert _is_fixed_price_rule(_shape()) is True                       # 弹窗保存形态
+    assert _is_fixed_price_rule(_shape(conditions=[{"field": "close", "op": ">=", "value": 10.0}])) is True
+    # 前端不识别为点位提醒的形态 (round-4 复审 6 反例的分类器面)
+    assert _is_fixed_price_rule(_shape(scope="all", symbols=[])) is False          # 全市场
+    assert _is_fixed_price_rule(_shape(conditions=[{"field": "close", "op": "<", "value": 10.0}])) is False   # 严格比较
+    assert _is_fixed_price_rule(_shape(conditions=[
+        {"field": "close", "op": ">", "value": 9.30},
+        {"field": "close", "op": "<=", "value": 10.0}])) is False                 # 区间
+    assert _is_fixed_price_rule(_shape(symbols=["600001.SH", "000002.SZ"])) is False  # 多标的
+    assert _is_fixed_price_rule(_shape(conditions=[{"field": "close", "op": "<=", "value": -1.0}])) is False  # 非正阈值
+    assert _is_fixed_price_rule(_shape(conditions=[{"field": "close", "op": "<=", "value": "x"}])) is False   # 非数值
+    assert _is_fixed_price_rule(_shape(type="signal")) is False                   # 信号类型
+    assert _is_fixed_price_rule(_shape(conditions=[{"field": "ma5", "op": "<=", "value": 10.0}])) is False    # 非价格字段
+
+
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+@pytest.mark.parametrize("shape", ["market_scope", "strict", "close_range"])
+def test_non_point_price_rules_keep_adjusted_close(tmp_path, edge, shape):
+    """round-4 复审阻断项: 前端不识别为点位提醒的三类价格规则保留复权语义。
+
+    因子 0.9、原价 12→10.40 (复权 10.80→9.36): 全市场 close<=10、单标的严格
+    close<10、单标的区间 close>9.30 AND close<=10 均按复权价命中 1 条
+    (基线/merge 行为), 不得被切成原价判定变成 0 条。
+    """
+    from app.strategy import monitor_rules
+
+    conditions = [{"field": "close", "op": "<=", "value": 10.0}]
+    if shape == "strict":
+        conditions = [{"field": "close", "op": "<", "value": 10.0}]
+    if shape == "close_range":
+        conditions = [
+            {"field": "close", "op": ">", "value": 9.30},
+            {"field": "close", "op": "<=", "value": 10.0},
+        ]
+    entry = _rule("generic_price", conditions, edge=edge)
+    if shape == "market_scope":
+        entry.update(scope="all", symbols=[])
+    monitor_rules.validate(entry)
+    monitor_rules.save_one(tmp_path, entry)
+    pipe = _Pipeline(tmp_path)
+    eng = MonitorRuleEngine()
+    eng.set_rules(monitor_rules.load_all(tmp_path))
+    assert pipe.evaluate(eng, _today_frame(12.0, adj_factor=0.9, prev_close=12.0)) == []
+    events = pipe.evaluate(eng, _today_frame(10.40, adj_factor=0.9, prev_close=12.0))
+    assert [e["rule_id"] for e in events] == ["generic_price"]
+
+
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_nested_template_vwap_dev_reference_is_gated(tmp_path, edge):
+    """round-4 复审 P3: 嵌套格式规格 {price:{vwap_dev}f} 的引用同样触发注入,
+    B 关→开→关三次回放渲染结果一致 (渲染器与门控范围统一)。"""
+    pipe = _Pipeline(tmp_path)
+    template = "{price:{vwap_dev}f}"
+    rule_a = _rule("a", [{"field": "change_pct", "op": ">=", "value": 0.03}],
+                   edge=edge, message=template)
+    rule_b = _rule("b", [VWAP_UP], edge=True)
+    assert MonitorRuleEngine._render_message(template, {"price": 10.4, "vwap_dev": 0.04}) == "10.4000"
+    texts = []
+    for rules in ([rule_a], [rule_a, rule_b], [rule_a]):
+        eng = MonitorRuleEngine()
+        eng.set_rules(rules)
+        assert pipe.evaluate(eng, _today_frame(10.0, prev_close=10.0)) == []
+        events = pipe.evaluate(eng, _today_frame(10.40, prev_close=10.0))
+        texts.extend(e["message"] for e in events if e["rule_id"] == "a")
+    assert texts == ["10.4000"] * 3, texts
