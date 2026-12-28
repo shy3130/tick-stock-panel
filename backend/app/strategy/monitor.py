@@ -293,23 +293,43 @@ def _is_signal_field(field: str) -> bool:
     return any(field.startswith(p) for p in _SIGNAL_PREFIXES)
 
 
-def _build_condition_mask(df: pl.DataFrame, conditions: list[dict], logic: str) -> pl.DataFrame:
+def _is_fixed_price_rule(rule: dict) -> bool:
+    """固定价提醒的可识别业务形态: 个股弹窗 (PriceAlertDialog) 保存的规则 —
+    type=price 且条件全部为 close 与常量的阈值比较。
+
+    这类规则的用户阈值是真实价 (界面/券商报价均为未复权价), 判定列改用
+    未复权 raw_close (review #641 第三轮问题②)。通用条件规则 (signal/market
+    类型、close 与技术指标混排) 的 close 保留前复权语义 —— 指标计算保持
+    复权口径, 组合条件行为不变 (复审阻断项②: close<=10 AND ma5<9.95 的
+    存量信号规则不得被切成原价判定)。
+    """
+    if rule.get("type") != "price":
+        return False
+    conditions = rule.get("conditions") or []
+    return bool(conditions) and all(
+        isinstance(c, dict) and c.get("field") == "close" and c.get("op") != "truth"
+        for c in conditions
+    )
+
+
+def _build_condition_mask(
+    df: pl.DataFrame, conditions: list[dict], logic: str, *,
+    raw_price_fields: bool = False,
+) -> pl.DataFrame:
     """根据 conditions + logic 构建过滤后的命中 DataFrame。
 
     conditions: [{"field","op","value"?}] — op=truth 为布尔信号, 否则阈值比较
     logic: "and" | "or"
+    raw_price_fields: 固定价提醒形态 (_is_fixed_price_rule) 时为 True,
+        close 的判定列改用未复权 raw_close (缺失回退 close); 其余调用方
+        保持 close 的前复权语义。
     返回命中行 (含 symbol/name/close/change_pct + 各信号列)
     """
     cols = set(df.columns)
     parts: list[pl.Expr] = []
     for c in conditions:
         field = c["field"]
-        # 固定价条件语义: 用户输入的阈值是真实价 (界面/券商报价均为未复权价),
-        # 而评估帧的 close 是前复权价, 除权日两者不一致 → close 条件的判断列
-        # 改用未复权 raw_close, 与边沿/默认两模式的现价展示同口径
-        # (review #641 第三轮问题②)。技术指标/比值类字段保持复权口径;
-        # 无 raw_close 列的快照回退 close (兼容指数等旧帧)。
-        if field == "close" and "raw_close" in cols:
+        if raw_price_fields and field == "close" and "raw_close" in cols:
             field = "raw_close"
         if field not in cols:
             return df.head(0)  # 字段缺失,无法判定 → 空结果
@@ -654,8 +674,11 @@ class MonitorRuleEngine:
         """
         from string import Formatter
 
-        message = rule.get("message") or ""
-        if "{" not in message:
+        # 存量规则可能经本地路径存入非字符串 message (HTTP 模型声明为 str,
+        # 但 validate/save_one 不拦) —— 门控对任何异常形态安全返回 False,
+        # 不得让一条坏文案打断整轮监控 (复审阻断项①)。
+        message = rule.get("message")
+        if not isinstance(message, str) or "{" not in message:
             return False
         try:
             parsed = list(Formatter().parse(message))
@@ -1275,6 +1298,8 @@ class MonitorRuleEngine:
                 "conditions": list(rule.get("conditions", [])) if rtype != "strategy" else [],
                 "logic": rule.get("logic", "and") if rtype != "strategy" else "and",
             }
+            if vwap_dev is not None:
+                ev["vwap_dev"] = vwap_dev
             if isinstance(name, _StrategyBatch):
                 ev["strategy_members"] = name.members
             events.append(ev)
@@ -1316,7 +1341,7 @@ class MonitorRuleEngine:
         原样返回 (调用方据此回退默认文案), 绝不抛错 —— message 是展示文案,
         不能因占位符问题吞掉告警。
         """
-        if not message or "{" not in message:
+        if not isinstance(message, str) or not message or "{" not in message:
             return message
         if not cls._template_uses_only_declared_tokens(message):
             return message
@@ -1335,8 +1360,10 @@ class MonitorRuleEngine:
         边沿与默认冷却两模式共用同一实现, 保证同规则两种模式的文案能力一致
         (review #641 第二轮问题②)。渲染失败按条回退, 不影响同轮其他标的。
         """
-        message = rule.get("message", "")
-        if message:
+        # 非字符串/空 message 直接走默认文案 —— 存量异常文案按条降级,
+        # 不上抛、不影响同轮其他标的与规则 (复审阻断项①)
+        message = rule.get("message")
+        if isinstance(message, str) and message:
             rendered = self._render_message(message, {
                 "symbol": sym, "name": name, "price": price,
                 "change_pct": pct, "vwap_dev": vwap_dev,
@@ -1365,7 +1392,10 @@ class MonitorRuleEngine:
         conditions = rule.get("conditions", [])
         if not conditions:
             return []
-        hit_df = _build_condition_mask(scoped, conditions, rule.get("logic", "and"))
+        hit_df = _build_condition_mask(
+            scoped, conditions, rule.get("logic", "and"),
+            raw_price_fields=_is_fixed_price_rule(rule),
+        )
         hit_rows: dict[str, dict] = {}
         for row in hit_df.iter_rows(named=True):
             sym = str(row.get("symbol") or "")
@@ -1762,7 +1792,8 @@ class MonitorRuleEngine:
         logic = rule.get("logic", "and")
         if not conditions:
             return []
-        hit_df = _build_condition_mask(df, conditions, logic)
+        hit_df = _build_condition_mask(
+            df, conditions, logic, raw_price_fields=_is_fixed_price_rule(rule))
         results = []
         for row in hit_df.iter_rows(named=True):
             sym = row.get("symbol", "")

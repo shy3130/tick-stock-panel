@@ -127,62 +127,52 @@ def test_vwap_dev_injected_value_has_no_float_tail(tmp_path):
     assert out_down["vwap_dev"][0] == -0.035
 
 
-def test_edge_mode_boundary_exact_threshold_fires(tmp_path):
-    """边沿模式: 首轮 10 元未命中 → 恰好 +3.5% / -3.5% 各提醒 1 次。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_boundary_exact_threshold_fires(tmp_path, edge):
+    """两种模式: 首轮 10 元未命中 → 恰好 +3.5% / -3.5% 各提醒 1 次。"""
     pipe = _Pipeline(tmp_path)
     eng = MonitorRuleEngine()
-    eng.set_rules([_rule("up", [VWAP_UP], edge=True)])
+    eng.set_rules([_rule("up", [VWAP_UP], edge=edge)])
     assert pipe.evaluate(eng, _today_frame(10.0)) == []          # 首轮未命中
     events = pipe.evaluate(eng, _today_frame(10.35))             # 恰好 +3.5%
     assert len(events) == 1 and events[0]["vwap_dev"] == 0.035
 
     eng2 = MonitorRuleEngine()
-    eng2.set_rules([_rule("down", [VWAP_DOWN], edge=True)])
+    eng2.set_rules([_rule("down", [VWAP_DOWN], edge=edge)])
     assert pipe.evaluate(eng2, _today_frame(10.0)) == []
     events = pipe.evaluate(eng2, _today_frame(9.65))             # 恰好 -3.5%
     assert len(events) == 1 and events[0]["vwap_dev"] == -0.035
 
 
-def test_edge_mode_boundary_strict_comparison_kept(tmp_path):
-    """严格 > / < 的区分保留: 10.35 不命中、10.36 命中; 9.65 不命中、9.64 命中。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_boundary_strict_comparison_kept(tmp_path, edge):
+    """两种模式: 严格 > / < 的区分保留 (10.35 不命中、10.36 命中; 9.65 不命中、9.64 命中)。"""
     pipe = _Pipeline(tmp_path)
     eng = MonitorRuleEngine()
-    eng.set_rules([_rule("up_strict", [VWAP_UP_STRICT], edge=True)])
+    eng.set_rules([_rule("up_strict", [VWAP_UP_STRICT], edge=edge)])
     assert pipe.evaluate(eng, _today_frame(10.0)) == []
     assert pipe.evaluate(eng, _today_frame(10.35)) == []         # 恰好等于, 严格 > 不命中
     assert len(pipe.evaluate(eng, _today_frame(10.36))) == 1     # 阈值外命中
 
     eng2 = MonitorRuleEngine()
-    eng2.set_rules([_rule("down_strict", [VWAP_DOWN_STRICT], edge=True)])
+    eng2.set_rules([_rule("down_strict", [VWAP_DOWN_STRICT], edge=edge)])
     assert pipe.evaluate(eng2, _today_frame(10.0)) == []
     assert pipe.evaluate(eng2, _today_frame(9.65)) == []
     assert len(pipe.evaluate(eng2, _today_frame(9.64))) == 1
 
 
-def test_edge_mode_within_threshold_no_fire(tmp_path):
-    """阈值内 (10.30 / 9.70) 不触发。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_boundary_within_threshold_no_fire(tmp_path, edge):
+    """两种模式: 阈值内 (10.30 / 9.70) 不触发。"""
     pipe = _Pipeline(tmp_path)
     eng = MonitorRuleEngine()
-    eng.set_rules([_rule("up", [VWAP_UP], edge=True)])
+    eng.set_rules([_rule("up", [VWAP_UP], edge=edge)])
     assert pipe.evaluate(eng, _today_frame(10.0)) == []
     assert pipe.evaluate(eng, _today_frame(10.30)) == []
     eng2 = MonitorRuleEngine()
-    eng2.set_rules([_rule("down", [VWAP_DOWN], edge=True)])
+    eng2.set_rules([_rule("down", [VWAP_DOWN], edge=edge)])
     assert pipe.evaluate(eng2, _today_frame(10.0)) == []
     assert pipe.evaluate(eng2, _today_frame(9.70)) == []
-
-
-def test_normal_mode_boundary_exact_threshold_fires(tmp_path):
-    """默认冷却模式: 恰好 ±3.5% 同样命中 (问题①在两种模式下都复现)。"""
-    pipe = _Pipeline(tmp_path)
-    eng = MonitorRuleEngine()
-    eng.set_rules([_rule("up", [VWAP_UP], edge=False)])
-    assert pipe.evaluate(eng, _today_frame(10.0)) == []
-    assert len(pipe.evaluate(eng, _today_frame(10.35))) == 1
-    eng2 = MonitorRuleEngine()
-    eng2.set_rules([_rule("down", [VWAP_DOWN], edge=False)])
-    assert pipe.evaluate(eng2, _today_frame(10.0)) == []
-    assert len(pipe.evaluate(eng2, _today_frame(9.65))) == 1
 
 
 # ══ 2. 固定价按未复权现价判断与展示 (两种模式) ═════════════
@@ -228,15 +218,24 @@ def test_fixed_price_up_alert_fires_when_raw_reaches(tmp_path):
     assert events[0]["price"] == 10.01
 
 
-def test_fixed_price_normal_mode_judges_by_raw_price(tmp_path):
-    """默认冷却模式同样按原价判断: 原价 10.40 (>10) 不触发跌至提醒。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_fixed_price_both_modes_judge_by_raw_price(tmp_path, edge):
+    """两种模式按原价判断: 原价 10.40 (>10) 不触发跌至提醒, 跌到 9.98 触发;
+    涨至 10 元方向原价 9.98→10.01 触发并展示 10.01。"""
     pipe = _Pipeline(tmp_path)
     eng = MonitorRuleEngine()
-    eng.set_rules([_rule("fixed", [{"field": "close", "op": "<=", "value": 10}], edge=False)])
+    eng.set_rules([_rule("fixed", [{"field": "close", "op": "<=", "value": 10}], edge=edge)])
     assert pipe.evaluate(eng, _today_frame(12.0, adj_factor=0.9, prev_close=12.0)) == []
     assert pipe.evaluate(eng, _today_frame(10.40, adj_factor=0.9, prev_close=12.0)) == []
     events = pipe.evaluate(eng, _today_frame(9.98, adj_factor=0.9, prev_close=12.0))
     assert len(events) == 1 and events[0]["price"] == 9.98
+
+    eng2 = MonitorRuleEngine()
+    eng2.set_rules([_rule("fixed_up", [{"field": "close", "op": ">=", "value": 10}], edge=edge)])
+    assert pipe.evaluate(eng2, _today_frame(9.98, adj_factor=0.9, prev_close=9.98)) == []
+    events = pipe.evaluate(eng2, _today_frame(10.01, adj_factor=0.9, prev_close=9.98))
+    assert len(events) == 1 and events[0]["price"] == 10.01
+    assert "现价 10.01" in events[0]["message"]
 
 
 def test_indicators_keep_adjusted_basis(tmp_path):
@@ -253,13 +252,14 @@ def test_indicators_keep_adjusted_basis(tmp_path):
 # ══ 3. 占位符不受其他规则开关影响 ═══════════════════════════
 
 
-def test_message_vwap_dev_independent_of_other_rule_toggle(tmp_path):
-    """规则 A (涨跌幅≥3%, 消息含 {vwap_dev}): B 开/关/开 三次回放同一行情,
-    A 三次都显示「偏离+4.0%」。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_message_vwap_dev_independent_of_other_rule_toggle(tmp_path, edge):
+    """两种模式: 规则 A (涨跌幅≥3%, 消息含 {vwap_dev}) 在 B 关/开/关 三次
+    回放同一行情时, 都显示「偏离+4.0%」。"""
     pipe = _Pipeline(tmp_path)
     rule_a = _rule(
         "a", [{"field": "change_pct", "op": ">=", "value": 0.03}],
-        edge=False, message="偏离{vwap_dev:+.1%}")
+        edge=edge, message="偏离{vwap_dev:+.1%}")
     rule_b = _rule("b", [VWAP_UP], edge=True)
     # 同一组行情: 昨收 10 → 现价 10.40, 涨跌幅 +4%, VWAP 10 → 偏离 +4%
     today = _today_frame(10.40, prev_close=10.0)
@@ -267,22 +267,127 @@ def test_message_vwap_dev_independent_of_other_rule_toggle(tmp_path):
     for rules in ([rule_a], [rule_a, rule_b], [rule_a]):
         eng = MonitorRuleEngine()
         eng.set_rules(rules)
+        assert pipe.evaluate(eng, _today_frame(10.0, prev_close=10.0)) == []
         events = pipe.evaluate(eng, today)
-        assert len(events) == 1
-        assert events[0]["rule_id"] == "a"
-        assert events[0]["message"] == "偏离+4.0%", events[0]["message"]
+        assert [e["rule_id"] for e in events if e["rule_id"] == "a"] == ["a"]
+        a_event = next(e for e in events if e["rule_id"] == "a")
+        assert a_event["message"] == "偏离+4.0%", a_event["message"]
 
 
-def test_message_vwap_dev_falls_back_when_data_missing(tmp_path):
-    """数据确实缺失 (无成交 → vwap_dev null) 时按条回退默认文案。"""
+@pytest.mark.parametrize("edge", [False, True], ids=["cooldown", "edge"])
+def test_message_vwap_dev_falls_back_when_data_missing(tmp_path, edge):
+    """两种模式: 数据确实缺失 (无成交 → vwap_dev null 且偏离规则不触发) 时,
+    A 依涨跌幅条件触发并按条回退默认文案。"""
     pipe = _Pipeline(tmp_path)
     rule_a = _rule(
         "a", [{"field": "change_pct", "op": ">=", "value": 0.03}],
-        edge=False, message="偏离{vwap_dev:+.1%}")
+        edge=edge, message="偏离{vwap_dev:+.1%}")
+    rule_b = _rule("b", [VWAP_UP], edge=True)
     eng = MonitorRuleEngine()
-    eng.set_rules([rule_a])
-    # 无成交: volume=0 → 涨跌幅条件满足但 vwap_dev 为 null
-    events = pipe.evaluate(eng, _today_frame(10.40, volume=0.0, prev_close=10.0))
-    assert len(events) == 1
+    eng.set_rules([rule_a, rule_b])
+    assert pipe.evaluate(eng, _today_frame(10.0, prev_close=10.0)) == []
+    # 无成交: volume=0 → vwap_dev 为 null, 偏离规则不触发
+    no_trade = _today_frame(10.40, volume=0.0, prev_close=10.0)
+    injected = QuoteService._inject_vwap_dev(pipe.enriched_with_dev(no_trade).drop("vwap_dev"))
+    assert injected["vwap_dev"].to_list() == [None]
+    events = pipe.evaluate(eng, no_trade)
+    assert [e["rule_id"] for e in events] == ["a"]
     assert "{" not in events[0]["message"]
     assert "涨跌幅>=0.03" in events[0]["message"]
+
+
+# ══ 4. 复审阻断项回归 ═════════════════════════════════════
+
+
+@pytest.mark.parametrize("kind", ["signal", "price"], ids=["signal", "price_mixed"])
+def test_existing_close_and_indicator_rule_keeps_adjusted_basis(tmp_path, kind):
+    """复审阻断项②: close 与指标混排的存量规则保留 close 的前复权语义。
+
+    因子 0.9、原价 10.40 (前复权 9.36)、MA5 9.872: `close<=10 AND ma5<9.95`
+    应命中 1 条 (按前复权 9.36 判定); 原价口径仅限固定价提醒形态
+    (type=price 且条件全部为 close), 信号类型与混排条件不切换。
+    """
+    pipe = _Pipeline(tmp_path)
+    conditions = [
+        {"field": "close", "op": "<=", "value": 10.0},
+        {"field": "ma5", "op": "<", "value": 9.95},
+    ]
+    rule = _rule("mix", conditions, edge=False)
+    rule["type"] = kind
+    # 走持久化路径 (save_one → load_all → set_rules) 覆盖存量规则加载
+    from app.strategy import monitor_rules
+    monitor_rules.validate(rule)
+    monitor_rules.save_one(tmp_path, rule)
+    eng = MonitorRuleEngine()
+    eng.set_rules(monitor_rules.load_all(tmp_path))
+
+    assert pipe.evaluate(eng, _today_frame(12.0, adj_factor=0.9, prev_close=12.0)) == []
+    frame_today = _today_frame(10.40, adj_factor=0.9, prev_close=12.0)
+    enriched = pipe.enriched_with_dev(frame_today)
+    assert enriched["close"][0] == pytest.approx(9.36)   # 前复权
+    assert enriched["raw_close"][0] == 10.40
+    # MA5 复权口径: 历史 (因子1) 复权价 10.0 ×4 + 今日前复权 9.36
+    assert enriched["ma5"][0] == pytest.approx((4 * 10.0 + 9.36) / 5)  # = 9.872
+    events = pipe.evaluate(eng, frame_today)
+    assert [e["rule_id"] for e in events] == ["mix"]
+
+
+def test_bad_saved_message_does_not_drop_other_rules(tmp_path, monkeypatch):
+    """复审阻断项①: 存量异常 message (非字符串) 不得中断整轮监控。
+
+    经本地 validate → save_one → load_all 持久化 message=42 的启用规则
+    (阈值不命中), 同轮正常规则已达标 —— 完整走 QuoteService._evaluate_monitors
+    调用链, 正常规则必须照常广播, 不得因坏文案整轮丢弃。
+    """
+    from types import SimpleNamespace
+
+    from app.services import quote_service as quote_service_module
+    from app.strategy import paper
+
+    bad = _rule("a_bad", [{"field": "close", "op": "<", "value": 1.0}], edge=False)
+    bad["message"] = 42  # 本地路径可存入的非字符串文案
+    good = _rule("b_good", [{"field": "change_pct", "op": ">=", "value": 0.03}], edge=False)
+    from app.strategy import monitor_rules
+    for entry in (bad, good):
+        monitor_rules.validate(entry)
+        monitor_rules.save_one(tmp_path, entry)
+
+    pipe = _Pipeline(tmp_path)
+    snapshot = pipe.enriched_with_dev(_today_frame(10.40, prev_close=10.0))
+    engine = MonitorRuleEngine()
+    engine.set_rules(monitor_rules.load_all(tmp_path))
+    assert engine.uses_vwap_dev("stock") is False  # 坏文案门控安全返回
+
+    repo = SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path))
+    sent: list[dict] = []
+    service = object.__new__(QuoteService)
+    service._app_state = SimpleNamespace(monitor_engine=engine, repo=repo)
+    service._repo = None
+    service._is_auction_strategy_window = lambda: False
+    service._is_continuous_trading = lambda: True
+    service.get_enriched_today = lambda: (snapshot, TODAY)
+    service._enrich_alerts_ext = lambda events: None
+    service._broadcast_alerts = sent.extend
+    service._maybe_send_system_notifications = lambda events: None
+    service._maybe_send_webhook = lambda events, engine: None
+    monkeypatch.setattr(quote_service_module, "cn_today", lambda: TODAY)
+    monkeypatch.setattr(paper, "list_account_ids", lambda data_dir: [])
+
+    service._evaluate_monitors(pl.DataFrame(), None)
+    assert [ev["rule_id"] for ev in sent] == ["b_good"]
+
+
+def test_bad_saved_message_degrades_per_rule_when_hit(tmp_path):
+    """复审阻断项① (命中路径): 坏文案规则自身命中时按条降级为默认文案。"""
+    from app.strategy import monitor_rules
+
+    bad = _rule("a_bad", [{"field": "close", "op": "<", "value": 11.0}], edge=False)
+    bad["message"] = 42
+    monitor_rules.validate(bad)
+    monitor_rules.save_one(tmp_path, bad)
+    eng = MonitorRuleEngine()
+    eng.set_rules(monitor_rules.load_all(tmp_path))
+    events = _Pipeline(tmp_path).evaluate(eng, _today_frame(10.40, prev_close=10.0))
+    assert [e["rule_id"] for e in events] == ["a_bad"]
+    assert "{" not in events[0]["message"]
+    assert "收盘价<11" in events[0]["message"]
