@@ -60,6 +60,7 @@ SOURCE_LABELS = {
 
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
 _FINAL_CONFIRM_SLACK_MS = 5_000
+_QUOTE_EXTRA_COLUMNS = ("symbol", "prev_close", "change_pct", "change_amount", "amplitude", "turnover_rate")
 
 # final 定版边界与重试窗口终点 (北京时间)。收盘窗口终点 15:30, 恰与盘后管道
 # 启动同时: 管道运行期间轮询本就被暂停, 此后未确认的定版不再写盘, 当日分区
@@ -1266,7 +1267,7 @@ class QuoteService:
         fresh_assets = set()
         accepted_stock = []
         volume_stock = []
-        accepted_by_asset = {}
+        published_by_asset = {}
         for asset, rows in selected.items():
             try:
                 if asset == "index":
@@ -1283,34 +1284,46 @@ class QuoteService:
                         and self._has_quote_price(row)
                     }
                     rows = [row for row in rows if row["symbol"] not in no_trade]
-                daily = self._build_daily(rows, day=today)
+                frame = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
+                daily = self._build_daily(frame, day=today)
                 if "quote_ts" in daily.columns:
                     ts = pl.col("quote_ts")
                     daily = daily.filter(ts.is_null() | (ts <= latest_ts))
-                    on_time = daily.filter(ts.is_between(earliest_ts, latest_ts, closed="both"))
-                else:
-                    on_time = daily.clear()
                 if final_boundary_ms is not None:
-                    daily = on_time
+                    daily = (
+                        daily.filter(pl.col("quote_ts").is_between(earliest_ts, latest_ts, closed="both"))
+                        if "quote_ts" in daily.columns else daily.clear()
+                    )
                     if asset == "stock":
                         # 缺量或仅知道零量不证明本轮有成交；明确双零已另列。
                         daily = daily.filter(pl.col("volume") > 0) if "volume" in daily.columns else daily.clear()
-                published_symbols = set() if daily.is_empty() else set(daily["symbol"].to_list())
-                accepted = [row for row in rows if row["symbol"] in published_symbols]
-                extra = self._build_quote_extra(accepted)
+                if daily.height == len(rows):
+                    accepted = rows
+                    extra = self._build_quote_extra(frame)
+                else:
+                    published_symbols = set(daily["symbol"].to_list()) if not daily.is_empty() else set()
+                    published_by_asset[asset] = published_symbols
+                    accepted = [row for row in rows if row["symbol"] in published_symbols]
+                    # 补充字段的类型仍由实际发布的行推断。
+                    extra = self._build_quote_extra(pl.from_dicts(
+                        accepted, schema=dict.fromkeys(_QUOTE_EXTRA_COLUMNS), infer_schema_length=None,
+                    ))
                 snapshots[asset] = (daily, extra)
-                accepted_by_asset[asset] = accepted
                 # 只有实际可发布且时戳合格的新行才能推进对应资产的处理时钟。
-                clock_rows = daily if final_boundary_ms is not None else on_time
-                if asset != "index" and not clock_rows.is_empty():
+                if asset != "index" and accepted:
+                    timely = accepted if final_boundary_ms is not None else [
+                        row for row in accepted
+                        if (stamp := row.get("timestamp")) is not None and earliest_ts <= stamp <= latest_ts
+                    ]
                     stamps = self._quote_stamps[asset]
-                    if any(stamps.get(symbol) is None or stamp > stamps[symbol]
-                           for symbol, stamp in clock_rows.select("symbol", "quote_ts").iter_rows()):
-                        fresh_assets.add(asset)
-                if asset == "stock":
-                    accepted_stock = accepted
-                    timely = set() if on_time.is_empty() else set(on_time["symbol"].to_list())
-                    volume_stock = [row for row in accepted if row["symbol"] in timely]
+                    for row in timely:
+                        previous = stamps.get(row["symbol"])
+                        if previous is None or row["timestamp"] > previous:
+                            fresh_assets.add(asset)
+                            break
+                    if asset == "stock":
+                        accepted_stock = accepted
+                        volume_stock = timely
             except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
                 logger.warning("%s 行情解析失败，保留上轮快照", asset, exc_info=True)
                 fresh_assets.discard(asset)
@@ -1377,10 +1390,13 @@ class QuoteService:
                 if daily.is_empty():
                     continue
                 # 无效或未达边界的行被剔除时，保留这些标的最近一次落盘记录。
-                accepted = accepted_by_asset[asset]
-                included = {row["symbol"] for row in accepted}
-                merge = (asset == "index" or asset in (partial_assets or ())
-                         or bool((expected[asset] | self._quote_stamps[asset].keys()) - included))
+                merge = asset == "index" or asset in (partial_assets or ())
+                if not merge:
+                    included = published_by_asset.get(asset)
+                    if included is None:
+                        included = set(daily["symbol"].to_list())
+                    merge = (not expected[asset].issubset(included)
+                             or not included.issuperset(self._quote_stamps[asset]))
                 self._stage_live_write(asset, daily, merge=merge, enriched=False)
                 self._flush_live_enriched(daily, extra, asset_type=asset, merge=merge, persist=False)
             self._flush_pending_to_disk(force=confirmed_final is True)
@@ -1508,32 +1524,44 @@ class QuoteService:
         cls, rows: list[dict], asset: str, day_start: int, latest_ts: float,
     ) -> list[dict]:
         """先校验再按码定版；最新同戳的坏行或冲突令该码待核。"""
-        latest: dict[str, tuple[int, dict | None]] = {}
+        # 只有坏行或冲突需要单独记住时间戳；有效行已含时间戳。
+        latest: dict[str, dict | int] = {}
         invalid = 0
         for row in rows:
             symbol = row["symbol"]
             raw = row.get("timestamp")
             try:
-                stamp = cls._quote_timestamp(raw, day_start, latest_ts)
+                if type(raw) is int:
+                    if not day_start <= raw <= latest_ts:
+                        invalid += 1
+                        continue
+                    stamp = raw
+                else:
+                    stamp = cls._quote_timestamp(raw, day_start, latest_ts)
             except (TypeError, ValueError, OverflowError):
                 invalid += 1
                 continue
             try:
                 normalized = cls._normalize_quote_numbers(row)
-                if "timestamp" in row and type(raw) is not int:
+                if raw is not None and type(raw) is not int:
                     normalized = dict(normalized, timestamp=stamp)
             except (TypeError, ValueError, OverflowError):
                 normalized = None
                 invalid += 1
             rank = stamp or 0
             previous = latest.get(symbol)
-            if previous is None or rank > previous[0]:
-                latest[symbol] = (rank, normalized)
-            elif rank == previous[0] and normalized != previous[1]:
-                latest[symbol] = (rank, None)
+            if previous is not None:
+                previous_rank = (previous.get("timestamp") or 0) if isinstance(previous, dict) else previous
+                if rank < previous_rank:
+                    continue
+                if rank == previous_rank:
+                    if isinstance(previous, dict) and normalized != previous:
+                        latest[symbol] = rank
+                    continue
+            latest[symbol] = rank if normalized is None else normalized
         if invalid:
             logger.warning("%s 行情解析失败 %d 条，保留对应标的旧值", asset, invalid)
-        return [row for _, row in latest.values() if row is not None]
+        return [row for row in latest.values() if isinstance(row, dict)]
 
     @staticmethod
     def _can_publish_quote(row: dict, stamps: dict[str, int | None]) -> bool:
@@ -1556,25 +1584,39 @@ class QuoteService:
     def _normalize_quote_numbers(cls, row: dict) -> dict:
         if row.get("last_price") is None:
             raise ValueError("缺少最新价")
-        changes = {}
+        changes = None
         for field in ("last_price", "open", "high", "low", "volume", "amount", "prev_close"):
             value = row.get(field)
             if value is None:
                 continue
-            number = cls._quote_number(value)
+            value_type = type(value)
+            if value_type is float or value_type is int:
+                number = value
+                if not math.isfinite(number):
+                    raise ValueError("行情数值必须有限")
+            else:
+                number = cls._quote_number(value)
+                if changes is None:
+                    changes = {}
+                changes[field] = number
             if number < 0 or (field == "last_price" and number == 0):
                 raise ValueError("报价或成交量额超出有效范围")
-            if type(value) not in (int, float):
-                changes[field] = number
         for field in ("change_pct", "change_amount", "amplitude", "turnover_rate"):
             value = row.get(field)
             if value is not None:
                 try:
-                    number = cls._quote_number(value)
+                    value_type = type(value)
+                    if value_type is float or value_type is int:
+                        if math.isfinite(value):
+                            continue
+                        number = None
+                    else:
+                        number = cls._quote_number(value)
                 except (TypeError, ValueError, OverflowError):
                     number = None  # 可推导的附加指标缺失不拦有效价格。
-                if type(value) not in (int, float) or number is None:
-                    changes[field] = number
+                if changes is None:
+                    changes = {}
+                changes[field] = number
         return dict(row, **changes) if changes else row
 
     @staticmethod
@@ -1583,12 +1625,10 @@ class QuoteService:
         return price is not None and math.isfinite(price) and price > 0
 
     @staticmethod
-    def _build_daily(records: list[dict], *, day: date | None = None) -> pl.DataFrame:
+    def _build_daily(records: list[dict] | pl.DataFrame, *, day: date | None = None) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
-        if not records:
-            return pl.DataFrame()
         # 部分插件的时间戳等字段可能在前 100 条之后才出现，不能漏掉旧日过滤。
-        df = pl.DataFrame(records, infer_schema_length=None)
+        df = records if isinstance(records, pl.DataFrame) else pl.DataFrame(records, infer_schema_length=None)
         cols_map = {
             "symbol": "symbol",
             "last_price": "close",
@@ -1631,29 +1671,25 @@ class QuoteService:
             result = result.filter(~halted_day(result).fill_null(False))
         # 修复: API 在非交易时段可能返回 open/high/low=0 或 null,
         # 导致蜡烛从 0 开始。用 close 填充这些异常值。
-        for col in ("open", "high", "low"):
-            if col in result.columns:
-                result = result.with_columns(
-                    pl.when((pl.col(col) == 0) | pl.col(col).is_null())
-                    .then(pl.col("close"))
-                    .otherwise(pl.col(col))
-                    .alias(col)
-                )
-        return result
+        return result.with_columns(
+            pl.when((pl.col(col) == 0) | pl.col(col).is_null())
+            .then(pl.col("close"))
+            .otherwise(pl.col(col))
+            .alias(col)
+            for col in ("open", "high", "low")
+            if col in result.columns
+        )
 
     @staticmethod
-    def _build_quote_extra(records: list[dict]) -> pl.DataFrame:
+    def _build_quote_extra(records: list[dict] | pl.DataFrame) -> pl.DataFrame:
         """构建 API 直接提供的补充字段 (不写 daily, 只传给 enriched 计算)。
 
         包含: prev_close, change_pct, change_amount, amplitude, turnover_rate。
         """
-        if not records:
+        df = records if isinstance(records, pl.DataFrame) else pl.DataFrame(records, infer_schema_length=None)
+        if df.is_empty():
             return pl.DataFrame()
-        df = pl.DataFrame(records, infer_schema_length=None)
-        keep = [c for c in [
-            "symbol", "prev_close", "change_pct", "change_amount",
-            "amplitude", "turnover_rate",
-        ] if c in df.columns]
+        keep = [c for c in _QUOTE_EXTRA_COLUMNS if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
         # 整列 null 表示源未提供该字段，部分缺失由增量指标逐行补算。

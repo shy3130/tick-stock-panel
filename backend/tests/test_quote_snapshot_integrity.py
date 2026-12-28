@@ -118,6 +118,32 @@ def test_bad_latest_record_is_not_replaced_with_a_conflicting_earlier_price(mark
     assert staged(service, "stock")[0]["symbol"].to_list() == [OTHER]
 
 
+def test_strictly_newer_row_recovers_from_undated_conflict(market):
+    service, _ = market
+    undated = row(STOCK, timestamp=None)
+    rows = [undated, row(OTHER), dict(undated, last_price=9.0), undated,
+            row(STOCK, last_price=12.0)]
+
+    daily, extra, _ = push(service, rows)
+
+    assert daily.select("symbol", "close", "quote_ts").rows() == [
+        (STOCK, 12.0, STAMP), (OTHER, 10.0, STAMP),
+    ]
+    assert extra["symbol"].to_list() == [STOCK, OTHER]
+
+
+def test_filtered_out_quote_does_not_determine_extra_field_schema(market):
+    service, _ = market
+    halted = row(OTHER, open=0.0, high=0.0, volume=0, amount=0,
+                 prev_close=9.5, turnover_rate=0.05)
+
+    daily, extra, _ = push(service, [row(STOCK, prev_close=9), halted])
+
+    assert daily["symbol"].to_list() == [STOCK]
+    assert extra.schema == {"symbol": pl.String, "prev_close": pl.Int64}
+    assert extra.rows() == [(STOCK, 9)]
+
+
 @pytest.mark.parametrize("lag, missing_price, confirmed", [(0, False, True), (0, True, False), (600_000, False, False)])
 def test_only_verified_current_no_trade_placeholder_leaves_denominator(market, lag, missing_price, confirmed):
     service, _ = market
