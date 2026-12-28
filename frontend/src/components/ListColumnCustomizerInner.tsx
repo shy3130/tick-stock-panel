@@ -22,11 +22,16 @@ import { api } from '@/lib/api'
 import { useQuery } from '@tanstack/react-query'
 import { QK } from '@/lib/queryKeys'
 import type { ColumnConfig, ColumnGroup, ExtColumnDisplayConfig, CandleColumnConfig, IntradayColumnConfig, AuctionBarWidth, ChartLinkConfig, ColumnDisplayRule, ComputedColumnConfig, ComputedColumnPart } from '@/lib/list-columns'
-import { resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS, resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline, supportsDisplayRule, createComputedColumn } from '@/lib/list-columns'
+import {
+  resolveCandleConfig, resolveIntradayConfig, hasAuctionVolumeField, isAuctionActive, AUCTION_WIDTH_RATIOS,
+  resolveChartLink, LINK_HEIGHT_BOUNDS, restoreColumnsFromBaseline, supportsDisplayRule, createComputedColumn,
+  resolveExtBarColors, type ExtBarConfig,
+} from '@/lib/list-columns'
 import { resolveDisplayValue, displayToneClass, parseComputedTemplate, resolveComputedPart, unmappedTemplateAliases } from '@/lib/column-display'
 import { compileDisplayExpression } from '@/lib/display-expression'
 import { MiniIntraday } from '@/components/stock-table/MiniIntraday'
 import { MiniCandlestick } from '@/components/stock-table/MiniCandlestick'
+import { ExtSparkChart } from '@/components/screener/ExtSparkChart'
 import { EVENT_COLORS, EVENT_LABELS } from '@/lib/daily-candle-events'
 import { useTheme } from '@/lib/theme'
 import type { MinuteKlineRow, KlineRow } from '@/lib/api'
@@ -171,6 +176,52 @@ const PREVIEW_KLINES: KlineRow[] = [
     raw_low: 9.31, raw_close: 9.70, limit_down_price: 9.315 },
   { date: '2026-10-27', open: 9.75, high: 10.15, low: 9.63, close: 10.05, volume: 1900 },
 ]
+
+const PREVIEW_BARS: [string, number][] = [3, 5, -2, -4, -1, 2, 4, 7, 5, 8].map((v, i) => [String(i), v])
+
+function ExtBarColorFields({ config, onUpdate }: {
+  config: ExtBarConfig
+  onUpdate: (patch: ExtBarConfig) => void
+}) {
+  const colors = resolveExtBarColors(config)
+  return (
+    <>
+      <div className="flex items-center gap-2 text-xs">
+        <label className="flex flex-1 min-w-0 items-center gap-2">
+          <span className="text-secondary w-16 shrink-0">柱状图配色</span>
+          <select aria-label="柱状图配色" className={RULE_INPUT_CLS}
+            value={colors ? 'sign' : 'single'}
+            onChange={e => onUpdate({ barColorMode: e.target.value === 'sign' ? 'sign' : 'single' })}>
+            <option value="sign">按正负分色</option>
+            <option value="single">单色（主题色）</option>
+          </select>
+        </label>
+        {colors && (
+          <button type="button" disabled={!config.barColors}
+            onClick={() => onUpdate({ barColors: undefined })}
+            className="h-7 shrink-0 text-[11px] text-accent disabled:text-muted disabled:cursor-default">
+            恢复红绿
+          </button>
+        )}
+      </div>
+      {colors && (
+        <div className="flex flex-wrap items-center gap-2 text-xs text-secondary">
+          <div role="img" aria-label="柱状图配色预览" title="配色预览（示例数据）">
+            <ExtSparkChart kind="bar" points={PREVIEW_BARS} width={64} height={32} barConfig={config} />
+          </div>
+          {([['positive', '正值'], ['negative', '负值']] as const).map(([key, label]) => (
+            <label key={key} className="flex items-center gap-1.5 cursor-pointer">
+              <input type="color" aria-label={label + '颜色'} value={colors[key]}
+                onChange={e => onUpdate({ barColorMode: 'sign', barColors: { ...colors, [key]: e.target.value } })}
+                className="h-7 w-8 cursor-pointer rounded border border-border bg-elevated p-0.5 focus-visible:outline-accent" />
+              {label}
+            </label>
+          ))}
+        </div>
+      )}
+    </>
+  )
+}
 
 /** 显示规则字段组（表达式 / 着色 / 小数位 / 正号）。内置数值列与扩展列共用；
  *  示例原始值可改，右侧即时预览变换与着色效果（零网络依赖）。 */
@@ -953,6 +1004,7 @@ function extGranularityOf(
             <label className="flex items-center gap-2 text-xs">
               <span className="text-secondary w-16 shrink-0">展示形态</span>
               <select
+                aria-label="展示形态"
                 value={col.extDisplay?.snapshotRender ?? 'text'}
                 onChange={e => updateExtDisplay(col.id, { snapshotRender: e.target.value as 'text' | 'bar' | 'line' })}
                 className="flex-1 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 focus:outline-none focus:border-accent/50"
@@ -1005,6 +1057,7 @@ function extGranularityOf(
             <label className="flex items-center gap-2 text-xs">
               <span className="text-secondary w-16 shrink-0">展示形态</span>
               <select
+                aria-label="展示形态"
                 value={col.extDisplay?.snapshotRender ?? 'text'}
                 onChange={e => updateExtDisplay(col.id, { snapshotRender: e.target.value as 'text' | 'bar' | 'line' })}
                 className="flex-1 h-7 rounded bg-elevated border border-border text-foreground text-xs px-2 focus:outline-none focus:border-accent/50"
@@ -1047,6 +1100,9 @@ function extGranularityOf(
               </div>
             )}
           </>
+        )}
+        {displayGranularity && col.extDisplay?.snapshotRender === 'bar' && !showStandaloneToggle && (
+          <ExtBarColorFields config={col.extDisplay} onUpdate={patch => updateExtDisplay(col.id, patch)} />
         )}
         {/* 数字格式化配置: 千分位 + 单位换算 + 小数位(仅 number 类型字段) */}
         {col.source.type === 'ext' && isNumericFieldType(col.source.fieldType) && (
@@ -1098,7 +1154,7 @@ function extGranularityOf(
         {/* 显示规则 (表达式/着色): 与内置数值列共用同一组字段; 生效时优先于上方的数字格式 */}
         {col.source.type === 'ext' && isNumericFieldType(col.source.fieldType) && (
           <>
-            <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">显示规则</div>
+            <div className="border-t border-border/40 pt-2 mt-1 text-[10px] text-muted">文字显示规则</div>
             <DisplayRuleFields col={col} onUpdate={patch => updateDisplayRule(col.id, patch)} />
           </>
         )}

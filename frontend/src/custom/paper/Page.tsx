@@ -7,18 +7,17 @@
  * 批量创建一次构造一批同规格账户各绑一条跟单规则 (策略直接跟实时行情模拟)。
  *
  * 行展开 = 完整账户操作: 总览/净值/持仓/订单 (全状态全量)/成交台账 (可导出
- * CSV)/回合明细 (FIFO)/下单 (卖出带 T+1 可卖提示)/跟单规则/费用/冻结/删除。
+ * CSV)/回合明细 (FIFO)/下单 (卖出显示可卖数量)/跟单规则/费用/冻结/删除。
  *
  * 口径提示: 定版字段按交易日收盘结算; 盘中实时估算与 /overview 同口径。
  * 费用/滑点参数与回测引擎同名同默认值。
  * 多账户: 所有查询按账户隔离 (queryKey 前缀 'paper'), 切换即换一套数据。
  */
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import * as echarts from 'echarts'
+import { useMutation, useQuery, useQueryClient, type UseQueryResult } from '@tanstack/react-query'
 import { Banknote, ChevronDown, ChevronUp, CircleDollarSign, GitCompare, History, ListChecks, PieChart, Plus, RefreshCw, Settings, ShieldAlert, SlidersHorizontal, Snowflake, Trash2, TrendingUp, Wallet, X, Zap } from 'lucide-react'
 import { createPortal } from 'react-dom'
-import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperRound } from '@/lib/api'
+import { api, type PaperCompareRow, type PaperFill, type PaperHolding, type PaperOrder, type PaperOverview, type PaperRound } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { useQuoteStatus } from '@/lib/useSharedQueries'
@@ -27,6 +26,7 @@ import { fmtPct, priceColorClass } from '@/lib/format'
 import { boardTag } from '@/components/stock-table/primitives'
 import { PageHeader } from '@/components/PageHeader'
 import { Modal } from '@/components/Modal'
+import { NavChart, CompareChart } from './NavCharts'
 import { StrategyExecutionPanel } from './StrategyExecutionPanel'
 import { executionApi, executionListKey } from './executionClient'
 
@@ -53,95 +53,6 @@ function genAccountId() {
   return `acc_${Date.now().toString(36)}${Math.floor(Math.random() * 36).toString(36)}`
 }
 
-/** 归一化到首日=100 (基准对比); 空洞(缺行情日)保留 null 不连线 */
-function normalizeBase(values: Array<number | null | undefined>): Array<number | null> {
-  const first = values.find((v): v is number => v != null && v > 0)
-  if (!first) return values.map(() => null)
-  return values.map(v => (v != null && v > 0 ? Number(((v / first) * 100).toFixed(2)) : null))
-}
-
-/** 净值曲线 (echarts line, 跟随主题色): 账户归一化 vs 沪深300 归一化 (首日=100) */
-function NavChart({ nav }: { nav: Array<{ date: string; nav: number; benchmark_close?: number }> }) {
-  const elRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<echarts.ECharts | null>(null)
-
-  useEffect(() => {
-    if (!elRef.current) return
-    chartRef.current = echarts.init(elRef.current, undefined, { renderer: 'canvas' })
-    const onResize = () => chartRef.current?.resize()
-    window.addEventListener('resize', onResize)
-    // 跟随亮暗主题切换重设坐标轴配色
-    const observer = new MutationObserver(() => {
-      const darkNow = document.documentElement.classList.contains('dark')
-      const axisColor = darkNow ? '#8E8E96' : '#52525B'
-      const splitColor = darkNow ? '#353539' : '#E4E4E7'
-      chartRef.current?.setOption({
-        xAxis: { axisLine: { lineStyle: { color: splitColor } }, axisLabel: { color: axisColor } },
-        yAxis: { axisLabel: { color: axisColor }, splitLine: { lineStyle: { color: splitColor } } },
-      })
-    })
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => {
-      window.removeEventListener('resize', onResize)
-      observer.disconnect()
-      chartRef.current?.dispose()
-      chartRef.current = null
-    }
-  }, [])
-
-  useEffect(() => {
-    const chart = chartRef.current
-    if (!chart) return
-    const dark = document.documentElement.classList.contains('dark')
-    const axisColor = dark ? '#8E8E96' : '#52525B'
-    const splitColor = dark ? '#353539' : '#E4E4E7'
-    chart.setOption({
-      grid: { left: 56, right: 16, top: 16, bottom: 28 },
-      tooltip: {
-        trigger: 'axis',
-        valueFormatter: (v: number) => fmtMoney(v),
-      },
-      xAxis: {
-        type: 'category',
-        data: nav.map(n => n.date),
-        axisLine: { lineStyle: { color: splitColor } },
-        axisLabel: { color: axisColor, fontSize: 10 },
-      },
-      yAxis: {
-        type: 'value',
-        scale: true,
-        axisLabel: { color: axisColor, fontSize: 10, formatter: (v: number) => fmtMoney(v, 0) },
-        splitLine: { lineStyle: { color: splitColor } },
-      },
-      series: [
-        {
-          name: '虚拟账户',
-          type: 'line',
-          data: normalizeBase(nav.map(n => n.nav)),
-          showSymbol: false,
-          lineStyle: { color: '#8B5CF6', width: 2 },
-          areaStyle: { color: 'rgba(139, 92, 246, 0.08)' },
-        },
-        ...(nav.some(n => n.benchmark_close) ? [{
-          name: '沪深300',
-          type: 'line' as const,
-          data: normalizeBase(nav.map(n => n.benchmark_close)),
-          showSymbol: false,
-          lineStyle: { color: dark ? '#8E8E96' : '#52525B', width: 1.5, type: 'dashed' as const },
-        }] : []),
-      ],
-      legend: {
-        top: 0,
-        right: 0,
-        textStyle: { color: axisColor, fontSize: 10 },
-        itemWidth: 14,
-      },
-    })
-  }, [nav])
-
-  return <div ref={elRef} className="h-48 w-full" />
-}
-
 function StatCard({ label, value, sub, valueClass, icon: Icon, iconCls }: {
   label: string; value: string; sub?: string; valueClass?: string
   icon?: React.ComponentType<{ className?: string }>; iconCls?: string
@@ -152,7 +63,7 @@ function StatCard({ label, value, sub, valueClass, icon: Icon, iconCls }: {
         {Icon && <Icon className={cn('h-3.5 w-3.5', iconCls)} />}
         {label}
       </div>
-      <div className={cn('mt-1 font-mono text-xl font-semibold tabular', valueClass)}>{value}</div>
+      <div className={cn('mt-1 break-words font-mono text-[16px] font-semibold leading-6 tabular lg:text-xl', valueClass)}>{value}</div>
       {sub && <div className="mt-0.5 text-[10px] text-muted">{sub}</div>}
     </div>
   )
@@ -313,7 +224,7 @@ function SetupCard({ accId, onDone, onCancel }: { accId: string; onDone: (create
             className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-2 font-mono text-sm outline-none focus:border-accent/50" />
         </div>
         <div>
-          <label className="block text-[11px] text-muted">印花税 (千)</label>
+          <label className="block text-[11px] text-muted">股票卖出印花税 (‰)</label>
           <input type="number" step="0.1" min="0" value={stampQian} onChange={e => setStampQian(e.target.value)}
             className="mt-1 w-full rounded-btn border border-border bg-base px-2 py-2 font-mono text-sm outline-none focus:border-accent/50" />
         </div>
@@ -627,7 +538,7 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
   const [qtyMode, setQtyMode] = useState<'qty' | 'amount'>('qty')
   const [orderType, setOrderType] = useState<'market' | 'next_open' | 'close'>('market')
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null)
-  // 卖出时的持仓可卖提示 (T+1): 按代码匹配持仓行
+  // 卖出时的持仓可卖提示: 按代码匹配持仓行
   const sellPos = side === 'sell' ? holdings.find(h => h.symbol === symbol.trim().toUpperCase()) : undefined
 
   const m = useMutation({
@@ -639,14 +550,16 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
         order_type: orderType,
       }, acc),
     onSuccess: r => {
-      setMsg({ ok: true, text: `已提交 ${ORDER_TYPE_LABEL[r.order.order_type]}单 ${r.order.side === 'buy' ? '买入' : '卖出'} ${r.order.symbol} x ${r.order.qty}` })
+      setMsg({ ok: true, text: `模拟盘已提交 ${ORDER_TYPE_LABEL[r.order.order_type]}单 ${r.order.side === 'buy' ? '买入' : '卖出'} ${r.order.symbol} x ${r.order.qty}` })
       onDone()
     },
     onError: e => setMsg({ ok: false, text: String((e as Error).message) }),
   })
 
+  const clearEtf = sellPos?.asset_type === 'etf' && Number(qty) === sellPos.available_qty
   const canSubmit = symbol.trim().length >= 6
-    && (qtyMode === 'qty' ? Number(qty) > 0 && Number(qty) % 100 === 0 : Number(amount) > 0)
+    && (qtyMode === 'qty' ? Number(qty) > 0 && (Number(qty) % 100 === 0 || clearEtf) : Number(amount) > 0)
+    && (side === 'buy' || (!!sellPos && (qtyMode === 'qty' ? Number(qty) <= sellPos.available_qty : sellPos.available_qty >= 100)))
 
   // 标的联想: 代码 / 中文名 / 拼音首字母, 与自选搜索同一后端 (ETF 可一并搜出)
   const symbolSearch = useQuery({
@@ -667,7 +580,7 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
 
   return (
     <div className="rounded-card border border-border bg-surface p-4">
-      <div className="text-sm font-medium">下单</div>
+      <div className="text-sm font-medium">模拟下单</div>
       <div className="mt-3 space-y-3">
         <div>
           <label className="text-[11px] text-muted">代码 (代码 / 中文名 / 拼音首字母联想)</label>
@@ -683,7 +596,7 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
           {side === 'sell' && (
             <div className="mt-1 text-[10px] text-muted">
               {sellPos
-                ? `持有 ${sellPos.qty} 股 · T+1 可卖 ${sellPos.available_qty} 股 (含费用成本 ${fmtMoney(sellPos.avg_cost, 3)})`
+                ? `持有 ${sellPos.qty} 股 · T+${sellPos.sell_lag_sessions ?? 1} 可卖 ${sellPos.available_qty} 股 (含费用成本 ${fmtMoney(sellPos.avg_cost, 3)})`
                 : symbol.trim() ? '该账户无此标的持仓' : '卖出前先选择持仓标的'}
             </div>
           )}
@@ -708,7 +621,8 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
         </div>
         <div>
           <div className="flex items-center justify-between">
-            <label className="text-[11px] text-muted">{qtyMode === 'qty' ? '数量 (股, 100 的整数倍)' : '金额 (元, 按最近收盘价折算)'}</label>
+            <label className="text-[11px] text-muted">{qtyMode !== 'qty' ? '金额 (元, 按最近收盘价折算)'
+              : sellPos?.asset_type === 'etf' ? '数量（整手或全部可卖份额）' : '数量 (股, 100 的整数倍)'}</label>
             <div className="flex gap-1 text-[10px]">
               {(['qty', 'amount'] as const).map(mo => (
                 <button
@@ -735,7 +649,7 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
               <button
                 key={t}
                 onClick={() => setOrderType(t)}
-                title={t === 'market' ? '盘中按最新快照价成交; ETF 即时单自动转次日开盘' : undefined}
+                title={t === 'market' ? '盘中按最新快照价成交。ETF 需开启实时行情，无快照时按收盘价结算。' : undefined}
                 className={cn(
                   'flex-1 rounded-btn border py-1 text-[11px] transition-colors',
                   orderType === t ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted hover:text-secondary',
@@ -794,16 +708,16 @@ function CandidateCompareCard({ paper }: { paper: PaperCompareStats }) {
   const rows: Array<[string, string, string]> = [
     ['累计收益', paperPct(paper.total_return_pct), candPct(m.total_return)],
     ['年化收益', paperPct(paper.annual_pct), candPct(m.annual_return)],
-    ['最大回撤', paper.max_drawdown != null ? `-${paper.max_drawdown.toFixed(2)}%` : '—', candPct(m.max_drawdown)],
+    ['最大回撤', paperPct(paper.max_drawdown == null ? null : -paper.max_drawdown), candPct(m.max_drawdown == null ? null : -Math.abs(m.max_drawdown))],
     ['胜率', paper.win_rate != null ? `${paper.win_rate.toFixed(1)}%` : '—', candPct(m.win_rate)],
-    ['交易次数', num(paper.n_trades), num(m.n_trades)],
+    ['平仓回合', num(paper.n_trades), num(m.n_trades)],
     ['盈亏比', num(paper.profit_loss_ratio, 2), num(m.profit_factor, 2)],
     ['夏普比率', '—', num(m.sharpe, 2)],
   ]
   return (
     <div className="rounded-card border border-border/60 bg-surface p-3">
       <div className="flex items-center gap-2">
-        <div className="shrink-0 text-sm font-medium">策略对比</div>
+        <div className="shrink-0 text-sm font-medium" title="模拟盘按初始资金和最近收盘净值计算，交易次数按已平仓回合统计">策略对比</div>
         {candidates.length > 0 ? (
           <select
             value={sel?.id ?? ''}
@@ -902,7 +816,7 @@ function FeeSettingsModal({ accId, fees, queue, onSaved, onClose }: {
             <input type="number" step="0.1" min="0" max="100" value={commissionWan} onChange={e => setCommissionWan(e.target.value)} className={inputCls} />
           </div>
           <div>
-            <label className="block text-[11px] text-muted">印花税 (千, 卖出)</label>
+            <label className="block text-[11px] text-muted">股票卖出印花税 (‰)</label>
             <input type="number" step="0.1" min="0" max="50" value={stampQian} onChange={e => setStampQian(e.target.value)} className={inputCls} />
           </div>
           <div>
@@ -913,7 +827,7 @@ function FeeSettingsModal({ accId, fees, queue, onSaved, onClose }: {
         <label className="mt-4 flex cursor-pointer items-center justify-between rounded-btn border border-border bg-base px-3 py-2">
           <span className="text-xs text-secondary">
             涨跌停排队
-            <span className="ml-1 text-[10px] text-muted">触及涨跌停不直接拒单, 转次日开盘重试 (最多顺延 3 日)</span>
+            <span className="ml-1 text-[10px] text-muted">触及涨跌停后转次日开盘重试，最多顺延 3 日。ETF 默认 10%，交易所指定品种按 20%。</span>
           </span>
           <input type="checkbox" checked={queueOn} onChange={e => setQueueOn(e.target.checked)} className="h-4 w-4 shrink-0" />
         </label>
@@ -981,7 +895,7 @@ function BaseDefaultsModal({ onClose }: { onClose: () => void }) {
             <input type="number" step="0.1" min="0" max="100" value={commissionWan} onChange={e => setCommissionWan(e.target.value)} className={inputCls} />
           </div>
           <div>
-            <label className="block text-[11px] text-muted">印花税 (千, 卖出)</label>
+            <label className="block text-[11px] text-muted">股票卖出印花税 (‰)</label>
             <input type="number" step="0.1" min="0" max="50" value={stampQian} onChange={e => setStampQian(e.target.value)} className={inputCls} />
           </div>
           <div>
@@ -1099,85 +1013,18 @@ function DeleteAccountModal({ acc, name, holdingsCount, onClose, onDeleted }: {
 }
 
 // ================================================================
-// 多账户横向对比: 归一化净值叠加图。
+// 旧事件跟单规则
 // ================================================================
-const COMPARE_COLORS = ['#3B82F6', '#F59E0B', '#10B981', '#EF4444', '#8B5CF6', '#06B6D4', '#EC4899', '#84CC16']
-
-function CompareChart({ rows }: { rows: PaperCompareRow[] }) {
-  const elRef = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<echarts.ECharts | null>(null)
-
-  useEffect(() => {
-    if (!elRef.current) return
-    chartRef.current = echarts.init(elRef.current, undefined, { renderer: 'canvas' })
-    const onResize = () => chartRef.current?.resize()
-    window.addEventListener('resize', onResize)
-    const observer = new MutationObserver(() => {
-      const darkNow = document.documentElement.classList.contains('dark')
-      const axisColor = darkNow ? '#8E8E96' : '#52525B'
-      const splitColor = darkNow ? '#353539' : '#E4E4E7'
-      chartRef.current?.setOption({
-        xAxis: { axisLine: { lineStyle: { color: splitColor } }, axisLabel: { color: axisColor } },
-        yAxis: { axisLabel: { color: axisColor }, splitLine: { lineStyle: { color: splitColor } } },
-      })
-    })
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
-    return () => {
-      window.removeEventListener('resize', onResize)
-      observer.disconnect()
-      chartRef.current?.dispose()
-      chartRef.current = null
-    }
-  }, [])
-
-  useEffect(() => {
-    const chart = chartRef.current
-    if (!chart) return
-    const dark = document.documentElement.classList.contains('dark')
-    const axisColor = dark ? '#8E8E96' : '#52525B'
-    const splitColor = dark ? '#353539' : '#E4E4E7'
-    chart.setOption({
-      grid: { left: 52, right: 16, top: 30, bottom: 26 },
-      tooltip: {
-        trigger: 'axis',
-        valueFormatter: (v: number) => v?.toFixed(4),
-      },
-      xAxis: {
-        type: 'time',
-        axisLine: { lineStyle: { color: splitColor } },
-        axisLabel: { color: axisColor, fontSize: 10 },
-      },
-      yAxis: {
-        type: 'value',
-        scale: true,
-        axisLabel: { color: axisColor, fontSize: 10, formatter: (v: number) => v.toFixed(2) },
-        splitLine: { lineStyle: { color: splitColor } },
-      },
-      legend: { top: 0, right: 0, textStyle: { color: axisColor, fontSize: 10 }, itemWidth: 14 },
-      series: rows.map((r, i) => ({
-        name: r.name,
-        type: 'line' as const,
-        // 仅 1 个定版点时无线段可画, 显示为圆点 (否则曲线"消失")
-        showSymbol: r.nav.length <= 1,
-        symbolSize: 7,
-        // 归一化: 定版净值 / 首日净值 (不同本金也能公平对比)
-        data: r.nav.map(n => [n.date, Number((n.nav / (r.nav[0]?.nav || 1)).toFixed(4))]),
-        lineStyle: { color: COMPARE_COLORS[i % COMPARE_COLORS.length], width: 2 },
-        itemStyle: { color: COMPARE_COLORS[i % COMPARE_COLORS.length] },
-      })),
-    })
-  }, [rows])
-
-  return <div ref={elRef} className="h-56 w-full" />
-}
-
 function AutoRulesPanel({ acc }: { acc: string }) {
   const qc = useQueryClient()
   const rulesQ = useQuery({ queryKey: QK.paperAutoRules(acc), queryFn: () => api.paperAutoRules(acc) })
   const rules = rulesQ.data?.rules ?? []
   const [creating, setCreating] = useState(false)
 
-  const invalidate = () => qc.invalidateQueries({ queryKey: QK.paperAutoRules(acc) })
+  const invalidate = () => Promise.all([
+    qc.invalidateQueries({ queryKey: QK.paperAutoRules(acc) }),
+    qc.invalidateQueries({ queryKey: QK.paperCompare }),
+  ])
 
   const toggleM = useMutation({
     mutationFn: (args: { id: string; enabled: boolean }) => api.paperAutoRuleSetEnabled(args.id, args.enabled, acc),
@@ -1411,8 +1258,9 @@ function AutoRuleForm({ acc, onDone, onCancel }: { acc: string; onDone: () => vo
 
 /** 净值迷你走势 (纯 SVG polyline, 最近 ~30 个定版点; 红涨绿跌与全局口径一致) */
 function NavSpark({ nav }: { nav: Array<{ date: string; nav: number }> }) {
-  const pts = nav.map(n => n.nav).filter(v => v > 0).slice(-30)
-  if (pts.length < 2) return <span className="block text-center text-[11px] text-muted">—</span>
+  const pts = nav.slice(-30).map(n => n.nav)
+  if (!pts.length) return <span className="block text-center text-[11px] text-muted">—</span>
+  if (pts.length === 1) return <span className="block text-center text-accent" title="仅有一个结算日">●</span>
   const w = 84, h = 24, pad = 2
   const min = Math.min(...pts)
   const max = Math.max(...pts)
@@ -1420,11 +1268,11 @@ function NavSpark({ nav }: { nav: Array<{ date: string; nav: number }> }) {
   const step = (w - pad * 2) / (pts.length - 1)
   const up = pts[pts.length - 1] >= pts[0]
   const d = pts
-    .map((v, i) => `${(pad + i * step).toFixed(1)},${(h - pad - ((v - min) / span) * (h - pad * 2)).toFixed(1)}`)
+    .map((v, i) => `${(pad + i * step).toFixed(1)},${min === max ? h / 2 : (h - pad - ((v - min) / span) * (h - pad * 2)).toFixed(1)}`)
     .join(' ')
   return (
     <svg width={w} height={h} className="mx-auto block" aria-hidden>
-      <polyline points={d} fill="none" stroke={up ? '#F04438' : '#12B76A'} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
+      <polyline points={d} fill="none" stroke={min === max ? 'currentColor' : up ? '#F04438' : '#12B76A'} strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round" />
     </svg>
   )
 }
@@ -1521,14 +1369,31 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
   // 60s 轻轮询: 盘中自动跟单下单 / 盘后结算后榜单自然刷新 (保留旧数据防闪烁)。
   // 非交易时段榜单不变, 降为 5 分钟兜底 (字段缺失保持 60s)
   const { data: quoteStatus } = useQuoteStatus()
+  const refreshMs = quoteStatus?.is_trading_hours === false ? 300_000 : 60_000
   const cmpQ = useQuery({
     queryKey: QK.paperCompare,
     queryFn: api.paperCompare,
-    refetchInterval: () => (quoteStatus?.is_trading_hours === false ? 300_000 : 60_000),
-    placeholderData: (prev: any) => prev,
+    refetchInterval: refreshMs,
   })
 
-  const rows = cmpQ.data?.accounts ?? []
+  // 展开后，榜单、汇总与详情共用该账户的同一份估值，避免两次请求跨行情快照。
+  const overviewQ = useQuery({
+    queryKey: QK.paperOverview(expanded ?? ''),
+    queryFn: () => api.paperOverview(expanded!),
+    enabled: !!expanded,
+    refetchInterval: refreshMs,
+  })
+  const rows = useMemo(() => {
+    const accounts = cmpQ.data?.accounts ?? []
+    const ov = overviewQ.data
+    if (!expanded || !ov?.initialized || ov.account_id !== expanded || ov.total == null) return accounts
+    const total = ov.total
+    const pct = ov.initial_cash && ov.total_pnl != null ? ov.total_pnl / ov.initial_cash * 100 : null
+    return accounts.map(r => r.account === expanded ? {
+      ...r, estimating: ov.estimating, holdings_count: ov.holdings?.length ?? r.holdings_count,
+      ...(ov.estimating ? { live_total: total, live_pnl_pct: pct } : { total, pnl_pct: pct }),
+    } : r)
+  }, [cmpQ.data, overviewQ.data, expanded])
   const executionQ = useQuery({ queryKey: executionListKey, queryFn: executionApi.list, enabled: rows.length > 0, refetchInterval: 60_000, retry: false })
   const executionByAccount = new Map(executionQ.data?.bindings.map(b => [b.account, b]))
   // 收益口径固定排序: 统计卡「收益最高」与净值叠加「收益前 8 名」不受表头排序影响
@@ -1549,9 +1414,10 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
       return c * dir
     })
   }, [rows, sort])
-  const chartRows = byPnl.filter(r => r.nav.length > 0).slice(0, 8)
-  const avgPct = rows.length > 0
-    ? rows.reduce((s, r) => s + (cmpPnl(r) ?? 0), 0) / rows.length
+  const chartRows = useMemo(() => byPnl.filter(r => r.nav.length > 0).slice(0, 8), [byPnl])
+  const returns = rows.map(cmpPnl).filter((v): v is number => v != null)
+  const avgPct = returns.length > 0
+    ? returns.reduce((s, v) => s + v, 0) / returns.length
     : null
   const totalAssets = rows.reduce((s, r) => s + cmpTotal(r), 0)
 
@@ -1559,9 +1425,10 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
     <div className="flex min-h-0 flex-1 flex-col">
       <PageHeader
         title="模拟盘"
-        subtitle="多账户并行对比 — 同本金 · 同费率 · 点表头排序, 点行展开完整账户操作"
+        className="flex-wrap gap-2"
+        subtitle="仅用虚拟资金模拟成交，不连接券商。模拟收益不代表实际或未来收益。"
         right={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => setCreateOpen(true)}
               className="flex items-center gap-1 rounded-btn bg-accent px-2.5 py-1 text-[11px] font-medium text-white transition-opacity hover:bg-accent/90"
@@ -1587,7 +1454,8 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
               基础配置
             </button>
             <button
-              onClick={() => cmpQ.refetch()}
+              onClick={() => qc.invalidateQueries({ queryKey: QK.paperAll })}
+              disabled={cmpQ.isFetching}
               className="flex items-center gap-1 rounded-btn border border-border px-2 py-1 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
             >
               <RefreshCw className={cn('h-3 w-3', cmpQ.isFetching && 'animate-spin')} />
@@ -1599,7 +1467,7 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {cmpQ.isLoading ? (
           <div className="py-16 text-center text-sm text-muted">加载中…</div>
-        ) : cmpQ.isError ? (
+        ) : cmpQ.isError && !cmpQ.data ? (
           <div className="py-16 text-center text-sm text-danger">
             对比数据加载失败
             <button onClick={() => cmpQ.refetch()} className="ml-2 rounded-btn border border-border px-2 py-0.5 text-xs text-secondary hover:text-foreground">重试</button>
@@ -1630,9 +1498,11 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
           </div>
         ) : (
           <div className="space-y-4">
+            {cmpQ.isError && <div role="alert" className="text-xs text-warning">榜单刷新失败，保留上次数据，请重新刷新。</div>}
+            {freezeM.isError && <div role="alert" className="text-xs text-danger">{freezeM.error.message}</div>}
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
               <StatCard label="对比账户" value={String(rows.length)} icon={Wallet} iconCls="text-accent" />
-              <StatCard label="合计虚拟资产" value={fmtMoney(totalAssets, 0)} icon={Banknote} iconCls="text-muted" />
+              <StatCard label="合计虚拟资产" value={fmtMoney(totalAssets)} icon={Banknote} iconCls="text-muted" />
               <StatCard
                 label="平均累计收益"
                 value={avgPct == null ? '—' : fmtPct(avgPct / 100)}
@@ -1642,8 +1512,8 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
               />
               <StatCard
                 label="收益最高"
-                value={byPnl[0].name}
-                sub={byPnl.length > 1 ? `${fmtPct((cmpPnl(byPnl[0]) ?? 0) / 100)} 高于第2名 ${((cmpPnl(byPnl[0]) ?? 0) - (cmpPnl(byPnl[1]) ?? 0)).toFixed(2)}pct` : undefined}
+                value={returns.length ? byPnl[0].name : '—'}
+                sub={returns.length > 1 ? `${fmtPct(cmpPnl(byPnl[0])! / 100)} 领先第 2 名 ${(cmpPnl(byPnl[0])! - cmpPnl(byPnl[1])!).toFixed(2)} 个百分点` : undefined}
                 valueClass="text-accent"
                 icon={TrendingUp}
                 iconCls="text-accent"
@@ -1658,22 +1528,22 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
             )}
 
             <div className="rounded-card border border-border bg-surface p-4">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <div className="text-sm font-medium">收益对比</div>
-                <span className="text-[10px] text-muted">点表头排序 · 点行展开完整账户操作</span>
+                <span className="text-[10px] text-muted">点表头排序 · 点行展开<span className="xl:hidden"> · 横向滚动查看更多指标</span></span>
                 <span className="ml-auto text-[10px] text-muted" title="定版字段结算后更新; 盘中快照就绪时总资产/收益显示实时估算 (估 徽标)">
                   {rows.some(r => r.estimating) ? '总资产 / 收益为盘中实时估算 · 其余截至最近结算日' : '数据截至最近结算日'}
                 </span>
               </div>
-              <div className="mt-2 overflow-x-auto">
-                <table className="w-full min-w-[1100px] text-xs">
+              <div className="mt-2 overflow-x-auto [container-type:inline-size]">
+                <table className="w-full min-w-[970px] text-xs [&_td:not([colspan])]:px-1">
                   <thead>
                     <tr className="border-b border-border text-left text-[10px] text-muted">
                       <th className="py-1.5 pr-1 font-medium">#</th>
                       <SortTh label="账户" sortKey="name" sort={sort} onSort={onSortCmp} />
                       <SortTh label="总资产" sortKey="total" sort={sort} onSort={onSortCmp} align="right" title="定版口径; 盘中快照就绪时显示实时估算" />
                       <SortTh label="累计收益" sortKey="pnl_pct" sort={sort} onSort={onSortCmp} align="right" />
-                      <SortTh label="最新日" sortKey="day_change_pct" sort={sort} onSort={onSortCmp} align="right" title="最近两个定版净值的涨跌" />
+                      <SortTh label="上次结算涨跌" sortKey="day_change_pct" sort={sort} onSort={onSortCmp} align="right" title="最近两次收盘结算之间的涨跌" />
                       <SortTh label="已实现" sortKey="realized_pnl" sort={sort} onSort={onSortCmp} align="right" title="FIFO 回合已落袋盈亏 (含费用)" />
                       <SortTh label="回撤" sortKey="max_drawdown" sort={sort} onSort={onSortCmp} align="right" title="定版净值序列最大回撤" />
                       <SortTh label="胜率" sortKey="win_rate" sort={sort} onSort={onSortCmp} align="right" />
@@ -1725,13 +1595,13 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                             </td>
                             <td className="py-2 text-right font-mono tabular">
                               <span className="inline-flex items-baseline justify-end gap-1">
-                                {fmtMoney(cmpTotal(r), 0)}
+                                {fmtMoney(cmpTotal(r))}
                                 {r.estimating && <span className="text-[9px] font-sans text-accent" title="盘中快照价实时估算, 收盘后定版">估</span>}
                               </span>
                             </td>
                             <td className="py-2 text-right font-mono font-semibold tabular">
                               <span className={priceColorClass((cmpPnl(r) ?? 0) / 100)}>
-                                {fmtPct((cmpPnl(r) ?? 0) / 100)}
+                                {cmpPnl(r) == null ? '—' : fmtPct(cmpPnl(r)! / 100)}
                               </span>
                             </td>
                             <td className="py-2 text-right font-mono tabular">
@@ -1740,14 +1610,14 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                                 : <span className="text-muted">—</span>}
                             </td>
                             <td className={cn('py-2 text-right font-mono tabular', priceColorClass(r.realized_pnl ?? 0))}>
-                              {(r.realized_pnl ?? 0) >= 0 ? '+' : ''}{fmtMoney(r.realized_pnl ?? 0, 0)}
+                              {(r.realized_pnl ?? 0) >= 0 ? '+' : ''}{fmtMoney(r.realized_pnl)}
                             </td>
                             <td className="py-2 text-right font-mono tabular text-secondary">
                               {r.max_drawdown != null
-                                ? r.max_drawdown > 0 ? `-${r.max_drawdown.toFixed(1)}%` : '0.0%'
+                                ? r.max_drawdown > 0 ? `-${r.max_drawdown.toFixed(2)}%` : '0.00%'
                                 : <span className="text-muted">—</span>}
                             </td>
-                            <td className="py-2 text-right font-mono tabular text-secondary">{r.win_rate.toFixed(1)}%</td>
+                            <td className="py-2 text-right font-mono tabular text-secondary">{r.rounds ? `${r.win_rate.toFixed(1)}%` : '—'}</td>
                             <td className="py-2 text-right font-mono tabular text-secondary">
                               {r.profit_loss_ratio != null ? r.profit_loss_ratio : <span className="text-muted">—</span>}
                             </td>
@@ -1775,14 +1645,22 @@ function CompareView({ onCreateSingle }: { onCreateSingle: () => void }) {
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </button>
-                                <ChevronDown className={cn('ml-0.5 inline h-3.5 w-3.5 text-muted transition-transform duration-150', open && 'rotate-180')} />
+                                <button
+                                  type="button" aria-label={`${open ? '收起' : '展开'}${r.name}`} aria-expanded={open}
+                                  onClick={() => setExpanded(open ? null : r.account)}
+                                  className="rounded p-1 text-muted hover:bg-elevated hover:text-foreground"
+                                >
+                                  <ChevronDown className={cn('h-3.5 w-3.5 transition-transform duration-150', open && 'rotate-180')} />
+                                </button>
                               </div>
                             </td>
                           </tr>
                           {open && (
                             <tr className="border-t border-border/50 bg-base/40">
-                              <td colSpan={14} className="px-4 py-4">
-                                <AccountPanel acc={r.account} name={r.name} onDeleted={() => setExpanded(null)} />
+                              <td colSpan={14} className="py-4">
+                                <div className="sticky left-0 w-[100cqw] px-1 sm:px-3">
+                                  <AccountPanel acc={r.account} name={r.name} overviewQ={overviewQ} stats={r} refreshMs={refreshMs} onDeleted={() => setExpanded(null)} />
+                                </div>
                               </td>
                             </tr>
                           )}
@@ -2062,7 +1940,7 @@ function BatchCreateModal({ onClose, onCreated }: { onClose: () => void; onCreat
               <input type="number" step="0.1" min="0" value={commissionWan} onChange={e => setCommissionWan(e.target.value)} className={cn(inputCls, 'mt-1')} />
             </div>
             <div>
-              <label className={labelCls}>印花税 (千)</label>
+              <label className={labelCls}>股票卖出印花税 (‰)</label>
               <input type="number" step="0.1" min="0" value={stampQian} onChange={e => setStampQian(e.target.value)} className={cn(inputCls, 'mt-1')} />
             </div>
             <div>
@@ -2084,7 +1962,7 @@ function BatchCreateModal({ onClose, onCreated }: { onClose: () => void; onCreat
         </div>
         {m.isError && <div className="mt-2 rounded-btn bg-danger/10 px-2 py-1.5 text-[11px] text-danger">{String((m.error as Error).message)}</div>}
         <div className="mt-2 text-[10px] leading-relaxed text-muted">
-          创建后各账户立即参与盘中自动跟单 (规则触发 → 下单 → T+1 约束), 每交易日盘后管道统一结算定版净值, 对比榜单自动更新。
+          创建后各账户立即参与盘中自动跟单 (按标的交易规则校验可卖数量), 每交易日盘后管道统一结算定版净值, 对比榜单自动更新。
         </div>
       </div>
     </Modal>
@@ -2118,7 +1996,10 @@ export function Paper() {
 
 /** 账户操作面板 (原单账户视图主体): 在对比榜单行展开内渲染, 免跳转。
  *  含总览卡/净值曲线/持仓/订单与成交/回合明细/下单/跟单规则/费用设置/冻结/删除。 */
-function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; onDeleted?: () => void }) {
+function AccountPanel({ acc, name, overviewQ, stats, refreshMs, onDeleted }: {
+  acc: string; name: string; overviewQ: UseQueryResult<PaperOverview>
+  stats: PaperCompareRow; refreshMs: number; onDeleted: () => void
+}) {
   const qc = useQueryClient()
   const [tab, setTab] = useState<'orders' | 'trades' | 'rounds'>('orders')
   const [feeOpen, setFeeOpen] = useState(false)
@@ -2126,12 +2007,10 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const [showAllOrders, setShowAllOrders] = useState(false)
   const [showAllTrades, setShowAllTrades] = useState(false)
 
-  const overviewQ = useQuery({ queryKey: QK.paperOverview(acc), queryFn: () => api.paperOverview(acc) })
-  const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc) })
-  const tradesQ = useQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc) })
-  const navQ = useQuery({ queryKey: QK.paperNav(acc), queryFn: () => api.paperNav(acc) })
-  const statsQ = useQuery({ queryKey: QK.paperStats(acc), queryFn: () => api.paperStats(acc) })
-  const roundsQ = useQuery({ queryKey: QK.paperRounds(acc), queryFn: () => api.paperRounds(acc) })
+  const ordersQ = useQuery({ queryKey: QK.paperOrders(acc), queryFn: () => api.paperOrders(undefined, acc), refetchInterval: refreshMs })
+  const tradesQ = useQuery({ queryKey: QK.paperTrades(acc), queryFn: () => api.paperTrades(acc), refetchInterval: refreshMs })
+  const navQ = useQuery({ queryKey: QK.paperNav(acc), queryFn: () => api.paperNav(acc), refetchInterval: refreshMs })
+  const roundsQ = useQuery({ queryKey: QK.paperRounds(acc), queryFn: () => api.paperRounds(acc), refetchInterval: refreshMs })
   const rounds: PaperRound[] = [...(roundsQ.data?.rounds ?? [])].reverse() // 最新回合在前
 
   // 持仓+回合+订单+成交 代码→名称 (#454): 就地显示名称, 不用切页查询。股票/ETF/指数都覆盖。
@@ -2162,11 +2041,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
     onSuccess: invalidateAll,
   })
 
+  const freezeM = useMutation({
+    mutationFn: (frozen: boolean) => api.paperFreeze(frozen, acc),
+    onSuccess: invalidateAll,
+  })
   if (overviewQ.isLoading) {
     return <div className="py-8 text-center text-xs text-muted">加载中…</div>
   }
   // 请求失败与「未开户」分开呈现: 失败给错误态 + 重试, 不伪装成未初始化
-  if (overviewQ.isError || !overviewQ.data) {
+  if (!overviewQ.data) {
     return (
       <div className="flex flex-col items-center gap-2 py-8">
         <span className="text-xs text-secondary">账户数据加载失败，请重试</span>
@@ -2193,7 +2076,9 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
   const allFills: PaperFill[] = tradesQ.data?.fills ?? []
   const trades = showAllTrades ? allFills : allFills.slice(0, 30)
   const nav = navQ.data?.nav ?? []
-  const stats = statsQ.data
+  const activity = tab === 'orders' ? ordersQ : tab === 'trades' ? tradesQ : roundsQ
+  const settledRatio = nav.length && ov.initial_cash && ov.initial_cash > 0
+    ? nav[nav.length - 1].nav / ov.initial_cash : null
   const pnlPct = ov.initial_cash && ov.initial_cash > 0 ? ((ov.total_pnl ?? 0) / ov.initial_cash) * 100 : 0
 
   /** 导出全部成交台账 CSV (带 BOM, Excel 可直接打开); 口径与页面「成交台账」一致 */
@@ -2203,13 +2088,14 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
       const s = v == null ? '' : String(v)
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
     }
-    const lines = ['日期,代码,方向,数量,成交价,费用,类型,订单号']
+    const lines = ['日期,代码,方向,数量,成交价,费用,类型,订单号,折算前份额,折算后份额,应收红利,红利到账,发放日']
     for (const f of allFills) {
       lines.push([
         f.date, f.symbol,
-        f.kind === 'corp_action' ? '除权' : f.side === 'buy' ? '买入' : '卖出',
+        f.kind === 'dividend_payment' ? '红利到账' : f.kind === 'corp_action' ? '权益登记' : f.side === 'buy' ? '买入' : '卖出',
         f.qty ?? '', f.price ?? '', f.fee ?? '',
         f.kind ?? 'fill', f.order_id ?? '',
+        f.qty_before ?? '', f.qty_after ?? '', f.dividend ?? '', f.cash_delta ?? '', f.payment_date ?? '',
       ].map(esc).join(','))
     }
     const blob = new Blob(['\ufeff' + lines.join('\n')], { type: 'text/csv;charset=utf-8' })
@@ -2236,13 +2122,14 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
         <button
           onClick={() => setFeeOpen(true)}
           className="ml-auto flex items-center gap-1 rounded-btn border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-accent/40 hover:text-accent"
-          title={`佣金 ${((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ (最低5元) · 印花税 ${((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ 仅卖出 · 滑点 ${ov.fees?.slippage_bps ?? 0}bps — 点击调整`}
+          title={`佣金 ${((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ (最低5元) · 股票印花税 ${((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ 仅卖出 · 滑点 ${ov.fees?.slippage_bps ?? 0}bps — 点击调整`}
         >
           <Settings className="h-3 w-3" />
-          佣金 {((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ · 印花税 {((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ · 滑点 {ov.fees?.slippage_bps ?? 0}bps
+          佣金 {((ov.fees?.commission_pct ?? 0) * 10000).toFixed(1)}‱ · 股票印花税 {((ov.fees?.stamp_tax_pct ?? 0) * 1000).toFixed(1)}‰ · 滑点 {ov.fees?.slippage_bps ?? 0}bps
         </button>
         <button
-          onClick={() => api.paperFreeze(ov.status !== 'frozen', acc).then(invalidateAll)}
+          onClick={() => freezeM.mutate(ov.status !== 'frozen')}
+          disabled={freezeM.isPending}
           className="rounded-btn border border-border px-2 py-0.5 text-[11px] text-muted transition-colors hover:border-warning/40 hover:text-warning"
         >
           {ov.status === 'frozen' ? '解冻账户' : '冻结账户'}
@@ -2256,14 +2143,18 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
         </button>
       </div>
       <div>
+        {overviewQ.isError && <div role="alert" className="mb-2 text-xs text-warning">估值刷新失败，当前显示上次数据。</div>}
+        {[freezeM, cancelM, queueM].map((m, i) => m.isError && <div key={i} role="alert" className="mb-2 text-xs text-danger">{m.error.message}</div>)}
         {/* 总览卡片 */}
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <StatCard label="总资产 (虚拟)" value={fmtMoney(ov.total)} icon={Wallet} iconCls="text-accent" />
-          <StatCard label="现金" value={fmtMoney(ov.cash)} icon={Banknote} iconCls="text-muted" />
+          <StatCard label={ov.estimating ? '总资产 · 盘中估算' : '总资产 · 收盘价估值'} value={fmtMoney(ov.total)} icon={Wallet} iconCls="text-accent" />
+          <StatCard label="现金" value={fmtMoney(ov.cash)} icon={Banknote} iconCls="text-muted"
+            sub={ov.receivable ? `另有应收红利 ${fmtMoney(ov.receivable)} 元` : undefined} />
           <StatCard label="持仓市值" value={fmtMoney(ov.market_value)} icon={PieChart} iconCls="text-muted" />
           <StatCard
             label="累计盈亏"
-            value={`${(ov.total_pnl ?? 0) >= 0 ? '+' : ''}${fmtMoney(ov.total_pnl)} (${fmtPct(pnlPct / 100)})`}
+            value={`${(ov.total_pnl ?? 0) >= 0 ? '+' : ''}${fmtMoney(ov.total_pnl)}`}
+            sub={`收益率 ${fmtPct(pnlPct / 100)}`}
             valueClass={priceColorClass((ov.total_pnl ?? 0) / (ov.initial_cash || 1))}
             icon={TrendingUp}
             iconCls={priceColorClass((ov.total_pnl ?? 0) / (ov.initial_cash || 1))}
@@ -2275,7 +2166,15 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
           <div className="min-w-0 space-y-4">
             <div className="rounded-card border border-border bg-surface p-4">
               <div className="text-sm font-medium">净值曲线 <span className="ml-1 text-[10px] text-muted">按交易日收盘定版</span></div>
-              {nav.length > 0 ? <NavChart nav={nav} /> : <div className="py-10 text-center text-xs text-muted">暂无定版净值 — 交易日盘后管道自动结算</div>}
+              {navQ.isError && (
+                <div role="alert" className="py-3 text-xs text-warning">
+                  {navQ.data ? '净值刷新失败，保留上次曲线' : '净值加载失败'}
+                  <button className="ml-2 text-accent" onClick={() => navQ.refetch()} disabled={navQ.isFetching}>重试</button>
+                </div>
+              )}
+              {navQ.isLoading ? <div className="py-10 text-center text-xs text-muted">正在核对收盘净值…</div>
+                : nav.length > 0 ? <NavChart nav={nav} />
+                : !navQ.isError && <div className="py-10 text-center text-xs text-muted">暂无定版净值，交易日收盘后自动结算</div>}
             </div>
 
             <div className="rounded-card border border-border bg-surface p-4">
@@ -2283,13 +2182,14 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
               {holdings.length === 0 ? (
                 <div className="py-8 text-center text-xs text-muted">暂无持仓 — 右侧下单或等自动跟单触发</div>
               ) : (
-                <table className="mt-2 w-full text-xs">
+                <div className="overflow-x-auto [container-type:inline-size]">
+                <table className="mt-2 w-full whitespace-nowrap text-xs [&_td]:px-1 [&_th]:px-1">
                   <thead className="sticky top-0 bg-surface">
                     <tr className="text-left text-[10px] text-muted">
                       <th className="py-1.5 font-normal">代码</th>
                       <th className="py-1.5 text-right font-normal">数量</th>
-                      <th className="py-1.5 text-right font-normal">可卖(T+1)</th>
-                      <th className="py-1.5 text-right font-normal">成本</th>
+                      <th className="py-1.5 text-right font-normal" title="已扣除尚不可卖的份额和待成交卖单占用的数量">可卖</th>
+                      <th className="py-1.5 text-right font-normal" title="按先进先出配对，剩余批次的买入费用已计入成本">含费成本</th>
                       <th className="py-1.5 text-right font-normal">现价</th>
                       <th className="py-1.5 text-right font-normal">市值</th>
                       <th className="py-1.5 text-right font-normal">盈亏</th>
@@ -2300,22 +2200,26 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                       <tr key={h.symbol} className="border-t border-border/50 transition-colors hover:bg-elevated/40">
                         <td className="py-1.5 font-sans">
                           {h.symbol}
+                          {h.sell_lag_sessions === 0 && <span className="ml-1.5 text-[10px] text-muted" title="当日买入的份额当日可卖">T+0</span>}
                           {symbolNames[h.symbol] && (
-                            <span className="ml-1.5 text-[10px] text-muted">{symbolNames[h.symbol]}</span>
+                            <span className="text-[10px] text-muted [@container(max-width:600px)]:block [@container(min-width:601px)]:ml-1.5">{symbolNames[h.symbol]}</span>
                           )}
                         </td>
                         <td className="py-1.5 text-right">{h.qty}</td>
                         <td className="py-1.5 text-right text-muted">{h.available_qty}</td>
-                        <td className="py-1.5 text-right">{fmtMoney(h.avg_cost, 3)}</td>
-                        <td className="py-1.5 text-right">{fmtMoney(h.last_price, 3)}</td>
-                        <td className="py-1.5 text-right">{fmtMoney(h.market_value, 0)}</td>
+                        <td className="py-1.5 text-right" title={fmtMoney(h.avg_cost, 6)}>{fmtMoney(h.avg_cost, 3)}</td>
+                        <td className="py-1.5 text-right">
+                          {h.at_cost ? <span className="text-warning" title="没有有效价格，市值暂按成本估算">成本估算</span> : fmtMoney(h.last_price, 3)}
+                        </td>
+                        <td className="py-1.5 text-right">{fmtMoney(h.market_value)}</td>
                         <td className={cn('py-1.5 text-right', priceColorClass(h.pnl))}>
-                          {(h.pnl >= 0 ? '+' : '') + fmtMoney(h.pnl, 0)} ({fmtPct(h.pnl_pct / 100)})
+                          {(h.pnl >= 0 ? '+' : '') + fmtMoney(h.pnl)} <span className="[@container(max-width:600px)]:block">({fmtPct(h.pnl_pct / 100)})</span>
                         </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
+                </div>
               )}
             </div>
 
@@ -2361,16 +2265,23 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                 )}
                 {stats && (
                   <span className="ml-auto text-[11px] text-muted" title="回合为 FIFO 配对的完整买卖; 回撤按定版净值序列">
-                    回合 {stats.rounds} · 胜率 {stats.win_rate}% · 盈亏比 {stats.profit_loss_ratio ?? '--'} · 均持 {stats.avg_holding_days}天 · 回撤{' '}
+                    回合 {stats.rounds} · 胜率 {stats.rounds ? `${stats.win_rate}%` : '—'} · 盈亏比 {stats.profit_loss_ratio ?? '--'} · 均持 {stats.avg_holding_days}天 · 回撤{' '}
                     {stats.max_drawdown != null ? (stats.max_drawdown > 0 ? `-${stats.max_drawdown}%` : '0%') : '--'} ·{' '}
                     <span className={cn('font-mono', priceColorClass(stats.realized_pnl))}>
-                      已实现 {stats.realized_pnl >= 0 ? '+' : ''}{fmtMoney(stats.realized_pnl, 0)}
+                      已实现 {stats.realized_pnl >= 0 ? '+' : ''}{fmtMoney(stats.realized_pnl)}
                     </span>
                   </span>
                 )}
               </div>
-              {tab === 'orders' ? (
-                <div className="mt-2 space-y-1">
+              {activity.isError && (
+                <div role="alert" className="py-3 text-xs text-warning">
+                  {activity.data ? '刷新失败，保留上次记录' : '记录加载失败'}
+                  <button className="ml-2 text-accent" onClick={() => activity.refetch()}>重试</button>
+                </div>
+              )}
+              {activity.isLoading ? <div className="py-6 text-center text-xs text-muted">加载中…</div>
+                : !activity.data ? null : tab === 'orders' ? (
+                <div className="mt-2 space-y-1 overflow-x-auto">
                   {orders.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无订单</div>}
                   {orders.map((o: PaperOrder) => (
                     <div key={o.id} className="flex items-center gap-2 rounded-btn px-2 py-1.5 text-xs hover:bg-elevated/50">
@@ -2382,7 +2293,11 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         <span className="w-24 shrink-0 truncate text-[11px] text-muted" title={symbolNames[o.symbol]}>{symbolNames[o.symbol]}</span>
                       )}
                       <span className="w-16 shrink-0 font-mono text-right">{o.qty}</span>
-                      <span className="w-16 shrink-0 text-muted">{ORDER_TYPE_LABEL[o.order_type]}</span>
+                      <span className="min-w-16 shrink-0 text-muted">
+                        {o.order_type === 'limit'
+                          ? `限价 ${fmtMoney(o.limit_price)}${o.close_if_unfilled ? ' · 未成交收盘卖出' : ' · 当日有效'}`
+                          : ORDER_TYPE_LABEL[o.order_type]}
+                      </span>
                       <span className={cn(
                         'w-16 shrink-0 rounded-full px-1.5 py-px text-center text-[10px] leading-4',
                         o.status === 'filled' ? 'bg-bear/10 text-bear'
@@ -2398,7 +2313,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                         </span>
                       )}
                       <span className="min-w-0 flex-1 truncate text-[11px] text-muted" title={o.reason ?? undefined}>
-                        {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 3)}` : o.reason ?? ''}
+                        {o.status === 'filled' && o.fill_price != null ? `@ ${fmtMoney(o.fill_price, 4)}` : o.reason ?? ''}
                       </span>
                       {o.status === 'pending' && (
                         <button onClick={() => cancelM.mutate(o.id)} className="shrink-0 rounded p-0.5 text-muted hover:text-foreground" title="撤单">
@@ -2409,13 +2324,18 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                   ))}
                 </div>
               ) : tab === 'trades' ? (
-                <div className="mt-2 space-y-1">
+                <div className="mt-2 space-y-1 overflow-x-auto">
                   {trades.length === 0 && <div className="py-6 text-center text-xs text-muted">暂无成交</div>}
                   {trades.map((f: PaperFill) => (
-                    <div key={`${f.seq}-${f.order_id ?? 'corp'}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
-                      <span className="w-14 shrink-0 text-muted">{f.date}</span>
-                      {f.kind === 'corp_action' ? (
-                        <span className="text-accent">除权 ×{f.factor} ({f.symbol}: {f.qty_before} → )</span>
+                    <div key={`${f.seq}-${f.order_id ?? f.kind}-${f.symbol}`} className="flex items-center gap-2 rounded-btn px-2 py-1.5 font-mono text-xs hover:bg-elevated/50">
+                      <span className="w-20 shrink-0 text-muted">{f.date}</span>
+                      {f.kind === 'dividend_payment' ? (
+                        <span className="text-accent">{f.symbol} 红利到账 {fmtMoney(f.cash_delta)} 元</span>
+                      ) : f.kind === 'corp_action' ? (
+                        <span className="text-accent">{f.symbol}
+                          {f.factor !== 1 && <> 份额折算 ×{f.factor}（{f.qty_before} → {f.qty_after ?? (f.qty_before != null && f.factor != null ? fmtMoney(f.qty_before * f.factor, 4) : '—')}）</>}
+                          {!!f.dividend && <> 应收红利 {fmtMoney(f.dividend)} 元，{f.payment_date} 发放</>}
+                        </span>
                       ) : (
                         <>
                           <span className={cn('w-8 shrink-0 font-sans font-medium', f.side === 'buy' ? 'text-bull' : 'text-bear')}>
@@ -2426,7 +2346,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             <span className="w-24 shrink-0 truncate font-sans text-[11px] text-muted" title={symbolNames[f.symbol]}>{symbolNames[f.symbol]}</span>
                           )}
                           <span className="w-16 shrink-0 text-right">{f.qty}</span>
-                          <span className="w-20 shrink-0 text-right">@ {fmtMoney(f.price, 3)}</span>
+                          <span className="w-24 shrink-0 text-right">@ {fmtMoney(f.price, 4)}</span>
                           <span className="w-16 shrink-0 text-right text-muted">费 {fmtMoney(f.fee)}</span>
                         </>
                       )}
@@ -2434,11 +2354,11 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                   ))}
                 </div>
               ) : (
-                <div className="mt-2">
+                <div className="mt-2 overflow-x-auto">
                   {rounds.length === 0 ? (
                     <div className="py-6 text-center text-xs text-muted">暂无完整回合 — FIFO 配对买卖后在此展示每笔回合的盈亏明细</div>
                   ) : (
-                    <table className="w-full text-xs">
+                    <table className="w-full min-w-[540px] whitespace-nowrap text-xs">
                       <thead>
                         <tr className="text-left text-[10px] text-muted">
                           <th className="py-1.5 font-normal">标的</th>
@@ -2462,7 +2382,7 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
                             <td className="py-1.5 text-right text-muted">{rt.close_date}</td>
                             <td className="py-1.5 text-right text-secondary">{rt.holding_days}天</td>
                             <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl))}>
-                              {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl, 0)}
+                              {(rt.pnl >= 0 ? '+' : '') + fmtMoney(rt.pnl)}
                             </td>
                             <td className={cn('py-1.5 text-right', priceColorClass(rt.pnl_pct))}>
                               {fmtPct(rt.pnl_pct / 100)}
@@ -2480,27 +2400,29 @@ function AccountPanel({ acc, name, onDeleted }: { acc: string; name?: string; on
           {/* 右列: 下单 + 自动跟单 + 策略对比 */}
           <div className="space-y-4">
             <StrategyExecutionPanel key={acc} account={acc} />
-            <OrderForm acc={acc} holdings={holdings} onDone={invalidateAll} />
+            {ov.status === 'frozen'
+              ? <div className="rounded-card border border-border bg-surface p-4 text-xs text-muted">账户已冻结，解冻后可下单。</div>
+              : <OrderForm acc={acc} holdings={holdings} onDone={invalidateAll} />}
             <details className="rounded-card border border-border bg-surface p-3">
               <summary className="cursor-pointer text-xs text-muted">旧事件跟单（兼容保留）</summary>
               <p className="my-2 text-[11px] leading-relaxed text-muted">旧规则按监控通知与池进出事件执行，不使用回测参数快照。策略买卖点跟单请使用上方入口，同一账户请只启用一种方式。</p>
               <AutoRulesPanel acc={acc} />
             </details>
             <CandidateCompareCard paper={{
-              total_return_pct: nav.length >= 2 && nav[0].nav > 0 ? (nav[nav.length - 1].nav / nav[0].nav - 1) * 100 : null,
-              annual_pct: nav.length >= 2 && nav[0].nav > 0
-                ? (Math.pow(nav[nav.length - 1].nav / nav[0].nav, 252 / nav.length) - 1) * 100
+              total_return_pct: settledRatio != null ? (settledRatio - 1) * 100 : null,
+              annual_pct: nav.length >= 2 && settledRatio != null
+                ? (Math.pow(settledRatio, 252 / nav.length) - 1) * 100
                 : null,
               max_drawdown: stats?.max_drawdown ?? null,
-              win_rate: stats?.win_rate ?? null,
-              n_trades: allFills.filter(f => f.kind !== 'corp_action').length,
+              win_rate: stats.rounds ? stats.win_rate : null,
+              n_trades: stats.rounds,
               profit_loss_ratio: stats?.profit_loss_ratio ?? null,
             }} />
             <div className="rounded-card border border-border/60 bg-base/40 p-3 text-[11px] leading-relaxed text-muted">
               <div className="font-medium text-secondary">撮合口径</div>
               <div className="mt-1">· 即时单: 交易时段按最新快照价 + 滑点成交</div>
               <div>· 次日开盘 / 当日收盘单: 盘后管道按真实开盘/收盘价成交</div>
-              <div>· T+1: 当日买入次一交易日可卖</div>
+              <div>· 标记 T+0 的 ETF 当日买入即可卖出，其余标的下一交易日可卖。</div>
               <div>· 停牌顺延 3 日自动过期; 除权按因子调整数量与成本, 台账留痕</div>
               <div className="mt-2 flex items-center justify-between border-t border-border/40 pt-2">
                 <span title="开启后, 触及涨停的买入/触及跌停的卖出不再直接过期, 转次日开盘重试 (最多顺延 3 日)">

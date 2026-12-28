@@ -198,6 +198,31 @@ class CustomMatrixStrategy:
 MATRIX_STRATEGY = CustomMatrixStrategy()
 `
 
+const ETF_MINUTE_EXAMPLE = `"""ETF 分钟回测示例。每天 10:40 观察成交，离场时间在回测页设置。"""
+import polars as pl
+
+META = {
+    "id": "custom_etf_minute_example",
+    "name": "ETF 分钟回测示例",
+    "asset_types": ["etf"],
+    "timeframes": ["1m"],
+    "basic_filter": {"enabled": False},
+    "params": [],
+    "scoring": {},
+    "limit": 0,
+}
+EXECUTION_BACKEND = "minute_filter"
+ENTRY_SIGNALS = []
+EXIT_SIGNALS = []
+MAX_HOLD_DAYS = 1
+
+def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+    # 在这里替换为自己的入场条件。每个信号只能使用当时已经完成的分钟数据。
+    return df.filter(
+        (pl.col("datetime").dt.strftime("%H:%M") == "10:40") & (pl.col("volume") > 0)
+    ).select("symbol", "close", pl.col("datetime").alias("last_datetime"))
+`
+
 export function buildMinuteTemplate(bf: DefaultStrategyBasicFilter): string {
   return `"""一分钟策略示例"""
 import polars as pl
@@ -349,7 +374,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
 
   const selectExecutionBackend = (backend: ExecutionBackend) => {
     setExecutionBackend(backend)
-    if (tab === 'custom' && (!code || Object.values(templates).includes(code))) {
+    if (tab === 'custom' && (!code || Object.values(templates).includes(code) || code === ETF_MINUTE_EXAMPLE)) {
       setCode(templates[backend])
     }
   }
@@ -806,6 +831,15 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                     <div className="flex items-center gap-2">
                       <Terminal className="h-4 w-4 text-accent" />
                       <span className="text-sm font-medium text-foreground">自定义策略代码</span>
+                      {mode === 'create' && executionBackend === 'minute_filter' && (!code || code === MINUTE_TEMPLATE || code === ETF_MINUTE_EXAMPLE) && (
+                        <button type="button" className="text-xs text-accent hover:underline"
+                          onClick={() => {
+                            setCode(code === ETF_MINUTE_EXAMPLE ? MINUTE_TEMPLATE : ETF_MINUTE_EXAMPLE)
+                            setValidated(false)
+                          }}>
+                          {code === ETF_MINUTE_EXAMPLE ? '恢复股票模板' : '使用 ETF 回测示例'}
+                        </button>
+                      )}
                       {validated && <span className="text-[10px] text-emerald-400">已校验</span>}
                     </div>
                     <button onClick={() => { navigator.clipboard.writeText(code || templates[executionBackend]); setCustomCopied(true); setTimeout(() => setCustomCopied(false), 2000) }}

@@ -300,7 +300,7 @@ def _quote_df(rows):
 
 
 def test_watchlist_enriched_limit_prices_and_quote_cols(monkeypatch):
-    """昨收/成交量透传; 股票行涨跌停价按板块现算 (划断后 ST=10%), ETF 行置 null。
+    """昨收/成交量透传; 股票行涨跌停价按板块现算 (划断后 ST=10%), ETF 行按基金报价单位计算。
 
     涨停价口径: prev_close x (1+pct) 整数分半进位 (polars_limit_price)。
       - 600519.SH 主板 10%: 1800.0 → 涨停 1980.00 / 跌停 1620.00
@@ -344,11 +344,11 @@ def test_watchlist_enriched_limit_prices_and_quote_cols(monkeypatch):
     assert rows["600029.SH"]["limit_up_price"] == 11.0
     assert rows["600029.SH"]["limit_down_price"] == 9.0
 
-    # ETF 行: prev_close/volume 正常透传, 涨跌停价置 null
+    # ETF 行: prev_close/volume 正常透传, 按昨收计算涨跌停价
     etf = rows["510300.SH"]
     assert etf["prev_close"] == 4.0 and etf["volume"] == 900_000.0
-    assert etf["limit_up_price"] is None
-    assert etf["limit_down_price"] is None
+    assert etf["limit_up_price"] == 4.4
+    assert etf["limit_down_price"] == 3.6
 
 
 def test_candle_events_use_engine_price_before_display_price_projection(monkeypatch):

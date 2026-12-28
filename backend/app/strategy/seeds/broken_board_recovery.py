@@ -34,7 +34,8 @@ META = {
         {"id": "use_change_filter", "label": "启用涨幅过滤", "type": "bool", "default": True},
         {
             "id": "change_pct_min",
-            "label": "最低涨幅",
+            "label": "最低涨幅（小数）",
+            "unit": "ratio",
             "type": "float",
             "default": 0.03,
             "min": 0.01,

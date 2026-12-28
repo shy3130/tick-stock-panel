@@ -34,7 +34,7 @@ export function BacktestEvidencePanel({ evidence }: { evidence?: BacktestEvidenc
   }
   const { lookahead } = evidence
   const completed = lookahead.checks.filter(check => check.status === 'completed').length
-  const examples = lookahead.checks.flatMap(check => check.examples.map(example => ({ ...example, kind: check.kind }))).slice(0, 15)
+  const examples = lookahead.checks.flatMap(check => (check.examples ?? []).map(example => ({ ...example, kind: check.kind }))).slice(0, 15)
   const failed = lookahead.status === 'failed'
   const skipped = lookahead.status === 'skipped'
   const datasets = Object.entries(evidence.data.datasets)

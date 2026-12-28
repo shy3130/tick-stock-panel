@@ -250,8 +250,8 @@ export function AiAnalysisDialog({ task, mode, minimized }: Props) {
             </div>
             <p className="mt-1.5 text-[10px] text-muted/50 leading-relaxed">
               {isHistory
-                ? '历史报告为静态记录;修改关注重点后将作为新任务重新生成。报告仅供参考,不构成投资建议。'
-                : '报告由项目已配置的 AI 模型基于本地财务数据生成;可在输入框追加关注点后重新生成。报告仅供参考,不构成投资建议。'}
+                ? '重新生成时，所配 AI 服务会收到标的、财务数据和关注重点。请勿输入敏感信息。AI 内容仅供研究。'
+                : '所配 AI 服务会收到标的、财务数据和关注重点。请勿输入敏感信息。AI 生成内容可能有误，不构成投资建议。'}
             </p>
           </div>
         </motion.div>

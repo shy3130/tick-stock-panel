@@ -18,6 +18,7 @@ import contextlib
 import logging
 import os
 import threading
+import time
 from collections.abc import Callable
 
 import polars as pl
@@ -26,6 +27,46 @@ from app.config import settings
 from app.polars_guard import guarded_collect
 
 logger = logging.getLogger(__name__)
+
+
+# 仅持有同一把写锁的线程能续期。超时后仍由原连续失败阈值处理。
+_WRITE_STALL_SECONDS = 120.0
+_writers_guard = threading.Lock()
+_writers: dict[int, tuple[object, float, int]] = {}
+
+
+@contextlib.contextmanager
+def minute_writer(lock):
+    """在获取仓库锁之后进入，释放锁之前撤销。"""
+    thread = threading.get_ident()
+    with _writers_guard:
+        _writers[thread] = (lock, time.monotonic(), 0)
+    try:
+        yield
+    finally:
+        with _writers_guard:
+            _writers.pop(thread, None)
+
+
+def minute_partition_committed() -> None:
+    thread = threading.get_ident()
+    with _writers_guard:
+        current = _writers.get(thread)
+        if current:
+            _writers[thread] = (current[0], time.monotonic(), current[2] + 1)
+
+
+def _writing_minutes(lock) -> bool:
+    with _writers_guard:
+        entry = next((w for w in _writers.values() if w[0] is lock), None)
+    if entry is None:
+        return False
+    age = time.monotonic() - entry[1]
+    if age > _WRITE_STALL_SECONDS:
+        logger.warning("分钟写入已 %.1f 秒无进展，恢复写锁超时检测", age)
+        return False
+    logger.info("分钟回填持锁中，已提交 %d 个分区，上次进展距今 %.1f 秒", entry[2], age)
+    return True
 
 
 def default_probe(write_lock: threading.Lock | None = None) -> None:
@@ -37,6 +78,8 @@ def default_probe(write_lock: threading.Lock | None = None) -> None:
     if write_lock is not None:
         acquired = write_lock.acquire(timeout=1.0)
         if not acquired:
+            if _writing_minutes(write_lock):
+                return
             raise TimeoutError("repository write lock unavailable")
         write_lock.release()
 

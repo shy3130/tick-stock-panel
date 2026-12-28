@@ -34,27 +34,26 @@ def _write_existing(data_dir: Path) -> None:
     }).write_parquet(out / "instruments.parquet")
 
 
-def _provider_rows(*symbols: str) -> list[dict]:
+def _provider_rows() -> list[dict]:
     """模拟只提供标识字段的行情源 (无股本/交易规则)。"""
     return [
         {
             "symbol": s, "name": s, "code": s.split(".")[0],
             "exchange": s.split(".")[1], "region": "CN", "type": "stock",
-            "listing_date": None, "total_shares": None, "float_shares": None,
-            "tick_size": None, "limit_up": None, "limit_down": None,
         }
-        for s in symbols
+        for s in ("600000.SH", "000001.SZ", "301999.SZ", "920001.BJ")
     ]
+
+
+def _provide(monkeypatch, rows):
+    monkeypatch.setattr(isync, "_custom_instrument_fetcher", lambda: lambda: rows)
 
 
 def test_share_fields_restored_from_existing_table(tmp_path, monkeypatch) -> None:
     _write_existing(tmp_path)
-    monkeypatch.setattr(
-        isync, "_fetch_instruments_via_provider",
-        lambda: _provider_rows("600000.SH", "000001.SZ"),
-    )
+    _provide(monkeypatch, _provider_rows())
 
-    assert isync.sync_instruments(tmp_path) == 2
+    assert isync.sync_instruments(tmp_path) == 4
 
     df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
     by_symbol = {r["symbol"]: r for r in df.to_dicts()}
@@ -67,10 +66,7 @@ def test_share_fields_restored_from_existing_table(tmp_path, monkeypatch) -> Non
 def test_new_symbol_keeps_null_shares_instead_of_faking(tmp_path, monkeypatch) -> None:
     """新上市标的没有历史值 → 保持 null, 不伪造股本。"""
     _write_existing(tmp_path)
-    monkeypatch.setattr(
-        isync, "_fetch_instruments_via_provider",
-        lambda: _provider_rows("600000.SH", "301999.SZ"),
-    )
+    _provide(monkeypatch, _provider_rows())
 
     isync.sync_instruments(tmp_path)
 
@@ -84,10 +80,9 @@ def test_new_symbol_keeps_null_shares_instead_of_faking(tmp_path, monkeypatch) -
 def test_provider_fields_win_when_present(tmp_path, monkeypatch) -> None:
     """provider 自带股本时以 provider 为准 (不复用旧值)。"""
     _write_existing(tmp_path)
-    rows = _provider_rows("600000.SH")
-    rows[0]["float_shares"] = 1.0e9
-    rows[0]["total_shares"] = 2.0e9
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+    rows = _provider_rows()
+    rows[0]["ext"] = {"float_shares": 1.0e9, "total_shares": 2.0e9}
+    _provide(monkeypatch, rows)
 
     isync.sync_instruments(tmp_path)
 
@@ -98,12 +93,9 @@ def test_provider_fields_win_when_present(tmp_path, monkeypatch) -> None:
 
 def test_no_existing_table_is_tolerated(tmp_path, monkeypatch) -> None:
     """首次同步且无历史维表: 不报错, 字段保持 null。"""
-    monkeypatch.setattr(
-        isync, "_fetch_instruments_via_provider",
-        lambda: _provider_rows("600000.SH"),
-    )
+    _provide(monkeypatch, _provider_rows())
 
-    assert isync.sync_instruments(tmp_path) == 1
+    assert isync.sync_instruments(tmp_path) == 4
 
     df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
     assert df["float_shares"][0] is None
@@ -112,10 +104,9 @@ def test_no_existing_table_is_tolerated(tmp_path, monkeypatch) -> None:
 def test_partial_provider_fields_filled_per_row(tmp_path, monkeypatch) -> None:
     """provider 只给部分标的股本时, 也要逐行补全 (不能整列跳过)。"""
     _write_existing(tmp_path)
-    rows = _provider_rows("600000.SH", "000001.SZ")
-    rows[0]["float_shares"] = 5.0e8  # 第一只有值, 第二只仍为空
-    rows[0]["total_shares"] = 6.0e8
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+    rows = _provider_rows()
+    rows[0]["ext"] = {"float_shares": 5.0e8, "total_shares": 6.0e8}
+    _provide(monkeypatch, rows)
 
     isync.sync_instruments(tmp_path)
 
@@ -128,20 +119,20 @@ def test_partial_provider_fields_filled_per_row(tmp_path, monkeypatch) -> None:
 @pytest.mark.parametrize("missing_name", [None, "", "   "])
 def test_sync_preserves_known_names_when_provider_has_blanks(tmp_path, monkeypatch, missing_name):
     _write_existing(tmp_path)
-    rows = pl.read_parquet(tmp_path / "instruments/instruments.parquet").to_dicts()
+    rows = _provider_rows()
     rows[0]["name"] = missing_name
     rows[1]["name"] = "更新后的名称"
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: rows)
+    _provide(monkeypatch, rows)
 
     isync.sync_instruments(tmp_path)
 
     result = pl.read_parquet(tmp_path / "instruments/instruments.parquet")
-    assert result["name"].to_list() == ["浦发银行", "更新后的名称"]
+    assert result["name"].to_list() == ["浦发银行", "更新后的名称", "301999.SZ", "920001.BJ"]
 
 
 def test_daily_price_limits_are_not_inherited_from_old_metadata(tmp_path, monkeypatch):
     _write_existing(tmp_path)
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _provider_rows("600000.SH"))
+    _provide(monkeypatch, _provider_rows())
 
     isync.sync_instruments(tmp_path)
     row = pl.read_parquet(tmp_path / "instruments/instruments.parquet").row(0, named=True)
@@ -159,13 +150,15 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
     item = {"symbol": "002172.SZ", "name": "澳洋健康", "ext": {
         "limit_up": 6.50, "limit_down": 5.32, "float_shares": 765140730.0,
     }}
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: None)
+    markets = {"SH": [{"symbol": "600000.SH"}], "SZ": [item, {"symbol": "300750.SZ"}], "BJ": [{"symbol": "920001.BJ"}]}
+    monkeypatch.setattr(isync, "_custom_instrument_fetcher", lambda: None)
     monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
-        exchanges=SimpleNamespace(get_instruments=lambda *args, **kwargs: [item]),
+        exchanges=SimpleNamespace(get_instruments=lambda ex, **kwargs: markets[ex]),
     ))
     monkeypatch.setattr(client, "current_mode", lambda: mode)
     isync.sync_instruments(tmp_path)
-    row = pl.read_parquet(tmp_path / "instruments/instruments.parquet").row(0, named=True)
+    df = pl.read_parquet(tmp_path / "instruments/instruments.parquet")
+    row = df.filter(pl.col("symbol") == "002172.SZ").row(0, named=True)
     assert row["limit_up"] == (6.50 if current_limits else None)
     assert row["limit_down"] == (5.32 if current_limits else None)
     assert row["float_shares"] == 765140730.0

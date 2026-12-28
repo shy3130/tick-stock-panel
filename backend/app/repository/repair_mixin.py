@@ -10,6 +10,7 @@ import polars as pl
 
 from app.enriched_generation import EnrichedPublication
 from app.market_time import CN_TZ
+from app.parquet import partition_parquet_files
 from app.repository.storage import daily_dirname, enriched_dirname
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ class RepairMixin:
             raise ValueError("修补和清理的股票不能重叠")
         if symbols is not None and set(symbols) != received | removals:
             raise ValueError("修补日K不完整, 不能丢弃尚未获取的股票")
-        paths = sorted(part.glob("*.parquet"))
+        paths = partition_parquet_files(part)
         fingerprints = {p: self._partition_fingerprint(p) for p in paths}
         if removals - self.daily_repair_nontrading_symbols(asset_type, day, sorted(removals)):
             raise ValueError("无法确认待清理记录为非交易记录, 原数据保持不变")
@@ -55,7 +56,7 @@ class RepairMixin:
         if merged.is_empty():
             raise ValueError("清理后整日日K为空, 需要完整日K数据, 原数据保持不变")
         with self._write_lock:
-            if {p: self._partition_fingerprint(p) for p in part.glob("*.parquet")} != fingerprints:
+            if {p: self._partition_fingerprint(p) for p in partition_parquet_files(part)} != fingerprints:
                 raise ValueError("日K在修补期间发生变化, 请重新自检")
             backup_dir.mkdir(parents=True, exist_ok=True)
             for path in paths:
@@ -82,7 +83,7 @@ class RepairMixin:
         part = self.store.data_dir / daily_dirname(asset_type) / f"date={day}"
         self._validate_repair_path(part)
         frames = []
-        for path in sorted(part.glob("*.parquet")):
+        for path in partition_parquet_files(part):
             self._validate_repair_path(path)
             scan = pl.scan_parquet(path, glob=False)
             columns = set(scan.collect_schema().names())
@@ -115,7 +116,7 @@ class RepairMixin:
         """重算原始历史前验证全部输入路径, 不沿目录或文件链接读取。"""
         base = self.store.data_dir / daily_dirname(asset_type)
         self._validate_repair_path(base)
-        paths = sorted(base.glob("date=*/*.parquet"))
+        paths = partition_parquet_files(base, "date=*/*.parquet")
         for path in paths:
             self._validate_repair_path(path)
         return paths
@@ -128,7 +129,7 @@ class RepairMixin:
         base = self.store.data_dir / daily_dirname(asset_type)
 
         def read_symbols(part: Path) -> tuple[set[str], bool]:
-            paths = list(part.glob("*.parquet"))
+            paths = partition_parquet_files(part)
             symbols: set[str] = set()
             complete = bool(paths)
             for path in paths:
@@ -175,7 +176,7 @@ class RepairMixin:
 
     def replace_enriched_rows(
         self, asset_type: str, frame: pl.DataFrame, *, start: date,
-        symbols: list[str], publication: EnrichedPublication,
+        symbols: list[str], publication: EnrichedPublication, preserve_missing: bool = False,
     ) -> int:
         """发布受影响股票从 start 起的基础指标, 保留同分区其他股票。
 
@@ -190,19 +191,23 @@ class RepairMixin:
         for day in sorted(d for d in dates if d >= start):
             part = base / f"date={day}"
             self._validate_repair_path(part)
-            paths = sorted(part.glob("*.parquet"))
+            paths = partition_parquet_files(part)
             for path in paths:
                 self._validate_repair_path(path)
             fingerprints = {p: self._partition_fingerprint(p) for p in paths}
             existing = (pl.concat([pl.read_parquet(p, glob=False) for p in paths], how="diagonal_relaxed")
                         if paths else pl.DataFrame())
-            keep = existing.filter(~pl.col("symbol").is_in(symbols)) if not existing.is_empty() else existing
             incoming = frame.filter(pl.col("date") == day) if not frame.is_empty() else frame
+            # 扩展历史只更新实际重算到的行情。旧库可能有尚无对应原始分区的指标。
+            if preserve_missing and incoming.is_empty():
+                continue
+            replace = incoming["symbol"].to_list() if preserve_missing else symbols
+            keep = existing.filter(~pl.col("symbol").is_in(replace)) if not existing.is_empty() else existing
             merged = pl.concat([keep, incoming], how="diagonal_relaxed").sort(["symbol", "date"])
             if merged.equals(existing) and len(paths) <= 1:
                 continue
             with self._write_lock:
-                if {p: self._partition_fingerprint(p) for p in part.glob("*.parquet")} != fingerprints:
+                if {p: self._partition_fingerprint(p) for p in partition_parquet_files(part)} != fingerprints:
                     raise ValueError("指标数据在修补期间发生变化, 请重新执行修补")
                 publication.write_parquet(merged, part / "part.parquet")
                 for path in paths:

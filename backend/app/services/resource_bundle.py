@@ -763,7 +763,7 @@ def _analyze(resources: dict[str, dict]) -> dict[str, registry.FactorSpec]:
     local_strategies: dict[str, list[Path]] = {}
     for source in ("custom", "ai", "composite"):
         for path in (data_dir / "strategies" / source).glob("*.py"):
-            if path.stem.startswith("_"):
+            if path.name.startswith(("_", ".")):
                 continue
             try:
                 meta = AIStrategyGenerator._extract_meta(path.read_text(encoding="utf-8"))
@@ -963,9 +963,13 @@ def _inspect(uploads: list[tuple[str, bytes]]) -> tuple[dict, dict[str, dict], d
     data_dir = config_backup._data_dir()
     for directory in ("custom_factors", "custom_signals", "strategy_overrides"):
         for path in sorted((data_dir / "user_data" / directory).glob("*.json")):
+            if path.name.startswith("."):
+                continue
             revision_parts.append((path.relative_to(data_dir).as_posix(), _hash(path.read_bytes())))
     for source in ("custom", "ai", "composite"):
         for path in sorted((data_dir / "strategies" / source).glob("*.py")):
+            if path.name.startswith("."):
+                continue
             revision_parts.append((path.relative_to(data_dir).as_posix(), _hash(path.read_bytes())))
     revision = _hash(json.dumps(sorted(revision_parts), ensure_ascii=False).encode())
     impact = _local_dependents(data_dir) if any(i["action"] == "conflict" for i in resources.values()) else {}
@@ -1007,7 +1011,7 @@ def _local_dependents(data_dir: Path) -> dict[str, list[str]]:
         edges[key] = {key_for(ref) for ref in _condition_refs(definition.get("conditions") or [])}
     for source in ("custom", "ai", "composite"):
         for path in (data_dir / "strategies" / source).glob("*.py"):
-            if path.stem.startswith("_"):
+            if path.name.startswith(("_", ".")):
                 continue
             try:
                 code = path.read_text(encoding="utf-8")

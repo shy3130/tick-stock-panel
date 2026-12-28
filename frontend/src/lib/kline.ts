@@ -10,7 +10,9 @@
 import { api, type KlineDailyLatestResponse, type KlineDailyResponse } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 
-/** 分时 tab 多日分时默认周期 (StockPanel 预取与弹窗存储回退共用, 避免魔数两处漂移) */
+type KlineQueryContext = { signal?: AbortSignal; meta?: Record<string, unknown> }
+
+/** 分时 tab 多日分时默认周期 */
 export const DEFAULT_INTRADAY_DAYS = 10
 
 export function klineDailyQueryOptions(
@@ -21,7 +23,8 @@ export function klineDailyQueryOptions(
 ) {
   return {
     queryKey: QK.kline(symbol, dateRange.start, dateRange.end, extColumns, compact),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineDaily(symbol, undefined, dateRange, extColumns, signal, compact),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineDaily(symbol, undefined, dateRange, extColumns, signal, compact, meta?.quiet === true),
     // 工厂无 TData 泛型, 参数用 any 以便 useQuery/prefetchQuery 共用
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
@@ -70,7 +73,8 @@ export function mergeLatestKlineRow(
 export function klineMinuteQueryOptions(symbol: string, date?: string, live?: boolean) {
   return {
     queryKey: QK.klineMinute(symbol, date ?? ''),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinute(symbol, date ?? undefined, live, signal),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineMinute(symbol, date ?? undefined, live, signal, meta?.quiet === true),
   }
 }
 
@@ -140,7 +144,8 @@ export function minuteRefetchInterval(ms?: number) {
 export function klineMinuteRangeQueryOptions(symbol: string, days: number, asOf?: string) {
   return {
     queryKey: QK.klineMinuteRange(symbol, days, asOf),
-    queryFn: ({ signal }: { signal?: AbortSignal } = {}) => api.klineMinuteRange(symbol, days, signal, asOf),
+    queryFn: ({ signal, meta }: KlineQueryContext = {}) =>
+      api.klineMinuteRange(symbol, days, signal, asOf, meta?.quiet === true),
     placeholderData: (prev: any, prevQuery: any) => {
       const prevKey = prevQuery?.queryKey as readonly unknown[] | undefined
       return prevKey?.[1] === symbol && prevKey[3] === asOf ? prev : undefined

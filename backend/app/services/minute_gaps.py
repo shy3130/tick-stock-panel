@@ -7,8 +7,7 @@
 
 判定口径:
 - 完整交易日应为 240 根 (09:30~11:30 + 13:00~15:00, 含 09:30 与 15:00)。
-- 实盘落盘常见 241 根 (含 09:30 与 15:00 两个边界) 或 238~241 浮动的少量差异,
-  因此与 /api/kline/minute 的 is_complete 同口径: >= expected * 0.9 视为完整。
+- 历史体检按上下午各 120 个连续交易分钟核实，兼容开盘与收盘标记法。
 - 当日 (北京今天) 按已开盘分钟数折算 expected, 避免把盘中正常进度误报为缺口。
 - 整日成交量/额均为零且本地日线没有成交的记录单独计数, 不把停牌残留当作缺口。
   日线缺失、读失败或成交字段未知时保留原判定, 避免掩盖真实缺失。
@@ -27,8 +26,6 @@ logger = logging.getLogger(__name__)
 
 # 完整交易日标准根数 (与 api/kline.py get_minute 的 expected 基准一致)
 FULL_DAY_BARS = 240
-# 完整性容差: 与 get_minute 的 0.9 同口径, 避免两处结论互相矛盾
-COMPLETE_RATIO = 0.9
 # 单次扫描最多返回的缺口行数 (避免全市场缺口清单撑爆响应)
 MAX_GAP_ROWS = 2000
 
@@ -41,18 +38,20 @@ class MinuteGap:
     trade_date: str
     actual_bars: int
     expected_bars: int
+    covered_bars: int
     first_time: str | None
     last_time: str | None
 
     @property
     def missing_bars(self) -> int:
-        return max(0, self.expected_bars - self.actual_bars)
+        return max(0, self.expected_bars - self.covered_bars)
 
     def to_dict(self) -> dict:
         return {
             "symbol": self.symbol,
             "date": self.trade_date,
             "actual_bars": self.actual_bars,
+            "covered_bars": self.covered_bars,
             "expected_bars": self.expected_bars,
             "missing_bars": self.missing_bars,
             "first_time": self.first_time,
@@ -60,7 +59,7 @@ class MinuteGap:
         }
 
 
-def _expected_bars_for(trade_date: _date, today: _date, now_hm: tuple[int, int]) -> int:
+def expected_bars_for(trade_date: _date, today: _date, now_hm: tuple[int, int]) -> int:
     """某交易日应有的分钟根数。历史日恒为 240; 当日按已交易分钟折算。"""
     if trade_date != today:
         return FULL_DAY_BARS
@@ -77,7 +76,7 @@ def _expected_bars_for(trade_date: _date, today: _date, now_hm: tuple[int, int])
 
 
 def _daily_active_symbols(daily_dir: Path, date_str: str) -> set[str] | None:
-    """用同日股票日线核对成交; None 表示无法核对, 不能排除零成交分钟记录。"""
+    """用同一资产的当日日线核对成交; None 表示无法核对, 不能排除零成交分钟记录。"""
     part = daily_dir / f"date={date_str}" / "part.parquet"
     if not part.exists():
         return None
@@ -106,33 +105,59 @@ def _read_minute_activity(part: Path, symbols: list[str] | None) -> pl.DataFrame
     return frame.select("symbol", "datetime", *[c for c in ("volume", "amount") if c in columns]).collect()
 
 
-def incomplete_minute_groups(
-    df: pl.DataFrame, daily_dir: Path, date_str: str, expected: int,
-) -> tuple[pl.DataFrame, int]:
-    """用同一口径判定体检、定日修补复查与详情页中的残缺交易日。"""
-    inactive_count = 0
-    aggregations = [
-        pl.col("datetime").drop_nulls().n_unique().alias("n"),
-        pl.col("datetime").min().alias("first"),
-        pl.col("datetime").max().alias("last"),
-    ]
-    if {"volume", "amount"}.issubset(df.columns):
-        aggregations.append(
-            pl.all_horizontal(
-                (pl.col(c).cast(pl.Float64, strict=False) == 0).fill_null(False)
-                for c in ("volume", "amount")
-            ).all().alias("zero_activity")
+def daily_dir_for(minute_dir: Path) -> Path:
+    return minute_dir.parent / ("kline_etf_daily" if minute_dir.name == "kline_etf_minute" else "kline_daily")
+
+
+def _session_bars(expected: int) -> pl.Expr:
+    """兼容开盘/收盘标记法。早午各自核对，两端都出现不能抵消中间缺口。"""
+    stamp = pl.col("datetime")
+    minute = stamp.dt.hour().cast(pl.Int32) * 60 + stamp.dt.minute()
+
+    def count(start: int, length: int) -> pl.Expr:
+        if length <= 0:
+            return pl.lit(0, dtype=pl.UInt32)
+        return pl.max_horizontal(
+            minute.filter(minute.is_between(start + shift, start + shift + length - 1)).n_unique()
+            for shift in (0, 1)
         )
-    agg = df.group_by("symbol").agg(aggregations)
-    if "zero_activity" in agg.columns and agg["zero_activity"].any():
-        daily_active = _daily_active_symbols(daily_dir, date_str)
-        if daily_active is not None:
-            inactive = agg.filter(
-                pl.col("zero_activity") & ~pl.col("symbol").is_in(list(daily_active))
-            )["symbol"].to_list()
-            inactive_count = len(inactive)
-            agg = agg.filter(~pl.col("symbol").is_in(inactive))
-    return agg.filter(pl.col("n") < expected * COMPLETE_RATIO), inactive_count
+
+    return count(570, min(expected, 120)) + count(780, expected - 120)
+
+
+def minute_groups(df: pl.DataFrame, day: _date, expected: int) -> pl.DataFrame:
+    stamp = pl.col("datetime")
+    zero = pl.lit(False)
+    if {"volume", "amount"}.issubset(df.columns):
+        zero = pl.all_horizontal(
+            (pl.col(c).cast(pl.Float64, strict=False) == 0).fill_null(False)
+            for c in ("volume", "amount")
+        ).all()
+    return df.filter(
+        pl.col("symbol").is_not_null(), stamp.dt.date() == day, stamp == stamp.dt.truncate("1m"),
+    ).group_by("symbol").agg(
+        stamp.n_unique().alias("n"), stamp.min().alias("first"), stamp.max().alias("last"),
+        _session_bars(expected).alias("covered"), zero.alias("zero_activity"),
+    )
+
+
+def _incomplete(groups: pl.DataFrame, active: set[str] | None, expected: int) -> tuple[pl.DataFrame, int]:
+    count = groups.height
+    if active is not None:
+        groups = groups.filter(~pl.col("zero_activity") | pl.col("symbol").is_in(list(active)))
+    return groups.filter(pl.col("covered") < expected), count - groups.height
+
+
+def partial_session_coverage(df: pl.DataFrame, daily_dir: Path, day: _date) -> int | None:
+    """单标的历史分钟。完整日或无成交残留不提示缺口，缺失时返回实际覆盖分钟数。"""
+    if "symbol" not in df.columns:
+        df = df.with_columns(pl.lit("").alias("symbol"))
+    groups = minute_groups(df, day, FULL_DAY_BARS)
+    if groups.is_empty():
+        return 0
+    active = _daily_active_symbols(daily_dir, day.isoformat()) if groups["zero_activity"].any() else None
+    bad, _ = _incomplete(groups, active, FULL_DAY_BARS)
+    return None if bad.is_empty() else int(bad["covered"][0])
 
 
 def count_remaining_gaps(minute_dir: Path, trade_date: _date, symbols: list[str], now: datetime) -> int:
@@ -140,36 +165,31 @@ def count_remaining_gaps(minute_dir: Path, trade_date: _date, symbols: list[str]
     part = minute_dir / f"date={trade_date}" / "part.parquet"
     if not part.exists():
         return len(symbols)
-    df = _read_minute_activity(part, symbols)
-    expected = _expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
-    bad, _ = incomplete_minute_groups(df, minute_dir.parent / "kline_daily", trade_date.isoformat(), expected)
-    return len(symbols) - df["symbol"].n_unique() + bad.height
+    from app.services import minute_coverage
+
+    stamp = minute_coverage.signature(part)
+    df = _read_minute_activity(part, None)
+    expected = expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
+    groups = minute_groups(df, trade_date, expected)
+    active = _daily_active_symbols(daily_dir_for(minute_dir), trade_date.isoformat())
+    minute_coverage.inspect_day(part, stamp, df, checked=(groups, active) if expected == FULL_DAY_BARS else None)
+    groups = groups.filter(pl.col("symbol").is_in(symbols))
+    bad, _ = _incomplete(groups, active, expected)
+    return len(symbols) - groups.height + bad.height
 
 
 def estimate_missing_bars(frame: pl.DataFrame, trade_date: _date, symbols: list[str], now: datetime) -> int:
     """逐标的、逐交易时段估算缺根，兼容分钟源对开盘边界的不同标记。"""
     if trade_date.weekday() >= 5:
         return 0
-    expected = _expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
+    expected = expected_bars_for(trade_date, now.date(), (now.hour, now.minute))
     if frame.is_empty():
         return expected * len(symbols)
-    timestamp = pl.col("datetime")
-    time = timestamp.dt.time()
-    minute = timestamp.dt.truncate("1m")
     selected = frame.filter(
-        pl.col("symbol").is_in(symbols) & (timestamp.dt.date() == trade_date)
-        & (timestamp <= now.replace(tzinfo=None))
+        pl.col("symbol").is_in(symbols) & (pl.col("datetime") <= now.replace(tzinfo=None))
     )
-    counts = selected.group_by("symbol").agg(
-        minute.filter(time.is_between(pl.time(9, 30), pl.time(11, 30))).n_unique().alias("morning"),
-        minute.filter(time.is_between(pl.time(13), pl.time(15))).n_unique().alias("afternoon"),
-    )
-    morning = min(expected, FULL_DAY_BARS // 2)
-    afternoon = expected - morning
-    covered = counts.select(
-        (pl.col("morning").clip(upper_bound=morning) + pl.col("afternoon").clip(upper_bound=afternoon)).sum()
-    ).item()
-    return expected * len(symbols) - int(covered or 0)
+    counts = minute_groups(selected, trade_date, expected)
+    return expected * len(symbols) - int(counts["covered"].sum())
 
 
 def scan_minute_gaps(
@@ -180,18 +200,12 @@ def scan_minute_gaps(
     symbols: list[str] | None = None,
     dates: list[str] | None = None,
     limit: int = MAX_GAP_ROWS,
+    tracked: set[str] | None = None,
 ) -> dict:
     """扫描分钟分区, 返回缺口清单与按日/按股票的汇总。
 
     symbols / dates 为可选过滤 (前端点某只股票或某一天时收窄); 都不传 = 全量扫描。
     """
-    if not minute_dir.exists():
-        return {
-            "status": "ok", "scanned_dates": 0, "scanned_symbols": 0,
-            "complete_dates": [], "gaps": [], "summary_by_date": [], "truncated": False,
-            "inactive_symbol_days": 0,
-        }
-
     date_set = set(dates) if dates else None
 
     gaps: list[MinuteGap] = []
@@ -201,7 +215,19 @@ def scan_minute_gaps(
     inactive_symbol_days = 0
     truncated = False
 
-    for part in sorted(minute_dir.glob("date=*/part.parquet")):
+    from app.services import minute_coverage
+
+    daily_dir = daily_dir_for(minute_dir)
+    parts = {p.parent.name[5:]: p for p in minute_dir.glob("date=*/part.parquet")}
+    # 只查已保存分钟覆盖的区间或显式指定的日期，不把整库日线都当成待补分钟。
+    scope = set(symbols) if symbols else tracked
+    if scope and (parts or date_set):
+        lo, hi = (min(parts), max(parts)) if parts else ("", "")
+        for ref in daily_dir.glob("date=*/part.parquet"):
+            key = ref.parent.name[5:]
+            if (key in date_set if date_set else lo <= key <= hi):
+                parts.setdefault(key, minute_dir / ref.parent.name / "part.parquet")
+    for part in sorted(parts.values()):
         date_str = part.parent.name.removeprefix("date=")
         if date_set and date_str not in date_set:
             continue
@@ -209,33 +235,45 @@ def scan_minute_gaps(
             trade_date = _date.fromisoformat(date_str)
         except ValueError:
             continue
-        expected = _expected_bars_for(trade_date, today, now_hm)
+        expected = expected_bars_for(trade_date, today, now_hm)
         if expected <= 0:
             continue   # 未开盘的当日分区不判定
         try:
-            df = _read_minute_activity(part, symbols or None)
+            stamp = minute_coverage.signature(part)
+            df = _read_minute_activity(part, symbols or None) if stamp[0] else pl.DataFrame(
+                schema={"symbol": pl.String, "datetime": pl.Datetime},
+            )
         except Exception as e:  # noqa: BLE001
             logger.warning("分钟分区读取失败 %s: %s", part, e)
             continue
         scanned_dates += 1
-        if df.is_empty():
-            if not symbols:
+        groups = minute_groups(df, trade_date, expected)
+        active = _daily_active_symbols(daily_dir, date_str)
+        if not symbols and stamp[0]:
+            checked = (groups, active) if expected == FULL_DAY_BARS else None
+            minute_coverage.inspect_day(part, stamp, df, checked=checked)
+        present = set(groups["symbol"])
+        absent = ((active or set()) & (scope or set())) - present
+        scanned_symbols.update(present | absent)
+        bad, inactive = _incomplete(groups, active, expected)
+        inactive_symbol_days += inactive
+        if not absent and bad.is_empty():
+            if inactive < len(present):
                 complete_dates.append(date_str)
             continue
-        scanned_symbols.update(df["symbol"].unique().to_list())
-
-        bad, inactive = incomplete_minute_groups(df, minute_dir.parent / "kline_daily", date_str, expected)
-        inactive_symbol_days += inactive
-        if inactive == df["symbol"].n_unique():
-            continue
-        if bad.is_empty():
-            complete_dates.append(date_str)
-            continue
-        for row in bad.sort("n").iter_rows(named=True):
+        for symbol in sorted(absent):
+            gaps.append(MinuteGap(symbol, date_str, 0, expected, 0, None, None))
+            if len(gaps) >= limit:
+                truncated = True
+                break
+        if truncated:
+            break
+        for row in bad.sort(["covered", "symbol"]).iter_rows(named=True):
             gaps.append(MinuteGap(
                 symbol=row["symbol"],
                 trade_date=date_str,
                 actual_bars=int(row["n"]),
+                covered_bars=int(row["covered"]),
                 expected_bars=expected,
                 first_time=row["first"].strftime("%H:%M") if row["first"] else None,
                 last_time=row["last"].strftime("%H:%M") if row["last"] else None,

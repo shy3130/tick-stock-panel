@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 from app.factors import store
 from app.factors.dsl import FACTOR_COLUMN, compile_formula
 from app.factors.py_expr import compile_python_expression
+from app.factors.readiness import factor_readiness
 from app.factors.registry import (
     all_factors,
     factor_dependencies,
@@ -33,16 +34,19 @@ def list_factors(request: Request, asset_type: str | None = Query(default=None, 
     →experimental), 管理界面需要完整状态, 在此按 id 合并下发。
     """
     specs = all_factors(asset_type=asset_type)
+    data_dir = None
     status_by_id: dict[str, str] = {}
     archived_by_id: dict[str, bool] = {}
     # 数据目录不可用时退化为不带 status — 内置因子列表不因此不可用
     with contextlib.suppress(HTTPException):
+        data_dir = _data_dir(request)
         disk = {
             str(definition.get("id")): definition
-            for definition in store.load_all(_data_dir(request))
+            for definition in store.load_all(data_dir)
         }
         status_by_id = {fid: str(d.get("status", "draft")) for fid, d in disk.items()}
         archived_by_id = {fid: d.get("archived") is True for fid, d in disk.items()}
+    readiness = factor_readiness(specs, data_dir, asset_type)
     return {
         "factors": [
             {
@@ -59,6 +63,7 @@ def list_factors(request: Request, asset_type: str | None = Query(default=None, 
                 "asset_types": sorted(spec.asset_types),
                 "stability": spec.stability,
                 "status": status_by_id.get(spec.id),
+                **readiness[spec.id],
                 "archived": archived_by_id.get(spec.id, False),
                 "scale_free": spec.scale_free,
                 "dependencies": sorted(factor_dependencies([spec.id])) if spec.inputs else [],
@@ -411,6 +416,8 @@ def _find_references(data_dir, factor_id: str) -> list[str]:
     strategies_dir = data_dir / "strategies"
     if strategies_dir.is_dir():
         for file in strategies_dir.glob("*.json"):
+            if file.name.startswith("."):
+                continue
             try:
                 text = file.read_text(encoding="utf-8")
             except OSError:

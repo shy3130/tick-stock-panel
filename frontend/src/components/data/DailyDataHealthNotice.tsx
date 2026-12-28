@@ -1,3 +1,5 @@
+import { useEffect, useRef } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle } from 'lucide-react'
 import { Link } from 'react-router-dom'
 import { type DailyDataRevisions, type IntegrityAsset } from '@/lib/api'
@@ -26,7 +28,7 @@ export function DailyDataHealthNotice() {
     <div role="alert" className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-btn border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
       <span>{assets.map(a => LABELS[a]).join('、')}日K存在未完成的修补或重算，受影响的计算暂不可用。</span>
-      <Link className="ml-auto shrink-0 underline underline-offset-2" to="/data">前往数据页处理</Link>
+      <Link className="ml-auto shrink-0 underline underline-offset-2" to="/data" state={{ openIntegrity: true }}>查看并修补</Link>
     </div>
   )
 }
@@ -44,5 +46,3 @@ export function DailyResultStaleNotice({ result, assetType = 'stock' }: { result
     </div>
   )
 }
-import { useEffect, useRef } from 'react'
-import { useQueryClient } from '@tanstack/react-query'

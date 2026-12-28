@@ -55,7 +55,7 @@ interface Props {
   /** 外部提供的已重采样行情行 (传入时优先用于画图与指标求值，避免重复查日 K) */
   externalRows?: ResampledDailyRow[]
   /** 外部行情加载/错误态同步 (搭配 externalRows 使用) */
-  externalState?: { isLoading?: boolean; isError?: boolean; errorMessage?: string; revision?: number; stockInfo?: Props['stockInfoOverride']; assetType?: 'stock' | 'etf' | 'index' }
+  externalState?: { isLoading?: boolean; isError?: boolean; errorMessage?: string; revision?: number; indicatorSource?: string; stockInfo?: Props['stockInfoOverride']; assetType?: 'stock' | 'etf' | 'index' }
   stockInfoOverride?: { name?: string; total_shares?: number; float_shares?: number; ext?: Record<string, unknown> }
   /** 日 K 请求是否省略预计算指标列 */
   compactDaily?: boolean
@@ -412,6 +412,7 @@ export function StockDailyKChart({
             ? {
                 indicatorRows: rawRows,
                 indicatorRevision: dataRevision,
+                indicatorSource: externalState?.indicatorSource,
                 periodLabel: toolbarTitle,
               }
             : { activeIndicators, showMA, volumeCompare: isSidePanel ? COMPACT_VOLUME_COMPARE : volumeCompare })}

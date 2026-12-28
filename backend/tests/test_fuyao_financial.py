@@ -3,7 +3,7 @@
 覆盖: 三大报表字段映射 (canonical 列名 + 扩展列透传 + ISO 日期口径)、
 latest_only 分档 (limit 1 vs 8)、metrics 组装 (eps_basic 顺带 / bps 估值反推 /
 指标 index_id 映射与未知 id 透传 / 单股指标失败不弃行)、shares 恒空、
-报告期合并写入的逐列填空语义 (并集共存, 新行缺列不覆盖旧值)。
+报告期合并保留原公告，不跨版本拼接字段。
 """
 
 from __future__ import annotations
@@ -315,8 +315,7 @@ def test_shares_returns_empty(monkeypatch):
     assert provider.get_financials("shares", ["600519.SH"]).is_empty()
 
 
-def test_merge_fills_missing_cells_from_old_rows():
-    """逐列填空: 同报告期新行缺的列由旧行补齐, 有值则覆盖 (并集共存语义)。"""
+def test_merge_preserves_whole_restatements():
     old = pl.DataFrame({
         "symbol": ["600519.SH", "600519.SH"],
         "period_end": ["2026-03-31", "2026-06-30"],
@@ -329,14 +328,15 @@ def test_merge_fills_missing_cells_from_old_rows():
         "period_end": ["2026-06-30"],
         "announce_date": ["2026-08-15"],   # 更晚公告 → 该期以新行为基准
         "net_income": [461.5],             # 修正值覆盖
-        # diluted_eps 缺失 → 由旧行 70.2 补齐
+        # diluted_eps 缺失，不允许从另一份公告补齐
         "bps": [200.99],                   # fuyao 扩展列, 旧行没有
     })
     merged = _merge_report_history(old, new).to_dicts()
-    assert len(merged) == 2
-    q2 = next(r for r in merged if r["period_end"] == "2026-06-30")
+    assert len(merged) == 3
+    assert merged[1]["diluted_eps"] == pytest.approx(70.2)
+    q2 = merged[2]
     assert q2["net_income"] == pytest.approx(461.5)   # 新值覆盖
-    assert q2["diluted_eps"] == pytest.approx(70.2)   # 旧行补齐
+    assert q2["diluted_eps"] is None
     assert q2["bps"] == pytest.approx(200.99)         # 扩展列并入
     q1 = next(r for r in merged if r["period_end"] == "2026-03-31")
     assert q1["diluted_eps"] == pytest.approx(68.1)   # 未触碰期原样保留
@@ -347,6 +347,6 @@ def test_merge_fills_missing_cells_from_old_rows():
         "announce_date": ["2026-08-01"],
         "net_income": [999.0],
     })
-    q2b = _merge_report_history(old, reversed_new).to_dicts()[1]
+    q2b = _merge_report_history(old, reversed_new).to_dicts()[-1]
     # 公告更晚的 old 行 (08-10) 胜出, 早公告的新行不覆盖 → 业绩修正以最新公告为准
     assert q2b["net_income"] == pytest.approx(460.0)

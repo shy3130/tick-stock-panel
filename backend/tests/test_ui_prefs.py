@@ -99,6 +99,17 @@ def test_assistant_fab_enabled_in_whitelist(prefs_file):
     assert preferences.get_ui_prefs()["assistant_fab_enabled"] is False
 
 
+def test_sidebar_index_intraday_persists_and_clears(prefs_file):
+    """侧栏左下角指数分时展开状态需在白名单内，并支持设为 None 收起清空。"""
+    saved = preferences.set_ui_prefs({"sidebar_index_intraday": "000001.SH"})
+    assert saved["sidebar_index_intraday"] == "000001.SH"
+    assert preferences.get_ui_prefs()["sidebar_index_intraday"] == "000001.SH"
+
+    cleared = preferences.set_ui_prefs({"sidebar_index_intraday": None})
+    assert "sidebar_index_intraday" not in cleared
+    assert "sidebar_index_intraday" not in preferences.get_ui_prefs()
+
+
 def test_strategy_pool_survives_preferences_reload_and_explicit_empty(prefs_file):
     from app.api.settings import UiPrefsIn, get_preferences, update_ui_prefs
 

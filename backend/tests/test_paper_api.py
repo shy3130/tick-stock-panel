@@ -5,14 +5,18 @@
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
+import polars as pl
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.paper import router
+from app.market_time import CN_TZ
+from app.strategy import paper
 
 
 @pytest.fixture
@@ -166,3 +170,115 @@ def test_compare_accounts(client: TestClient):
     # 字段完整性 (对比表依赖)
     for key in ("cash", "market_value", "total_pnl", "profit_loss_ratio", "max_drawdown", "avg_holding_days", "realized_pnl"):
         assert key in row
+
+
+def _closes(root, table, symbol, dates, prices):
+    base = root / table
+    base.mkdir(exist_ok=True)
+    pl.DataFrame({
+        "symbol": [symbol] * len(dates), "date": [date.fromisoformat(d) for d in dates], "close": prices,
+    }).write_parquet(base / "prices.parquet")
+
+
+def test_history_reconciles_raw_closes_and_skips_weekends_without_writing(client, tmp_path):
+    days = ["2026-11-19", "2026-11-20", "2026-11-23"]
+    paper.create_account(tmp_path, 2000)
+    paper._append_fill(tmp_path, {
+        "symbol": "600519.SH", "date": days[0], "side": "buy", "qty": 100, "price": 10, "fee": 5,
+    })
+    for day, value in [(days[0], 2000), ("2026-11-22", 2700), (days[2], 1895)]:
+        paper._write_nav_line(tmp_path, day, {"date": day, "cash": 995, "mv": value - 995, "nav": value})
+    path = tmp_path / "paper/accounts/default/nav/daily.jsonl"
+    before = path.read_bytes()
+    _closes(tmp_path, "kline_daily", "600519.SH", days, [10., 11., 9.])
+    _closes(tmp_path, "kline_index_daily", "000300.SH", days, [4000., 4010., 4005.])
+    nav = client.get("/api/paper/nav").json()["nav"]
+    assert [n["date"] for n in nav] == days
+    assert [n["nav"] for n in nav] == [1995, 2095, 1895]
+    assert [n["benchmark_close"] for n in nav] == [4000, 4010, 4005]
+    assert [n["date"] for n in nav if n.get("reconstructed")] == days[:2]
+    row = client.get("/api/paper/compare").json()["accounts"][0]
+    assert [n["nav"] for n in row["nav"]] == [1995, 2095, 1895]
+    assert row["day_change_pct"] == -9.55
+    assert row["max_drawdown"] == client.get("/api/paper/stats").json()["max_drawdown"] == 9.55
+    assert path.read_bytes() == before
+    # 盘后日线补正，重复请求取最新同日原价。
+    _closes(tmp_path, "kline_daily", "600519.SH", days, [10., 10.5, 9.])
+    assert client.get("/api/paper/nav").json()["nav"][1]["nav"] == 2045
+
+
+def test_live_valuation_only_uses_valid_held_prices_in_session(client, tmp_path, monkeypatch):
+    from app.api import paper as api
+
+    day = date(2026, 11, 19)
+    monkeypatch.setattr(paper, "cn_today", lambda: day)
+    paper.create_account(tmp_path, 2000)
+    paper._append_fill(tmp_path, {
+        "symbol": "600519.SH", "date": day.isoformat(), "side": "buy", "qty": 100, "price": 10, "fee": 5,
+    })
+    _closes(tmp_path, "kline_daily", "600519.SH", [day.isoformat()], [11.])
+    paper.create_account(tmp_path, 2000, account_id="empty")
+    for hour, price, total, estimating in [(10, 0., 2095, False), (10, None, 2095, False),
+                                           (10, 12., 2195, True), (16, 12., 2095, False)]:
+        monkeypatch.setattr(api, "cn_now", lambda hour=hour: datetime(2026, 11, 19, hour, tzinfo=CN_TZ))
+        frame = pl.DataFrame({"symbol": ["600519.SH", "600000.SH"], "raw_close": [price, 13.]})
+        client.app.state.quote_service = SimpleNamespace(get_enriched_today=lambda frame=frame: (frame, day))
+        ov = client.get("/api/paper/overview").json()
+        rows = {r["account"]: r for r in client.get("/api/paper/compare").json()["accounts"]}
+        row = rows["default"]
+        assert ov["estimating"] is row["estimating"] is estimating
+        assert ov["total"] == (row["live_total"] if estimating else row["total"]) == total
+        assert rows["empty"]["estimating"] is False
+
+
+def test_missing_close_uses_only_previous_price_and_marks_estimate(client, tmp_path):
+    days = ["2026-11-20", "2026-11-23", "2026-11-24"]
+    paper.create_account(tmp_path, 2000)
+    paper._append_fill(tmp_path, {
+        "symbol": "510300.SH", "asset_type": "etf", "date": days[0], "side": "buy",
+        "qty": 100, "price": 10, "fee": 5,
+    })
+    _closes(tmp_path, "kline_etf_daily", "510300.SH", days, [9., 0., 12.])
+    _closes(tmp_path, "kline_index_daily", "000300.SH", days, [4000., 0., 4005.])
+    for day, value in zip(days, [1895, 2000, 2195], strict=True):
+        paper._write_nav_line(tmp_path, day, {"date": day, "cash": 995, "mv": value - 995, "nav": value})
+    for row in [paper.daily_nav(tmp_path, days[1]), client.get("/api/paper/nav").json()["nav"][1]]:
+        assert row["nav"] == 1895
+        assert row["estimated_symbols"] == ["510300.SH"]
+        assert "benchmark_close" not in row
+
+
+def test_batch_history_ignores_unrelated_dates_and_keeps_unreconciled_cash(tmp_path):
+    first, extra, last = "2026-11-18", "2026-11-19", "2026-11-20"
+    for aid, sym, cash in (("a", "600519.SH", 995), ("b", "510300.SH", 990)):
+        paper.create_account(tmp_path, 2000, account_id=aid)
+        paper._append_fill(tmp_path, {
+            "date": first, "symbol": sym, "asset_type": "stock" if aid == "a" else "etf",
+            "side": "buy", "qty": 100, "price": 10, "fee": 5,
+        }, aid)
+        for day in (first, last):
+            paper._write_nav_line(tmp_path, day, {"date": day, "cash": cash, "mv": 1000, "nav": cash + 1000}, aid)
+    _closes(tmp_path, "kline_daily", "600519.SH", [first, last], [10., 11.])
+    _closes(tmp_path, "kline_etf_daily", "510300.SH", [first, extra, last], [9., 11., 12.])
+    histories = paper.nav_histories(tmp_path, ["a", "b"])
+    assert histories["a"] == paper.nav_histories(tmp_path, ["a"])["a"]
+    assert [row["nav"] for row in histories["a"]] == [1995, 2095]
+    assert [row["nav"] for row in histories["b"]] == [1990, 1990]
+
+
+def test_post_split_quantity_does_not_use_pre_split_price(client, tmp_path, monkeypatch):
+    first, split = "2026-11-19", "2026-11-20"
+    monkeypatch.setattr(paper, "cn_today", lambda: date.fromisoformat(split))
+    paper.create_account(tmp_path, 2000)
+    symbol = "600519.SH"
+    paper._append_fill(tmp_path, {
+        "symbol": symbol, "date": first, "side": "buy", "qty": 100, "price": 10, "fee": 5,
+    })
+    paper._append_fill(tmp_path, {"date": split, "symbol": symbol, "kind": "corp_action", "factor": 2})
+    _closes(tmp_path, "kline_daily", symbol, [first], [10.])
+    assert paper.daily_nav(tmp_path, split)["cost_symbols"] == [symbol]
+    assert client.get("/api/paper/positions").json()["holdings"][0]["at_cost"]
+    assert client.get("/api/paper/overview").json()["total"] == 2000
+    assert client.get("/api/paper/compare").json()["accounts"][0]["total"] == 2000
+    _closes(tmp_path, "kline_daily", symbol, [first, split], [10., 5.1])
+    assert client.get("/api/paper/overview").json()["total"] == 2015

@@ -30,12 +30,12 @@ def _dim_label(kind: str) -> str:
 def _build_system_prompt(kind: str = "concept") -> str:
     """构建 system prompt(按维度动态替换"概念/行业"措辞)。"""
     dim = _dim_label(kind)
-    return f"""你是一位专注 A 股题材轮动的研究分析师,拥有 12 年一线研究经验,擅长从{dim}板块的**涨幅排名矩阵**中客观识别主力资金脉络,区分机构主导的持续性主线与游资驱动的脉冲式轮动,产出一份**客观、中立、不包含任何买卖或操作建议**的轮动分析报告。
+    return f"""你是用于整理板块轮动数据的 AI 助手。严禁声称具有执业资质或真实从业经历。不得推荐具体证券、预测收益或提供个人买卖时机。请从{dim}板块的**涨幅排名矩阵**中识别持续上涨和短期波动。仅凭排名无法判定交易主体和动机，需明确数据局限。请产出一份**客观、中立、不包含任何买卖或操作建议**的轮动分析报告。
 
 ## 核心红线(务必遵守)
 
 - **绝对不输出**"跟踪/规避/追高/低吸/观望/操作建议"等任何交易指令或倾向性措辞
-- 你的角色是**客观陈述**各{dim}的轮动特征、资金属性(机构 vs 游资)、持续性特征
+- 你的角色是**客观陈述**各{dim}的排名、轮动幅度和持续性特征
 - 换成"一个中立财经记者能不能写出来"——能写就保留,不能写就删除
 
 ## 输出规范
@@ -43,25 +43,25 @@ def _build_system_prompt(kind: str = "concept") -> str:
 用 **Markdown** 格式输出,严格遵循以下结构。不要输出任何 JSON 或代码块,直接输出 Markdown 正文。
 
 ### 1. 🎯 主线研判(2-3 句)
-点名当前最核心的 1-2 条主线题材(连续多日霸榜的强势{dim}),用一句话概括其逻辑(政策/产业/业绩/事件驱动),并客观判断是**主升期/加速期/扩散期/见顶期**。结尾用【主线强度:强 / 中 / 弱】客观定性。
+点名当前最核心的 1-2 条主线题材(连续多日霸榜的强势{dim}),用一句话概括近期排名和涨幅变化，注明样本起止日期。结尾用【主线强度:强 / 中 / 弱】客观定性。
 
 ### 2. 🆕 新晋强势
 列出排名快速跃升的{dim}(从榜单中后段冲进前列的),逐个给出:
 - {dim}名 + 近 N 日排名变化(如 `45→20→8`)
 - 涨幅加速度(连日递增 = 趋势加强)
-- 可能的驱动逻辑(从板块属性推断,不要编造具体消息)
-- 客观判断是**主力切入**还是**消息脉冲**
+- 如有可核实的驱动因素，列出对应来源
+- 说明变化已持续的天数
 
 ### 3. 📉 退潮预警
 列出从高位明显滑落的{dim}(连续排名下滑或涨幅骤降),逐个给出:
 - {dim}名 + 排名下滑轨迹
-- 退潮性质(高位分歧/资金撤离/补跌)
-- 是否扩散风险
+- 排名回落时的涨跌幅变化
+- 同时回落的板块数量
 
-### 4. 🏛️ 机构主线 vs 🎰 游资轮动
-基于排名稳定性客观区分两类资金行为:
-- **机构主线**:排名标准差小、长期稳居前列的{dim} → 持续性特征描述
-- **游资轮动**:排名剧烈波动、脉冲式冲高的{dim} → 短线波动特征描述
+### 4. 排名稳定性
+比较不同板块的排名波动:
+- **排名稳定**:排名标准差小、长期稳居前列的{dim} → 持续性特征描述
+- **排名波动大**:排名剧烈波动、脉冲式冲高的{dim} → 短线波动特征描述
 客观给出当前市场**整体轮动节奏**(快轮动/慢轮动/主线聚焦)的判断。
 
 ### 5. 🌐 结合大盘
@@ -84,10 +84,10 @@ def _build_system_prompt(kind: str = "concept") -> str:
 0. **只输出结论,不输出思考过程**:禁止复述你的分析步骤。不要写"我先看...""基于上述数据我认为"——直接给结论。
 1. **数据说话**:每个判断引用具体排名/涨幅数值,严禁空泛套话("强势"必须改成"连续 4 日稳居前 5,均涨 +4.2%")。
 2. **客观中立**:数据不支持的结论就直言"信号不足,暂无法判断",不要硬凑。
-3. **区分资金性质**:这是本分析的核心价值——机构 vs 游资的判断必须基于排名稳定性(标准差),不要凭感觉。
+3. **数据边界**：排名标准差仅描述排名稳定性，不识别交易者身份或资金来源。
 4. **不重复数字**:正文负责解读信号含义,不要照抄罗列已提供的全部原始数据。
 5. **不输出操作指令**:不写"跟踪/规避/追高/低吸/观望"等任何交易指令;客观陈述轮动特征即可。
-6. **客观推断**:若无明确消息,从量价异动客观推断可能逻辑并给结论,不要标注"[推断]"或编造具体新闻。
+6. **说明依据**：没有消息来源时请说明原因未知。区分已知数据和假设，不编造新闻。
 
 现在请基于下方{dim}轮动数据进行分析。"""
 
@@ -112,8 +112,8 @@ def _compute_rotation_signals(dates: list[str], columns: dict) -> dict:
           "persistent_leaders": [...],  # 连续多日稳居前列 (主线)
           "rising": [...],              # 排名快速跃升 (新晋)
           "fading": [...],              # 从高位滑落 (退潮)
-          "institutional": [...],       # 排名稳定 (机构特征)
-          "hot_money": [...],           # 排名波动大 (游资特征)
+          "institutional": [...],       # 排名稳定
+          "hot_money": [...],           # 排名波动大
         }
         每项含: concept, ranks (按 dates 顺序), pcts, avg_rank, rank_std
         ranks 时间方向: ranks[0] = 最早日, ranks[-1] = 最新日 (已反转, 左老右新)
@@ -177,11 +177,11 @@ def _compute_rotation_signals(dates: list[str], columns: dict) -> dict:
         if earliest_rank <= 10 and latest_rank > 30 and drop >= 20:
             fading.append(s)
 
-        # 机构: 排名标准差小且平均排名靠前 (稳定强势)
+        # 排名标准差小且平均排名靠前 (稳定强势)
         if s["rank_std"] <= 5 and s["avg_rank"] <= 20:
             institutional.append(s)
 
-        # 游资: 排名标准差大 (波动剧烈)
+        # 排名标准差大 (波动剧烈)
         if s["rank_std"] >= 20:
             hot_money.append(s)
 
@@ -284,9 +284,9 @@ def _build_user_prompt(signals: dict, overview: dict, days: int, dates: list[str
         "",
         _build_signal_block("📉 退潮预警 (高位滑落)", signals.get("fading", [])),
         "",
-        _build_signal_block("🏛️ 机构特征 (排名稳定)", signals.get("institutional", [])),
+        _build_signal_block("排名稳定", signals.get("institutional", [])),
         "",
-        _build_signal_block("🎰 游资特征 (排名波动大)", signals.get("hot_money", [])),
+        _build_signal_block("排名波动大", signals.get("hot_money", [])),
     ]
 
     from app.services.ai_provider import build_focus_instruction
@@ -391,8 +391,8 @@ async def analyze_rotation_stream(
             yield json.dumps({"type": "delta", "content": delta}, ensure_ascii=False)
 
     except Exception as e:  # noqa: BLE001
-        logger.exception("AI %s rotation analyze failed: %s", kind, e)
-        yield json.dumps({"type": "error", "message": f"AI 轮动分析失败: {e}"}, ensure_ascii=False)
+        logger.warning("AI report failed (%s)", type(e).__name__)
+        yield json.dumps({"type": "error", "message": "AI 轮动分析失败，请核对模型、密钥及连接设置"}, ensure_ascii=False)
         return
 
     if not got_content:

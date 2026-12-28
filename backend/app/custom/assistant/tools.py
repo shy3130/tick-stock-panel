@@ -85,7 +85,7 @@ QUICK_SUGGESTS: list[dict[str, str]] = [
         "id": "stock-compare",
         "group": "我的与个股",
         "label": "横向对比几只股票",
-        "prompt": "横向对比 600519.SH、000858.SZ、603288.SH: 实时行情与换手率放一张表, 结合关键价位分析说说各自强弱和更适合关注哪只。",
+        "prompt": "横向对比 600519.SH、000858.SZ、603288.SH: 实时行情与换手率放一张表, 对照同一时点的数据说明各自的量价变化、波动和样本局限。",
     },
     {
         "id": "quote-batch",
@@ -239,6 +239,7 @@ def _rows(
     return rows
 
 
+_MARKET_UNITS = {"change_pct": "小数，0.04=4%", "turnover_rate": "百分点，5=5%"}
 _QUOTE_COLUMNS = (
     "symbol", "close", "open", "high", "low", "volume", "amount",
     "prev_close", "change_pct", "change_amount", "amplitude", "turnover_rate",
@@ -322,7 +323,7 @@ def _get_stock_quote(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         row.setdefault("name", names.get(row.get("symbol"), ""))
     if not rows:
         return {"count": 0, "rows": [], "note": "未匹配到行情, 请确认代码格式 (如 600519.SH)。"}
-    result: dict[str, Any] = {"count": len(rows), "rows": rows}
+    result: dict[str, Any] = {"count": len(rows), "rows": rows, "units": _MARKET_UNITS.copy()}
     # 单只查询时附当日分时小图; 批量查询 N 只附 N 张图会淹没回答, 不附。
     if len(rows) == 1:
         row = rows[0]
@@ -437,6 +438,7 @@ def _get_stock_daily(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         "count": len(rows),
         "rows": rows,
     }
+    result["units"] = _MARKET_UNITS.copy()
     kline = _daily_kline_chart_payload(symbol, name, rows)
     if kline is not None:
         result["charts"] = [kline]
@@ -448,13 +450,14 @@ def _get_stock_analysis(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
     repo = _require_repo(ctx)
     symbol = _validate_symbol(args.get("symbol"))
-    end = cn_today()
-    df = repo.get_daily_asset(repo.resolve_asset_type(symbol), symbol, end - timedelta(days=500), end)
-    if df is None or df.is_empty():
+    from app.services.stock_analyzer import level_window
+
+    recent = level_window(repo, symbol, cn_today())
+    if recent.is_empty():
         return {"symbol": symbol, "note": "本地没有该标的的日线数据, 无法分析。"}
-    recent = df.tail(120)
     close = float(recent["close"][-1]) if recent.height else None
-    levels = compute_levels(recent)
+    asset_type = repo.resolve_asset_type(symbol)
+    levels = compute_levels(recent, asset_type)
     keep = [
         c for c in (
             "date", "close", "change_pct", "amount", "turnover_rate", "amplitude",
@@ -467,7 +470,9 @@ def _get_stock_analysis(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
         "symbol": symbol,
         "name": names.get(symbol, ""),
         "close": _clean_value(close),
-        "summary": summarize_levels(levels, close),
+        "summary": summarize_levels(levels, close, asset_type),
+        "level_days": recent.height,
+        "units": _MARKET_UNITS.copy(),
         "latest": latest_rows[0] if latest_rows else {},
         "levels": _clean_obj(levels),
     }
@@ -489,16 +494,17 @@ def _get_financials(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     sub = df.filter(pl.col("symbol") == symbol)
     if sub.is_empty():
         return {"symbol": symbol, "table": table, "rows": [], "note": "本地财务数据中没有该标的。"}
-    # 本地财务表的报告期列是 period_end; 物理行序取决于同步路径, 须显式排序后再取最近 N 期
-    sort_col = next((c for c in ("period_end", "report_date", "end_date", "ann_date", "date") if c in sub.columns), None)
-    if sort_col:
-        sub = sub.sort(sort_col)
-    sub = sub.tail(periods)
+    from app.services.financial_versions import select_reports
+
+    cutoff = date.fromisoformat(str(args["as_of"])) if args.get("as_of") else None
+    sub = select_reports(sub, symbol, table, periods, as_of=cutoff)
     if sub.height:
         nulls = dict(zip(sub.columns, sub.null_count().row(0), strict=True))
-        keep = [c for c in sub.columns if nulls.get(c, 0) < sub.height]
-        if keep:
-            sub = sub.select(keep)
+        # 宽表输出有列数上限，报告期与公告版本必须排在前面。
+        version = [c for c in ("symbol", "period_end", "announce_date", "selected_announce_date",
+                               "versions_available", "restated") if c in sub.columns]
+        keep = [c for c in sub.columns if c not in version and nulls.get(c, 0) < sub.height]
+        sub = sub.select(*version, *keep)
     rows = _rows(sub, periods)
     return {"symbol": symbol, "table": table, "count": len(rows), "rows": rows}
 
@@ -519,7 +525,6 @@ def _get_watchlist(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         rows.append({
             "symbol": symbol,
             "name": names.get(symbol, ""),
-            "note": item.get("note") or "",
             "close": quote.get("close"),
             "change_pct": quote.get("change_pct"),
         })
@@ -1053,8 +1058,8 @@ def _symbol_coverage(
                 out["latest_daily"] = latest
                 out["daily_rows_30d"] = df.height
                 out["daily_missing"] = bool(global_daily_latest and latest and str(latest)[:10] < global_daily_latest)
-        except Exception as exc:
-            out["daily_error"] = str(exc)[:80]
+        except Exception:
+            out["daily_error"] = "读取日线覆盖情况失败，请在工作台检查数据源。"
     if ctx.data_dir is not None:
         try:
             from app.services.financial_sync import get_financial_df
@@ -1264,7 +1269,7 @@ def _get_sync_status(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
     from app.services.pipeline_jobs import job_store
 
-    keys = ("id", "status", "stage", "progress", "error", "started_at", "finished_at", "duration_s")
+    keys = ("id", "status", "stage", "progress", "started_at", "finished_at", "duration_s")
     with contextlib.suppress(Exception):
         job_store.reap_stale()
     out: dict[str, Any] = {"recent_jobs": []}
@@ -1418,7 +1423,7 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
         ),
         _schema(
             "get_stock_daily",
-            "查询个股日线行情(近 N 个交易日, ≤500): OHLCV、涨跌幅、换手率与常用均线。",
+            "查询个股日线行情(近 N 个交易日, ≤500)，涨跌幅 change_pct 为小数，换手率 turnover_rate 为百分点。",
             {
                 "symbol": {"type": "string", "description": "证券代码, 如 600519.SH"},
                 "days": {"type": "integer", "description": "返回最近 N 个交易日 (10-500, 默认 60)"},
@@ -1427,7 +1432,7 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
         ),
         _schema(
             "get_stock_analysis",
-            "个股分析: 基于 120 日日线计算 11 类关键价位(支撑/压力/枢轴/布林等)与文字摘要, 附最新行情快照。",
+            "个股分析: 基于最近 250 个交易日的日线计算 11 类关键价位(支撑/压力/枢轴/布林等)与文字摘要, 附最新行情快照。",
             {"symbol": {"type": "string", "description": "证券代码"}},
             ["symbol"],
         ),
@@ -1438,12 +1443,13 @@ def _local_tool_schemas() -> list[dict[str, Any]]:
                 "symbol": {"type": "string", "description": "证券代码"},
                 "table": {"type": "string", "enum": ["metrics", "income", "balance_sheet", "cash_flow", "shares"], "description": "报表类型, 默认 metrics"},
                 "periods": {"type": "integer", "description": "最近 N 个报告期 (1-8, 默认 4)"},
+                "as_of": {"type": "string", "description": "只取截至该日已公告的版本，YYYY-MM-DD"},
             },
             ["symbol"],
         ),
         _schema(
             "get_watchlist",
-            "查询用户的自选列表(含备注), 并合并最新价与今日涨跌幅, 用于回答「我的自选表现如何」。",
+            "用户确认后查询自选列表和最新行情，不发送私人备注。",
             {},
             [],
         ),
@@ -1663,7 +1669,12 @@ async def execute_assistant_tool(name: str, args: dict[str, Any], ctx: ToolConte
                 result = await asyncio.to_thread(handler, dict(args or {}), ctx)
             return {"ok": True, "result": _mark_action_result(name, args, result)}
         except Exception as exc:  # 工具失败按契约回填给模型, 不打断对话流
-            return {"ok": False, "error": str(exc) or exc.__class__.__name__}
+            from app.services.diagnostics import sensitive_diagnostic
+
+            message = str(exc) or exc.__class__.__name__
+            if sensitive_diagnostic(message):
+                message = "本地工具执行失败，已隐藏敏感详情"
+            return {"ok": False, "error": message}
     return await tool_catalog.execute_tool(
         name,
         args,

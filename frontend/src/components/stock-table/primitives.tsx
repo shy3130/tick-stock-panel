@@ -10,7 +10,7 @@
  */
 import type { ReactNode } from 'react'
 import { fmtPrice, fmtPct, fmtBigNum, fmtVolume, priceColorClass, cnDateFromUtc, pricePrecision } from '@/lib/format'
-import type { ColumnConfig } from '@/lib/list-columns'
+import type { ColumnConfig, ComputedColumnConfig, ComputedColumnPart } from '@/lib/list-columns'
 import { getSortValue, NUM_CELL_CLASS } from '@/lib/stock-table'
 import { resolveDisplayValue, displayToneClass, parseComputedTemplate, computedPartValue, resolveComputedPart } from '@/lib/column-display'
 
@@ -187,20 +187,27 @@ export function renderBuiltinDataCell(r: any, col: ColumnConfig, assetType: stri
   }
 }
 
-/** 合成列单元格：按模板拼接引用列的显示值，各引用段沿用被引用列自己的显示规则与着色。
- *  无引用/空模板的合成列显示 "—"（列还没配完）。 */
+/** 列表与详情共用模板和显示规则，数据由各自的行或信息条提供。 */
+export function renderComputedValue(
+  config: ComputedColumnConfig,
+  columns: ColumnConfig[],
+  read: (part: ComputedColumnPart) => unknown,
+): ReactNode {
+  const segments = parseComputedTemplate(config)
+  if (!segments.some(s => s.kind === 'part')) return <span className="text-muted">—</span>
+  return segments.map((seg, i) => {
+    if (seg.kind === 'text') return <span key={i}>{seg.text}</span>
+    const refCol = columns.find(c => c.id === seg.part.columnId)
+    const resolved = resolveComputedPart(read(seg.part), refCol)
+    return <span key={i} className={displayToneClass(resolved.tone)}>{resolved.text}</span>
+  })
+}
+
 export function renderComputedCell(r: any, col: ColumnConfig, columns: ColumnConfig[]): ReactNode | null {
   if (col.source.type !== 'computed' || !col.computedConfig) return null
-  const segments = parseComputedTemplate(col.computedConfig)
-  const hasPart = segments.some(s => s.kind === 'part')
   return (
     <td key={col.id} className={`${alignTdClass(col.align)} ${NUM_CELL_CLASS}`}>
-      {hasPart ? segments.map((seg, i) => {
-        if (seg.kind === 'text') return <span key={i}>{seg.text}</span>
-        const refCol = columns.find(c => c.id === seg.part.columnId)
-        const resolved = resolveComputedPart(computedPartValue(r, seg.part), refCol)
-        return <span key={i} className={displayToneClass(resolved.tone)}>{resolved.text}</span>
-      }) : <span className="text-muted">—</span>}
+      {renderComputedValue(col.computedConfig, columns, part => computedPartValue(r, part))}
     </td>
   )
 }

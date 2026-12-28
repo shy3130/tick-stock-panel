@@ -40,6 +40,10 @@ function isValidPrice(v: number | null | undefined): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v > 0
 }
 
+function estimatedEtfLimits(assetType?: Props['assetType'], info?: PriceLimitInfo) {
+  return assetType === 'etf' && !(isValidPrice(info?.limit_up) && isValidPrice(info?.limit_down))
+}
+
 function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgPrices: (number | null)[], lineColor: string, areaColor: string, yMode: YMode, ct: ChartTheme, priceLimit?: PriceLimitInfo, showLimitLines = true, showAvgLine = true, priceLines: Props['priceLines'] = [], assetType?: Props['assetType']): EChartsOption {
   const digits = pricePrecision(assetType)
   const limitLinesActive = assetType !== 'index' && showLimitLines && !priceLimit?.no_limit
@@ -129,7 +133,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
   const yMax = scale?.range.max
   const interval = scale ? (scale.range.max - scale.range.min)
     / (scale.range.max - scale.range.min < 10 ** -digits * 4 ? 2 : 4) : undefined
-  if (mode === 'limit' && limits) {
+  if (mode === 'limit' && limits && !estimatedEtfLimits(assetType, priceLimit)) {
     markLineData.push(
       { yAxis: limits.limitUp, lineStyle: { color: 'rgba(199,64,64,0.4)', type: 'dashed', width: 1 }, label: { show: false }, symbol: 'none' },
       { yAxis: limits.limitDown, lineStyle: { color: 'rgba(45,155,101,0.4)', type: 'dashed', width: 1 }, label: { show: false }, symbol: 'none' },
@@ -179,7 +183,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
     },
     grid: [
       { left: 60, right: 55, top: 24, bottom: '34%' },
-      { left: 60, right: 55, top: '69%', bottom: 20 },
+      { left: 60, right: 55, top: '74%', bottom: 8 },
     ],
     xAxis: [
       {
@@ -207,6 +211,7 @@ function buildOption(data: MinuteKlineRow[], prevClose: number | undefined, avgP
         axisLabel: {
           color: ct.text,
           fontSize: 10,
+          margin: 4,
           fontFamily: 'JetBrains Mono, monospace',
           formatter: xAxisLabelFormatter,
           interval: 0,
@@ -494,9 +499,9 @@ export function EChartsIntraday({
   const priceClr = isFlat ? '#A1A1AA' : isUp ? '#C74040' : '#2D9B65'
 
   return (
-    <div className="w-full">
+    <div className="flex min-h-0 w-full flex-col" style={{ height }}>
       {/* 按钮行: 切换式按钮组, 居右 */}
-      {showLimitLines && assetType !== 'index' && <div className="flex items-center justify-end px-1 pb-0.5">
+      {showLimitLines && assetType !== 'index' && <div className="flex shrink-0 items-center justify-end px-1 pb-0.5">
         <div className="inline-flex items-center rounded bg-elevated overflow-hidden">
           <button
             onClick={() => setYMode('adaptive')}
@@ -511,17 +516,18 @@ export function EChartsIntraday({
           <div className="w-px h-3 bg-border/40" />
           <button
             onClick={() => setYMode('limit')}
+            title={estimatedEtfLimits(assetType, priceLimit) ? '缺少 ETF 当日涨跌停价，仅用估算范围缩放，实际行情始终完整显示。' : undefined}
             className={`px-2.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors ${
               yMode === 'limit'
                 ? 'bg-accent/20 text-accent'
                 : 'text-muted hover:text-secondary'
             }`}
           >
-            涨跌停
+            {estimatedEtfLimits(assetType, priceLimit) ? '参考范围' : '涨跌停'}
           </button>
         </div>
       </div>}
-      <div style={{ backgroundColor: ct.infoBarBg }}>
+      <div className="shrink-0" style={{ backgroundColor: ct.infoBarBg }}>
         {/* 第一行: 日期 + OHLC */}
         <div className="flex items-center gap-x-2 px-2 font-mono text-[11px] select-none flex-wrap" style={{ minHeight: 20 }}>
           {!d && <span className="text-muted">—</span>}
@@ -529,14 +535,10 @@ export function EChartsIntraday({
             <>
               {date && <span className="text-muted">{date}</span>}
               <span className="text-muted">{hovered ? `${formatMinuteTime(hovered.datetime)} 分钟` : daily ? '日K（前复权）' : '分时汇总'}</span>
-              <span className="text-muted">开</span>
-              <span style={{ color: priceClr }}>{ohlc.open != null ? ohlc.open.toFixed(digits) : '—'}</span>
-              <span className="text-muted">高</span>
-              <span style={{ color: priceClr }}>{ohlc.high.toFixed(digits)}</span>
-              <span className="text-muted">低</span>
-              <span style={{ color: priceClr }}>{ohlc.low.toFixed(digits)}</span>
-              <span className="text-muted">收</span>
-              <span style={{ color: priceClr }} className="font-semibold">{ohlc.close.toFixed(digits)}</span>
+              <span className="flex gap-1 text-muted">开<span style={{ color: priceClr }}>{ohlc.open?.toFixed(digits) ?? '—'}</span></span>
+              <span className="flex gap-1 text-muted">高<span style={{ color: priceClr }}>{ohlc.high.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">低<span style={{ color: priceClr }}>{ohlc.low.toFixed(digits)}</span></span>
+              <span className="flex gap-1 text-muted">收<span style={{ color: priceClr }} className="font-semibold">{ohlc.close.toFixed(digits)}</span></span>
             </>
           )}
         </div>
@@ -552,15 +554,13 @@ export function EChartsIntraday({
                 <span style={{ display: 'inline-block', width: 14, height: 2, background: THEME.avgLine }} />
                 <span style={{ color: THEME.avgLine }}>{avg != null ? avg.toFixed(digits) : '—'}</span>
               </span>}
-              <span className="text-muted">{hovered ? '量' : '累计量'}</span>
-              <span className="text-secondary">{d.volume.toFixed(0)}</span>
-              <span className="text-muted">{hovered ? '额' : '累计额'}</span>
-              <span className="text-secondary">{fmtAmt(d.amount)}</span>
+              <span className="flex gap-1 text-muted">{hovered ? '量' : '累计量'}<span className="text-secondary">{d.volume.toFixed(0)}</span></span>
+              <span className="flex gap-1 text-muted">{hovered ? '额' : '累计额'}<span className="text-secondary">{fmtAmt(d.amount)}</span></span>
             </>
           )}
         </div>
       </div>
-      <div ref={containerRef} className="w-full" style={{ height: height - 42, cursor: 'crosshair' }} />
+      <div ref={containerRef} className="min-h-0 w-full flex-1" style={{ cursor: 'crosshair' }} />
     </div>
   )
 }

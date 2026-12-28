@@ -236,7 +236,15 @@ class DailyQueryMixin:
             # 旧版 ETF 曾存入 kline_index_enriched；没有独立数据时回退读取。
             df = self._scan_index_daily_symbol(symbol, warmup_start, end, None)
         if not df.is_empty():
-            df = self._compute_index_enriched_range(df)
+            if "raw_close" in df.columns and df.height >= 2:
+                from app.indicators.pipeline import compute_all
+
+                instruments = self.get_etf_instruments()
+                if not instruments.is_empty():
+                    instruments = instruments.filter(pl.col("symbol") == symbol)
+                df = compute_all(df, instruments=instruments)
+            else:
+                df = self._compute_index_enriched_range(df)
             df = df.filter((pl.col("date") >= start) & (pl.col("date") <= end))
         df = self._overlay_latest_daily(
             df, self._etf_enriched_cache, self._etf_enriched_cache_date, symbol, start, end,

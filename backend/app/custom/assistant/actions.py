@@ -28,8 +28,21 @@ ACTION_TOOLS: frozenset[str] = frozenset({
     "sync_data",
 })
 
+# 读取权限和把本机数据交给模型是两件事。逐次确认，不沿用写操作免确认。
+PRIVATE_READS = {
+    "get_watchlist": ("发送自选列表", "自选代码、名称和对应行情"),
+    "get_lots": ("发送持仓提醒", "标的、持仓数量、成本、买入日期和提醒阈值"),
+    "list_signals": ("发送自定义信号", "本机保存的信号名称、条件和参数"),
+    "list_ext_tables": ("发送扩展表目录", "本地扩展表的名称、字段、说明和日期范围"),
+    "query_ext_table": ("发送扩展表记录", "本次查询匹配的本地表格行，可能含个人信息或授权数据"),
+}
+
 # 确认卡展示元数据: label=动作名, risk=一句话影响说明。
 ACTION_META: dict[str, dict[str, str]] = {
+    **{
+        name: {"label": label, "risk": f"将向当前 AI 服务发送{fields}。请确认有权分享这些数据。"}
+        for name, (label, fields) in PRIVATE_READS.items()
+    },
     "create_signal_strategy": {
         "label": "创建自定义信号",
         "risk": "将在信号库写入一个新的信号定义并清空策略/指标缓存",

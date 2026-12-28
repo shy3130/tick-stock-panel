@@ -34,13 +34,13 @@ def synthetic_rule_id(strategy_id: str) -> str:
     return f"{PAPER_WATCH_RULE_PREFIX}{strategy_id}"
 
 
-def _make_rule(strategy_id: str) -> dict:
+def _make_rule(strategy_id: str, asset_type: str) -> dict:
     return {
         "id": synthetic_rule_id(strategy_id),
         "name": f"模拟盘自动评估 · {strategy_id}",
         "type": "strategy",
         "strategy_id": strategy_id,
-        "asset_type": "stock",
+        "asset_type": asset_type,
         # scope 默认 "symbols" 且空列表会把候选过滤成空, 必须显式全市场
         "scope": "all",
         "enabled": True,
@@ -90,27 +90,30 @@ def sync(data_dir: Path, monitor_engine: Any, strategy_engine: Any) -> dict[str,
         and r.get("type") == "strategy"
         and not str(r.get("id") or "").startswith(PAPER_WATCH_RULE_PREFIX)
     }
-    want: set[str] = set()
+    want: dict[str, str] = {}
     for sid in watched_strategy_ids(data_dir):
         if sid in covered:
             continue
         try:
-            strategy_engine.get(sid)
+            strategy = strategy_engine.get(sid)
         except ValueError:
             continue  # 策略已删除/失效, 下次 sync 前引擎侧本就会跳过它
-        want.add(sid)
+        assets = strategy.meta.get("asset_types", ["stock"])
+        # 混合策略沿用原有股票评估范围，避免扩大已有账户的自动下单范围。
+        if "stock" in assets or "etf" in assets:
+            want[sid] = "stock" if "stock" in assets else "etf"
 
     current = {
-        str(r.get("strategy_id"))
+        str(r.get("strategy_id")): r.get("asset_type", "stock")
         for rid, r in monitor_engine.rules.items()
         if str(rid).startswith(PAPER_WATCH_RULE_PREFIX)
     }
-    added = sorted(want - current)
-    removed = sorted(current - want)
-    for sid in added:
-        monitor_engine.add_rule(_make_rule(sid))
+    added = sorted(sid for sid, asset in want.items() if current.get(sid) != asset)
+    removed = sorted(sid for sid, asset in current.items() if want.get(sid) != asset)
     for sid in removed:
         monitor_engine.remove_rule(synthetic_rule_id(sid))
+    for sid in added:
+        monitor_engine.add_rule(_make_rule(sid, want[sid]))
     if added or removed:
         logger.info(
             "paper watch synced: +%s -%s (watching %d strategies)",

@@ -18,6 +18,7 @@ export interface LightweightIntradayProps {
   toolbarStart?: ReactNode
   chartNotice?: ReactNode
   indicatorRevision?: string | number
+  indicatorSource?: string
   customIndicatorValues?: IndicatorEvaluation
   symbol: string
   assetType?: 'stock' | 'etf' | 'index'

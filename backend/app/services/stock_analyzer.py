@@ -5,7 +5,7 @@
   拼装客观技术分析系统提示词 → 流式调用 LLM → 逐 chunk 吐给前端。
 
 与 financial_analyzer.py 的区别(刻意区分,非复用):
-  - 角色:客观技术分析师(非 CFA 财务分析师)
+  - 角色:整理技术指标及行情的 AI 助手
   - 数据源:K 线 + 技术指标为主,财务表为辅(财务分析以财务表为主)
   - 输出框架:技术面→基本面→财务面→消息面(四维),落点是客观技术状态与风险提示
     (财务分析的落点是财务质量评级)。注意:本服务不输出买卖建议、操作指令。
@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -25,31 +25,30 @@ import polars as pl
 from app.indicators.levels import compute_levels, summarize_levels
 from app.market_time import cn_today
 from app.services.financial_sync import get_financial_df
+from app.services.financial_versions import ReportConflictError, select_reports
 
 logger = logging.getLogger(__name__)
 
-# 注入最近多少根日 K(技术面分析样本)
-_KLINE_WINDOW = 90
-# 注入财务表的最近期数
-_MAX_PERIODS = 4
+# 关键价位共用此窗口。给模型的原始明细仍限制为 90 行，避免增加上下文消耗。
+LEVEL_DAYS = 250
+_PROMPT_BARS = 90
 
 
 # ================================================================
 # 数据加载
 # ================================================================
 
-def _load_kline(repo, symbol: str) -> pl.DataFrame:
-    """读取该标的最近 N 根日 K(已含技术指标 / 信号)。
-
-    repo: KlineRepository;走内存缓存,性能可控。
-    """
-    end = cn_today()
-    start = end - timedelta(days=_KLINE_WINDOW * 2)  # 多取一些保证交易日够
-    # 按资产类型分流: ETF/指数走独立 enriched 存储 (无财务数据, 提示词已有兜底)
+def level_window(repo, symbol: str, end: date, days: int = LEVEL_DAYS) -> pl.DataFrame:
+    """统一使用日线仓库的同一价格基准。自然日回溯仅用于预取，按交易日截尾。"""
+    start = end - timedelta(days=days * 2)
     df = repo.get_daily_asset(repo.resolve_asset_type(symbol), symbol, start, end)
-    if df.is_empty():
-        return df
-    return df.tail(_KLINE_WINDOW)
+    if df is None or df.is_empty():
+        return pl.DataFrame()
+    return df.sort("date").unique("date", keep="last", maintain_order=True).tail(days)
+
+
+def _load_kline(repo, symbol: str) -> pl.DataFrame:
+    return level_window(repo, symbol, cn_today())
 
 
 def _clean_rows(df: pl.DataFrame, keep_cols: list[str]) -> list[dict]:
@@ -84,16 +83,7 @@ def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
     """
     out: dict[str, list[dict]] = {}
     for table in ("metrics", "income"):
-        df = get_financial_df(data_dir, table)
-        if df.is_empty():
-            out[table] = []
-            continue
-        df = df.filter(pl.col("symbol") == symbol)
-        if df.is_empty():
-            out[table] = []
-            continue
-        if "period_end" in df.columns:
-            df = df.sort("period_end", descending=True).head(2)  # 只取最近 2 期
+        df = select_reports(get_financial_df(data_dir, table), symbol, table, 2).reverse()
         import math
         rows = []
         for rec in df.to_dicts():
@@ -101,7 +91,9 @@ def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
             for k, v in rec.items():
                 if k == "symbol":
                     continue
-                if isinstance(v, float):
+                if isinstance(v, date):
+                    clean[k] = v.isoformat()
+                elif isinstance(v, float):
                     clean[k] = None if not math.isfinite(v) else v
                 else:
                     clean[k] = v
@@ -116,7 +108,7 @@ def _load_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
 # 本报告定位为客观行情分析,不提供任何买卖建议、仓位建议或交易指令。
 # ================================================================
 
-_SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术分析分析师,擅长从 K 线、量价、关键价位与基本面交叉验证中客观解读个股的技术状态。你的任务是:基于提供的个股数据,产出一份**客观、中立、不包含任何买卖或操作建议**的技术分析报告。
+_SYSTEM_PROMPT = """你是用于整理行情与财务数据的 AI 助手。严禁声称具有执业资质或真实从业经历。不得推荐具体证券、预测收益或提供个人买卖时机。请结合 K 线、量价、关键价位和基本面解读个股的技术状态。你的任务是:基于提供的个股数据,产出一份**客观、中立、不包含任何买卖或操作建议**的技术分析报告。
 
 ## 核心红线(务必遵守)
 
@@ -163,12 +155,8 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术�
 
 **绝对不要**在无数据时编造 ROE / 增速等数字。
 
-### 5. 📰 消息面(价量异动推断)
-**注意:本期无直接新闻数据输入。** 请基于 K 线的**异动信号**进行客观推断(如:
-- 涨停/连板/炸板 → 可能存在利好或资金关注
-- 放量暴跌 → 可能存在未公开扰动
-- 突破放量 → 可能存在催化剂
-明确标注"[推断]",告诉读者这是基于价量的客观推测,真实消息面数据待接入。若无明显异动,直说"近期价量平稳,无明显异动信号"。
+### 5. 量价异动与数据局限
+只列出实际发生的涨跌、成交变化及日期。未提供直接新闻来源时说明原因未知，不能凭量价推断未公开信息、特定资金动向或政策消息。
 
 ### 6. ⚖️ 综合研判与风险提示
 2-3 段,只做客观描述,不下操作结论:
@@ -195,35 +183,6 @@ _SYSTEM_PROMPT = """你是一位拥有 15 年 A 股一线研究经验的技术�
 # 用户消息构建
 # ================================================================
 
-def _paper_position_part(positions: list[dict], close: float | None, raw_close: float | None) -> str:
-    """虚拟持仓上下文 (V3): 模拟盘持有该标的时注入提示词, 让 AI 结合仓位给建议。
-
-    positions 为多账户列表 [{account_id, qty, avg_cost}, ...] (V2 账户隔离),
-    只收 qty>0 的账户, 逐账户一行; 全空则返回空串 (不注入"空仓"之类误导性表述)。
-    浮盈用 raw 口径: 持仓 avg_cost 是不复权 raw 成本, 与前复权 close 混算会在
-    除权后产生虚假盈亏, 故优先用 raw_close (缺列时退化用 close 并接受口径误差)。
-    """
-    lines: list[str] = []
-    for item in positions or []:
-        qty = item.get("qty") or 0
-        avg_cost = item.get("avg_cost") or 0
-        if qty <= 0 or avg_cost <= 0:
-            continue
-        line = f"账户 {item.get('account_id') or 'default'}: 持仓 {qty} 股, 平均成本 {avg_cost:.3f} 元 (不复权)"
-        ref = raw_close if (raw_close is not None and raw_close > 0) else close
-        if ref is not None and ref > 0:
-            line += f", 现价 {ref:.2f} 元, 浮动盈亏 {(ref / avg_cost - 1) * 100:+.2f}%"
-        lines.append(line)
-    if not lines:
-        return ""
-    return (
-        "\n以下是该标的在模拟盘 (虚拟账户) 的当前持仓:\n"
-        + "\n".join(lines)
-        + "\n请在结论中结合该虚拟持仓状态给出持有/减仓/加仓的可执行参考,"
-        "并明确这是基于模拟盘虚拟持仓的建议。\n"
-    )
-
-
 def _build_user_prompt(
     kline_tail: list[dict],
     fins: dict[str, list[dict]],
@@ -232,19 +191,19 @@ def _build_user_prompt(
     symbol: str,
     focus: str,
     asset_type: str = "stock",
-    paper_positions: list[dict] | None = None,
-    raw_close: float | None = None,
+    level_days: int = LEVEL_DAYS,
 ) -> str:
-    """构建用户消息:标的 + 价位摘要 + 技术指标 JSON + 财务摘要 + 关注点 (+ 虚拟持仓)。
+    """构建用户消息:标的 + 价位摘要 + 技术指标 JSON + 财务摘要 + 关注点。
 
     asset_type 用于区分无财务数据时的文案:指数/ETF 无财务是常态,不走 Free 文案。
     """
     parts: list[str] = [
         f"标的标准代码: {symbol}",
-        f"关键价位概览: {summarize_levels(levels, close)}",
+        f"关键价位按最近 {level_days} 个交易日的日 K 计算。{summarize_levels(levels, close, asset_type)}",
         "",
+        "日线 change_pct 为小数（0.04 表示 4%），turnover_rate 为百分点（5 表示 5%）。",
         "以下是该标的最近日 K 数据(JSON,含 OHLCV 与已计算的技术指标。"
-        f"最近 {_KLINE_WINDOW} 个交易日,升序):",
+        f"最近 {len(kline_tail)} 个交易日,升序。价位沿用上面的完整窗口，不要按节选重算):",
         "```json",
         json.dumps(kline_tail, ensure_ascii=False),
         "```",
@@ -264,15 +223,15 @@ def _build_user_prompt(
             "",
             "(该标的为指数: 无财务、股本与涨跌停数据。请按系统提示词第 4 节的说明,"
             "在基本面/财务面维度给出\"接入中\"的友好提示,不要编造数据;"
-            "消息面维度基于价量异动推断即可。)",
+            "仅说明观察到的量价变化，消息原因未知。)",
         ])
     elif asset_type == "etf":
         parts.extend([
             "",
-            "(该标的为 ETF: 场内基金无上市公司财务报表、股本与涨跌停口径。"
+            "(该标的为 ETF: 场内基金没有上市公司的财务报表和股本。涨跌幅限制和当日回转资格按交易所公布的基金名单判断。"
             "请按系统提示词第 4 节的说明,在基本面/财务面维度明确这是 ETF 常态,"
             "不要编造公司财务数字,也不要写成「财务接入中」;"
-            "消息面维度基于价量异动推断即可。)",
+            "仅说明观察到的量价变化，消息原因未知。)",
         ])
     else:
         parts.extend([
@@ -285,9 +244,6 @@ def _build_user_prompt(
     focus_instruction = build_focus_instruction(focus, report_name="个股分析报告")
     if focus_instruction:
         parts.extend(["", focus_instruction])
-    paper_part = _paper_position_part(paper_positions or [], close, raw_close)
-    if paper_part:
-        parts.extend(["", paper_part])
     return "\n".join(parts)
 
 
@@ -304,7 +260,7 @@ _KLINE_KEEP_COLS = [
     "boll_upper", "boll_mid", "boll_lower",
     "atr_14", "vol_ratio_5d", "turnover_rate",
     "consecutive_limit_ups",
-    # 信号类(布尔)——只挑对消息面推断有用的几个
+    # 信号类(布尔)——只保留量价异动相关指标
     "signal_limit_up", "signal_broken_limit_up", "signal_macd_golden",
     "signal_macd_dead", "signal_ma_golden_5_20", "signal_volume_surge",
     "signal_boll_breakout_upper", "signal_boll_breakdown_lower",
@@ -339,18 +295,23 @@ async def analyze_stock_stream(
         return
 
     # 2. 价位计算(基于 K 线)
-    levels = compute_levels(df)
+    asset_type = repo.resolve_asset_type(symbol)
+    levels = compute_levels(df, asset_type)
     close = float(df.tail(1)["close"][0]) if "close" in df.columns else None
 
     # 3. 财务(辅助)。ETF/指数无公司报表, 跳过扫描, 由提示词走对应常态文案。
-    asset_type = repo.resolve_asset_type(symbol)
-    fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
+    try:
+        fins = {} if asset_type in {"etf", "index"} else _load_financials(data_dir, symbol)
+    except ReportConflictError as exc:
+        yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+        return
 
     # 4. meta
     yield json.dumps({
         "type": "meta",
         "symbol": symbol,
-        "summary": summarize_levels(levels, close),
+        "summary": f"关键价位 · {df.height} 个交易日 · {summarize_levels(levels, close, asset_type)}",
+        "level_days": df.height,
         "levels": levels,
         "close": close,
     }, ensure_ascii=False)
@@ -359,24 +320,11 @@ async def analyze_stock_stream(
     try:
         from app.services.ai_provider import stream_ai_text
 
-        # 虚拟持仓上下文 (V3): 逐账户 (V2 多账户) 收集持有该标的的持仓注入
-        # (任何异常静默跳过, 不影响分析)。
-        paper_positions: list[dict] = []
-        try:
-            from app.strategy import paper as paper_trading
-            for acc_id in paper_trading.list_account_ids(data_dir):
-                pos = paper_trading.load_positions(data_dir, account_id=acc_id).get(symbol)
-                if pos and (pos.get("qty") or 0) > 0:
-                    paper_positions.append({"account_id": acc_id, **pos})
-        except Exception as e:  # noqa: BLE001
-            logger.warning("读取模拟盘持仓失败 (跳过注入): %s", e)
-        # 浮盈口径用 raw: 持仓成本不复权, 与前复权 close 混算会在除权后失真
-        raw_close = float(df.tail(1)["raw_close"][0]) if "raw_close" in df.columns else None
-
-        kline_tail = _clean_rows(df, _KLINE_KEEP_COLS)
-        user_prompt = _build_user_prompt(kline_tail, fins, levels, close, symbol, focus,
-                                         asset_type=asset_type, paper_positions=paper_positions,
-                                         raw_close=raw_close)
+        # 仅提供研究所需的行情和财务字段，不隐式读取任何模拟账户。
+        kline_tail = _clean_rows(df.tail(_PROMPT_BARS), _KLINE_KEEP_COLS)
+        user_prompt = _build_user_prompt(
+            kline_tail, fins, levels, close, symbol, focus, asset_type=asset_type, level_days=df.height,
+        )
         got_content = False
         async for delta in stream_ai_text(
             [
@@ -392,9 +340,9 @@ async def analyze_stock_stream(
             got_content = True
             yield json.dumps({"type": "delta", "content": delta}, ensure_ascii=False)
 
-    except Exception as e:
-        logger.exception("AI stock analysis failed for %s: %s", symbol, e)
-        yield json.dumps({"type": "error", "message": f"AI 分析失败: {e}"}, ensure_ascii=False)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("AI report failed (%s)", type(e).__name__)
+        yield json.dumps({"type": "error", "message": "AI 分析失败，请核对模型、密钥及连接设置"}, ensure_ascii=False)
         return
 
     if not got_content:

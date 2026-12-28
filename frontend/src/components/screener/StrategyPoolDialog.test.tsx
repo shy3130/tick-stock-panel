@@ -60,6 +60,7 @@ function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups }: 
   const [ids, setIds] = useState(initialIds ?? [])
   const [meta, setMeta] = useState(initialMeta ?? {})
   const [groups, setGroups] = useState(initialGroups ?? [])
+  const [visible, setVisible] = useState(new Set<string>())
   const setMetaOf = (id: string, patch: (m: StrategyLibraryMeta) => StrategyLibraryMeta) =>
     setMeta(prev => ({ ...prev, [id]: patch(prev[id] ?? mkMeta()) }))
   const pool: StrategyPool = {
@@ -108,7 +109,13 @@ function Harness({ ids: initialIds, meta: initialMeta, groups: initialGroups }: 
     prune: vi.fn(), handleStrategyDeleted: vi.fn(),
     isInPool: (id: string) => ids.includes(id),
   }
-  return <StrategyPoolDialog pool={pool} onAdded={onAdded} onClose={onClose} />
+  return <StrategyPoolDialog pool={pool} onAdded={onAdded} onClose={onClose}
+    emptyGroups={{ visible, onChange: (id, show) => {
+      const next = new Set(visible)
+      if (show) next.add(id)
+      else next.delete(id)
+      setVisible(next)
+    } }} />
 }
 
 async function render(options: HarnessOptions = {}) {
@@ -121,7 +128,7 @@ async function render(options: HarnessOptions = {}) {
 }
 
 function clickTab(label: string) {
-  const tab = Array.from(container.querySelectorAll('button'))
+  const tab = Array.from(container.querySelectorAll<HTMLButtonElement>('[aria-label="策略池视图"] button, [aria-label="策略来源分类"] button'))
     .find(b => b.textContent?.startsWith(label))
   expect(tab).toBeTruthy()
   act(() => { tab!.click() })
@@ -132,11 +139,16 @@ const button = (label: string) => [...container.querySelectorAll('button')].find
 const choice = (name: string) => container.querySelector<HTMLInputElement>(`[aria-label="选择策略：${name}"]`)!
 const library = () => container.querySelector('[aria-label="策略池"]')!
 const archive = () => container.querySelector('[aria-label="档案库"]')!
-/** 分组 chip (role=group): 点名称区筛选, 内部勾选框整组入池/出池 */
-const groupChip = (label: string) => container.querySelector<HTMLDivElement>(`[aria-label="分组：${label}"]`)!
-const groupChipBox = (label: string) => groupChip(label).querySelector<HTMLInputElement>(`[aria-label="${label}全选反选"]`)!
+const groupButton = (label: string) => container.querySelector<HTMLButtonElement>(`[aria-label="查看分组：${label}"]`)!
+const groupBox = (label: string) => container.querySelector<HTMLInputElement>(`[aria-label="${label}全选反选"]`)!
+const dragHandle = (label: string) => library().querySelector<HTMLButtonElement>(`[aria-label="拖动分组排序：${label}"]`)
 const selected = () => container.querySelector('[aria-label="已选策略"]')!
-const groupCount = (label: string) => Number(groupChip(label).lastElementChild!.textContent)
+const groupCount = (label: string) => Number(groupButton(label).textContent!.split('/').at(-1))
+const typeSearch = (label: string, value: string) => {
+  const input = container.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  act(() => { setter.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })) })
+}
 /** 左侧策略库行的显示顺序 (按勾选框出现顺序) */
 const libraryOrder = () =>
   [...library().querySelectorAll<HTMLInputElement>('[aria-label^="选择策略："]')]
@@ -289,7 +301,7 @@ it('archives from the library row, hides it from the library, and restores from 
     .toEqual(['composite_mix_v1'])
 })
 
-it('assigns a group from the row select and filters the library via group chips', async () => {
+it('assigns a group from the row select and filters the library via group buttons', async () => {
   const groups = [{ id: 'g1', name: '趋势组' }]
   await render({ groups, ids: ['trend_follow'] })
 
@@ -297,21 +309,21 @@ it('assigns a group from the row select and filters the library via group chips'
   expect(calls).toEqual(['group:trend_follow:g1'])
   expect(library().textContent).toContain('趋势组')
 
-  // 分组 chip 铺开在顶部: 点名称筛选
-  act(() => { groupChip('趋势组').click() })
+  // 点组名只筛选，不改变入池状态
+  act(() => { groupButton('趋势组').click() })
   expect(libraryOrder()).toEqual(['趋势跟随'])
-  act(() => { groupChip('未分组').click() })
+  act(() => { groupButton('未分组').click() })
   expect(libraryOrder()).toEqual(['混合叠加'])
-  act(() => { groupChip('全部').click() })
+  act(() => { groupButton('全部').click() })
   expect(libraryOrder()).toEqual(['趋势跟随', '混合叠加'])
 })
 
-it('group chip checkbox batch-selects the whole group and deselects when all pooled', async () => {
+it('group checkbox batch-selects the whole group and deselects when all pooled', async () => {
   const groups = [{ id: 'g1', name: '趋势组' }]
   await render({ groups, ids: ['composite_mix_v1'], meta: { trend_follow: mkMeta({ group: 'g1' }) } })
 
   // 未全在池 → 补齐整组 (trend_follow 入池; composite 不在组内不受影响)
-  const box = groupChipBox('趋势组')
+  const box = groupBox('趋势组')
   expect(box.checked).toBe(false)
   act(() => { box.click() })
   expect(calls).toContain('reorder:composite_mix_v1,trend_follow')
@@ -319,7 +331,7 @@ it('group chip checkbox batch-selects the whole group and deselects when all poo
   expect(choice('趋势跟随').checked).toBe(true)
 
   // 组内已全部在池 → 再点整组移出 (composite 保留)
-  act(() => { groupChipBox('趋势组').click() })
+  act(() => { groupBox('趋势组').click() })
   expect(calls).toContain('reorder:composite_mix_v1')
   expect(choice('趋势跟随').checked).toBe(false)
   expect(choice('混合叠加').checked).toBe(true)
@@ -355,7 +367,7 @@ it('updates group counts, checked state and empty groups with the source categor
   await renderScopedPool()
   expect(groupCount('全部')).toBe(7)
   expect(groupCount('趋势组')).toBe(3)
-  expect(groupChipBox('趋势组').indeterminate).toBe(true)
+  expect(groupBox('趋势组').indeterminate).toBe(true)
 
   clickAiTab()
   expect(libraryOrder()).toEqual(['AI日线趋势', 'AI分钟趋势', 'AI日线反转'])
@@ -363,28 +375,28 @@ it('updates group counts, checked state and empty groups with the source categor
   expect(groupCount('未分组')).toBe(1)
   expect(groupCount('趋势组')).toBe(1)
   expect(groupCount('观察组')).toBe(1)
-  expect(groupChipBox('趋势组').checked).toBe(true)
-  expect(groupChipBox('趋势组').indeterminate).toBe(false)
-  expect(groupChipBox('全部').indeterminate).toBe(true)
+  expect(groupBox('趋势组').checked).toBe(true)
+  expect(groupBox('趋势组').indeterminate).toBe(false)
+  expect(groupBox('全部').indeterminate).toBe(true)
 
   clickTab('叠加')
   expect(groupCount('全部')).toBe(1)
   expect(groupCount('趋势组')).toBe(0)
-  expect(groupChipBox('趋势组').disabled).toBe(true)
-  expect(groupChipBox('趋势组').checked).toBe(false)
-  expect(groupChipBox('趋势组').indeterminate).toBe(false)
-  expect(groupChipBox('全部').checked).toBe(true)
+  expect(groupBox('趋势组').disabled).toBe(true)
+  expect(groupBox('趋势组').checked).toBe(false)
+  expect(groupBox('趋势组').indeterminate).toBe(false)
+  expect(groupBox('全部').checked).toBe(true)
 })
 
 it('group selection only toggles the active source and preserves other pooled strategies', async () => {
   await renderScopedPool()
   clickAiTab()
-  act(() => { groupChipBox('趋势组').click() })
+  act(() => { groupBox('趋势组').click() })
   expect(calls).toEqual(['reorder:custom_daily,composite_mix_v1'])
   expect(choice('AI日线趋势').checked).toBe(false)
   expect(onAdded).not.toHaveBeenCalled()
 
-  act(() => { groupChipBox('趋势组').click() })
+  act(() => { groupBox('趋势组').click() })
   expect(calls.at(-1)).toBe('reorder:custom_daily,composite_mix_v1,ai_daily')
   expect(onAdded).toHaveBeenCalledWith(['ai_daily'])
 })
@@ -392,17 +404,17 @@ it('group selection only toggles the active source and preserves other pooled st
 it('select all adds and removes only selectable strategies in the active source', async () => {
   await renderScopedPool()
   clickAiTab()
-  act(() => { groupChipBox('全部').click() })
+  act(() => { groupBox('全部').click() })
   expect(calls).toEqual(['reorder:custom_daily,ai_daily,composite_mix_v1,ai_minute,ai_reversal'])
   expect(onAdded).toHaveBeenCalledWith(['ai_minute', 'ai_reversal'])
-  expect(groupChipBox('全部').checked).toBe(true)
+  expect(groupBox('全部').checked).toBe(true)
   // 草稿须先发布, 归档留在档案库, 都不因全选而入池。
   expect(selected().textContent).not.toContain('AI突破')
   expect(selected().textContent).not.toContain('已归档日线')
 
-  act(() => { groupChipBox('全部').click() })
+  act(() => { groupBox('全部').click() })
   expect(calls.at(-1)).toBe('reorder:custom_daily,composite_mix_v1')
-  expect(groupChipBox('全部').checked).toBe(false)
+  expect(groupBox('全部').checked).toBe(false)
 })
 
 it('uses timeframe and search results for group counts and batch selection', async () => {
@@ -411,22 +423,22 @@ it('uses timeframe and search results for group counts and batch selection', asy
   setSelect(selectOf('策略周期'), '1d')
   expect(groupCount('全部')).toBe(2)
   expect(groupCount('趋势组')).toBe(1)
-  expect(groupChipBox('趋势组').checked).toBe(false)
+  expect(groupBox('趋势组').checked).toBe(false)
   const input = container.querySelector<HTMLInputElement>('[aria-label="搜索策略"]')!
   const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
   act(() => { setter.call(input, '趋势'); input.dispatchEvent(new Event('input', { bubbles: true })) })
   expect(libraryOrder()).toEqual(['自定义日线趋势'])
   expect(groupCount('全部')).toBe(1)
   expect(groupCount('未分组')).toBe(0)
-  expect(groupChipBox('未分组').disabled).toBe(true)
-  act(() => { groupChipBox('全部').click() })
+  expect(groupBox('未分组').disabled).toBe(true)
+  act(() => { groupBox('全部').click() })
   expect(calls).toEqual(['reorder:ai_daily,composite_mix_v1,custom_minute,custom_reversal,custom_daily'])
   expect(onAdded).toHaveBeenCalledWith(['custom_daily'])
 })
 
 it('keeps group counts independent of the selected group and resets it when switching source', async () => {
   await renderScopedPool()
-  act(() => { groupChip('趋势组').click() })
+  act(() => { groupButton('趋势组').click() })
   expect(libraryOrder()).toEqual(['自定义日线趋势', '自定义分钟趋势', 'AI日线趋势'])
   expect(groupCount('观察组')).toBe(2)
   expect(groupCount('全部')).toBe(7)
@@ -441,8 +453,8 @@ it('disables group selection when the category only contains unpublished AI draf
   expect(library().textContent).toContain('AI突破')
   expect(library().textContent).toContain('发布')
   expect(groupCount('全部')).toBe(0)
-  expect(groupChipBox('全部').disabled).toBe(true)
-  expect(groupChipBox('趋势组').disabled).toBe(true)
+  expect(groupBox('全部').disabled).toBe(true)
+  expect(groupBox('趋势组').disabled).toBe(true)
   expect(calls).toEqual([])
 })
 
@@ -471,14 +483,160 @@ it('manages groups in the dedicated modal and deletes a group back to ungrouped'
   await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === '新建')!.click() })
 
   expect(calls).toContain('create-group:短线')
-  expect(groupChip('短线')).toBeTruthy()
+  expect(groupButton('短线')).toBeTruthy()
 
-  // 归组后删除分组: 组内策略转未分组, chip 随之消失
+  // 归组后删除分组: 组内策略转未分组, 分组入口随之消失
   setSelect(selectOf('分组：趋势跟随'), 'g1')
   const delIcon = [...container.querySelectorAll('button')].find(b => b.title.includes('删除分组'))!
   expect(delIcon).toBeTruthy()
   act(() => { delIcon.click() })
   await act(async () => { [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === '确认删除')!.click() })
   expect(calls).toContain('delete-group:g1')
-  expect(groupChip('短线')).toBeNull()
+  expect(groupButton('短线')).toBeNull()
+})
+
+it('lets a new group show at zero without adding strategies and keeps filtered-out groups disabled', async () => {
+  await render({ ids: ['trend_follow'], groups: [{ id: 'g1', name: '趋势组' }], meta: { trend_follow: mkMeta({ group: 'g1' }) } })
+  act(() => { button('管理分组').click() })
+  typeSearch('新分组名称', '空组')
+  await act(async () => { button('新建').click() })
+  const manager = container.querySelector('[aria-label="管理策略分组"]')!
+  const display = '[aria-label="在策略页显示空分组：空组"]'
+  act(() => { manager.querySelector<HTMLInputElement>(display)!.click() })
+  act(() => { manager.querySelector<HTMLButtonElement>('[aria-label="关闭"]')!.click() })
+  const box = library().querySelector<HTMLInputElement>(display)!
+  expect(box.checked).toBe(true)
+  expect(groupCount('空组')).toBe(0)
+  act(() => { box.click() })
+  expect(box.checked).toBe(false)
+  typeSearch('搜索策略', '不存在')
+  expect(groupBox('趋势组').disabled).toBe(true)
+  expect(groupBox('全部').disabled).toBe(true)
+  expect(calls).toEqual(['create-group:空组'])
+  expect(onAdded).not.toHaveBeenCalled()
+})
+
+it('reorders custom groups on drop without changing the current group, empty-group preference or pool', async () => {
+  await render({
+    ids: ['trend_follow'], groups: [{ id: 'g1', name: '趋势' }, { id: 'g2', name: '空组' }, { id: 'g3', name: '观察' }],
+    meta: { trend_follow: mkMeta({ group: 'g1' }) },
+  })
+  expect(dragHandle('全部')).toBeNull()
+  expect(dragHandle('未分组')).toBeNull()
+  act(() => { groupButton('趋势').click() })
+  const show = library().querySelector<HTMLInputElement>('[aria-label="在策略页显示空分组：空组"]')!
+  act(() => { show.click() })
+  const handle = dragHandle('空组')!
+  // jsdom 没有布局，给拖动传感器提供三行位置。
+  for (const [i, name] of ['趋势', '空组', '观察'].entries()) {
+    dragHandle(name)!.parentElement!.getBoundingClientRect = () => new DOMRect(0, i * 40, 200, 40)
+  }
+  const pointer = (type: string, y: number) => {
+    const event = new MouseEvent(type, { bubbles: true, clientX: 10, clientY: y, button: 0 })
+    Object.defineProperty(event, 'isPrimary', { value: true })
+    return event
+  }
+  await act(async () => { handle.dispatchEvent(pointer('pointerdown', 60)) })
+  await act(async () => { document.dispatchEvent(pointer('pointermove', 50)) })
+  await act(async () => { document.dispatchEvent(pointer('pointermove', 20)) })
+  expect(calls).toEqual([])
+  // 拖放后传感器会短暂拦截 document 上的点击，等它清理完再进入下一条测试。
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  try {
+    await act(async () => { document.dispatchEvent(pointer('pointerup', 20)) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+  } finally {
+    vi.useRealTimers()
+  }
+  expect(calls).toEqual(['reorder-groups:g2,g1,g3'])
+  expect(groupButton('趋势').getAttribute('aria-pressed')).toBe('true')
+  expect(show.checked).toBe(true)
+  expect(choice('趋势跟随').checked).toBe(true)
+  expect(onAdded).not.toHaveBeenCalled()
+})
+
+it('finds a long group name in a large list without selecting strategies or changing other groups', async () => {
+  const groups = Array.from({ length: 60 }, (_, i) => ({ id: `g${i}`, name: `测试分组${i}` }))
+  const name = '超长分组名称ABCDEFGHIJKLMN'
+  groups[59].name = name
+  await render({ ids: [compositePublic.id], groups, meta: { trend_follow: mkMeta({ group: 'g59' }) } })
+  const picker = container.querySelector<HTMLButtonElement>('[aria-label="切换分组"]')!
+  act(() => { picker.click() })
+  expect(picker.getAttribute('aria-expanded')).toBe('true')
+  typeSearch('搜索分组', 'abcdef')
+  expect(groupButton('测试分组0')).toBeNull()
+  expect(dragHandle(name)?.disabled).toBe(true)
+  act(() => { groupButton(name).click() })
+  expect(picker.getAttribute('aria-expanded')).toBe('false')
+  expect(picker.textContent).toContain(name)
+  expect(groupButton(name).getAttribute('aria-pressed')).toBe('true')
+  expect(dragHandle(name)?.disabled).toBe(false)
+  expect(libraryOrder()).toEqual(['趋势跟随'])
+  expect(calls).toEqual([])
+  act(() => { groupBox(name).click() })
+  expect(calls).toEqual(['reorder:composite_mix_v1,trend_follow'])
+  expect(onAdded).toHaveBeenCalledWith(['trend_follow'])
+  act(() => { button('重置筛选').click() })
+  expect(groupButton('全部').getAttribute('aria-pressed')).toBe('true')
+  expect(libraryOrder()).toEqual(['趋势跟随', '混合叠加'])
+})
+
+it('opens the description and metadata without changing the selection, and resets combined filters', async () => {
+  mockStrategyList.mockResolvedValue({ strategies: [{ ...builtinPublic, description: '仅查看这段详细规则' }, compositePublic] })
+  await render()
+  const detail = container.querySelector<HTMLButtonElement>('[aria-label="展开详情：趋势跟随"]')!
+  act(() => { detail.click() })
+  expect(detail.getAttribute('aria-expanded')).toBe('true')
+  expect(detail.textContent).toContain(builtinPublic.id)
+  expect(choice(builtinPublic.name).checked).toBe(false)
+  expect(calls).toEqual([])
+  clickTab('自定义')
+  typeSearch('搜索策略', '不存在的股票')
+  setSelect(selectOf('策略周期'), '1m')
+  expect(libraryOrder()).toEqual([])
+  act(() => { button('查看全部策略').click() })
+  expect(libraryOrder()).toEqual(['趋势跟随', '混合叠加'])
+  expect(selectOf('策略周期').value).toBe('all')
+})
+
+it('locates a selected strategy in its full order and keeps archive search independent', async () => {
+  mockStrategyList.mockResolvedValue({ strategies: [builtinPublic, compositePublic,
+    mkStrategy({ id: 'archived', name: '旧回调', source: 'custom' }),
+    mkStrategy({ id: 'archived2', name: '旧反转', source: 'custom' })] })
+  await render({ ids: [builtinPublic.id, compositePublic.id], groups: [{ id: 'g1', name: '组合' }],
+    meta: { composite_mix_v1: mkMeta({ group: 'g1' }), archived: mkMeta({ archived: true }), archived2: mkMeta({ archived: true }) } })
+  typeSearch('搜索已选策略', '组合')
+  expect(selected().textContent).not.toContain('趋势跟随')
+  expect(selected().textContent).toContain('混合叠加')
+  expect(selected().querySelector('[aria-label^="上移："]')).toBeNull()
+  expect(button('清空所选')).toBeUndefined()
+  act(() => { button('定位').click() })
+  expect(document.activeElement?.getAttribute('data-strategy-id')).toBe(compositePublic.id)
+  expect(selected().querySelectorAll('[data-strategy-id]')).toHaveLength(2)
+  clickTab('档案库')
+  typeSearch('搜索档案库', '旧反转')
+  expect(archive().textContent).not.toContain('旧回调')
+  expect(archive().textContent).toContain('旧反转')
+  act(() => { container.querySelector<HTMLButtonElement>('[aria-label="清除搜索档案库"]')!.click() })
+  expect(archive().textContent).toContain('旧回调')
+  expect(calls).toEqual([])
+})
+
+it('shows only published strategies in source totals and labels drafts separately', async () => {
+  await render()
+  const sources = container.querySelector('[aria-label="策略来源分类"]')!
+  expect(sources.querySelector('button')?.textContent).toMatch(/全部\s*2/)
+  expect(sources.textContent).toContain('1 草稿')
+  expect(groupCount('全部')).toBe(2)
+})
+
+it('goes back to all when the active group is removed', async () => {
+  await render({ groups: [{ id: 'g1', name: '短线' }], meta: { trend_follow: mkMeta({ group: 'g1' }) } })
+  act(() => { groupButton('短线').click() })
+  expect(libraryOrder()).toEqual(['趋势跟随'])
+  act(() => { button('管理分组').click() })
+  act(() => { container.querySelector<HTMLButtonElement>('[title^="删除分组"]')!.click() })
+  await act(async () => { button('确认删除').click() })
+  expect(groupButton('全部').getAttribute('aria-pressed')).toBe('true')
+  expect(libraryOrder()).toEqual(['趋势跟随', '混合叠加'])
 })

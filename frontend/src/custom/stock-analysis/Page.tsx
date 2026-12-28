@@ -11,6 +11,7 @@ import { PriceAlertDialog } from '@/components/stock-analysis/PriceAlertDialog'
 import { api } from '@/lib/api'
 import { useLastStock } from '@/lib/useLastStock'
 import { QK } from '@/lib/queryKeys'
+import { fmtAssetPrice, pricePrecision } from '@/lib/format'
 import { toast } from '@/components/Toast'
 import {
   startAnalysis, findTodayReport, useHistoryReports,
@@ -175,31 +176,25 @@ export function StockAnalysis() {
 
 // ===== 分析看板:日 K + 关键价位 =====
 function StockAnalysisBoard({ symbol }: { symbol: string }) {
-  const kline = useQuery({
-    // QK 集中键 (start/end 空串 = 滚动最近窗口, 无日期边界)。收益: 键进集中
-    // 管理, 且 useQuoteStream 的焦点股增量合并对无边界键生效 — 此前私拼 3 元
-    // 键永远修补不到; 注意合并依赖 _focusSymbol (预览弹窗设置焦点), 看板单独
-    // 打开时仍靠 60s staleTime 重拉, 与其他日K入口的键 (带真实日期) 不共享。
-    queryKey: QK.kline(symbol, '', ''),
-    queryFn: () => api.klineDaily(symbol, 250),
-    enabled: !!symbol,
-    staleTime: 60_000,
-    placeholderData: (prev: any, prevQuery: any) =>
-      (prevQuery?.queryKey as readonly unknown[] | undefined)?.[1] === symbol ? prev : undefined,
-  })
-
   const levelsQ = useQuery({
     queryKey: QK.stockLevels(symbol),
-    queryFn: () => api.stockAnalysisLevels(symbol, 250),
+    queryFn: async () => {
+      const result = await api.stockAnalysisLevels(symbol)
+      if (result.rows?.length) return result
+      // 沿用日 K 接口的空库补数能力，补齐后用同一快照重新计算价位和图表。
+      const daily = await api.klineDaily(symbol, 500)
+      if (!result.rows) return { ...result, rows: daily.rows.slice(-250) }
+      return daily.rows.length ? api.stockAnalysisLevels(symbol) : result
+    },
     enabled: !!symbol,
     staleTime: 60_000,
   })
 
-  if (kline.isLoading) {
+  if (levelsQ.isLoading) {
     return <div className="flex items-center justify-center py-20"><Loader2 className="h-5 w-5 animate-spin text-muted" /></div>
   }
 
-  if (kline.isError) {
+  if (levelsQ.isError) {
     return (
       <EmptyState
         icon={AlertTriangle}
@@ -209,7 +204,7 @@ function StockAnalysisBoard({ symbol }: { symbol: string }) {
     )
   }
 
-  const rows = kline.data?.rows ?? []
+  const rows = levelsQ.data?.rows ?? []
   if (rows.length === 0) {
     return <EmptyState icon={LineChart} title="暂无日 K 数据" hint="该标的尚未同步日 K,请先在数据页或自选页同步。" />
   }
@@ -233,9 +228,9 @@ function StockAnalysisBoard({ symbol }: { symbol: string }) {
           <div className="flex items-baseline gap-2 shrink-0">
             <span className="text-[10px] text-muted">{rows.length} 个交易日</span>
             <span className="text-[10px] text-muted/60">·</span>
-            <span className="text-[10px] text-muted">当前价</span>
+            <span className="text-[10px] text-muted">最新收盘</span>
             <span className={`text-[16px] leading-6 font-mono font-bold ${isUp ? 'text-bull' : 'text-bear'}`}>
-              {curClose?.toFixed(2) ?? '—'}
+              {fmtAssetPrice(curClose, levelsQ.data?.asset_type)}
             </span>
           </div>
         </div>
@@ -248,6 +243,7 @@ function StockAnalysisBoard({ symbol }: { symbol: string }) {
           seriesDates={levelsQ.data?.dates}
           defaultLevelTypes={['sr', 'pivot', 'keltner_s']}
           scopeKey={symbol}
+          precision={pricePrecision(levelsQ.data?.asset_type)}
           height={480}
         />
       </div>
@@ -297,7 +293,7 @@ function HistorySidebar() {
                     </div>
                     <div className="mt-0.5 flex items-center gap-2 text-[10px] text-muted">
                       <span>{fmtRelative(r.created_at)}</span>
-                      {r.close != null && <span className="font-mono">价 {r.close.toFixed(2)}</span>}
+                      {r.close != null && <span className="font-mono">价 {fmtAssetPrice(r.close, r.asset_type)}</span>}
                       {r.focus && <span className="text-sky-300/70 truncate">关注: {r.focus}</span>}
                     </div>
                     {r.summary && (

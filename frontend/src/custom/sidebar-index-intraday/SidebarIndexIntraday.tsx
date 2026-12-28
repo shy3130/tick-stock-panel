@@ -1,10 +1,11 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { ArrowLeft, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
 import { api, type MinuteKlineRow } from '@/lib/api'
 import { formatMinuteTime } from '@/lib/intraday-chart'
 import { QK } from '@/lib/queryKeys'
+import { hydrateUiPrefs, setUiPref } from '@/lib/uiPrefs'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { cn } from '@/lib/cn'
 import { MiniIntraday, type MiniIntradayComparisonPoint } from '@/components/stock-table/MiniIntraday'
@@ -14,6 +15,16 @@ type MarketSlotProps = FrontendSlotContextMap['layout.market.extra']
 
 const EMPTY_MINUTE_ROWS: MinuteKlineRow[] = []
 const EMPTY_EW_ROWS: MiniIntradayComparisonPoint[] = []
+export const SIDEBAR_INDEX_STORAGE_KEY = 'tf-sidebar-index-intraday'
+
+function readSavedSymbol(): string | null {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_INDEX_STORAGE_KEY)?.trim()
+    return raw ? raw : null
+  } catch {
+    return null
+  }
+}
 
 function fmtIndexValue(v: number | null | undefined) {
   if (v == null || Number.isNaN(Number(v))) return '--'
@@ -34,8 +45,8 @@ function indexPctClass(v: number | null | undefined) {
 
 /**
  * 侧栏四大指数与按需日内分时切换组件（挂载于 layout.market.extra 插槽）。
- * 默认展示四大指数列表（0 分钟请求）；有分钟K能力时点击任意指数切换为该指数日内分时，
- * 再点击即可回到 4 指数列表。
+ * 默认展示四大指数列表（0 分钟请求）；有分钟K能力时点击任意指数切换为该指数日内分时并持久化，
+ * 再点击即可回到 4 指数列表并清除持久化。
  */
 export function SidebarIndexIntraday({
   indexes,
@@ -44,10 +55,27 @@ export function SidebarIndexIntraday({
   hasMinuteCap,
 }: MarketSlotProps) {
   const { pathname, search } = useLocation()
-  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null)
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(readSavedSymbol)
+  const touchedRef = useRef(false)
   const routeSelected = pathname === '/indices'
     ? new URLSearchParams(search).get('symbol') || indexes[0]?.symbol
     : null
+
+  useEffect(() => {
+    let cancelled = false
+    void hydrateUiPrefs().then(() => {
+      if (cancelled || touchedRef.current) return
+      const hydrated = readSavedSymbol()
+      if (hydrated) setSelectedSymbol(prev => prev ?? hydrated)
+    })
+    return () => { cancelled = true }
+  }, [])
+
+  const selectSymbol = (symbol: string | null) => {
+    touchedRef.current = true
+    setSelectedSymbol(symbol)
+    setUiPref(SIDEBAR_INDEX_STORAGE_KEY, symbol)
+  }
 
   const { data: prefs } = usePreferences()
   const equalWeightEnabled = prefs?.index_intraday_equal_weight_enabled ?? true
@@ -101,7 +129,7 @@ export function SidebarIndexIntraday({
             <button
               key={item.symbol}
               type="button"
-              onClick={() => setSelectedSymbol(item.symbol)}
+              onClick={() => selectSymbol(item.symbol)}
               className="tsp-sidebar-index w-full text-left cursor-pointer"
               title={`点击查看 ${item.name} 日内分时`}
             >
@@ -138,7 +166,7 @@ export function SidebarIndexIntraday({
   const lastMinuteTime = minuteRows.length > 0
     ? formatMinuteTime(minuteRows[minuteRows.length - 1].datetime)
     : ''
-  const closeIntraday = () => setSelectedSymbol(null)
+  const closeIntraday = () => selectSymbol(null)
 
   return (
     <div

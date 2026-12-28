@@ -10,7 +10,7 @@ from typing import NamedTuple
 import polars as pl
 
 from app.backtest.native_minute import partition_engine
-from app.parquet import parquet_glob
+from app.parquet import is_appledouble, parquet_glob
 from app.polars_guard import guarded_collect
 from app.services.minute_adjust import apply_minute_adjustment, minute_basis_is_raw
 
@@ -116,7 +116,11 @@ class MinuteQueryMixin:
                 minute_basis_is_raw(root),
                 parts,
                 version,
-                tuple(stamp(path) for path in sorted(factors.glob("*.parquet"))),
+                tuple(
+                    stamp(path)
+                    for path in sorted(factors.glob("*.parquet"))
+                    if not is_appledouble(path)
+                ),
             )
         except OSError as exc:
             logger.warning("分时指标预热版本不可用，跳过历史缓存: %s", exc.strerror or type(exc).__name__)
@@ -183,7 +187,10 @@ class MinuteQueryMixin:
             part = self._minute_partition_path(asset_type, trade_date)
             source = part if part is not None else self._minute_glob_for(asset_type)
             predicate = symbol_filter & (pl.col("datetime").dt.date() == trade_date)
-            if part is None and not pending.is_empty() and not any(self._minute_dir_for(asset_type).rglob("*.parquet")):
+            if part is None and not pending.is_empty() and not any(
+                not is_appledouble(path)
+                for path in self._minute_dir_for(asset_type).rglob("*.parquet")
+            ):
                 return self._maybe_adjust_minute(pending.filter(predicate).sort(sort_cols), asset_type)
             df = guarded_collect(pl.scan_parquet(source, glob=part is None).filter(predicate).sort(sort_cols))
             if not pending.is_empty():

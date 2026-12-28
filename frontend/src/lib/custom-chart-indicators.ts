@@ -4,6 +4,7 @@ import { minuteTime } from './lightweight-model'
 import { FULL_DAY_TIMES } from './intraday-chart'
 
 export type IndicatorView = 'daily' | 'minute'
+export interface IndicatorExternalField { alias: string; config_id: string; field: string }
 export interface IndicatorParameter { name: string; value: number; min: number; max: number; integer: boolean }
 export interface IndicatorOutput {
   key: string; label: string; formula: string; style: 'line' | 'histogram' | 'volume' | 'line_stick'; color: string
@@ -14,6 +15,8 @@ export interface ChartIndicatorDefinition {
   id: string; name: string; pane: 'main' | 'sub'; format: 'price' | 'number' | 'percent' | 'volume'
   precision: number; reset_daily: boolean; parameters: IndicatorParameter[]; outputs: IndicatorOutput[]
   syntax?: 'expression' | 'tdx'; source?: string
+  external_fields?: IndicatorExternalField[]
+  invert_scale?: boolean
 }
 export interface IndicatorDrawingPoint { time: string; value: number; end_value?: number; open?: number; close?: number; text?: string; icon?: number; color?: string; break_before?: boolean }
 export interface IndicatorDrawing {
@@ -28,6 +31,24 @@ export function hasVolumeOutput(definition: ChartIndicatorDefinition | Indicator
   return definition.pane === 'sub' && (definition.outputs.some(output => output.style === 'volume' && !output.hidden && !output.nodraw)
     || (definition.syntax === 'tdx' && /,\s*VOLSTICK\b/i.test(definition.source ?? '')))
 }
+
+export function hasExternalFields(definition: ChartIndicatorDefinition) {
+  return !!definition.external_fields?.length
+}
+
+export function externalFieldError(definition: ChartIndicatorDefinition) {
+  const names = new Set([...definition.outputs.map(o => o.key), ...definition.parameters.map(p => p.name)]
+    .map(name => name.toUpperCase()))
+  for (const [i, ref] of (definition.external_fields ?? []).entries()) {
+    const location = `「${definition.name}」的第 ${i + 1} 个扩展字段`
+    if (!ref.config_id || !ref.field) return `${location}还未选完整，请选择扩展表和数值字段。`
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,23}$/.test(ref.alias)) return `${location}的变量名应以字母开头，仅使用英文字母、数字和下划线。`
+    const key = ref.alias.toUpperCase()
+    if (names.has(key)) return `${location}的变量名 ${ref.alias} 已被占用，请更换名称。`
+    names.add(key)
+  }
+}
+
 export interface ChartIndicatorLibrary {
   version: 1; presets_version?: 1 | null; definitions: ChartIndicatorDefinition[]; views: Record<IndicatorView, IndicatorSelection[]>
 }
@@ -163,6 +184,8 @@ export function indicatorPlotSeries(evaluation: IndicatorEvaluation | undefined,
     }
     if (anchors.size) for (const key of ['min', 'max'] as const) plotted.push({ id: `custom:${indicator.id}:anchor:${key}`, type: 'Line', pane,
       lineVisible: false, data: [...anchors].sort(([a], [b]) => a < b ? -1 : 1).map(([time, value]) => ({ time, value: value[key] })) })
+    // 同一副图中的所有折线段和绘图锚点共用纵轴，保留原始值供坐标和读数使用。
+    if (indicator.pane === 'sub') for (const series of plotted) series.invertScale = !!indicator.invert_scale
     return plotted
   })
 }
@@ -199,7 +222,9 @@ export function indicatorReadouts(evaluation: IndicatorEvaluation | undefined, t
     const held = indicator.held_from?.[index]
     const items = indicator.outputs.filter(o => !o.hidden).map(output => {
       const value = output.values[held ?? index]
-      return { text: `${output.label} ${value == null || !Number.isFinite(value) ? '—' : value.toFixed(indicator.precision)}${indicator.format === 'percent' ? '%' : ''}`, color: output.color }
+      const negativeBar = output.style === 'histogram' && output.color_mode === 'sign' && value != null && value < 0
+      const color = negativeBar ? output.down_color ?? '#2D9B65' : output.color
+      return { text: `${output.label} ${value == null || !Number.isFinite(value) ? '—' : value.toFixed(indicator.precision)}${indicator.format === 'percent' ? '%' : ''}`, color }
     })
     return held == null ? items : [...items, { text: `沿用 ${evaluation.times[held].slice(11, 16)}`, color: undefined }]
   })

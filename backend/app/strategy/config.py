@@ -101,6 +101,8 @@ def list_overrides(data_dir: Path) -> dict[str, dict]:
     d = _overrides_dir(data_dir)
     result: dict[str, dict] = {}
     for f in d.glob("*.json"):
+        if f.name.startswith("."):
+            continue
         try:
             sid = f.stem
             result[sid] = json.loads(f.read_text(encoding="utf-8"))

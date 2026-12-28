@@ -8,11 +8,13 @@
 """
 from __future__ import annotations
 
+import os
 import threading
 from datetime import date
 from pathlib import Path
 
 import polars as pl
+import pytest
 
 from app.tickflow.repository import DataStore, KlineRepository
 
@@ -26,6 +28,63 @@ def _frame(symbols: list[str], dt: date = date(2026, 9, 7)) -> pl.DataFrame:
     })
 
 
+@pytest.mark.parametrize("replace_before_decode", [True, False], ids=["before-decode", "after-decode"])
+def test_merge_retries_if_partition_replaced_during_read(tmp_path: Path, monkeypatch, replace_before_decode: bool) -> None:
+    repo = KlineRepository(DataStore(tmp_path))
+    repo.merge_live_daily_asset("stock", _frame(["000001.SZ"]))
+    out = tmp_path / "kline_daily" / "date=2026-09-07" / "part.parquet"
+    read = pl.read_parquet
+
+    def overlapping_read(*args, **kwargs):
+        # 第一次读取时插入另一笔已完成的写入，精确控制替换时点。
+        monkeypatch.setattr(pl, "read_parquet", read)
+        assert not repo._write_lock.locked()
+        if replace_before_decode:
+            repo.merge_live_daily_asset("stock", _frame(["000002.SZ"]))
+        snapshot = read(*args, **kwargs)
+        if not replace_before_decode:
+            repo.merge_live_daily_asset("stock", _frame(["000002.SZ"]))
+        assert snapshot["symbol"].to_list() == ["000001.SZ"]
+        return snapshot
+
+    monkeypatch.setattr(pl, "read_parquet", overlapping_read)
+    repo.merge_live_daily_asset("stock", _frame(["000003.SZ"]))
+    assert read(out)["symbol"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
+
+
+def test_merge_detects_replacement_with_same_size_and_mtime(tmp_path: Path, monkeypatch) -> None:
+    repo = KlineRepository(DataStore(tmp_path))
+    out = tmp_path / "kline_daily" / "date=2026-09-07" / "part.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    replacement = out.with_suffix(".tmp")
+    _frame(["000001.SZ"]).write_parquet(out, compression="uncompressed")
+    _frame(["000002.SZ"]).write_parquet(replacement, compression="uncompressed")
+    original = out.stat()
+    os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert replacement.stat().st_size == original.st_size
+    concat = pl.concat
+
+    def replace_during_merge(*args, **kwargs):
+        monkeypatch.setattr(pl, "concat", concat)
+        replacement.replace(out)
+        return concat(*args, **kwargs)
+
+    monkeypatch.setattr(pl, "concat", replace_during_merge)
+    repo.merge_live_daily_asset("stock", _frame(["000003.SZ"]))
+    assert pl.read_parquet(out)["symbol"].to_list() == ["000002.SZ", "000003.SZ"]
+
+
+def test_merge_preserves_corrupt_partition(tmp_path: Path) -> None:
+    repo = KlineRepository(DataStore(tmp_path))
+    out = tmp_path / "kline_daily" / "date=2026-09-07" / "part.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(b"incomplete parquet")
+
+    with pytest.raises(pl.exceptions.PolarsError):
+        repo.merge_live_daily_asset("stock", _frame(["000001.SZ"]))
+    assert out.read_bytes() == b"incomplete parquet"
+
+
 def test_concurrent_upserts_do_not_lose_rows(tmp_path: Path) -> None:
     repo = KlineRepository(DataStore(tmp_path))
 
@@ -36,7 +95,7 @@ def test_concurrent_upserts_do_not_lose_rows(tmp_path: Path) -> None:
         try:
             for _ in range(3):  # 每线程多轮写, 提高乐观重试路径命中
                 repo.merge_live_daily_asset("stock", _frame(symbols))
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 — 将子线程异常交给主线程断言
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(g,), daemon=True) for g in groups]

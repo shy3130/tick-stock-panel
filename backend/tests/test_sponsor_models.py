@@ -26,7 +26,7 @@ def _fake_upstream(payload: dict):
 
     class _Client:
         def __init__(self, *args, **kwargs):
-            pass
+            assert kwargs["headers"] == {"Origin": "null"}
 
         async def __aenter__(self):
             return self

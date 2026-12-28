@@ -484,3 +484,28 @@ def test_save_data_source_validates_before_write(monkeypatch, tmp_path):
         loader._PROVIDERS.update(saved_providers)
         loader._PLUGIN_STATUS.clear()
         loader._PLUGIN_STATUS.update(saved_status)
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+@pytest.mark.parametrize(("dataset", "asset"), [
+    ("daily", "stock"), ("daily", "index"), ("daily", "etf"), ("adj_factor", "etf"),
+])
+def test_daily_asset_parameter_reaches_http_and_preview(monkeypatch, method, dataset, asset):
+    raw = DatasetConfigIn(url="https://example.test/day", method=method, asset_type_param="kind").model_dump()
+    cleaned = _sanitize_for_yaml({"name": "test_source", "datasets": {dataset: raw}})
+    cfg = CustomSourceConfig(name="test_source", display_name="test", datasets={
+        dataset: _dataset_from_dict(cleaned["datasets"][dataset]),
+    })
+    assert _config_to_dict(cfg)["datasets"][dataset]["asset_type_param"] == "kind"
+    provider = GenericHTTPProvider(cfg)
+    request = Mock()
+    request.return_value.json.return_value = []
+    monkeypatch.setattr(provider._client, "request", request)
+    fn = provider.get_daily if dataset == "daily" else provider.get_adj_factors
+    fn(["510300.SH"], datetime(2015, 1, 5), datetime(2026, 12, 17), asset_type=asset)
+    payload = "params" if method == "GET" else "json"
+    assert request.call_args.kwargs[payload]["kind"] == asset
+    provider.test_dataset(dataset)
+    assert request.call_args.kwargs[payload]["kind"] == "stock"
+    with pytest.raises(ValueError, match="duplicate"):
+        _sanitize_for_yaml({"name": "test_source", "datasets": {dataset: {**raw, "asset_type_param": "symbols"}}})

@@ -8,13 +8,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
-from app.parquet import parquet_glob
+from app.etf_rules import is_etf_symbol
+from app.market_time import cn_now, in_continuous_session
 from app.strategy import paper
 
 logger = logging.getLogger(__name__)
@@ -62,33 +64,12 @@ class SettingsModel(BaseModel):
 def _resolve_asset_type(request: Request, symbol: str) -> str:
     repo = getattr(request.app.state, "repo", None)
     try:
-        return repo.resolve_asset_type(symbol) if repo is not None else "stock"
+        kind = repo.resolve_asset_type(symbol) if repo is not None else "stock"
     except Exception:
-        logging.getLogger(__name__).warning(
-            "resolve_asset_type failed for %s, falling back to stock", symbol, exc_info=True
-        )
-        return "stock"
-
-
-def _last_close(data_dir: Path, symbol: str, asset_type: str) -> float | None:
-    """最近收盘价 (amount 折算参考价)。读最新分区日 raw close。"""
-    base = paper._daily_path(data_dir, asset_type)
-    if not base.exists():
-        return None
-    try:
-        import polars as pl
-        df = (
-            pl.scan_parquet(parquet_glob(base))
-            .filter(pl.col("symbol") == symbol)
-            .sort("date")
-            .select(pl.col("close").last())
-            .collect()
-        )
-    except Exception:
-        return None
-    if df.is_empty() or df["close"][0] is None:
-        return None
-    return float(df["close"][0])
+        logger.warning("resolve_asset_type failed for %s", symbol, exc_info=True)
+        kind = "stock"
+    # 标的表可能缺少今天刚上市的基金。规则本身仍按完整证券代码匹配。
+    return "etf" if kind == "stock" and is_etf_symbol(symbol) else kind
 
 
 @router.get("/accounts")
@@ -133,6 +114,25 @@ def delete_account(request: Request, force: bool = False, account: str = Query(p
     return {"ok": True, "deleted": _acc(request, account), **(result or {})}
 
 
+def _live_prices(request: Request, held: dict[str, str]) -> dict[str, float]:
+    """榜单和详情共用同一过滤规则，零价、空价不覆盖日线，非持仓报价不触发估算。"""
+    qs = getattr(request.app.state, "quote_service", None)
+    now = cn_now()
+    if not qs or not held or not in_continuous_session(now):
+        return {}
+    try:
+        enriched, day = qs.get_enriched_today()
+        if day != now.date() or enriched.is_empty():
+            return {}
+        return {
+            s: v for s, v in enriched.select("symbol", "raw_close").iter_rows()
+            if s in held and v is not None and math.isfinite(v) and v > 0
+        }
+    except Exception as e:  # noqa: BLE001 — 行情源失败时保留收盘价估值
+        logger.warning("paper 实时估值不可用，回退日线: %s", e)
+        return {}
+
+
 @router.get("/overview")
 def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     """总览: 现金 + 持仓估值 + 账户状态。
@@ -146,28 +146,13 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     if acc is None:
         return {"initialized": False, "account_id": acc_id}
     positions = paper.load_positions(data_dir, acc_id)
-    held_pairs = [
-        (sym, pos.get("asset_type", "stock"))
-        for sym, pos in positions.items()
-        if pos.get("qty", 0) > 0
-    ]
-    close_prices = paper.latest_close_prices(data_dir, held_pairs) if held_pairs else {}
-    ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
+    held = {s: p.get("asset_type", "stock") for s, p in positions.items() if p.get("qty", 0) > 0}
+    live = _live_prices(request, held) if acc.get("status") == "active" else {}
+    dates: dict[str, str] = {}
+    prices = paper.latest_close_prices(data_dir, {s: kind for s, kind in held.items() if s not in live}, dates=dates)
+    prices = paper.account_closes(data_dir, acc_id, prices, dates)
+    ov = paper.overview(data_dir, {**prices, **live}, account_id=acc_id, estimating=bool(live))
     ov["fees"] = {k: acc[k] for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")}
-
-    # 盘中实时估算: 从行情服务的当日 enriched 快照取 raw_close (缺标的回退最近收盘价, 软失败降级日线)
-    qs = getattr(request.app.state, "quote_service", None)
-    if qs is not None and acc.get("status") == "active":
-        try:
-            enriched, enriched_date = qs.get_enriched_today()
-            from app.market_time import cn_today
-            if not enriched.is_empty() and enriched_date == cn_today() and ov.get("holdings"):
-                snapshot = dict(zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False))
-                live = paper.overview(data_dir, {**close_prices, **snapshot}, account_id=acc_id, estimating=True)
-                live["fees"] = ov["fees"]
-                return live
-        except Exception as e:
-            logger.warning("paper overview 实时估算失败, 降级日线口径: %s", e)
     return ov
 
 
@@ -175,12 +160,13 @@ def overview(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
 def create_order(request: Request, body: OrderModel, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
     data_dir = _data_dir(request)
     acc_id = _acc(request, account)
-    asset_type = _resolve_asset_type(request, body.symbol)
+    symbol = body.symbol.strip().upper()
+    asset_type = _resolve_asset_type(request, symbol)
     ref_price = body.ref_price
     if ref_price is None:
-        ref_price = _last_close(data_dir, body.symbol, asset_type)
+        ref_price = paper.latest_close_prices(data_dir, {symbol: asset_type}).get(symbol)
     order, err = paper.create_order(
-        data_dir, body.symbol, body.side,
+        data_dir, symbol, body.side,
         account_id=acc_id,
         qty=body.qty, amount=body.amount,
         order_type=body.order_type, asset_type=asset_type, ref_price=ref_price,
@@ -224,14 +210,17 @@ def list_positions(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_
         for sym, pos in positions.items()
         if pos.get("qty", 0) > 0
     ]
-    close_prices = paper.latest_close_prices(data_dir, held_pairs) if held_pairs else {}
+    dates: dict[str, str] = {}
+    close_prices = paper.latest_close_prices(data_dir, held_pairs, dates=dates)
+    close_prices = paper.account_closes(data_dir, acc_id, close_prices, dates)
     ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
     return {"holdings": ov.get("holdings", []), "initialized": ov.get("initialized", False)}
 
 
 @router.get("/nav")
 def list_nav(request: Request, account: str = Query(paper.DEFAULT_ACCOUNT_ID)):
-    return {"nav": paper.load_nav(_data_dir(request), _acc(request, account))}
+    aid = _acc(request, account)
+    return {"nav": paper.nav_histories(_data_dir(request), [aid])[aid]}
 
 
 @router.get("/stats")
@@ -257,55 +246,39 @@ def compare_accounts(request: Request):
 
     data_dir = _data_dir(request)
 
-    # 盘中实时估算: 当日 enriched 快照就绪时取一次 raw_close 映射, 之后每账户
-    # 纯内存 overview (与 /overview 实时口径一致); 失败降级定版口径
-    live_snapshot: dict[str, float] | None = None
-    qs = getattr(request.app.state, "quote_service", None)
-    if qs is not None:
-        try:
-            enriched, enriched_date = qs.get_enriched_today()
-            from app.market_time import cn_today
-            if not enriched.is_empty() and enriched_date == cn_today():
-                live_snapshot = dict(
-                    zip(enriched["symbol"].to_list(), enriched["raw_close"].to_list(), strict=False)
-                )
-        except Exception as e:  # noqa: BLE001 — 快照来源不定 (行情服务/数据缺失), 软失败降级定版口径
-            logger.warning("paper compare 实时快照不可用, 用定版口径: %s", e)
-
     # 先汇总全部账户持仓标的并集, 每类资产只扫一次日K取最近收盘价 (定版口径, 避免逐账户扫盘)
-    active_accounts: list[tuple[str, dict]] = []
+    active_accounts: dict[str, tuple[dict, dict]] = {}
     union_holdings: dict[str, str] = {}
     for acc_id in paper.list_account_ids(data_dir):
         acc = paper.get_account(data_dir, acc_id)
         if acc is None:
             continue
-        active_accounts.append((acc_id, acc))
-        for sym, pos in paper.load_positions(data_dir, acc_id).items():
-            if pos.get("qty", 0) > 0 and sym not in union_holdings:
-                union_holdings[sym] = pos.get("asset_type", "stock")
-    close_prices = paper.latest_close_prices(data_dir, union_holdings) if union_holdings else {}
-    merged_live = {**close_prices, **live_snapshot} if live_snapshot is not None else None
+        held = {s: p for s, p in paper.load_positions(data_dir, acc_id).items() if p.get("qty", 0) > 0}
+        active_accounts[acc_id] = acc, held
+        union_holdings.update({s: p.get("asset_type", "stock") for s, p in held.items()})
+    dates: dict[str, str] = {}
+    close_prices = paper.latest_close_prices(data_dir, union_holdings, dates=dates)
+    live_snapshot = _live_prices(request, union_holdings)
+    histories = paper.nav_histories(data_dir, list(active_accounts))
 
     rows = []
-    for acc_id, acc in active_accounts:
-        ov = paper.overview(data_dir, close_prices, account_id=acc_id, estimating=False)
-        if not ov.get("initialized"):
-            continue  # 空壳目录 (懒创建) 不进对比
-        st = paper.stats(data_dir, acc_id)
+    for acc_id, (acc, held) in active_accounts.items():
+        prices = paper.account_closes(data_dir, acc_id, close_prices, dates)
+        ov = paper.portfolio_totals(acc, held, prices)
+        nav_rows = histories[acc_id]
+        st = paper.stats(data_dir, acc_id, nav_rows=nav_rows)
         initial = float(acc.get("initial_cash") or 0)
-        nav_rows = paper.load_nav(data_dir, acc_id)
         day_change_pct = None
         if len(nav_rows) >= 2 and float(nav_rows[-2]["nav"] or 0) > 0:
             day_change_pct = round((float(nav_rows[-1]["nav"]) / float(nav_rows[-2]["nav"]) - 1) * 100, 2)
         rules = paper_auto.load_auto_rules(data_dir, acc_id)
         # 盘中估算字段 (加法扩展): live_* 为快照价口径, 旧前端忽略不影响
         live_total = live_pnl_pct = None
-        if merged_live is not None and acc.get("status") == "active":
-            live_ov = paper.overview(data_dir, merged_live, account_id=acc_id, estimating=True)
-            if live_ov.get("initialized"):
-                live_total = live_ov.get("total")
-                if initial > 0:
-                    live_pnl_pct = round((live_ov.get("total_pnl") or 0) / initial * 100, 2)
+        if acc.get("status") == "active" and not held.keys().isdisjoint(live_snapshot):
+            live_ov = paper.portfolio_totals(acc, held, {**prices, **live_snapshot})
+            live_total = live_ov["total"]
+            if initial > 0:
+                live_pnl_pct = round(live_ov["total_pnl"] / initial * 100, 2)
         rows.append({
             "live_total": live_total,
             "live_pnl_pct": live_pnl_pct,
@@ -315,10 +288,7 @@ def compare_accounts(request: Request):
             "status": acc.get("status"),
             "initial_cash": initial,
             "fees": {k: acc.get(k) for k in ("commission_pct", "stamp_tax_pct", "slippage_bps")},
-            "total": ov.get("total"),
-            "cash": ov.get("cash"),
-            "market_value": ov.get("market_value"),
-            "total_pnl": ov.get("total_pnl"),
+            **ov,
             "pnl_pct": round((ov.get("total_pnl") or 0) / initial * 100, 2) if initial > 0 else None,
             "rounds": st.get("rounds"),
             "win_rate": st.get("win_rate"),
@@ -328,7 +298,7 @@ def compare_accounts(request: Request):
             "max_drawdown": st.get("max_drawdown"),
             "nav": [{"date": n["date"], "nav": n["nav"]} for n in nav_rows],
             # 对比展示用增量字段
-            "holdings_count": len(ov.get("holdings") or []),
+            "holdings_count": len(held),
             "created_at": acc.get("created_at"),
             "last_nav_date": nav_rows[-1]["date"] if nav_rows else None,
             "day_change_pct": day_change_pct,

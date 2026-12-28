@@ -84,7 +84,9 @@ def record_issues(root: Path, issues) -> None:
         _save(root, old, [*entries, *found.values()])
 
 
-def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date) -> None:
+def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date,
+                checked: set[tuple[str, str]] | None = None) -> None:
+    """显式复检传入实际核对过的 (资产, 日期)，避免把未检查到的旧记录当成正常。"""
     found = _issue_entries(issues)
     with _LOCK:
         old = snapshot(root)
@@ -94,7 +96,9 @@ def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date
             if key in found:
                 continue
             entry = dict(entry)
-            if entry["asset_type"] in assets and start.isoformat() <= entry["day"] <= end.isoformat():
+            verified = (key[:2] in checked if checked is not None
+                        else entry["asset_type"] in assets and start.isoformat() <= entry["day"] <= end.isoformat())
+            if verified:
                 entry["needs_raw"] = False
             entries.append(entry)
         entries.extend(found.values())

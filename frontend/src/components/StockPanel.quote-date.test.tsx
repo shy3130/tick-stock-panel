@@ -6,6 +6,7 @@ import { StockPanel } from './StockPanel'
 
 const data = vi.hoisted(() => ({ rows: [{ date: '2026-11-05', close: 10, open: 10, high: 10, low: 10 }], isLoading: false, isSuccess: true }))
 vi.mock('@tanstack/react-query', () => ({
+  useIsMutating: () => 0,
   useQuery: () => ({ data: data.rows.length ? data : undefined, isLoading: data.isLoading, isPending: data.isLoading, isSuccess: data.isSuccess }),
   useMutation: () => ({ mutate: vi.fn(), isPending: false }),
   useQueryClient: () => ({}),

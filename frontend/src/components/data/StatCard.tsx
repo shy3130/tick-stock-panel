@@ -288,7 +288,7 @@ export function StatCard({
             <div className="font-mono text-2xl font-bold tracking-tight tabular-nums text-foreground">
               {stats.fields
                 ? stats.fields
-                : stats.trading_days && !stats.rows
+                : stats.trading_days && (tierKey === 'minute' || !stats.rows)
                   ? stats.trading_days.toLocaleString()
                   : formatNumber(stats.rows)}
             </div>

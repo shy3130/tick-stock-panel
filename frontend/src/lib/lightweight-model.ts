@@ -22,6 +22,7 @@ export interface PlotSeries {
   pointMarkersVisible?: boolean
   priceFormat?: 'price' | 'volume' | 'percent'
   priceScaleId?: 'left'
+  invertScale?: boolean
   axisTicks?: PlotAxisTick[]
   baseValue?: number
   precision?: number

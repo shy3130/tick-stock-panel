@@ -5,6 +5,8 @@ import { QuoteFreshnessBadge } from '@/components/QuoteFreshnessBadge'
 import { fmtPrice, fmtBigNum, fmtVolume, fmtAssetPrice } from '@/lib/format'
 import { WatchlistAddMenu } from '@/components/WatchlistAddMenu'
 import type { ColumnConfig } from '@/lib/stock-info-fields'
+import { displayToneClass, resolveDisplayValue } from '@/lib/column-display'
+import { renderComputedValue } from '@/components/stock-table/primitives'
 import { buildStockExternalUrl, loadStockExternalTemplate } from '@/lib/stock-external-link'
 
 const BULL = '#C74040'
@@ -181,71 +183,66 @@ export function StockInfoBar({
   const displayName = stockInfo?.name ?? name ?? ''
   const extData = stockInfo?.ext ?? {}
 
-  // 按指标 key 计算格式化值，无数据返回 null（渲染时跳过，与原行为一致）。
-  // 普通函数：依赖行情值每次 render 都变，useCallback 无收益；且必须定义在早期 return 之后。
-  const computeBuiltinValue = (key: string): string | null => {
+  // 原始值保留信息条自身的历史价格、股本和财报口径，供单列与合成列共用。
+  const eps = financialMetrics?.eps_basic
+  const bps = financialMetrics?.bps
+  const builtin: Record<string, number | null | undefined> = {
+    market_cap: marketCap,
+    float_market_cap: floatMarketCap,
+    turnover: turnoverRate,
+    volume: latest.volume,
+    amplitude: prev?.close ? ((latest.high - latest.low) / prev.close) * 100 : null,
+    open: latest.open, high: latest.high, low: latest.low,
+    eps, bps,
+    roe: financialMetrics?.roe,
+    pe_ttm: eps ? marketPrice / eps : null,
+    pb: bps ? marketPrice / bps : null,
+    gross_margin: financialMetrics?.gross_margin,
+    net_margin: financialMetrics?.net_margin,
+    debt_ratio: financialMetrics?.debt_to_asset_ratio,
+    revenue_yoy: financialMetrics?.revenue_yoy,
+    net_income_yoy: financialMetrics?.net_income_yoy,
+  }
+
+  const formatBuiltin = (key: string, value: number) => {
     switch (key) {
-      case 'market_cap':       return marketCap != null ? fmtBigNum(marketCap) : null
-      case 'float_market_cap': return floatMarketCap != null ? fmtBigNum(floatMarketCap) : null
-      case 'turnover':         return turnoverRate != null ? `${turnoverRate.toFixed(2)}%` : null
-      case 'volume':           return latest.volume != null ? fmtVolume(Number(latest.volume)) : null
-      case 'amplitude': {
-        const prevClose = prev ? Number(prev.close) : null
-        if (prevClose == null || prevClose === 0) return null
-        const hi = Number(latest.high)
-        const lo = Number(latest.low)
-        return `${((hi - lo) / prevClose * 100).toFixed(2)}%`
-      }
-      case 'open': return fmtAssetPrice(latest.open, assetType)
-      case 'high': return fmtAssetPrice(latest.high, assetType)
-      case 'low':  return fmtAssetPrice(latest.low, assetType)
-      // 财务指标：百分比字段存储为百分点(12.3 表示 12.3%)，直接 toFixed(2) + %
-      case 'eps':         return financialMetrics?.eps_basic != null ? fmtPrice(financialMetrics.eps_basic) : null
-      case 'bps':         return financialMetrics?.bps != null ? fmtPrice(financialMetrics.bps) : null
-      case 'roe':         return financialMetrics?.roe != null ? `${financialMetrics.roe.toFixed(2)}%` : null
-      case 'gross_margin':return financialMetrics?.gross_margin != null ? `${financialMetrics.gross_margin.toFixed(2)}%` : null
-      case 'net_margin':  return financialMetrics?.net_margin != null ? `${financialMetrics.net_margin.toFixed(2)}%` : null
-      case 'debt_ratio':  return financialMetrics?.debt_to_asset_ratio != null ? `${financialMetrics.debt_to_asset_ratio.toFixed(2)}%` : null
-      case 'revenue_yoy': return financialMetrics?.revenue_yoy != null ? `${financialMetrics.revenue_yoy.toFixed(2)}%` : null
-      case 'net_income_yoy': return financialMetrics?.net_income_yoy != null ? `${financialMetrics.net_income_yoy.toFixed(2)}%` : null
-      // PE/PB 后端无此字段，用现价现算（历史回看使用原始价 marketPrice 对齐未复权财务数据）
-      case 'pe_ttm': {
-        const eps = financialMetrics?.eps_basic
-        return eps && eps !== 0 ? fmtPrice(marketPrice / eps) : null
-      }
-      case 'pb': {
-        const bps = financialMetrics?.bps
-        return bps && bps !== 0 ? fmtPrice(marketPrice / bps) : null
-      }
-      default: return null
+      case 'market_cap': case 'float_market_cap': return fmtBigNum(value)
+      case 'volume': return fmtVolume(value)
+      case 'open': case 'high': case 'low': return fmtAssetPrice(value, assetType)
+      case 'eps': case 'bps': case 'pe_ttm': case 'pb': return fmtPrice(value)
+      default: return `${value.toFixed(2)}%`
     }
   }
 
-  // 渲染单个字段（builtin / ext 通用）
+  const readValue = ({ source }: Pick<ColumnConfig, 'source'>): unknown => {
+    if (source.type === 'ext') return extData[`${source.configId}__${source.fieldName}`]
+    return source.type === 'builtin' ? builtin[source.key] : null
+  }
+
   const renderField = (f: ColumnConfig): ReactNode => {
-    if (f.source.type === 'ext') {
-      const { configId, fieldName } = f.source
-      const val = extData[`${configId}__${fieldName}`]
-      // 无值的 ext 字段整体跳过（与 builtin 无数据行为一致）
-      if (val == null || (typeof val === 'number' && Number.isNaN(val))) return null
-      const cellKey = `${symbol}::${f.id}`
-      return (
-        <span key={f.id} className="inline-flex items-center gap-1">
-          <span>{f.label}</span>
-          <span className="text-secondary">
-            {renderExtInline(val, f, expandedExt.has(cellKey), () => toggleExtExpand(cellKey))}
-          </span>
-        </span>
-      )
+    let content: ReactNode
+    if (f.source.type === 'computed') {
+      if (!f.computedConfig) return null
+      content = renderComputedValue(f.computedConfig, fields, readValue)
+    } else {
+      const value = readValue(f)
+      if (value == null || (typeof value === 'number' && !Number.isFinite(value))) return null
+      const ruled = resolveDisplayValue(value, f)
+      if (ruled) {
+        content = <span className={displayToneClass(ruled.tone)}>{ruled.text}</span>
+      } else if (f.source.type === 'ext') {
+        const cellKey = `${symbol}::${f.id}`
+        content = renderExtInline(value, f, expandedExt.has(cellKey), () => toggleExtExpand(cellKey))
+      } else if (typeof value === 'number') {
+        content = formatBuiltin(f.source.key, value)
+      } else return null
     }
-    // builtin
-    const key = f.source.type === 'builtin' ? f.source.key : ''
-    const value = computeBuiltinValue(key)
-    if (value == null) return null
-    const title = key === 'pe_ttm' ? '按最新单期 EPS 估算（现价 / 最新报告期基本每股收益），非严格 TTM' : undefined
+    const title = f.source.type === 'builtin' && f.source.key === 'pe_ttm'
+      ? '按最新单期 EPS 估算（现价 / 最新报告期基本每股收益），非严格 TTM' : undefined
     return (
-      <span key={f.id} title={title}>
-        {f.label} <span className="text-secondary">{value}</span>
+      <span key={f.id} title={title} className="inline-flex items-center gap-1">
+        <span>{f.label}</span>{' '}
+        <span className="text-secondary tabular-nums">{content}</span>
       </span>
     )
   }

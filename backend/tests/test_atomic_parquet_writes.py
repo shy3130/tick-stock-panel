@@ -144,10 +144,9 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     target = tmp_path / "instruments" / "instruments.parquet"
     old = _instruments(["浦发银行", "平安银行"])
     _seed(old, target)
-    monkeypatch.setattr(
-        instrument_sync, "_fetch_instruments_via_provider",
-        lambda: [{"symbol": "600036.SH", "name": "招商银行"}],
-    )
+    symbols = ["600036.SH", "000001.SZ", "300750.SZ", "920001.BJ"]
+    monkeypatch.setattr(instrument_sync, "_custom_instrument_fetcher",
+                        lambda: lambda: [{"symbol": s} for s in symbols])
 
     crash.armed = True
     with pytest.raises(OSError, match="simulated kill"):
@@ -155,8 +154,8 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     assert_frame_equal(pl.read_parquet(target), old)
 
     crash.armed = False
-    assert instrument_sync.sync_instruments(tmp_path) == 1
-    assert pl.read_parquet(target)["symbol"].to_list() == ["600036.SH"]
+    assert instrument_sync.sync_instruments(tmp_path) == len(symbols)
+    assert pl.read_parquet(target)["symbol"].to_list() == symbols
     assert _no_tmp_left(target)
 
 
@@ -182,9 +181,13 @@ def test_enrich_names_interrupted_keeps_existing_table(tmp_path: Path, crash) ->
 
 def test_financial_table_interrupted_keeps_existing_file(tmp_path: Path, crash) -> None:
     target = tmp_path / "financials" / "income" / "part.parquet"
-    old = pl.DataFrame({"symbol": ["600000.SH"], "revenue": [1.0]})
+    old = pl.DataFrame({"symbol": ["600000.SH"], "period_end": ["2024-03-31"], "revenue": [1.0]})
     _seed(old, target)
-    new = pl.DataFrame({"symbol": ["600000.SH", "000001.SZ"], "revenue": [2.0, 3.0]})
+    new = pl.DataFrame({
+        "symbol": ["000001.SZ", "600000.SH"],
+        "period_end": ["2024-03-31", "2024-03-31"],
+        "revenue": [3.0, 2.0],
+    })
 
     crash.armed = True
     with pytest.raises(OSError, match="simulated kill"):

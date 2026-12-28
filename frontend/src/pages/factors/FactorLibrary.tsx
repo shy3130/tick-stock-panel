@@ -27,22 +27,25 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
 const BUILTIN_STATUS = { label: '内置', cls: 'bg-elevated/60 text-muted' }
 const statusOf = (item: FactorLibraryItem) =>
   (item.status && STATUS_META[item.status]) || BUILTIN_STATUS
+const dataStatus = (item: FactorLibraryItem) =>
+  item.data_ready === true ? '数据就绪' : item.data_hint || '数据状态未知'
 
 export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: string) => void; onEdit?: (factorId: string) => void }) {
   const [query, setQuery] = useState('')
   const [kind, setKind] = useState('all')
   const [group, setGroup] = useState('all')
   const [status, setStatus] = useState('all')
+  const [readiness, setReadiness] = useState('all')
   const [view, setView] = useState<'library' | 'archive'>('library')
-  const [detail, setDetail] = useState<FactorLibraryItem | null>(null)
+  const [detailId, setDetailId] = useState<string | null>(null)
 
   const lib = useQuery({
     queryKey: QK.factorLibrary('all'),
     queryFn: () => api.factorLibrary(),
-    // 注册表近乎静态 (只在保存/删除自定义因子时变化, 届时主动 invalidate), 切 tab 不再闪 loading
-    staleTime: 60_000,
+    refetchOnMount: 'always',
   })
   const allFactors = lib.data?.factors ?? []
+  const detail = allFactors.find(item => item.id === detailId)
   const archivedCount = allFactors.filter(item => item.archived).length
   // 因子库隐藏已归档; 档案库只看已归档 — 归档可逆, 定义与计算均不受影响
   const factors = view === 'archive' ? allFactors.filter(item => item.archived) : allFactors.filter(item => !item.archived)
@@ -67,6 +70,7 @@ export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: str
     return factors.filter(item => {
       if (kind !== 'all' && item.kind !== kind) return false
       if (group !== 'all' && item.group !== group) return false
+      if (readiness !== 'all' && item.data_ready !== (readiness === 'ready')) return false
       if (status !== 'all') {
         if (status === 'builtin') {
           if (item.status != null) return false
@@ -77,7 +81,7 @@ export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: str
       if (keyword && !`${item.id} ${item.label} ${item.formula}`.toLowerCase().includes(keyword)) return false
       return true
     })
-  }, [factors, query, kind, group, status])
+  }, [factors, query, kind, group, status, readiness])
 
   // 按分组分区展示 (粘性组标题 + 响应式卡片网格), 替代旧八列宽表
   const grouped = useMemo(() => {
@@ -122,6 +126,11 @@ export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: str
           <option value="draft">草稿</option>
           <option value="retired">退役</option>
         </select>
+        <select value={readiness} onChange={event => setReadiness(event.target.value)} className={`${INPUT_CLS} w-28`} aria-label="数据就绪状态">
+          <option value="all">全部数据状态</option>
+          <option value="ready">数据就绪</option>
+          <option value="missing">数据未就绪</option>
+        </select>
         <span className="ml-auto text-[10px] text-muted">{lib.isLoading ? '加载中…' : `${filtered.length} / ${factors.length} 个因子`}</span>
         <div className="flex shrink-0 items-center rounded-btn border border-border p-0.5" role="tablist" aria-label="因子库视图">
           {([['library', '因子库'], ['archive', `档案库 ${archivedCount}`]] as const).map(([id, label]) => (
@@ -163,7 +172,7 @@ export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: str
                     <FactorCard
                       key={item.id}
                       item={item}
-                      onOpen={setDetail}
+                      onOpen={item => setDetailId(item.id)}
                       onInspect={onInspect}
                       onEdit={onEdit}
                       onSetArchived={
@@ -181,7 +190,7 @@ export function FactorLibrary({ onInspect, onEdit }: { onInspect: (factorId: str
         )}
       </div>
 
-      {detail && <FactorDetailModal item={detail} onClose={() => setDetail(null)} onInspect={onInspect} onEdit={onEdit} />}
+      {detail && <FactorDetailModal item={detail} onClose={() => setDetailId(null)} onInspect={onInspect} onEdit={onEdit} />}
     </div>
   )
 }
@@ -223,6 +232,10 @@ function FactorCard({
             {statusOf(item).label}
           </span>
         )}
+        <span className={`text-[11px] ${item.data_ready === false ? 'text-warning' : 'text-secondary'}`}
+          title="仅检查本地数据源。所选日期和标的是否有足够样本，以检验结果为准。">
+          {dataStatus(item)}
+        </span>
         {item.pit && (
           <span className="shrink-0 text-[10px] text-amber-500" title="点时数据: 仅使用公告日不晚于当日的财务数据">点时</span>
         )}
@@ -341,6 +354,7 @@ function FactorDetailModal({
     ['标识', item.id],
     ['名称', item.label],
     ['分组', item.group],
+    ['本地数据', dataStatus(item)],
     ['类型', KIND_META[item.kind].label],
     ['公式', item.formula],
     ['版本', `v${item.version}`],

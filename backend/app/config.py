@@ -54,9 +54,10 @@ def _docker_data_mounts() -> list[tuple[Path, str]]:
 
 
 def _resolve_data_dir(path: Path) -> Path:
+    path = path.expanduser()
     docker_root = _docker_root()
     if docker_root is None:
-        return path if path.is_absolute() else (_PROJECT_ROOT / path).resolve()
+        return path.resolve() if path.is_absolute() else (_PROJECT_ROOT / path).resolve()
 
     mounts = _docker_data_mounts()
 
@@ -99,12 +100,27 @@ def _resolve_data_dir(path: Path) -> Path:
     return path
 
 
+def _default_user_data_root() -> Path:
+    """各运行形态的默认用户数据根目录（不含环境变量与桌面引导配置覆盖）。"""
+    if _IS_FROZEN:
+        # macOS: 数据放 .app 包外 (升级替换 App 不丢数据), 位置为 mac 惯例路径
+        if sys.platform == "darwin":
+            return Path.home() / "Library" / "Application Support" / "TSP"
+        # Windows/Linux: exe 同级的 data/ 子目录 (与程序同一总目录, 覆盖安装不丢数据)
+        exe_dir = Path(sys.executable).resolve().parent
+        return exe_dir / "data"
+
+    return (_docker_root() or _PROJECT_ROOT) / "data"
+
+
 def _user_data_root() -> Path:
     """桌面版用户数据根目录。
 
     定位策略 (按优先级):
       1. 环境变量 DATA_DIR (pydantic-settings 自动注入到 settings.data_dir, 不在此处理)
-      2. 打包桌面版:
+      2. 源码模式 .env 中的 DATA_DIR (pydantic-settings 自动注入)
+      3. 打包桌面版引导配置 (desktop_storage.json, 独立于默认数据目录与安装包)
+      4. 平台默认路径:
          - macOS: ~/Library/Application Support/TSP —— 必须在 .app 包外。
            升级用新 TSP.app 替换旧包时 Finder 会把整个旧包移入废纸篓,
            数据放包内 (≤0.3.6 的 exe 同级 data) 等于每次覆盖安装都被清空;
@@ -113,7 +129,7 @@ def _user_data_root() -> Path:
            recover_desktop_data() 在后端启动前恢复旧配置。
          - Windows/Linux: exe 同级的 data/ 子目录 (<安装目录>/data/)
            —— 与程序同处一个总目录 (用户选择的安装目录), 视觉直观, 便于备份/迁移。
-      3. 非 frozen: 源码使用项目根 data/；官方 Docker 使用应用目录下的 data/
+         - 非 frozen: 源码使用项目根 data/；官方 Docker 使用应用目录下的 data/
 
     为什么 Windows 不用 platformdirs 默认 (%LOCALAPPDATA%) 作为主路径:
       - 落在 C 盘系统目录, 用户不易察觉, 占系统盘空间
@@ -125,16 +141,123 @@ def _user_data_root() -> Path:
         (注意: 卸载时需在 .iss 中豁免 data/, 见 packaging/tsp.iss 的 [UninstallDelete]。)
     旧版本恢复由 app.services.data_dir_upgrade 处理，已有配置优先并保留原配置备份。
     """
-    # 打包桌面版
-    if _IS_FROZEN:
-        # macOS: 数据放 .app 包外 (升级替换 App 不丢数据), 位置为 mac 惯例路径
-        if sys.platform == "darwin":
-            return Path.home() / "Library" / "Application Support" / "TSP"
-        # Windows/Linux: exe 同级的 data/ 子目录 (与程序同一总目录, 覆盖安装不丢数据)
-        exe_dir = Path(sys.executable).resolve().parent
-        return exe_dir / "data"
+    if _IS_FROZEN and _docker_root() is None:
+        from app.services.storage_bootstrap import configured_desktop_data_dir
 
-    return (_docker_root() or _PROJECT_ROOT) / "data"
+        configured = configured_desktop_data_dir()
+        if configured is not None:
+            return configured
+    return _default_user_data_root()
+
+
+def _dotenv_data_dir_value(env_file: Path) -> str | None:
+    try:
+        if not env_file.is_file():
+            return None
+        if sys.platform == "win32":
+            with env_file.open(encoding="utf-8-sig") as stream:
+                text = "".join(
+                    _QUOTED_DATA_DIR.sub(_windows_data_dir_line, binding.original.string)
+                    for binding in parse_stream(stream)
+                )
+            values = dotenv_values(stream=StringIO(text))
+        else:
+            values = dotenv_values(env_file)
+    except OSError:
+        return None
+    for key, val in values.items():
+        if key and key.upper() == "DATA_DIR" and val is not None and str(val).strip():
+            return str(val).strip()
+    return None
+
+
+def _paths_equal_config(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    try:
+        pa = os.path.normcase(str(Path(a).expanduser().resolve(strict=False)))
+        pb = os.path.normcase(str(Path(b).expanduser().resolve(strict=False)))
+        return pa == pb
+    except OSError:
+        return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def data_dir_source_info() -> dict[str, object]:
+    """Describe where the active ``data_dir`` came from and how it may be changed."""
+    from app.services.storage_bootstrap import (
+        bootstrap_config_path,
+        load_storage_config,
+    )
+
+    is_docker = _docker_root() is not None
+    is_desktop = _IS_FROZEN and not is_docker
+    deployment_mode = "docker" if is_docker else ("desktop" if is_desktop else "source")
+
+    env_val = os.environ.get("DATA_DIR", "").strip()
+    dotenv_val = None if (is_desktop or is_docker) else _dotenv_data_dir_value(_ENV_FILE)
+    # uvicorn --env-file .env (used by dev.sh / dev.ps1) injects .env entries into
+    # os.environ; treat matching values (either current or inherited at startup before
+    # an in-app .env update) as dotenv-sourced rather than an external env lock.
+    inherited_from_dotenv = (
+        not is_desktop
+        and not is_docker
+        and bool(env_val)
+        and (
+            (dotenv_val is not None and _paths_equal_config(env_val, dotenv_val))
+            or (
+                bool(_STARTUP_ENV_DATA_DIR)
+                and _STARTUP_DOTENV_DATA_DIR is not None
+                and _ENV_FILE.resolve(strict=False) == _STARTUP_ENV_FILE
+                and _paths_equal_config(env_val, _STARTUP_ENV_DATA_DIR)
+                and _paths_equal_config(_STARTUP_ENV_DATA_DIR, _STARTUP_DOTENV_DATA_DIR)
+            )
+        )
+    )
+    env_overridden = bool(env_val) and not inherited_from_dotenv
+
+    pinned = False
+    previous_data_dir: str | None = None
+    previous_cleanup_pending = False
+    cleanup_ticket = None
+    pending_migration = None
+    bootstrap_path: str | None = None
+
+    if is_desktop:
+        bootstrap_path = str(bootstrap_config_path())
+        record = load_storage_config(strict=False)
+        pinned = bool(record.get("pinned")) and not env_overridden
+        previous_data_dir = record.get("previous_data_dir")
+        pending_migration = record.get("pending_migration")
+        receipt = record.get("migration_receipt")
+        if (pinned and not pending_migration and receipt and receipt.get("started")
+                and record["previous_cleanup_pending"]):
+            previous_cleanup_pending = True
+            cleanup_ticket = receipt["ticket"]
+
+    if env_overridden:
+        source = "env"
+    elif is_desktop and pinned:
+        source = "desktop_config"
+    elif not is_desktop and not is_docker and dotenv_val is not None:
+        source = "dotenv"
+    else:
+        source = "default"
+
+    return {
+        "deployment_mode": deployment_mode,
+        "source": source,
+        "pinned": pinned,
+        "env_overridden": env_overridden,
+        "can_modify_in_ui": not is_docker and not env_overridden,
+        "can_auto_migrate": is_desktop and not env_overridden,
+        "default_data_dir": str(_default_user_data_root().resolve()),
+        "env_file": str(_ENV_FILE) if not is_desktop and not is_docker else None,
+        "bootstrap_config_path": bootstrap_path,
+        "previous_data_dir": previous_data_dir,
+        "previous_cleanup_pending": previous_cleanup_pending,
+        "cleanup_ticket": cleanup_ticket,
+        "pending_migration": pending_migration,
+    }
 
 
 def _resource_root() -> Path:
@@ -162,6 +285,8 @@ _ENV_FILE = Path(
         str(_RESOURCE_ROOT / ".env") if not _IS_FROZEN else ".env",
     )
 )
+_STARTUP_ENV_FILE = _ENV_FILE.resolve(strict=False)
+_STARTUP_ENV_DATA_DIR = os.environ.get("DATA_DIR", "").strip()
 
 
 _QUOTED_DATA_DIR = re.compile(
@@ -181,6 +306,9 @@ def _windows_data_dir_line(match: re.Match[str]) -> str:
     return match[1] + path + match[3]
 
 
+_STARTUP_DOTENV_DATA_DIR = None if _IS_FROZEN else _dotenv_data_dir_value(_ENV_FILE)
+
+
 def _windows_dotenv_vars(source: DotEnvSettingsSource) -> dict[str, str | None]:
     """Read DATA_DIR with Windows path separators intact before dotenv unescapes it."""
     files = source.env_file
@@ -192,7 +320,9 @@ def _windows_dotenv_vars(source: DotEnvSettingsSource) -> dict[str, str | None]:
         path = Path(file).expanduser()
         if not path.is_file():
             continue
-        with path.open(encoding=source.env_file_encoding or "utf-8") as stream:
+        raw_encoding = source.env_file_encoding or "utf-8"
+        open_encoding = "utf-8-sig" if raw_encoding.lower() in ("utf-8", "utf8") else raw_encoding
+        with path.open(encoding=open_encoding) as stream:
             # Work on complete bindings so a line inside another multiline value is untouched.
             text = "".join(
                 _QUOTED_DATA_DIR.sub(_windows_data_dir_line, binding.original.string)

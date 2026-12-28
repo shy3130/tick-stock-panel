@@ -99,13 +99,15 @@ def test_create_order_rejects_bad_qty_and_insufficient_cash(tmp_path):
     assert "资金不足" in err
 
 
-def test_create_order_etf_market_converts_to_next_open(tmp_path):
+def test_create_order_etf_market_uses_snapshot(tmp_path):
     _cap_account(tmp_path)
     order, err = paper.create_order(
         tmp_path, "510300.SH", "buy", qty=1000, order_type="market", asset_type="etf", ref_price=4.0,
     )
     assert err is None
-    assert order["order_type"] == "next_open"
+    assert order["order_type"] == "market"
+    assert paper.evaluate_intraday(tmp_path, {"510300.SH": 4.0})
+    assert paper.sell_capacity(tmp_path, "510300.SH") == (0, 0)
 
 
 def test_sell_requires_holding_and_t1(tmp_path, monkeypatch):
@@ -208,7 +210,7 @@ def test_limit_down_sell_rejected(tmp_path, monkeypatch):
 
 
 def test_settle_next_open_close_and_postpone_expire(tmp_path):
-    day = date(2026, 9, 24)
+    day = date(2026, 9, 14)  # 周一，后续四日均开市
     _cap_account(tmp_path)
     _write_daily(tmp_path, [
         (day - timedelta(days=1), 10.0, 10.0),
@@ -371,6 +373,63 @@ def test_settle_idempotent_no_double_fill(tmp_path):
     assert len(fills) == 1
     _, cash = paper.replay_positions(tmp_path)
     assert cash == pytest.approx(1_000_000 - fills[0]["qty"] * fills[0]["price"] - fills[0]["fee"])
+
+
+def test_no_settlement_on_closed_days_and_no_duplicate_postponements(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper, "announced_weekday_closures", lambda: {date(2026, 9, 25)}, raising=False)
+    _cap_account(tmp_path)
+    order, _ = paper.create_order(tmp_path, SYM, "buy", qty=100, order_type="next_open", ref_price=10)
+    for day in ("2026-09-25", "2026-09-26", "2026-09-27"):
+        assert paper.settle_day(tmp_path, day)["nav"] is None
+    assert not paper.load_nav(tmp_path)
+    assert paper.get_order(tmp_path, order["id"])["postponed"] == 0
+    for _ in range(2):
+        paper.settle_day(tmp_path, "2026-09-28")
+    assert paper.get_order(tmp_path, order["id"])["postponed"] == 1
+
+
+def test_fifo_rounds_include_corporate_action_and_fees(tmp_path):
+    _cap_account(tmp_path)
+    for row in (
+        {"date": "2026-11-16", "side": "buy", "qty": 200, "price": 10, "fee": 5},
+        {"date": "2026-11-17", "kind": "corp_action", "factor": 2},
+        {"date": "2026-11-18", "side": "sell", "qty": 100, "price": 6, "fee": 5},
+        {"date": "2026-11-19", "side": "sell", "qty": 300, "price": 5, "fee": 5},
+    ):
+        paper._append_fill(tmp_path, {"symbol": SYM, **row})
+    assert [r["pnl"] for r in paper.round_trips(tmp_path)] == [93.75, -8.75]
+    assert paper.stats(tmp_path)["realized_pnl"] == 85
+
+
+def test_partial_sale_open_cost_and_pending_shares_reconcile(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper, "cn_today", lambda: date(2026, 11, 20))
+    _cap_account(tmp_path)
+    for row in (
+        {"date": "2026-11-16", "side": "buy", "qty": 100, "price": 10, "fee": 5},
+        {"date": "2026-11-17", "side": "buy", "qty": 33000, "price": 11, "fee": 90.75},
+        {"date": "2026-11-18", "side": "sell", "qty": 100, "price": 12, "fee": 6.20},
+    ):
+        paper._append_fill(tmp_path, {"symbol": SYM, **row})
+    order, err = paper.create_order(tmp_path, SYM, "sell", qty=500)
+    assert err is None
+    ov = paper.overview(tmp_path, {SYM: 12})
+    h = ov["holdings"][0]
+    assert h["available_qty"] == 32500
+    assert h["pnl"] == 32909.25
+    assert round(h["pnl"] + paper.stats(tmp_path)["realized_pnl"], 2) == ov["total_pnl"]
+    paper.cancel_order(tmp_path, order["id"])
+    assert paper.overview(tmp_path, {SYM: 12})["holdings"][0]["available_qty"] == 33000
+
+
+def test_fifo_split_fees_balance_to_the_cent(tmp_path):
+    _cap_account(tmp_path)
+    for day in ("2026-11-16", "2026-11-17", "2026-11-18"):
+        paper._append_fill(tmp_path, {"symbol": SYM, "date": day, "side": "buy", "qty": 100, "price": 10, "fee": 5})
+    paper._append_fill(tmp_path, {
+        "symbol": SYM, "date": "2026-11-19", "side": "sell", "qty": 300, "price": 11, "fee": 8.30,
+    })
+    assert paper.stats(tmp_path)["realized_pnl"] == paper.overview(tmp_path)["total_pnl"] == 276.70
+    assert len(paper.round_trips(tmp_path)) == 3
 
 
 def test_corporate_action_adjusts_position_and_idempotent(tmp_path):
@@ -554,6 +613,7 @@ def test_max_drawdown_pure():
     assert paper.max_drawdown([100, 110, 99, 105]) == pytest.approx(0.1)
     assert paper.max_drawdown([100, 120, 60, 90]) == pytest.approx(0.5)
     assert paper.max_drawdown([100, 100, 100]) == 0.0
+    assert paper.max_drawdown([100, 0]) == 1.0
 
 
 # ── 涨跌停排队 (V2: queue_limit_orders) ─────────────────
@@ -565,7 +625,7 @@ def test_limit_queue_default_off_rejects_immediately(tmp_path, monkeypatch):
 
 def test_limit_queue_retries_next_open_then_expires(tmp_path, monkeypatch):
     """排队开启: 涨停买不进 → 转 next_open 次日重试, 连续涨停计顺延, 超限过期。"""
-    day = date(2026, 9, 24)
+    day = date(2026, 9, 15)  # 周二至周五连续四个交易日
     monkeypatch.setattr(paper, "cn_today", lambda: day)
     # 盘中 10:00 下单并排队: 当日开盘价在排队前已打印, 当日结算不成交, 从次日开盘起重试
     monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10, 0), tzinfo=CN_TZ))
@@ -595,7 +655,7 @@ def test_limit_queue_retries_next_open_then_expires(tmp_path, monkeypatch):
 
 def test_limit_queue_fills_when_open_below_limit(tmp_path, monkeypatch):
     """排队开启后次日开盘回落 → 按 next_open 正常成交。"""
-    day = date(2026, 9, 24)
+    day = date(2026, 9, 17)
     monkeypatch.setattr(paper, "cn_today", lambda: day)
     monkeypatch.setattr(paper, "cn_now", lambda: datetime.combine(day, time(10, 0), tzinfo=CN_TZ))
     paper.create_account(tmp_path, 1_000_000, queue_limit_orders=True)

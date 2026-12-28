@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.paper import router
-from app.market_time import cn_today
+from app.market_time import CN_TZ
 
 
 @pytest.fixture
@@ -122,7 +123,7 @@ def test_compare_without_quote_service_uses_settled(client: TestClient):
     assert rows[0]["live_total"] is None and rows[0]["estimating"] is False
 
 
-def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
+def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path, monkeypatch):
     """当日快照就绪 → live_total 按快照价估算 (盘中口径), 定版字段并存。"""
     _mk_account(client, "cmp_a")
     fills = tmp_path / "paper" / "accounts" / "cmp_a" / "fills.jsonl"
@@ -136,7 +137,9 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
 
     # mock quote_service: 当日 enriched 快照, 现价 120 → 估算总资产 = 现金 + 100*120
     enriched = pl.DataFrame({"symbol": ["600519.SH"], "raw_close": [120.0]})
-    client.app.state.quote_service = SimpleNamespace(get_enriched_today=lambda: (enriched, cn_today()))
+    now = datetime(2026, 10, 14, 10, tzinfo=CN_TZ)
+    monkeypatch.setattr("app.api.paper.cn_now", lambda: now)
+    client.app.state.quote_service = SimpleNamespace(get_enriched_today=lambda: (enriched, now.date()))
 
     rows = client.get("/api/paper/compare").json()["accounts"]
     assert len(rows) == 1
@@ -145,3 +148,8 @@ def test_compare_with_live_snapshot(client: TestClient, tmp_path: Path):
     # 现金 1000000 - 10005 = 989995; 市值 100*120 = 12000 → live_total 1001995
     assert row["live_total"] == pytest.approx(1001995.0, abs=0.01)
     assert row["live_pnl_pct"] == pytest.approx(0.1995, abs=0.001)
+
+    # 午休沿用定版值，即使报价服务仍持有早盘快照。
+    now = now.replace(hour=12)
+    row = client.get("/api/paper/compare").json()["accounts"][0]
+    assert row["estimating"] is False and row["live_total"] is None

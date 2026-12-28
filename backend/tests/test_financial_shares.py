@@ -71,10 +71,11 @@ def test_incremental_share_sync_updates_existing_and_backfills_new_symbols(tmp_p
 
     rows = financial_sync.sync_shares(tmp_path, CapabilitySet())
 
-    assert rows == 3
+    # 缺少公告日期的冲突也不能被第二次同步静默覆盖。
+    assert rows == 4
     assert calls == [(["000001.SZ"], False), (["600000.SH"], True)]
     stored = pl.read_parquet(path).sort(["symbol", "period_end"])
-    assert stored.filter(pl.col("symbol") == "600000.SH")["float_shares"].to_list() == [11.0]
+    assert stored.filter(pl.col("symbol") == "600000.SH")["float_shares"].sort().to_list() == [10.0, 11.0]
     assert stored.filter(pl.col("symbol") == "000001.SZ")["float_shares"].to_list() == [20.0, 21.0]
 
 

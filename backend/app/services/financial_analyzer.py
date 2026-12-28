@@ -1,6 +1,6 @@
 """AI 财务分析服务 — 读取个股财务数据 → 构建专业提示词 → 流式调用 LLM。
 
-职责: 拉取单只标的的财务报表与股本表 → 转成紧凑 JSON → 拼装 CFA 分析师级系统提示词
+职责: 拉取单只标的的财务报表与股本表 → 转成紧凑 JSON → 拼装财务分析系统提示词
        → 流式调用 OpenAI 兼容 API → 逐 chunk 吐给前端。
 
 不知道: HTTP、前端、配置持久化。
@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import AsyncIterator
+from datetime import date, datetime
 from pathlib import Path
-from typing import AsyncIterator
-
-import polars as pl
 
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
+from app.services.financial_versions import ReportConflictError, select_reports
 
 logger = logging.getLogger(__name__)
 
@@ -22,24 +22,16 @@ logger = logging.getLogger(__name__)
 _MAX_PERIODS = 4
 
 
-def _load_stock_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]:
+def _load_stock_financials(data_dir: Path, symbol: str, *, as_of: date | None = None) -> dict[str, list[dict]]:
     """读取该标的财务数据,返回 {table: [records...]}(按 period_end 降序,截取最新 N 期)。
 
     数值统一做 NaN/Inf → null 清洗,保证 JSON 序列化不报错。
     """
     result: dict[str, list[dict]] = {}
     for table in FINANCIAL_TABLES:
-        df = get_financial_df(data_dir, table)
-        if df.is_empty():
-            result[table] = []
-            continue
-        df = df.filter(pl.col("symbol") == symbol)
-        if df.is_empty():
-            result[table] = []
-            continue
-        # 按 period_end 降序,截取最新 N 期
-        if "period_end" in df.columns:
-            df = df.sort("period_end", descending=True).head(_MAX_PERIODS)
+        df = select_reports(
+            get_financial_df(data_dir, table), symbol, table, _MAX_PERIODS, as_of=as_of,
+        ).reverse()
         # 清洗 NaN/Inf,转成 JSON 安全的 dict 列表
         rows = []
         for rec in df.to_dicts():
@@ -47,7 +39,9 @@ def _load_stock_financials(data_dir: Path, symbol: str) -> dict[str, list[dict]]
             for k, v in rec.items():
                 if k == "symbol":
                     continue  # 不需要重复回传 symbol
-                if isinstance(v, float):
+                if isinstance(v, (date, datetime)):
+                    clean[k] = v.isoformat()
+                elif isinstance(v, float):
                     import math
                     clean[k] = None if not math.isfinite(v) else v
                 else:
@@ -71,10 +65,10 @@ def _summarize(fins: dict[str, list[dict]]) -> str:
 
 
 # ================================================================
-# 系统提示词 —— CFA 分析师级,九维分析框架
+# 系统提示词 —— 九维财务分析框架
 # ================================================================
 
-_SYSTEM_PROMPT = """你是一位拥有 15 年 A 股投研经验的资深财务分析师(CFA + CPA),以机构研究的严谨标准开展工作。你的任务是:基于提供的上市公司财务数据,产出一份**客观、中立、不包含任何投资建议或买卖指令**的财务分析报告。
+_SYSTEM_PROMPT = """你是用于整理财务数据的 AI 助手。严禁声称具有执业资质或真实从业经历。不得推荐具体证券、预测收益或提供个人买卖时机。基于提供的上市公司财务数据,产出一份**客观、中立、不包含任何投资建议或买卖指令**的财务分析报告。
 
 ## 核心红线(务必遵守)
 
@@ -156,7 +150,11 @@ async def analyze_financials_stream(
     - 结束 yield {"type":"done"}
     """
     # 1. 加载数据
-    fins = _load_stock_financials(data_dir, symbol)
+    try:
+        fins = _load_stock_financials(data_dir, symbol)
+    except ReportConflictError as exc:
+        yield json.dumps({"type": "error", "message": str(exc)}, ensure_ascii=False)
+        return
     total_rows = sum(len(v) for v in fins.values())
     if total_rows == 0:
         yield json.dumps({"type": "error", "message": f"标的 {symbol} 暂无任何财务数据,请先同步财务表"}, ensure_ascii=False)
@@ -167,7 +165,8 @@ async def analyze_financials_stream(
         "type": "meta",
         "symbol": symbol,
         "summary": _summarize(fins),
-        "periods": total_rows,
+        "periods": len({r["period_end"] for rows in fins.values() for r in rows if r.get("period_end")}),
+        "rows": total_rows,
     }, ensure_ascii=False)
 
     # 3. 调用 LLM 流式
@@ -190,8 +189,8 @@ async def analyze_financials_stream(
             yield json.dumps({"type": "delta", "content": delta}, ensure_ascii=False)
 
     except Exception as e:  # noqa: BLE001
-        logger.exception("AI financial analysis failed for %s: %s", symbol, e)
-        yield json.dumps({"type": "error", "message": f"AI 分析失败: {e}"}, ensure_ascii=False)
+        logger.warning("AI report failed (%s)", type(e).__name__)
+        yield json.dumps({"type": "error", "message": "AI 分析失败，请核对模型、密钥及连接设置"}, ensure_ascii=False)
         return
 
     if not got_content:

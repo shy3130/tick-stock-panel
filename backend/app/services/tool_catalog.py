@@ -28,6 +28,10 @@ RUN_BACKTEST = "run_backtest"
 _BACKTEST_STATS_KEYS: frozenset[str] = frozenset({
     "total_return",
     "annual_return",
+    "benchmark_symbol",
+    "benchmark_return",
+    "excess_return",
+    "alpha",
     "max_drawdown",
     "sharpe",
     "sortino",
@@ -59,7 +63,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
         _function_schema(
             LIST_FACTORS,
             "检索可用因子目录 (约 100 个)。返回因子 id、中文名、分组、公式说明、"
-            "依赖列与适用资产, 用于挑选合法的评分字段与信号依赖。可按 asset_type "
+            "依赖列、适用资产与本地数据就绪情况。data_ready 为 false 时请先检查 data_hint。可按 asset_type "
             "(stock/etf) 过滤, stable_only=true 时只返回稳定因子。",
             {
                 "type": "object",
@@ -100,7 +104,7 @@ def build_tool_schemas() -> list[dict[str, Any]]:
         _function_schema(
             RUN_BACKTEST,
             "对已保存到 data/strategies/ 的策略 (含 ai_ 草稿) 跑一次全量回测, "
-            "返回夏普/回撤/胜率/盈亏比等精简指标。只读操作, 不修改任何策略文件。",
+            "返回同期上证收益、超额收益、年化 Alpha、夏普、回撤等指标。缺失值表示无法计算。只读操作。",
             {
                 "type": "object",
                 "properties": {
@@ -132,10 +136,18 @@ def build_tool_schemas() -> list[dict[str, Any]]:
     ]
 
 
-def list_factors(asset_type: str | None = None, stable_only: bool = False) -> dict[str, Any]:
+def list_factors(
+    asset_type: str | None = None, stable_only: bool = False, data_dir: str | Path | None = None,
+) -> dict[str, Any]:
     """序列化因子目录: factors/registry.py 的 FactorSpec → 精简 dict 列表。"""
     from app.factors.registry import all_factors
 
+    specs = all_factors(asset_type=asset_type, stable_only=stable_only)
+    readiness = {}
+    if data_dir is not None:
+        from app.factors.readiness import factor_readiness
+
+        readiness = factor_readiness(specs, Path(data_dir), asset_type)
     factors = [
         {
             "id": spec.id,
@@ -147,8 +159,9 @@ def list_factors(asset_type: str | None = None, stable_only: bool = False) -> di
             "asset_types": sorted(spec.asset_types),
             "stability": spec.stability,
             "pit": spec.pit,
+            **readiness.get(spec.id, {}),
         }
-        for spec in all_factors(asset_type=asset_type, stable_only=stable_only)
+        for spec in specs
     ]
     return {"factors": factors}
 
@@ -280,7 +293,8 @@ async def execute_tool(
     """
     try:
         if name == LIST_FACTORS:
-            result = list_factors(
+            result = await asyncio.to_thread(
+                list_factors, data_dir=data_dir,
                 asset_type=args.get("asset_type"),
                 stable_only=bool(args.get("stable_only", False)),
             )
@@ -328,4 +342,9 @@ async def execute_tool(
             return {"ok": False, "error": f"未知工具: {name}"}
         return {"ok": True, "result": result}
     except Exception as exc:  # noqa: BLE001 — 工具执行错误统一回填给 LLM, 不打断循环
-        return {"ok": False, "error": str(exc) or type(exc).__name__}
+        from app.services.diagnostics import sensitive_diagnostic
+
+        message = str(exc) or type(exc).__name__
+        if sensitive_diagnostic(message):
+            message = "工具执行失败，已隐藏敏感详情"
+        return {"ok": False, "error": message}

@@ -5,9 +5,10 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { EqualWeightSetting } from './EqualWeightSetting'
-import { SidebarIndexIntraday } from './SidebarIndexIntraday'
+import { SIDEBAR_INDEX_STORAGE_KEY, SidebarIndexIntraday } from './SidebarIndexIntraday'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { hydrateUiPrefs, setUiPref } from '@/lib/uiPrefs'
 import type { FrontendSlotContextMap } from '@/extensions/types'
 
 vi.mock('@/lib/api', () => ({
@@ -16,6 +17,14 @@ vi.mock('@/lib/api', () => ({
     preferences: vi.fn(),
     updateIndexIntradayEqualWeight: vi.fn(),
   },
+}))
+
+vi.mock('@/lib/uiPrefs', () => ({
+  hydrateUiPrefs: vi.fn(() => Promise.resolve()),
+  setUiPref: vi.fn((key: string, value: string | null) => {
+    if (value === null) localStorage.removeItem(key)
+    else localStorage.setItem(key, value)
+  }),
 }))
 
 const INDEXES: FrontendSlotContextMap['layout.market.extra']['indexes'] = [
@@ -52,7 +61,9 @@ let client: QueryClient
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+  localStorage.clear()
   vi.clearAllMocks()
+  vi.mocked(hydrateUiPrefs).mockResolvedValue(undefined)
   vi.mocked(api.preferences).mockResolvedValue({ index_intraday_equal_weight_enabled: true } as any)
   host = document.createElement('div')
   document.body.append(host)
@@ -66,6 +77,7 @@ afterEach(async () => {
   await act(async () => root.unmount())
   client.clear()
   host.remove()
+  localStorage.clear()
 })
 
 async function renderSlot(overrides: Partial<FrontendSlotContextMap['layout.market.extra']> = {}) {
@@ -297,4 +309,117 @@ it('设置开关组件可切换 index_intraday_equal_weight_enabled 并保存', 
   expect(api.updateIndexIntradayEqualWeight).toHaveBeenCalledExactlyOnceWith(false)
   expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: QK.preferences })
   expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['index-minute'] })
+})
+
+it('展开指数分时会持久化并在重新挂载后保持展开，收起后清除持久化', async () => {
+  vi.mocked(api.indexMinute).mockResolvedValue({
+    symbol: '000001.SH',
+    name: '上证指数',
+    date: '2026-12-08',
+    rows: SAMPLE_ROWS,
+    source: 'live',
+  })
+
+  await renderSlot()
+  const sseBtn = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find(b => b.textContent?.includes('上证指数'))!
+  await act(async () => sseBtn.click())
+  await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+
+  expect(setUiPref).toHaveBeenCalledWith(SIDEBAR_INDEX_STORAGE_KEY, '000001.SH')
+  expect(localStorage.getItem(SIDEBAR_INDEX_STORAGE_KEY)).toBe('000001.SH')
+
+  // 模拟刷新页面：先经历能力未就绪 (hasMinuteCap=false) 再就绪 (hasMinuteCap=true)，不丢失持久化
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  vi.mocked(api.indexMinute).mockClear()
+
+  await renderSlot({ hasMinuteCap: false })
+  expect(host.querySelector('a[href="/indices?symbol=000001.SH"]')).not.toBeNull()
+  expect(api.indexMinute).not.toHaveBeenCalled()
+  expect(localStorage.getItem(SIDEBAR_INDEX_STORAGE_KEY)).toBe('000001.SH')
+
+  await renderSlot({ hasMinuteCap: true })
+  await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+  expect(host.textContent).not.toContain('深证成指')
+  expect(host.querySelector('svg')).not.toBeNull()
+
+  // 收起后清除持久化，再重挂回到 4 指数列表且 0 分钟请求
+  const collapseBtn = host.querySelector<HTMLButtonElement>('button[aria-label="收起上证指数分时，返回指数列表"]')!
+  await act(async () => collapseBtn.click())
+  expect(setUiPref).toHaveBeenLastCalledWith(SIDEBAR_INDEX_STORAGE_KEY, null)
+  expect(localStorage.getItem(SIDEBAR_INDEX_STORAGE_KEY)).toBeNull()
+
+  await act(async () => root.unmount())
+  root = createRoot(host)
+  vi.mocked(api.indexMinute).mockClear()
+  await renderSlot()
+  expect(host.textContent).toContain('深证成指')
+  expect(api.indexMinute).not.toHaveBeenCalled()
+})
+
+it('换端口首次挂载经 hydrateUiPrefs 回填后自动恢复展开，若用户已先点击则不被覆盖', async () => {
+  vi.mocked(api.indexMinute).mockResolvedValue({
+    symbol: '399006.SZ',
+    name: '创业板指',
+    date: '2026-12-08',
+    rows: SAMPLE_ROWS,
+    source: 'live',
+  })
+
+  let resolveHydrate!: () => void
+  vi.mocked(hydrateUiPrefs).mockImplementationOnce(() => new Promise<void>(resolve => {
+    resolveHydrate = () => {
+      localStorage.setItem(SIDEBAR_INDEX_STORAGE_KEY, '399006.SZ')
+      resolve()
+    }
+  }))
+
+  await renderSlot()
+  expect(host.textContent).toContain('深证成指')
+
+  await act(async () => {
+    resolveHydrate()
+    await new Promise(r => setTimeout(r, 0))
+  })
+  expect(host.textContent).toContain('创业板指')
+  expect(host.textContent).not.toContain('深证成指')
+
+  // 若用户在 hydrate 完成前已手动展开其他指数，hydrate 不得覆盖用户选择
+  await act(async () => root.unmount())
+  localStorage.clear()
+  root = createRoot(host)
+  let resolveHydrate2!: () => void
+  vi.mocked(hydrateUiPrefs).mockImplementationOnce(() => new Promise<void>(resolve => {
+    resolveHydrate2 = () => {
+      localStorage.setItem(SIDEBAR_INDEX_STORAGE_KEY, '399006.SZ')
+      resolve()
+    }
+  }))
+  vi.mocked(api.indexMinute).mockResolvedValue({
+    symbol: '000001.SH',
+    name: '上证指数',
+    date: '2026-12-08',
+    rows: SAMPLE_ROWS,
+    source: 'live',
+  })
+
+  await renderSlot()
+  const sseBtn = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find(b => b.textContent?.includes('上证指数'))!
+  await act(async () => sseBtn.click())
+  await act(async () => {
+    resolveHydrate2()
+    await new Promise(r => setTimeout(r, 0))
+  })
+  expect(host.textContent).toContain('上证指数')
+  expect(host.textContent).not.toContain('创业板指')
+})
+
+it('本地存有无效标的代码时回退 4 指数列表且不发分钟请求', async () => {
+  localStorage.setItem(SIDEBAR_INDEX_STORAGE_KEY, 'INVALID.XX')
+  await renderSlot()
+  expect(host.textContent).toContain('上证指数')
+  expect(host.textContent).toContain('深证成指')
+  expect(api.indexMinute).not.toHaveBeenCalled()
 })

@@ -290,7 +290,7 @@ class DuckDBMixin:
             return None
         return None
 
-    def refresh_index_views(self) -> None:
+    def refresh_index_views(self, *, etf_only: bool = False) -> None:
         """刷新指数相关 DuckDB 视图。"""
         d = self.store.data_dir
         for name, path in {
@@ -301,6 +301,8 @@ class DuckDBMixin:
             "instruments_index": parquet_glob(d / "instruments_index"),
             "instruments_etf": parquet_glob(d / "instruments_etf"),
         }.items():
+            if (etf_only and "etf" not in name) or not self.store._has_parquet(name):
+                continue
             self.refresh_view(name, path)
         with self._ddl_lock:
             cursor = self._new_cursor()

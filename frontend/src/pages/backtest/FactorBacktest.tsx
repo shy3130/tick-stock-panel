@@ -100,8 +100,8 @@ export function FactorBacktest({ initialFactorName = 'momentum_20d', autoRun = f
   const [result, setResult] = useState<FactorBacktestResult | null>(null)
 
   const columns = useQuery({
-    queryKey: QK.factorColumns,
-    queryFn: api.factorColumns,
+    queryKey: QK.factorColumnsFor(assetType),
+    queryFn: () => api.factorColumnsFor(assetType),
   })
 
   // 按 group 分类的因子
@@ -114,10 +114,7 @@ export function FactorBacktest({ initialFactorName = 'momentum_20d', autoRun = f
     return groups
   }, [columns.data, factorName])
 
-  // 当前因子描述
-  const factorDesc = useMemo(() => {
-    return columns.data?.columns.find(c => c.id === factorName)?.desc ?? ''
-  }, [columns.data, factorName])
+  const currentFactor = columns.data?.columns.find(c => c.id === factorName)
 
   const resultFactorLabel = useMemo(() => {
     const resultFactorName = String(result?.config.factor_name ?? factorName)
@@ -220,13 +217,16 @@ export function FactorBacktest({ initialFactorName = 'momentum_20d', autoRun = f
             {Object.entries(factorGroups).map(([group, cols]) => (
               <optgroup key={group} label={group}>
                 {cols.map(c => (
-                  <option key={c.id} value={c.id}>{definitionOptionLabel(c)}</option>
+                  <option key={c.id} value={c.id}>{definitionOptionLabel(c)}{c.data_hint ? ` · ${c.data_hint}` : ''}</option>
                 ))}
               </optgroup>
             ))}
           </select>
-          {factorDesc && (
-            <p className="mt-1 text-[11px] text-muted">{factorDesc}</p>
+          {currentFactor?.data_hint && (
+            <p className="mt-1 text-[11px] text-warning">{currentFactor.data_hint}</p>
+          )}
+          {currentFactor?.desc && (
+            <p className="mt-1 text-[11px] text-muted">{currentFactor.desc}</p>
           )}
         </div>
 

@@ -221,6 +221,8 @@ def _dir_signature(d: Path) -> tuple:
     entries = []
     if d.is_dir():
         for f in sorted(d.glob("*.py")):
+            if f.name.startswith("._"):
+                continue
             st = f.stat()
             entries.append((f.name, st.st_mtime_ns, st.st_size))
     return tuple(entries)
@@ -238,6 +240,8 @@ def _snapshot(data_dir: Path) -> _Snapshot:
     errors: dict[str, str] = {}
     if d.is_dir():
         for f in sorted(d.glob("*.py")):
+            if f.name.startswith("._"):
+                continue
             try:
                 code = f.read_text(encoding="utf-8")
             except OSError as e:

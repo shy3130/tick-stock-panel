@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { copyChartIndicator, indicatorBars, indicatorPlotSeries, indicatorReadouts, indicatorSourceIdentity, newChartIndicator as createIndicator, resolveChartIndicators, type IndicatorEvaluation } from './custom-chart-indicators'
 import { legacyChartIndicator as newChartIndicator } from './chart-indicator-fixtures'
+import { indicatorSnapshot } from './chartIndicatorQuery'
 
 it('keeps day/minute parameter choices separate and copies definitions without sharing state', () => {
   const definition = newChartIndicator()
@@ -92,6 +93,45 @@ it('copies server presets and draws candle-coloured volume without intermediate 
   expect(series[0].type).toBe('Volume')
   expect(series[0].data).toEqual([{ time: '2026-01-01', value: 10, color: '#C74040' }, { time: '2026-01-02', value: 20, color: '#2D9B65' }])
   expect(indicatorReadouts(evaluation)[0]).toHaveLength(1)
+})
+
+it('keeps rank labels and line points in original units across gaps on an inverted axis', () => {
+  const rank = { ...createIndicator(), precision: 0, invert_scale: true }
+  const times = ['2026-01-05', '2026-01-06', '2026-01-07', '2026-01-08']
+  const evaluation: IndicatorEvaluation = { times, errors: [], warnings: [], cache_hit: false, elapsed_ms: 1,
+    results: [{ ...rank, outputs: [{ ...rank.outputs[0], label: '名次', values: [148, null, 28, 11] }] }] }
+  const lines = indicatorPlotSeries(evaluation, 'daily')
+  expect(lines).toHaveLength(2)
+  expect(lines.every(s => s.invertScale && s.type === 'Line')).toBe(true)
+  expect(lines[1].data).toEqual([{ time: times[2], value: 28 }, { time: times[3], value: 11 }])
+  expect(indicatorReadouts(evaluation, times[0])[0][0].text).toBe('名次 148')
+  expect(indicatorReadouts(evaluation)[0][0].text).toBe('名次 11')
+})
+
+it('plots signed daily inflows in a separate pane and leaves missing trading days blank', () => {
+  const output = { key: 'NET', label: '净额(万元)', formula: 'FLOW/10000',
+    style: 'histogram' as const, color: '#C74040', color_mode: 'sign' as const, down_color: '#2D9B65' }
+  const flow = { ...createIndicator(), name: '主力净流入', outputs: [output],
+    external_fields: [{ alias: 'FLOW', config_id: 'money', field: '净额' }] }
+  const times = ['2026-01-05', '2026-01-06', '2026-01-07']
+  const evaluation: IndicatorEvaluation = { times, errors: [], warnings: [], cache_hit: false, elapsed_ms: 1,
+    results: [{ ...flow, outputs: [{ ...output, values: [100, null, -25.1] }] }] }
+  const series = indicatorPlotSeries(evaluation, 'daily', 2)
+  expect(series.every(s => s.type === 'Histogram' && s.pane === 2)).toBe(true)
+  expect(series.flatMap(s => s.data)).toEqual([
+    { time: times[0], value: 100, color: '#C74040' },
+    { time: times[2], value: -25.1, color: '#2D9B65' },
+  ])
+  expect(indicatorReadouts(evaluation, times[1])[0][0].text).toBe('净额(万元) —')
+  expect(indicatorReadouts(evaluation)[0][0]).toEqual({ text: '净额(万元) -25.10', color: '#2D9B65' })
+  const ma = newChartIndicator()
+  const snapshot = (period: number) => indicatorSnapshot('000001.SZ', period === 0 ? 'minute' : 'daily',
+    [flow, ma], [], 'test', period)
+  expect(snapshot(5).body.definitions).toEqual([flow, ma])
+  expect(snapshot(5).options.staleTime).toBeLessThan(Infinity)
+  for (const code of [0, 6, 7, 9]) expect(snapshot(code).body.definitions).toEqual([ma])
+  const saved = { ...flow, external_fields: [], outputs: [{ ...output, key: 'FLOW', formula: 'C', hidden: true }, output] }
+  expect(indicatorSnapshot('000001.SZ', 'minute', [saved], [], 'test').body.definitions).toEqual([saved])
 })
 
 it('starts with a blank expression and copies saved source verbatim', () => {

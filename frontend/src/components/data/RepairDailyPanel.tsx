@@ -52,7 +52,7 @@ export function RepairDailyPanel({ hasCap, isRunning, latestDate, onStart }: {
           当数据出现缺口时(漏跑、停服),从这里重拉选定区间到今天的全部数据并重算。
         </div>
         <div className="text-[10px] text-muted leading-relaxed">
-          完整复用盘后管道流程 (A股日K · 除权因子 · 指标重算 · 指数),新数据按 (个股, 日期) 覆盖旧值,不会重复,也无需先清除。
+          将重拉 A 股日K，并按同步设置更新指数和 ETF。同一标的同一天的数据会被覆盖。只补 ETF 历史可用 ETF 卡片的下载按钮。
         </div>
       </div>
 

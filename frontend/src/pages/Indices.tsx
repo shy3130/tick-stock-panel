@@ -179,7 +179,7 @@ export function Indices() {
         title="指数"
         subtitle="核心指数行情 · 日K与分时"
         className="shrink-0 max-md:pl-16"
-        right={
+        right={<div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={() => syncDaily.mutate()}
@@ -190,7 +190,14 @@ export function Indices() {
             {syncDaily.isPending ? <Loader2 aria-hidden="true" className="size-3.5 animate-spin" /> : <RefreshCw aria-hidden="true" className="size-3.5" />}
             同步指数日K
           </button>
-        }
+          {syncDaily.isError && <span role="alert" className="text-xs text-danger">{syncDaily.error.message}</span>}
+          {!!syncDaily.data?.custom_coverage?.missing_symbol_days && <span role="status" className="text-xs text-warning">
+            指数日 K 还有 {syncDaily.data.custom_coverage.missing_symbol_days} 条待核实，最早 {syncDaily.data.custom_coverage.earliest_gap}
+          </span>}
+          {!!syncDaily.data?.custom_coverage?.missing && <span role="status" className="text-xs text-warning">
+            自定义源返回 {syncDaily.data.custom_coverage.received}/{syncDaily.data.custom_coverage.requested} 只
+          </span>}
+        </div>}
       />
 
       <div className="grid min-h-0 flex-1 grid-cols-1 content-start gap-3 overflow-auto p-3 md:px-5 lg:grid-cols-[15rem_minmax(0,1fr)]">

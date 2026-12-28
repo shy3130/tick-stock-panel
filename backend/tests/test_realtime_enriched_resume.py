@@ -272,6 +272,30 @@ def test_realtime_enriched_missing_quote_extra_fields_fall_back_to_recompute():
     assert result["amplitude"].is_not_null().all()
 
 
+def test_realtime_enriched_fills_missing_changes_per_symbol_without_fake_returns():
+    symbols = ["600001.SH", "600002.SH", "600003.SH", "600004.SH", "600005.SH"]
+    quotes = pl.DataFrame({
+        "symbol": symbols, "date": [date(2026, 7, 30)] * 5,
+        "open": [10.] * 5, "high": [11.] * 5, "low": [9.] * 5,
+        "close": [10.5, 10.5, 10.5, 10.5, 0.],
+        "volume": [1000.] * 5, "amount": [1000000.] * 5,
+        "prev_close": [None, 10., 10., 0., 10.],
+        "change_pct": [None, 0.04, float("nan"), None, None],
+        "change_amount": [None, 0.4, None, None, None],
+        "amplitude": [None, 0.18, float("inf"), None, None],
+    })
+    out = compute_enriched_today(
+        _live_state(), _previous_enriched(), quotes, pl.DataFrame({"symbol": symbols}),
+    ).sort("symbol")
+
+    # 只有第一行有历史收盘价。可用它补算涨幅，不能据此推断当日涨停价。
+    assert out["limit_up_price"][0] is None
+    assert out["prev_close"].to_list() == [10., 10., 10., None, 10.]
+    assert out["change_pct"].to_list() == pytest.approx([0.05, 0.04, 0.05, None, None])
+    assert out["change_amount"].to_list() == [0.5, 0.4, 0.5, None, None]
+    assert out["amplitude"].to_list() == [0.2, 0.18, 0.2, None, None]
+
+
 def test_repository_restores_active_rows_missing_from_latest_enriched(tmp_path):
     today = date(2026, 7, 30)
     repo = KlineRepository(DataStore(tmp_path))

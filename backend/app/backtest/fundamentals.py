@@ -4,8 +4,7 @@
 - 输入为 data/financials/metrics/part.parquet, 每行一份报告期指标;
 - ``announce_date`` 是公告日。因子只在 **严格晚于公告日的交易日** 才有值
   (公告多在盘后发布, 保守取 T+1 生效), 此前保持 null;
-- 财报历史按 (symbol, period_end) 累积 (见 services/financial_sync.py),
-  同一期以最新公告为准;
+- 保留同一期的各次公告。按当日已生效的最新报告期取整行，旧期重述不覆盖新期;
 - 无财务数据的标的/日期一律为 null, 绝不填 0 (填 0 会污染截面排名,
   例如资产负债率 0 会被当成最优杠杆)。下游 IC/分层/评分对 null 自动剔除。
 
@@ -25,6 +24,7 @@ import numpy as np
 import polars as pl
 
 from app.backtest.shared_research import HAS_SHARED_RESEARCH
+from app.services.financial_versions import ReportConflictError, report_day
 
 logger = logging.getLogger(__name__)
 
@@ -70,17 +70,28 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     if not needed.issubset(frame.columns):
         logger.warning("财务指标快照缺少列: %s", sorted(needed - set(frame.columns)))
         return None
+    period = "period_end" if "period_end" in frame.columns else "announce_date"
     snapshot = (
-        frame.select(sorted(needed))
-        .filter(
-            pl.col("symbol").is_not_null()
-            & pl.col("announce_date").is_not_null()
+        frame.select(
+            *sorted(needed - {"announce_date"}),
+            report_day("announce_date").alias("_announce"),
+            report_day(period).alias("_period"),
         )
-        .with_columns(
-            pl.col("announce_date").cast(pl.Utf8).str.slice(0, 10).str.to_date().alias("_announce")
-        )
-        .sort(["symbol", "_announce"])
+        .drop_nulls(["symbol", "_announce", "_period"])
+        .filter(pl.col("_period") <= pl.col("_announce"))
+        .unique()
+        .sort("symbol", "_announce", "_period")
+        # 同日先选最新报告期。更早报告期的补发公告不能使已知的报告期倒退。
+        .filter(pl.col("_period") == pl.col("_period").max().over("symbol", "_announce"))
+        .filter(pl.col("_period") == pl.col("_period").cum_max().over("symbol"))
     )
+    conflicts = snapshot.filter(pl.struct("symbol", "_announce").is_duplicated())
+    if not conflicts.is_empty():
+        row = conflicts.row(0, named=True)
+        raise ReportConflictError(
+            f"{row['symbol']} metrics {row['_period']} 在 {row['_announce']} 的公告版本冲突，请核对原始财报"
+        )
+    snapshot = snapshot.drop("_period").with_columns(pl.col("_announce").cast(pl.String).alias("announce_date"))
     if snapshot.is_empty():
         return None
     return snapshot

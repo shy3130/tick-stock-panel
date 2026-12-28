@@ -270,7 +270,7 @@ def test_daily_window_strictly_before_trigger_day(scenario):
 
 
 def test_limit_up_entry_rejected(scenario):
-    service, panel, days, _ = scenario
+    service, _, days, _ = scenario
     result = service.run(_config(days["t1"], days["t3"]))
     assert not result.error, result.error
     # T2 的 600000.SH 触发分钟收盘 = 涨停价 → 拒买; T3 才有它的成交
@@ -280,6 +280,50 @@ def test_limit_up_entry_rejected(scenario):
     assert execution.get("buy_limit_up", 0) >= 1
     replay_stats = result.stats.get("minute_replay", {})
     assert replay_stats.get("replayed_days") == 3
+
+
+@pytest.mark.parametrize("mode", ["position", "full"])
+@pytest.mark.parametrize("exit_fill", ["open_t+1", "close_t"])
+def test_minute_entry_uses_the_traded_bar_before_a_later_seal(tmp_path, mode, exit_fill):
+    days = _trading_days(12)
+    symbol, day = "000001.SZ", days[-3]
+    is_entry = pl.col("date") == day
+    panel = _daily_panel(days, [symbol]).with_columns(
+        is_entry.alias("signal_limit_up"),
+        *(pl.when(is_entry).then(11.18).otherwise(pl.col(col)).alias(col)
+          for col in ("high", "close", "raw_close")),
+    )
+    bars = _minute_frame(day, [(symbol, "09:35", 10.70), (symbol, "15:00", 11.18)])
+    service = _make_service(tmp_path, panel, {day: bars})
+    result = service.run(_config(day, days[-1], mode=mode, exit_fill=exit_fill))
+    assert not result.error, result.error
+    trade, = result.trades
+    assert trade["entry_date"] == f"{day} 09:35"
+    assert trade["entry_price"] == pytest.approx(10.70)
+    assert trade["exit_date"] == str(days[-2])
+    field = "open" if exit_fill == "open_t+1" else "close"
+    assert trade["exit_price"] == pytest.approx(panel.filter(pl.col("date") == days[-2])[field].item())
+    assert result.stats["execution"].get("buy_limit_up", 0) == 0
+
+
+@pytest.mark.parametrize("bad_bar", ["missing", "duplicate", "zero_volume", "invalid_close"])
+def test_signal_minute_must_have_one_tradable_quote(bad_bar):
+    from app.backtest.minute_replay import _signal_minute_close
+
+    day, symbol = date(2026, 1, 12), "000001.SZ"
+    bars = _minute_frame(day, [(symbol, "09:35", 10.70)])
+    row = {"symbol": symbol, "last_datetime": bars["datetime"].item(), "close": 10.01}
+    # 撮合取真实分钟收盘价，不能用策略返回的另一价格绕过涨停核验。
+    assert _signal_minute_close(row, bars) == (row["last_datetime"], 10.70)
+    if bad_bar == "missing":
+        bars = bars.with_columns(pl.lit("000002.SZ").alias("symbol"))
+    elif bad_bar == "duplicate":
+        bars = pl.concat([bars, bars])
+    elif bad_bar == "zero_volume":
+        bars = bars.with_columns(pl.lit(0).alias("volume"))
+    else:
+        bars = bars.with_columns(pl.lit(float("nan")).alias("close"))
+    assert _signal_minute_close(row, bars) is None
 
 
 def test_missing_partition_day_skipped(tmp_path):
@@ -374,6 +418,32 @@ def test_next_minute_limit_and_seal_exit(tmp_path, mode, exit_on_seal, sealed, o
     assert result.config["max_exposure_pct"] == pytest.approx(.2)
     service.engine.repo.minute_frames[day] = bars.head(1)
     assert not service.run(config).trades
+
+
+@pytest.mark.parametrize(("cap", "slots"), [(4, 4), (4, 2), (9, 9), (10, 10), (True, 1)])
+def test_local_minute_exit_position_cap(scenario, tmp_path, monkeypatch, cap, slots):
+    service, _, days, _ = scenario
+    service.engine.repo.store = SimpleNamespace(data_dir=tmp_path)
+    strategy = service.strategy_engine.get("test_minute_ping")
+    strategy.meta.update(minute_entry="next_minute_limit", minute_position_limit=cap)
+    config = _config(days["t1"], days["t3"], max_positions=slots)
+    assert "最大持仓数" in service.run(config).error
+
+    def run(panel, matcher, **kwargs):
+        assert matcher.max_positions == min(slots, cap)
+        assert matcher.max_exposure_pct == pytest.approx(min(slots, cap) / slots)
+        raise ValueError("reached portfolio runner")
+
+    adapter = SimpleNamespace(
+        validate_exit=lambda meta, days: None,
+        minute_symbols=lambda meta, root: None,
+        minute_inputs=lambda meta, root, params: None,
+        minute_runner=lambda *args: run,
+    )
+    monkeypatch.setattr("app.strategy_library.adapter", lambda s: adapter)
+    strategy.meta["minute_exit"] = "test_portfolio"
+    result = service.run(config)
+    assert ("reached portfolio runner" if type(cap) is int and cap <= 9 else "最大持仓数") in result.error
 
 
 @pytest.mark.parametrize("invalid", [0, -2, 1.5, True, "3"])
@@ -714,3 +784,783 @@ def test_ex_div_day_limit_up_uses_exchange_reference(tmp_path, price_basis):
         assert entries[0]["entry_price"] == pytest.approx(7.45 / f_today, abs=0.01)
     execution = result.stats.get("execution", {})
     assert execution.get("buy_limit_up", 0) >= 1
+
+
+@pytest.mark.parametrize("mode", ["position", "full"])
+def test_etf_minute_same_account_lag_and_raw_minute_clocks(tmp_path, mode):
+    days = _trading_days(8)
+    day, tomorrow = days[-2:]
+    gold, normal = "518880.SH", "159919.SZ"
+    panel = _daily_panel(days, [gold, normal])
+    bars = {
+        day: _minute_frame(
+            day,
+            [
+                (s, hm, px)
+                for s, base in [(gold, 10.7), (normal, 14.95)]
+                for hm, px in [
+                    ("09:40", base),
+                    ("09:41", base + 0.01),
+                    ("14:50", base),
+                    ("14:51", base - 0.01),
+                ]
+            ],
+        ),
+        tomorrow: _minute_frame(tomorrow, [(normal, "09:30", 14.12)]),
+    }
+    service = _make_service(tmp_path, panel, bars)
+    strategy = service.strategy_engine.get("test_minute_ping")
+    strategy.meta["asset_types"] = ["etf"]
+    repo = service.engine.repo
+    read = repo.get_minute_by_dates
+
+    def etf_only(symbols, dates, asset_type):
+        assert asset_type == "etf"
+        return read(symbols, dates, asset_type)
+
+    repo.get_minute_by_dates = etf_only
+    repo.get_minute_for_backtest = etf_only
+    result = service.run(
+        _config(
+            day,
+            tomorrow,
+            asset_type="etf",
+            mode=mode,
+            slippage_bps=0,
+            commission_pct=0.0002,
+            stamp_tax_pct=0.001,
+        )
+    )
+    assert not result.error, result.error
+    assert result.config["stamp_tax_pct"] == 0
+    assert result.stats["same_day_trades"] == 1
+    assert len(result.trades) == 2
+    by_symbol = {r["symbol"]: r for r in result.trades}
+    t = by_symbol[gold]
+    assert t["entry_date"] == f"{day} 09:41"
+    assert t["entry_signal_time"] == "09:40"
+    assert t["exit_date"] == f"{day} 14:51"
+    assert t["duration"] == 0
+    assert t["exit_reason"] == "etf_timed"
+    assert t["entry_price"] == 10.7 and t["exit_price"] == 10.68
+    assert t["pnl_amount"] == pytest.approx(
+        t["shares"] * ((10.68 - 10.7) - 0.0002 * (10.7 + 10.68)), abs=0.01
+    )
+    assert by_symbol[normal]["exit_date"] == f"{tomorrow} 09:30"
+    assert by_symbol[normal]["duration"] == 1
+    if mode == "position":
+        assert result.equity_curve[-1]["value"] == pytest.approx(
+            1e6 + sum(t["pnl_amount"] for t in result.trades), abs=0.01
+        )
+    from app.backtest.evidence import audit_trade_timing
+
+    assert audit_trade_timing(result.trades, result.config, "minute_filter")["status"] == "passed"
+
+    # 即使成交记录伪造了 T+0 标记，仍须按买入日规则复核。
+    forged = dict(
+        by_symbol[normal],
+        sell_lag_sessions=0,
+        exit_date=f"{day} 14:51",
+        exit_fills=[{"date":str(day),"time":"14:51"}],
+        exit_fill_time="14:51",
+        exit_signal_date=str(day),
+        exit_signal_time="14:50",
+        duration=0,
+    )
+    assert audit_trade_timing([forged], result.config, "minute_filter")["status"] == "failed"
+
+
+def test_etf_minute_quantity_rounds_buy_slippage_up_before_sizing():
+    from decimal import Decimal
+
+    from app.backtest.etf_minute import _buy_quantity
+
+    assert _buy_quantity(Decimal("100000"), 0.915, 5, 0.0002) == 109100
+
+
+def _etf_run(tmp_path, bars, *, symbol="518880.SH", next_bars=None, overrides=None, first_day=date(2026, 7, 1), signal_fields=(), **kwargs):
+    days = _trading_days(8, first_day)
+    day, tomorrow = days[-2:]
+    panel = _daily_panel(days, [symbol]).with_columns(
+        pl.lit(10.0).alias("close"), pl.lit(10.0).alias("raw_close")
+    )
+
+    def frame(d, values):
+        return _minute_frame(d, [(symbol, hm, price) for hm, price, vol in values]).with_columns(
+            pl.Series("volume", [vol for hm, price, vol in values], dtype=pl.Float64),
+            pl.col("close").alias("open"),
+        )
+
+    minutes = {day: frame(day, bars)}
+    if next_bars:
+        minutes[tomorrow] = frame(tomorrow, next_bars)
+    service = _make_service(tmp_path, panel, minutes)
+    service.engine.repo.store = SimpleNamespace(data_dir=tmp_path)
+    s = service.strategy_engine.get("test_minute_ping")
+    s.meta["asset_types"] = ["etf"]
+    # 同一标的可在平仓后再次触发。提前返回当日多条信号，检验撮合按时间排序。
+    s.filter_minute_history_fn = lambda df, params, daily: df.filter(
+        pl.col("datetime").dt.minute().is_in([35, 45])
+    ).select("symbol", "close", pl.col("datetime").alias("last_datetime"), *signal_fields)
+    return service.run(
+        _config(
+            day,
+            tomorrow if next_bars else day,
+            asset_type="etf",
+            overrides={"max_hold_days": 1, **(overrides or {})},
+            slippage_bps=0,
+            **kwargs,
+        )
+    )
+
+
+def test_etf_historical_unlock_changes_only_on_effective_day(tmp_path):
+    # 首个信号日 2015-01-16 仍是 T+1，下一交易日 2015-01-19 起才可日内回转。
+    bars=[("09:35", 10, 100), ("09:36", 10, 100), ("14:51", 10.15, 100)]
+    result=_etf_run(tmp_path, bars, symbol="159920.SZ", first_day=date(2015,1,8),
+                    next_bars=[("09:31", 10.02, 100),*bars])
+    assert not result.error, result.error
+    assert [(t["entry_date"], t["exit_date"], t["sell_lag_sessions"]) for t in result.trades]==[
+        ("2015-01-16 09:36", "2015-01-19 09:31", 1),
+        ("2015-01-19 09:36", "2015-01-19 14:51", 0),
+    ]
+
+
+def test_etf_full_daily_curve_marks_overnight_at_actual_close(tmp_path):
+    result=_etf_run(tmp_path, [("09:35", 10, 100), ("09:36", 9.5, 100)], symbol="510300.SH",
+                    next_bars=[("09:31", 9.6, 100)], commission_pct=0, mode="full")
+    assert not result.error, result.error
+    assert [row["value"] for row in result.equity_curve] == [round(10 / 9.5, 4), round(9.6 / 9.5, 4)]
+
+
+def test_etf_missing_print_and_limit_down_do_not_fabricate_exits(tmp_path):
+    result = _etf_run(
+        tmp_path,
+        [
+            ("09:35", 10, 100),
+            ("09:36", 10, 0),
+            ("09:37", 10.001, 100),
+            ("14:50", 10, 100),
+            ("14:51", 9, 100),
+            ("14:52", 9.1, 0),
+        ],
+        next_bars=[("09:30", 9.101, 100)],
+    )
+    assert not result.error
+    (trade,) = result.trades
+    assert trade["entry_fill_time"] == "09:37"
+    assert trade["exit_fill_time"] == "09:30" and trade["duration"] == 1
+    assert trade["exit_price"] == 9.101 and trade["blocked_exit_days"] == 1
+    assert result.stats["execution"]["sell_limit_down"] == 1
+
+
+def test_etf_intraday_risk_triggers_and_reentry_are_chronological(tmp_path):
+    result = _etf_run(
+        tmp_path,
+        [
+            ("09:35", 10, 100),
+            ("09:36", 10.001, 100),
+            ("09:37", 10.4, 100),
+            ("09:38", 10.25, 100),
+            ("09:45", 10, 100),
+            ("09:46", 10.02, 100),
+            ("09:47", 9.7, 100),
+            ("09:48", 9.8, 100),
+        ],
+        overrides={"take_profit": 0.02, "stop_loss": -0.02},
+        max_positions=1,
+    )
+    assert not result.error
+    assert [
+        (t["exit_reason"], t["exit_signal_time"], t["exit_fill_time"]) for t in result.trades
+    ] == [("take_profit", "09:37", "09:38"), ("stop_loss", "09:47", "09:48")]
+    assert [t["entry_price"] for t in result.trades] == [10.001, 10.02]
+    assert result.stats["same_day_trades"] == 2
+
+
+@pytest.mark.parametrize("mode", ["position", "full"])
+def test_etf_t1_stop_loss_never_sells_new_lot_or_fakes_terminal_fill(tmp_path, mode):
+    result = _etf_run(
+        tmp_path,
+        [
+            ("09:35", 10, 100),
+            ("09:36", 10, 100),
+            ("09:37", 9.5, 100),
+            ("09:38", 9.4, 100),
+            ("14:51", 9.2, 100),
+        ],
+        symbol="510300.SH",
+        mode=mode,
+        overrides={"stop_loss": -0.02},
+    )
+    assert not result.error and not result.trades
+    assert result.stats["pending_exit_positions"] == 1
+    assert result.stats["terminal_settlement_count"] == 0
+
+
+def test_etf_full_obeys_fallback_horizon_when_timed_exit_disabled(tmp_path):
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100), ("14:51", 10.5, 100)],
+        next_bars=[("09:31", 10.012, 100), ("14:51", 10.22, 100)],
+        overrides={"etf_exit_time": None, "max_hold_days": None},
+        mode="full",
+        holding_days=5,
+    )
+    assert not result.error and not result.trades
+    assert result.strategy_info["max_hold_days"] == 5
+    assert result.stats["pending_exit_positions"] == 1
+
+
+def test_etf_clock_can_be_disabled_for_overnight_positions(tmp_path):
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100), ("14:51", 10.5, 100)],
+        next_bars=[("09:31", 10.012, 100)],
+        overrides={"etf_exit_time": None},
+    )
+    assert not result.error
+    assert result.trades[0]["duration"] == 1 and result.trades[0]["exit_price"] == 10.012
+
+
+@pytest.mark.parametrize(
+    ("symbol", "price", "fills"),
+    [
+        ("518880.SH", 11.0, 0),
+        ("518880.SH", 10.999, 1),
+        ("588000.SH", 11.0, 1),
+        ("588000.SH", 12.0, 0),
+    ],
+)
+def test_etf_limit_check_uses_trade_day_and_thousandth_at_fill(tmp_path, symbol, price, fills):
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", price, 100), ("14:51", 10.1, 100)],
+        next_bars=[("09:31", 10.15, 100)],
+        symbol=symbol,
+    )
+    assert not result.error
+    assert len(result.trades) == fills
+    if not fills:
+        assert result.stats["execution"]["buy_limit_up"] == 1
+
+
+def test_etf_rejects_invalid_clock_and_no_later_minute(tmp_path):
+    bars = [("09:35", 10, 100)]
+    assert "连续竞价" in _etf_run(tmp_path, bars, overrides={"etf_exit_time": "12:30"}).error
+    result = _etf_run(tmp_path, bars)
+    assert not result.error and not result.trades
+    assert result.stats["execution"]["buy_no_later_minute"] == 1
+
+
+def test_etf_coverage_uses_etf_only_and_respects_strategy_declaration(scenario):
+    from app.backtest.strategy import validate_minute_backtest_coverage
+
+    service, _, days, _ = scenario
+    s = service.strategy_engine.get("test_minute_ping")
+    repo = service.engine.repo
+    with pytest.raises(ValueError, match="未声明"):
+        validate_minute_backtest_coverage(s, repo, days["t1"], "etf")
+    s.meta["asset_types"] = ["etf"]
+    repo.list_minute_dates = lambda start, end, asset: (
+        [days["t2"]] if asset == "etf" else [days["t1"]]
+    )
+    with pytest.raises(ValueError, match="ETF 分钟K"):
+        validate_minute_backtest_coverage(s, repo, days["t1"], "etf")
+    validate_minute_backtest_coverage(s, repo, days["t2"], "etf")
+
+
+def test_etf_limit_waits_for_later_touch_and_respects_sell_price(tmp_path):
+    opts = {"buy": {"ticks": -30}, "sell": {"price": 10.03}}
+    result = _etf_run(
+        tmp_path,
+        [
+            ("09:35", 10, 100),
+            ("09:36", 10, 100),
+            ("09:37", 9.99, 100),
+            ("14:50", 10, 100),
+            ("14:51", 10, 100),
+            ("14:52", 10.02, 100),
+        ],
+        overrides={"etf_orders": opts},
+        max_positions=1,
+        initial_capital=11000,
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert trade["entry_fill_time"] == "09:37" and trade["entry_price"] == pytest.approx(9.97)
+    assert trade["exit_fill_time"] == "14:52" and trade["exit_price"] == pytest.approx(10.03)
+
+
+@pytest.mark.parametrize("mode", ["position", "full"])
+def test_etf_queue_partial_fills_audit_and_no_double_charge(tmp_path, mode):
+    from app.backtest.evidence import audit_trade_timing
+
+    opts = {
+        "buy": {"price": 9.98},
+        "sell": {"price": 10.01},
+        "queue": "estimate",
+        "ahead_lots": 1,
+        "participation_pct": 10,
+    }
+    result = _etf_run(
+        tmp_path,
+        [
+            ("09:35", 10, 10),
+            ("09:36", 10, 10),
+            ("09:37", 10, 20),
+            ("09:38", 10, 20),
+            ("14:50", 10, 100),
+            ("14:51", 10, 20),
+            ("14:52", 10, 30),
+        ],
+        overrides={"etf_orders": opts},
+        max_positions=1,
+        initial_capital=3000,
+        commission_pct=0.0002,
+        mode=mode,
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert [x["shares"] for x in trade["entry_fills"]] == [200, 100]
+    assert [x["shares"] for x in trade["exit_fills"]] == [100, 200]
+    assert trade["entry_fill_time"] == "09:37" and trade["exit_fill_time"] == "14:52"
+    assert trade["pnl_amount"] == pytest.approx(7.8)
+    assert result.stats["execution"]["queue_wait_minutes"] == 1
+    assert audit_trade_timing([trade], result.config, "minute_filter")["status"] == "passed"
+    if mode == "position":
+        assert result.equity_curve[-1]["cash"] == pytest.approx(3007.8)
+    trade["exit_fills"][0]["price"] = 10
+    assert audit_trade_timing([trade], result.config, "minute_filter")["status"] == "failed"
+
+
+def test_etf_queue_strictly_uses_visible_snapshot(tmp_path):
+    day = _trading_days(8)[-2]
+    path = tmp_path / "ext_data/etf_depth5/timeseries" / f"date={day}" / "part.parquet"
+    path.parent.mkdir(parents=True)
+    df = pl.DataFrame(
+        {
+            "symbol": ["518880.SH"] * 2,
+            "datetime": [f"{day} 09:34:54", f"{day} 09:35:01"],
+            "bid1": [9.98] * 2,
+            "bid_volume1": [3, 1],
+            "ask1": [10.0] * 2,
+            "ask_volume1": [50, 50],
+        }
+    )
+    df.write_parquet(path)
+    opts = {"buy": {"price": 9.98}, "queue": "depth", "participation_pct": 100}
+    bars = [("09:35", 10, 10), ("09:36", 10, 3), ("09:37", 10, 2), ("14:51", 10.1, 100)]
+    result = _etf_run(
+        tmp_path, bars, overrides={"etf_orders": opts}, max_positions=1, initial_capital=1100
+    )
+    assert not result.error, result.error
+    (t,) = result.trades
+    assert t["entry_fill_time"] == "09:37" and t["entry_fills"][0]["queue_ahead"] == 300
+    from app.backtest.evidence import audit_trade_timing
+
+    assert audit_trade_timing([t], result.config, "minute_filter")["status"] == "passed"
+    t["entry_fills"][0]["depth_at"] = f"{day}T09:35:01"
+    assert audit_trade_timing([t], result.config, "minute_filter")["status"] == "failed"
+    df.tail(1).write_parquet(path)
+    assert "五档" in _etf_run(tmp_path, bars, overrides={"etf_orders": opts}).error
+
+
+def test_etf_position_policy_uses_prior_daily_returns_and_budget(tmp_path, monkeypatch):
+    from app.backtest import position_policies
+    from app.backtest.position_sizing import PositionSizingResult
+
+    seen = []
+
+    def compute(ctx):
+        seen.append(ctx)
+        return PositionSizingResult(weights=[1], budget_scale=ctx.params["fraction"])
+
+    monkeypatch.setattr(
+        position_policies, "get_policy", lambda *_: SimpleNamespace(compute=compute, params=[])
+    )
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100), ("14:51", 10.01, 100)],
+        max_positions=1,
+        initial_capital=10000,
+        commission_pct=0,
+        position_sizing="policy",
+        position_policy="up_half",
+        position_policy_params={"fraction": 0.5},
+    )
+    assert not result.error, result.error
+    assert result.trades[0]["shares"] == 500
+    (ctx,) = seen
+    assert ctx.portfolio.cash == 10000 and ctx.recent_returns["518880.SH"] == [0] * 5
+    assert not result.stats["execution"].get("position_policy_fallback")
+
+
+def test_etf_limit_unfilled_expires_and_rejects_off_tick_price(tmp_path):
+    bars = [("09:35", 10, 100), ("09:36", 10, 100), ("14:51", 10, 100)]
+    r = _etf_run(tmp_path, bars, overrides={"etf_orders": {"buy": {"price": 9.4}}})
+    assert not r.error and not r.trades and r.stats["execution"]["buy_limit_expired"] == 1
+    assert (
+        "0.001"
+        in _etf_run(tmp_path, bars, overrides={"etf_orders": {"buy": {"price": 9.9999}}}).error
+    )
+
+
+def test_etf_cash_and_split_adjust_ex_date_sale_without_spending_receivable(tmp_path):
+    day, tomorrow = _trading_days(8)[-2:]
+    path = tmp_path / "ext_data/etf_actions/part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame(
+        [
+            dict(
+                symbol="510300.SH",
+                record_date=day,
+                ex_date=tomorrow,
+                payment_date=tomorrow + timedelta(days=3),
+                dividend=0.2,
+                quantity_ratio=2,
+            )
+        ]
+    ).write_parquet(path)
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100)],
+        symbol="510300.SH",
+        next_bars=[("09:31", 4.90, 100)],
+        max_positions=1,
+        initial_capital=10000,
+        commission_pct=0,
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert (trade["shares"], trade["exit_shares"]) == (1000, 2000)
+    assert trade["dividend_amount"] == 200 and trade["pnl_amount"] == 0
+    assert result.stats["dividend_receivable"] == 200
+    assert result.equity_curve[-1]["value"] == 10000
+    assert result.equity_curve[-1]["cash"] == 9800
+
+
+def test_etf_both_limits_can_be_supplied_by_the_signal(tmp_path):
+    opts = {"buy": {"signal": True}, "sell": {"signal": True}}
+    fields = (pl.lit(9.98).alias("limit_price"), pl.lit(10.1).alias("sell_limit_price"))
+    bars = [("09:35", 10, 20), ("09:36", 10, 20), ("14:51", 10.05, 10), ("14:52", 10.1, 10)]
+    result = _etf_run(tmp_path, bars, overrides={"etf_orders": opts}, signal_fields=fields)
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert trade["entry_limit_price"] == 9.98 and trade["exit_limit_price"] == 10.1
+    assert trade["exit_fill_time"] == "14:52"
+    assert (
+        "sell_limit_price"
+        in _etf_run(tmp_path, bars, overrides={"etf_orders": opts}, signal_fields=fields[:1]).error
+    )
+
+
+def test_etf_public_cash_payment_does_not_require_still_holding(tmp_path, monkeypatch):
+    from app.services import etf_distributions, etf_sync
+
+    monkeypatch.setenv("TSP_ETF_AUTHORIZED_SOURCES", "eastmoney")
+    etf_sync.configure(tmp_path, etf_sync.Config(allow_network=True, actions_source="eastmoney"))
+    day, tomorrow = _trading_days(8)[-2:]
+    html = f"""每10份分红 拆分折算日
+<tr><td>2026</td><td>{day}</td><td>{tomorrow}</td><td>每10份派现金0.330元</td><td>{tomorrow}</td></tr>"""
+    monkeypatch.setattr(
+        etf_distributions,
+        "fund_history",
+        lambda symbol: list(etf_distributions.parse_fund_history(html)),
+    )
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100)],
+        symbol="510300.SH",
+        next_bars=[("09:31", 9.967, 100)],
+        max_positions=1,
+        initial_capital=10000,
+        commission_pct=0,
+        overrides={"etf_orders": {"public_actions": True}},
+        symbols=["510300.SH"],
+    )
+    assert not result.error, result.error
+    assert result.stats["dividend_receivable"] == 0 and result.stats["dividend_paid"] == 33
+    assert result.equity_curve[-1]["cash"] == 10000
+    assert result.trades[0]["pnl_amount"] == 0
+    assert not (tmp_path / "ext_data").exists()
+
+
+def test_etf_depth_only_required_when_placing_a_limit_order(tmp_path):
+    day = _trading_days(8)[-2]
+    file = tmp_path / "ext_data/etf_depth5/timeseries" / f"date={day}" / "part.parquet"
+    file.parent.mkdir(parents=True)
+    pl.DataFrame(
+        [
+            dict(
+                symbol="510300.SH",
+                datetime=f"{day} 09:34:51",
+                bid1=9.999,
+                bid_volume1=5,
+                ask1=10.0,
+                ask_volume1=15,
+            )
+        ]
+    ).write_parquet(file)
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100)],
+        symbol="510300.SH",
+        next_bars=[("09:31", 10, 100)],
+        max_positions=1,
+        initial_capital=10000,
+        commission_pct=0,
+        overrides={"etf_orders": {"queue": "depth", "buy": {"ticks": 0}}},
+    )
+    assert not result.error, result.error
+    assert result.trades[0]["exit_fill_time"] == "09:31"
+
+
+def test_etf_fractional_split_requires_actual_residual_policy(tmp_path):
+    day, tomorrow = _trading_days(8)[-2:]
+    path = tmp_path / "ext_data/etf_actions/part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame(
+        [dict(symbol="510300.SH", record_date=day, ex_date=tomorrow, quantity_ratio=1.0005)]
+    ).write_parquet(path)
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100)],
+        symbol="510300.SH",
+        next_bars=[("09:31", 10, 100)],
+        max_positions=1,
+        initial_capital=10000,
+        commission_pct=0,
+    )
+    assert "非整数份额" in result.error
+
+
+def test_etf_reports_partial_exit_without_claiming_a_completed_trade(tmp_path):
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100), ("14:50", 10, 10), ("14:51", 10, 20)],
+        initial_capital=10000,
+        max_positions=1,
+        commission_pct=0,
+        overrides={
+            "etf_orders": {"sell": {"ticks": 0}, "queue": "estimate", "participation_pct": 10}
+        },
+    )
+    assert not result.error, result.error
+    assert not result.trades and result.stats["pending_shares"] == 800
+    (lot,) = result.stats["etf_open_positions"]
+    assert lot["entry_fills"][0]["shares"] == 1000
+    assert lot["exit_fills"][0]["shares"] == 200
+    assert lot["remaining_shares"] == 800 and lot["last_sell_limit"] == 10
+    assert result.equity_curve[-1]["cash"] == 2000 and result.equity_curve[-1]["value"] == 10000
+
+
+def test_etf_public_split_without_a_confirmed_ex_date_cannot_be_ignored(tmp_path, monkeypatch):
+    from app.services import etf_distributions, etf_sync
+
+    monkeypatch.setenv("TSP_ETF_AUTHORIZED_SOURCES", "eastmoney")
+    etf_sync.configure(tmp_path, etf_sync.Config(allow_network=True, actions_source="eastmoney"))
+    day, _ = _trading_days(8)[-2:]
+    s = "510300.SH"
+    monkeypatch.setattr(
+        etf_distributions,
+        "fund_history",
+        lambda symbol: [dict(record_date=day, quantity_ratio="2.0000")],
+    )
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 100)],
+        symbol=s,
+        symbols=[s],
+        next_bars=[("09:31", 5, 100)],
+        overrides={"etf_orders": {"public_actions": True}},
+    )
+    assert "缺少可核实" in result.error
+
+
+def test_etf_split_while_suspended_changes_units_once_and_delays_sale(tmp_path):
+    sym = "510210.SH"
+    days = _trading_days(10)
+    first, halt, resume = days[-3:]
+    path = tmp_path / "ext_data/etf_actions/part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame(
+        [dict(symbol=sym, record_date=first, ex_date=halt, quantity_ratio=5)]
+    ).write_parquet(path)
+    panel = (
+        _daily_panel(days, [sym])
+        .filter(pl.col("date") != halt)
+        .with_columns(
+            pl.lit(2.0).alias("close"),
+            pl.when(pl.col("date") == resume).then(2.0).otherwise(10.0).alias("raw_close"),
+        )
+    )
+    frames = {
+        first: _minute_frame(first, [(sym, "09:35", 10.0), (sym, "09:36", 10.0)]),
+        halt: _minute_frame(halt, [(sym, "09:35", 10.0)]).with_columns(pl.lit(0.0).alias("volume")),
+        resume: _minute_frame(resume, [(sym, "09:30", 2.0)]),
+    }
+    for d in frames:
+        frames[d] = frames[d].with_columns(pl.col("close").alias("open"))
+    service = _make_service(tmp_path, panel, frames)
+    repo = service.engine.repo
+    repo.store = SimpleNamespace(data_dir=tmp_path)
+    repo.get_minute_for_backtest = repo.get_minute_by_dates
+    s = service.strategy_engine.get("test_minute_ping")
+    s.meta["asset_types"] = ["etf"]
+    s.filter_minute_history_fn = lambda df, params, daily: df.filter(
+        (pl.col("datetime").dt.minute() == 35) & (pl.col("volume") > 0)
+    ).select("symbol", "close", pl.col("datetime").alias("last_datetime"))
+    result = service.run(
+        _config(
+            first,
+            resume,
+            asset_type="etf",
+            max_positions=1,
+            initial_capital=10000,
+            slippage_bps=0,
+            commission_pct=0,
+        )
+    )
+    assert not result.error, result.error
+    (t,) = result.trades
+    assert (t["shares"], t["exit_shares"], t["exit_date"]) == (1000, 5000, f"{resume} 09:30")
+    assert [p["value"] for p in result.equity_curve] == [10000] * 3
+    assert result.stats["etf_actions"][0]["ex_date"] == str(halt)
+
+
+@pytest.mark.parametrize(
+    ("policy", "ratio", "expected"),
+    [
+        ("ceil", "0.49719902", 150),
+        ("floor", "0.49719902", 149),
+        ("half_up", "0.49719902", 149),
+        ("half_up", "1.005", 302),
+        ("floor", "1.005", 301),
+        ("ceil", "0.999", 300),
+    ],
+)
+def test_etf_rounding_is_per_holder_and_odd_lot_can_exit(tmp_path, policy, ratio, expected):
+    day, tomorrow = _trading_days(8)[-2:]
+    path = tmp_path / "ext_data/etf_actions/part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame(
+        [
+            dict(
+                symbol="510300.SH",
+                record_date=day,
+                ex_date=tomorrow,
+                quantity_ratio=ratio,
+                fraction_policy=policy,
+            )
+        ]
+    ).write_parquet(path)
+    new_price = round(10 / float(ratio), 3)
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 1), ("09:37", 10, 2)],
+        symbol="510300.SH",
+        next_bars=[("09:31", new_price, 100)],
+        max_positions=1,
+        initial_capital=3000,
+        commission_pct=0,
+        overrides={
+            "etf_orders": {"buy": {"ticks": 0}, "queue": "estimate", "participation_pct": 100}
+        },
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert [r["shares"] for r in trade["entry_fills"]] == [100, 200]
+    assert trade["shares"] == 300 and trade["exit_shares"] == expected
+    assert trade["pnl_amount"] == pytest.approx(expected * new_price - 3000, abs=0.001)
+    assert result.stats["etf_actions"][0]["fraction_policy"] == policy
+    assert result.equity_curve[-1]["cash"] == pytest.approx(new_price * expected)
+
+
+@pytest.mark.parametrize("later,limit", [(10, 0), (99, 1)])
+def test_etf_later_score_or_rank_cannot_change_closed_trade(tmp_path, later, limit):
+    bars = [("09:35", 10, 100), ("09:36", 10, 100), ("09:40", 10, 100), ("09:41", 10.1, 100)]
+    score = pl.when(pl.col("datetime").dt.minute() == 35).then(90).otherwise(later).alias("score")
+    opts = dict(signal_fields=[score], max_positions=1, overrides={
+        "etf_exit_time": "09:40", "score_min": 50, "display_limit": limit,
+    })
+    early = _etf_run(tmp_path, bars, **opts)
+    extended = _etf_run(tmp_path, [*bars, ("09:45", 10, 100), ("09:46", 10, 100)], **opts)
+    assert not early.error and not extended.error
+    assert len(early.trades) == 1 and early.trades[0]["entry_score"] == 90
+    assert early.trades == extended.trades
+
+
+def test_etf_weighted_ranking_normalizes_within_each_minute(tmp_path):
+    from app.strategy.engine import StrategyDataContext
+
+    day = date(2026, 7, 10)
+    a, b = "518880.SH", "159934.SZ"
+    history = _minute_frame(day, [(a, "09:35", 10), (b, "09:35", 9), (b, "10:00", 20)])
+    service = _make_service(tmp_path, _daily_panel([day], [a, b]), {day: history})
+    s = service.strategy_engine.get("test_minute_ping")
+    s.meta.update(asset_types=["etf"], scoring={"close": 1}, limit=1)
+    s.filter_minute_history_fn = lambda df, params, daily: df.select(
+        "symbol", "close", pl.col("datetime").alias("last_datetime"),
+    )
+    result = service.strategy_engine.run(
+        s.meta["id"], StrategyDataContext(
+            asset_type="etf", timeframe="1m", as_of=day, history=history,
+            current=_daily_panel([day - timedelta(days=1)], [a, b]),
+        ),
+        overrides={"basic_filter": {"enabled": False}},
+    )
+    assert [(r["symbol"], r["score"]) for r in result.rows] == [(a, 100), (b, 50)]
+
+
+@pytest.mark.parametrize("stamp,decision,filled", [
+    ("09:25:00", "09:25", "09:30"),
+    ("09:25:25", "09:26", "09:30"),
+    ("09:29:25", "09:30", "09:31"),
+])
+def test_etf_overnight_sell_waits_for_real_book(tmp_path, stamp, decision, filled):
+    from app.backtest.evidence import audit_trade_timing
+    from app.data_providers.etf_books import _flat
+    from app.services import etf_depth
+
+    tomorrow = _trading_days(8)[-1]
+    s = "510300.SH"
+    row = _flat(s, f"{tomorrow}T{stamp}", [[10.001, 500]], [[10.0, 500]])
+    groups, skipped = etf_depth.normalize([row])
+    assert not skipped and etf_depth.publish(tmp_path, groups, "import") == 1
+    result = _etf_run(
+        tmp_path, [("09:35", 10, 500), ("09:36", 10, 500)], symbol=s,
+        next_bars=[("09:30", 10, 500), ("09:31", 10, 500)], initial_capital=10000,
+        overrides={"etf_orders": {"sell": {"ticks": 0}, "queue": "depth", "participation_pct": 100}},
+        max_positions=1,
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    (leg,) = trade["exit_fills"]
+    assert (leg["depth_order_time"], leg["time"]) == (decision, filled)
+    assert audit_trade_timing([trade], result.config, "minute_filter")["status"] == "passed"
+    leg["depth_at"] = f"{tomorrow}T{decision}:01"
+    assert audit_trade_timing([trade], result.config, "minute_filter")["status"] == "failed"
+
+
+def test_etf_audit_truncates_at_signal_even_between_normal_samples(tmp_path, monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    days = _trading_days(8)
+    day, s = days[-1], "518880.SH"
+    bars = _minute_frame(day, [(s, f"09:{m}", 10.2) for m in range(31, 50)])
+    service = _make_service(tmp_path, _daily_panel(days, [s]), {day: bars})
+    service.engine.repo.store = SimpleNamespace(data_dir=tmp_path)
+    strategy = service.strategy_engine.get("test_minute_ping")
+    strategy.meta["asset_types"] = ["etf"]
+    # 故意违规，09:35 的得分依赖是否已经看见 09:36。
+    strategy.filter_minute_history_fn = lambda df, params, daily: df.filter(
+        pl.col("datetime").dt.minute() == 35
+    ).select(
+        "symbol", "close", pl.col("datetime").alias("last_datetime"),
+        pl.lit(90 if df["datetime"].max().minute >= 36 else 10).alias("score"),
+    )
+    result = service.run_with_evidence(_config(day, day, asset_type="etf"))
+    assert not result.error
+    assert result.evidence["lookahead"]["status"] == "failed"

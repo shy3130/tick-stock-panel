@@ -11,6 +11,11 @@ export const STAGE_LABELS: Record<string, string> = {
   resolve_universe: '解析标的池',
   sync_instruments: '同步个股维表',
   sync_daily: '同步日 K',
+  sync_index: '同步指数',
+  sync_etf: '同步 ETF',
+  etf_live: '采集 ETF 五档',
+  etf_history: '补齐 ETF 历史五档',
+  etf_actions: '同步 ETF 分红与折算',
   sync_adj: '同步除权因子',
   compute_enriched: '计算技术指标',
   sync_minute: '同步分钟 K',
@@ -118,17 +123,44 @@ export function ActiveJobCard({ job }: { job: PipelineJob }) {
           stage && skipped.has(stage) ? '跳过' : v
         // 按结果里实际存在的字段渲染: 独立除权因子同步没有日K/分钟K字段, 不显示 "0 天"
         const pills: { label: string; value: string }[] = []
+        if (job.result.etf_sync) {
+          const r = job.result.etf_sync
+          pills.push(r.task === 'actions' ? { label: '分红与折算', value: `${r.events} 条` } : { label: '新增快照', value: `${r.added} 条` })
+          if (r.missing_slots) pills.push({ label: '未覆盖', value: `${r.missing_slots} 个分钟时点` })
+          if (r.warnings.length) pills.push({ label: '注意', value: r.warnings[0] })
+        }
         if (job.result.universe_size != null) pills.push({ label: '标的池', value: String(job.result.universe_size) })
-        if (job.result.daily_days != null) pills.push({ label: '日 K', value: cell(null, `${job.result.daily_days} 天`) })
+        if (job.result.daily_days != null) pills.push({ label: job.result.asset_type === 'etf' ? 'ETF 日 K' : '日 K', value: `${job.result.daily_days} 天` })
+        if (job.result.asset_type === 'etf' && job.result.earliest_after) {
+          if (job.result.requested_start) pills.push({ label: '请求起点', value: job.result.requested_start })
+          pills.push({ label: job.result.history_unchanged ? '最早日期未提前' : '最早日期', value: job.result.earliest_after })
+          if (job.result.symbols_missing) pills.push({ label: '未返回', value: `${job.result.symbols_missing} 只` })
+          if (job.result.symbols_covered != null) pills.push({ label: '本次返回', value: `${job.result.symbols_covered} 只` })
+        }
+        if (job.result.etf_daily_rows != null && !skipped.has('sync_etf')) {
+          pills.push({ label: 'ETF 日 K', value: `${job.result.etf_daily_rows} 行` })
+        }
         if (job.result.adj_factor_symbols != null) pills.push({ label: '除权因子', value: cell('sync_adj', `${job.result.adj_factor_symbols} 只`) })
         if (job.result.enriched_days != null) pills.push({ label: 'enriched', value: cell(null, `${job.result.enriched_days} 行`) })
         if (job.result.remaining_gaps != null) pills.push({ label: '剩余缺口', value: `${job.result.remaining_gaps} 条` })
+        for (const [asset, coverage] of [['指数', job.result.index_custom_coverage], ['ETF', job.result.etf_custom_coverage]] as const) {
+          if (coverage?.missing_symbol_days) {
+            pills.push({ label: `${asset}日 K 待核实`, value: `${coverage.missing_symbol_days} 条，最早 ${coverage.earliest_gap}` })
+          }
+          if (coverage?.missing) pills.push({ label: `${asset} 自定义源返回`, value: `${coverage.received}/${coverage.requested} 只` })
+        }
         if (job.result.minute_added != null) {
           pills.push({ label: '新增分钟', value: `${job.result.minute_added} 根` })
         } else if (job.result.minute_rows != null) {
           pills.push({ label: job.result.requested_gaps != null ? '新增分钟K' : '分钟K', value: cell('sync_minute', `${job.result.minute_rows} 行`) })
         }
         if (job.result.minute_updated != null) pills.push({ label: '更新分钟', value: `${job.result.minute_updated} 根` })
+        if (job.result.minute_rejected) pills.push({ label: '无效或超出范围', value: `${job.result.minute_rejected} 条` })
+        if (job.result.minute_skipped != null) pills.push({ label: '跳过重复或未变', value: `${job.result.minute_skipped} 根` })
+        if (job.result.coverage_status) {
+          pills.push({ label: '返回标的', value: `${job.result.symbols_covered}/${job.result.minute_requested ?? job.result.universe_size} 只` })
+          pills.push({ label: '覆盖', value: job.result.coverage_status === 'full' ? '已核实' : '不完整或待核实' })
+        }
         if (job.result.minute_received != null) pills.push({ label: '上游有效分钟', value: `${job.result.minute_received} 根` })
         if (job.result.minute_missing != null) pills.push({ label: '预计仍缺', value: `${job.result.minute_missing} 根` })
         if (pills.length === 0) return null

@@ -2,7 +2,7 @@ import { useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowDown, ArrowUp, ChevronRight, Plus, Trash2, X } from 'lucide-react'
 import { Modal } from '@/components/Modal'
-import { api, type Preferences, type StockPreviewPeriodsPref } from '@/lib/api'
+import { api, type Preferences } from '@/lib/api'
 import {
   buildCustomPeriodDef,
   listPeriodSpecs,
@@ -17,6 +17,7 @@ type Placement = 'pinned' | 'menu' | 'hidden'
 
 export function StockPreviewSettingsDialog({
   dailyVisibleBars,
+  prefetchEnabled,
   periodConfig,
   sideExtensions = [],
   initialTab = 'general',
@@ -24,6 +25,7 @@ export function StockPreviewSettingsDialog({
   onCustomizeInfoBar,
 }: {
   dailyVisibleBars: number
+  prefetchEnabled: boolean
   periodConfig?: StockPreviewPeriodsConfig
   sideExtensions?: ReadonlyArray<{ id: string; label: string }>
   initialTab?: SettingsTab
@@ -35,6 +37,7 @@ export function StockPreviewSettingsDialog({
   const queryClient = useQueryClient()
   const [tab, setTab] = useState<SettingsTab>(initialTab)
   const [draft, setDraft] = useState(String(dailyVisibleBars))
+  const [prefetch, setPrefetch] = useState(prefetchEnabled)
 
   const initialPeriods = useMemo(() => normalizeStockPreviewPeriods(periodConfig), [periodConfig])
   const [periodsDraft, setPeriodsDraft] = useState<StockPreviewPeriodsConfig>(initialPeriods)
@@ -48,9 +51,13 @@ export function StockPreviewSettingsDialog({
   const periodsDirty = JSON.stringify(periodsDraft) !== JSON.stringify(initialPeriods)
 
   const save = useMutation({
-    mutationFn: async (barsValue: number): Promise<{ stock_preview_daily_bars?: number; stock_preview_periods?: StockPreviewPeriodsPref }> =>
-      periodsDirty
-        ? api.updateStockPreviewPreferences({ stock_preview_daily_bars: barsValue, stock_preview_periods: periodsDraft })
+    mutationFn: async (barsValue: number) =>
+      periodsDirty || prefetch !== prefetchEnabled
+        ? api.updateStockPreviewPreferences({
+            ...(barsValue !== dailyVisibleBars && { stock_preview_daily_bars: barsValue }),
+            ...(periodsDirty && { stock_preview_periods: periodsDraft }),
+            ...(prefetch !== prefetchEnabled && { stock_preview_prefetch: prefetch }),
+          })
         : api.updateStockPreviewDailyBars(barsValue),
     onSuccess: async (updated) => {
       await queryClient.cancelQueries({ queryKey: QK.preferences, exact: true })
@@ -238,6 +245,20 @@ export function StockPreviewSettingsDialog({
                 <option value="compact">均线与成交量</option>
                 <option value="custom">同步自定义指标</option>
               </select>
+            </div>
+            <div className="space-y-1.5 border-t border-border/60 pt-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor={`${fieldId}-prefetch`} className="cursor-pointer text-secondary">预加载相邻股票</label>
+                <button type="button" id={`${fieldId}-prefetch`} role="switch" aria-checked={prefetch}
+                  aria-describedby={`${fieldId}-prefetch-help`} disabled={save.isPending}
+                  onClick={() => { setPrefetch(value => !value); save.reset() }}
+                  className={`relative h-5 w-9 shrink-0 rounded-full transition-colors focus-visible:outline-accent disabled:opacity-50 ${prefetch ? 'bg-accent' : 'bg-muted/50'}`}>
+                  <span className={`absolute left-0 top-0.5 h-4 w-4 rounded-full bg-white transition-transform ${prefetch ? 'translate-x-[18px]' : 'translate-x-0.5'}`} />
+                </button>
+              </div>
+              <p id={`${fieldId}-prefetch-help`} className="text-[11px] leading-relaxed text-muted">
+                当前股票加载后，提前加载列表前后各一只的行情和指标，左右切换时等待更短。会增加网络流量、内存占用和服务端计算量，网络慢或设备负载高时建议关闭。
+              </p>
             </div>
           </div>
         ) : (

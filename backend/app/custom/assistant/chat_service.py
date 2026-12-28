@@ -61,7 +61,11 @@ def _error_event(kind: str, message: str, hint: str = "") -> dict[str, str]:
 
 
 def _classify_exception(exc: Exception) -> dict[str, str]:
+    from app.services.diagnostics import sensitive_diagnostic
+
     text = str(exc)
+    if sensitive_diagnostic(text):
+        return _error_event("model", "AI 服务请求失败，已隐藏敏感详情，请检查服务配置。")
     if "API Key" in text and "未配置" in text:
         return _error_event("no_key", text, _SETTINGS_HINT)
     if "上下文窗口" in text or "输入过长" in text:
@@ -217,7 +221,7 @@ async def chat_stream(
         # 轮次检查点走的是下面独立的 rounds_confirm 分支, 不受该开关影响。
         # 只读调用 (如 create_strategy(show_guide=true) 取编写规范) 不产生写副作用,
         # 不弹确认卡 —— 否则一个两步的建策略流程要用户点两次。
-        if (
+        if name in assistant_actions.PRIVATE_READS or (
             name in assistant_actions.ACTION_TOOLS
             and not assistant_actions.is_read_only_call(name, args)
             and not assistant_actions.auto_approve_enabled()

@@ -98,7 +98,8 @@ def test_api_scan_and_repair_publish_rechecked_report(app_env, monkeypatch):
         assert paused == ["pause", "resume"]
 
 
-def test_api_repair_reports_old_history_and_next_attempt_repairs_it(app_env, monkeypatch):
+@pytest.mark.parametrize("include_history", [False, True])
+def test_api_repair_reports_old_history_and_next_attempt_repairs_it(app_env, monkeypatch, include_history):
     from app.services import daily_health, kline_sync
 
     app, store, root, paused = app_env
@@ -130,22 +131,105 @@ def test_api_repair_reports_old_history_and_next_attempt_repairs_it(app_env, mon
         response = client.post("/api/data/integrity/scan", json={"lookback_days": 30, "asset_types": ["stock"]})
         assert finished(store, response.json()["job_id"])["status"] == "succeeded"
         report = client.get("/api/data/integrity").json()["report"]
-        response = client.post("/api/data/integrity/repair", json={"report_id": report["id"]})
-        failure = finished(store, response.json()["job_id"])
-        assert failure["status"] == "failed"
-        assert "2026-08-31" in failure["error"] and symbol in failure["error"]
-        result = client.get("/api/data/integrity").json()
-        assert result["blocking_assets"] == ["stock"]
-        historical = next(i for i in result["report"]["issues"] if i["date"] == old.isoformat())
-        assert historical["symbols"] == [symbol] and "最高价" in historical["reason"]
-        assert fetched == []
-        response = client.post("/api/data/integrity/repair", json={"report_id": result["report"]["id"]})
+        body = {"report_id": report["id"]}
+        if include_history:
+            body["include_history"] = True
+        response = client.post("/api/data/integrity/repair", json=body)
+        if not include_history:
+            failure = finished(store, response.json()["job_id"])
+            assert failure["status"] == "failed"
+            assert "2026-08-31" in failure["error"] and symbol in failure["error"]
+            result = client.get("/api/data/integrity").json()
+            assert result["blocking_assets"] == ["stock"]
+            historical = next(i for i in result["report"]["issues"] if i["date"] == old.isoformat())
+            assert historical["symbols"] == [symbol] and "最高价" in historical["reason"]
+            assert fetched == []
+            response = client.post("/api/data/integrity/repair", json={"report_id": result["report"]["id"]})
         assert finished(store, response.json()["job_id"])["status"] == "succeeded"
         final = client.get("/api/data/integrity").json()
         assert final["report"]["status"] == "clean" and final["blocking_assets"] == []
         assert final["report"]["lookback_days"] == 30
         assert fetched == [(old, [symbol])]
-        assert paused == ["pause", "resume", "pause", "resume"]
+        assert paused == ["pause", "resume"] * (1 if include_history else 2)
+
+
+def test_pending_without_report_rechecked_and_recomputed_offline(app_env, monkeypatch):
+    from app.services import daily_health, kline_sync
+
+    app, store, root, _ = app_env
+    old = date(2026, 8, 31)
+    symbol = "600001.SH"
+    app.state.capabilities = SimpleNamespace(has=lambda cap: False)
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", lambda *a, **kw: pytest.fail("不应联网"))
+    daily_health.record_issues(root, [data_integrity.IntegrityIssue(
+        old, "kline_daily", "invalid", symbols=(symbol,), reason="收盘价异常",
+    )])
+    # 模拟上一次退出前日K已落盘，但尚未发布新指标，也没有显式自检报告。
+    frame = pl.DataFrame({
+        "symbol": [symbol], "date": [old], "open": [10.0], "high": [11.0],
+        "low": [9.0], "close": [10.0], "volume": [100.0], "amount": [1000.0],
+    })
+    app.state.repo.append_daily(frame)
+    app.state.repo.append_daily(frame.with_columns(pl.lit(date(2026, 10, 29)).alias("date")))
+    app.state.repo.append_enriched(frame.with_columns(pl.lit(999.0).alias("close")))
+    with TestClient(app) as client:
+        initial = client.get("/api/data/integrity").json()
+        assert initial["report"] is None and initial["blocking_assets"] == ["stock"]
+        assert initial["pending_issues"][0]["date"] == old.isoformat()
+        assert initial["pending_issues"][0]["symbols"] == [symbol]
+        report = integrity_check.run_check(root, lookback_days=7, asset_types=["stock"])
+        assert [i["kind"] for i in report["issues"] if i["repairable"]] == ["recompute"]
+        with pytest.raises(daily_health.DailyIntegrityError):
+            daily_health.assert_usable(root, "stock")
+        response = client.post("/api/data/integrity/repair", json={"report_id": report["id"]})
+        assert response.status_code == 200
+        assert finished(store, response.json()["job_id"])["status"] == "succeeded"
+        result = client.get("/api/data/integrity").json()
+        assert result["blocking_assets"] == [] and result["pending_issues"] == []
+        daily_health.assert_usable(root, "stock")
+        assert pl.read_parquet(root / f"kline_daily_enriched/date={old}/*.parquet")["close"].to_list() == [10.0]
+
+
+def test_changed_raw_after_scan_blocks_offline_recompute(app_env, monkeypatch):
+    from app.services import daily_health, kline_sync
+
+    app, store, root, _ = app_env
+    day = date(2026, 10, 29)
+    app.state.capabilities = SimpleNamespace(has=lambda cap: False)
+    monkeypatch.setattr(kline_sync, "iter_daily_frames", lambda *a, **kw: pytest.fail("不应联网"))
+    daily_health.record_issues(root, [data_integrity.IntegrityIssue(day, "kline_daily", "corrupt")])
+    app.state.repo.append_daily(pl.DataFrame({
+        "symbol": ["600001.SH"], "date": [day], "open": [10.0], "high": [11.0],
+        "low": [9.0], "close": [10.0], "volume": [100.0], "amount": [1000.0],
+    }))
+    report = integrity_check.run_check(root, asset_types=["stock"])
+    assert report["issues"][0]["kind"] == "recompute"
+    (root / f"kline_daily/date={day}").rename(root / "moved")
+    with TestClient(app) as client:
+        response = client.post("/api/data/integrity/repair", json={"report_id": report["id"]})
+        failure = finished(store, response.json()["job_id"])
+        assert failure["status"] == "failed" and "数据源" in failure["error"]
+        again = integrity_check.run_check(root, asset_types=["stock"])
+        assert again["repair_error"] == failure["error"]
+        assert again["issues"][0]["kind"] == "missing"
+        assert client.get("/api/data/integrity").json()["blocking_assets"] == ["stock"]
+
+
+def test_incomplete_report_cannot_prevent_rechecking_pending_partitions(app_env):
+    from app.services import daily_health
+
+    app, _, root, _ = app_env
+    day = date(2026, 10, 29)
+    daily_health.record_issues(root, [data_integrity.IntegrityIssue(day, "kline_etf_daily", "corrupt")])
+    (root / "user_data/integrity_report.json").write_text('{"version":1,"issues":[{}]}')
+    with TestClient(app) as client:
+        response = client.get("/api/data/integrity").json()
+        assert response["report"] is None and response["blocking_assets"] == ["etf"]
+        assert response["pending_issues"][0]["date"] == day.isoformat()
+    report = integrity_check.run_check(root, asset_types=["etf"])
+    assert report["issues"][0]["kind"] == "missing"
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(root, "etf")
 
 
 @pytest.mark.parametrize("body", [

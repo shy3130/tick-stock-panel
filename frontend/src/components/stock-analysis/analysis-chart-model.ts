@@ -113,8 +113,8 @@ export interface AnalysisChartModel {
 }
 
 /** 价位唯一标识: 同类型同价格视为同一点位(用于联动高亮)。 */
-export function levelKey(type: string, value: number): string {
-  return `${type}-${value.toFixed(2)}`
+export function levelKey(type: string, value: number, precision = 2): string {
+  return `${type}-${value.toFixed(precision)}`
 }
 
 export function strengthColor(strength: string | undefined, base: string): string {
@@ -245,7 +245,7 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
   const lines: NonNullable<AnnotationData['priceLines']> = []
   const hoveredLines: NonNullable<AnnotationData['priceLines']> = []
   for (const line of horizontal) {
-    const key = levelKey(line.type, line.value)
+    const key = levelKey(line.type, line.value, precision)
     const hit = hoveredKey === key
     const entry = {
       value: line.value,
@@ -299,12 +299,12 @@ export function buildAnalysisChartModel(input: AnalysisChartInput): AnalysisChar
   }
 
   const hoverKeys = new Set<string>()
-  for (const line of horizontal) hoverKeys.add(levelKey(line.type, line.value))
+  for (const line of horizontal) hoverKeys.add(levelKey(line.type, line.value, precision))
   for (const curve of hitCurves) hoverKeys.add(curve.key)
 
   return {
     rows, dates, dateIndex, series, annotations, hoverKeys,
-    hitLines: horizontal.map(line => ({ key: levelKey(line.type, line.value), value: line.value })),
+    hitLines: horizontal.map(line => ({ key: levelKey(line.type, line.value, precision), value: line.value })),
     hitCurves,
   }
 }

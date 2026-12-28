@@ -74,12 +74,19 @@ export function visibleNavLayout(
   return { v: 1, items }
 }
 
+/** 只移除指定页面的布局记录，保留分类（包括空分类）及其他页面顺序。 */
+export function removeNavPages(layout: NavLayout, ids: ReadonlySet<string>): NavLayout {
+  const remove = (id: string) => id !== '/' && ids.has(id)
+  const items = layout.items.flatMap<NavNode>(node => node.type === 'group'
+    ? [{ ...node, children: node.children.filter(x => !remove(x.id)) }]
+    : remove(node.id) ? [] : [node])
+  return { ...layout, items }
+}
+
 export function moveNavPage(layout: NavLayout, id: string, groupId: string | null, beforeId?: string): NavLayout {
   if (id === '/' || !layout.items.some(x => navPageIds(x).includes(id))) return layout
   if (groupId !== null && !layout.items.some(x => x.type === 'group' && x.id === groupId)) return layout
-  const items = layout.items.flatMap<NavNode>(node => node.type === 'group'
-    ? [{ ...node, children: node.children.filter(x => x.id !== id) }]
-    : node.id === id ? [] : [node])
+  const { items } = removeNavPages(layout, new Set([id]))
   const page: NavPage = { type: 'page', id }
   if (groupId === null) {
     const index = beforeId ? items.findIndex(x => x.id === beforeId) : -1

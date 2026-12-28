@@ -6,7 +6,7 @@ import { api, type StrategyDetail, type StrategyParamDef, type CompositeChildInf
 import { QK } from '@/lib/queryKeys'
 import { selectableStrategies, strategyOptionLabel } from '@/lib/strategyLibrary'
 import { toPercentages, normalizeWeights } from '@/lib/weights'
-import { groupParams, visibleParams } from '@/lib/strategyParams'
+import { changeUnitHint, groupParams, visibleParams } from '@/lib/strategyParams'
 import { toast } from '@/components/Toast'
 import { BUILTIN_COLUMNS } from '@/lib/watchlist-columns'
 import { color } from '@/lib/colors'
@@ -248,22 +248,25 @@ const ParamField = memo(function ParamField({ def, value, onChange, onApplyValue
     )
   }
 
-
+  const unitHint = changeUnitHint(def, value)
   return (
     <div className="flex items-center gap-2">
       <span className={PARAM_LABEL_CLS} title={def.label}>{def.label}</span>
-      <input
-        type="number"
-        value={value ?? def.default}
-        onChange={e => onChange(def.id, e.target.value === '' ? def.default : Number(e.target.value))}
-        step={def.step ?? 0.1}
-        min={def.min}
-        max={def.max}
-        className={`${FIELD_INPUT_CLS} w-24 px-2 text-center`}
-      />
-      {def.min != null && def.max != null && (
-        <span className="whitespace-nowrap text-[10px] text-muted/60">{def.min}~{def.max}</span>
-      )}
+      <div className={unitHint ? 'flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5' : 'contents'}>
+        <input
+          type="number"
+          value={value ?? def.default}
+          onChange={e => onChange(def.id, e.target.value === '' ? def.default : Number(e.target.value))}
+          step={def.step ?? 0.1}
+          min={def.min}
+          max={def.max}
+          className={`${FIELD_INPUT_CLS} w-24 px-2 text-center`}
+        />
+        {unitHint && <span className="text-[11px] text-secondary">{unitHint}</span>}
+        {def.min != null && def.max != null && (
+          <span className="whitespace-nowrap text-[10px] text-muted/60">{def.min}~{def.max}</span>
+        )}
+      </div>
     </div>
   )
 })

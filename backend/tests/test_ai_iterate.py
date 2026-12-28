@@ -85,6 +85,19 @@ def test_rewrite_multiline_assign():
     assert "STRATEGY_META" not in out
 
 
+@pytest.mark.parametrize("suffix", ["\n", "  # 保留注释\r\n"])
+def test_rewrite_preserves_line_after_inline_chinese_label(suffix):
+    meta = {"id": "ai_old", "params": [
+        {"id": "change_pct_min", "label": "涨幅下限（小数，0.03 表示 3%）", "default": 0.03},
+    ]}
+    body = 'def filter(df, params):\n    return pl.col("change_pct") >= params["change_pct_min"]\n'
+    code = f"import polars as pl\nMETA = {meta!r}{suffix}{body}"
+    out = _rewrite_meta_id(code, "ai_new", meta)
+    assert out.endswith(suffix + body)
+    assert _meta_id_of(out) == "ai_new"
+    assert RealGen().validate_code(out)["valid"]
+
+
 def test_rewrite_normalize_variable_name():
     code = V1_CODE.replace("META = {", "STRATEGY_META = {")
     out = _rewrite_meta_id(code, "ai_x", META)

@@ -1,23 +1,41 @@
-/** RunningHub 赞助商折扣文案 — 数据驱动，不在代码里写死折数。
+/** 赞助商链接与 RunningHub 折扣文案。模型列表只展示服务商本次返回的数据。
  *
  * /api/settings/ai/sponsor-models 返回每个模型的 discountRate
  * (1 = 原价, 0.3 = 3 折, 0.6 = 6 折)。这里按模型族聚合出真实折扣区间：
  * DeepSeek 各档模型折扣不同时显示 "3-6折"，相同时显示 "6折"。
- * 数据取不到时返回 null，调用方回退到不含具体数字的文案。
+ * 首次获取目录前，助手和预设共用一份已核对的参考定价，不主动联网。
  *
- * 60s TTL + 单飞：设置页与助手抽屉共用同一份，不重复打上游。
+ * 60s TTL + 单飞：只在用户主动查询后缓存，不重复打上游。
  */
-import { useEffect, useState } from 'react'
+import { useSyncExternalStore } from 'react'
 import { api, type SponsorModelItem } from '@/lib/api'
+
+export const MODELFLARE_PROMO_URL = 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC'
+
+const RUNNINGHUB_BASE = 'https://www.runninghub.ai/zh-cn/call-api'
+const REFERRAL = '?source=github&inviteCode=edt5wh7c'
+export const RUNNINGHUB_API_URL = RUNNINGHUB_BASE + REFERRAL
+export const RUNNINGHUB_MODELS_URL = `${RUNNINGHUB_BASE}/llm/models${REFERRAL}`
+export const RUNNINGHUB_MEDIA_URL = `${RUNNINGHUB_BASE}/search-api/standard-model${REFERRAL}`
+
+// 赞助物料中的视频报价仅适用于 720p 在线工具，独立于对话模型的分时折扣。
+export const RUNNINGHUB_PROMO = {
+  catalog: '400+ 主流模型、8,000+ 版本',
+  videoTool: 'Seedance 2.6 720p 在线工具',
+  videoPrice: '0.15 元/秒',
+  image: 'Seedream 5.5 文生图最高 4K',
+} as const
 
 const TTL_MS = 60_000
 
-/** 上游定价接口不可用时的兜底文案 (唯一来源, 其他地方不得再写死折数) */
-export const DEEPSEEK_FALLBACK_RANGE = '3-6折'
-export const MAX_DISCOUNT_FALLBACK_PCT = 80
-
 let cache: { at: number; items: SponsorModelItem[] } | null = null
 let inflight: Promise<SponsorModelItem[]> | null = null
+const listeners = new Set<() => void>()
+
+function subscribe(listener: () => void) {
+  listeners.add(listener)
+  return () => { listeners.delete(listener) }
+}
 
 /** 拉取模型定价 (带 TTL 缓存与并发合并)。失败直接抛出，由调用方决定回退。 */
 export function loadSponsorModelItems(): Promise<SponsorModelItem[]> {
@@ -27,6 +45,7 @@ export function loadSponsorModelItems(): Promise<SponsorModelItem[]> {
     .then(data => {
       const items = data.items ?? data.models.map(id => ({ id }))
       cache = { at: Date.now(), items }
+      listeners.forEach(listener => listener())
       return items
     })
     .finally(() => { inflight = null })
@@ -39,23 +58,31 @@ export function resetSponsorModelCache(): void {
   inflight = null
 }
 
-/** React hook: 模型定价列表。缓存命中时同步返回, 否则加载后更新; 失败返回 null。 */
-export function useSponsorModelItems(): SponsorModelItem[] | null {
-  const [items, setItems] = useState<SponsorModelItem[] | null>(cache?.items ?? null)
-  useEffect(() => {
-    let alive = true
-    loadSponsorModelItems()
-      .then(v => { if (alive) setItems(v) })
-      .catch(() => { /* 取不到定价时由调用方回退为不含数字的文案 */ })
-    return () => { alive = false }
-  }, [])
-  return items
+const fold = (rate: number) => Math.round(rate * 100) / 10
+
+// 2026-12-23 核对自 https://llm.runninghub.ai/v1/models 的 pricing.timePricing.timeBands。
+// 只用于首次展示。用户查过目录后，以最新成功响应为准，型号缺失时不补价格。
+const flashReference = {
+  id: 'deepseek/deepseek-v4.1-flash',
+  offpeak_discount_rate: 0.3,
+  busy_discount_rate: 0.6,
+}
+
+function flashOffer(): string | null {
+  const model = cache ? cache.items.find(item => item.id === flashReference.id) : flashReference
+  const off = model?.offpeak_discount_rate
+  const busy = model?.busy_discount_rate
+  if (off == null || busy == null || !(off > 0 && off < 1 && busy > 0 && busy < 1)) return null
+  return `DeepSeek V4.1 Flash 闲时 ${fold(off)} 折，忙时 ${fold(busy)} 折`
+}
+
+export function useDeepSeekFlashOffer() {
+  return useSyncExternalStore(subscribe, flashOffer)
 }
 
 /** 折扣率 → 中文折数: 0.6 → "6折", 0.35 → "3.5折", 0.3 → "3折" */
 export function fmtFold(rate: number): string {
-  const fold = Math.round(rate * 100) / 10
-  return `${Number.isInteger(fold) ? fold : fold.toFixed(1)}折`
+  return `${fold(rate)}折`
 }
 
 /** 模型族折扣区间: 0.3/0.6 → "3-6折"; 单一 0.6 → "6折"; 无折扣数据 → null
@@ -76,7 +103,7 @@ export function discountRangeLabel(items: SponsorModelItem[], family = 'deepseek
   const lo = Math.min(...rates)
   const hi = Math.max(...rates)
   if (lo === hi) return fmtFold(lo)
-  return `${Math.round(lo * 100) / 10}-${fmtFold(hi)}`
+  return `${fold(lo)}-${fmtFold(hi)}`
 }
 
 /** 某模型的忙闲时折扣文案: "忙时6折 · 闲时3折"; 无忙闲时定价 → null */

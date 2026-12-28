@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from app.factors.registry import (
     factor_warmup_bars,
     get_factor,
     register_factor,
+    unregister_factor,
 )
 
 logger = logging.getLogger(__name__)
@@ -168,6 +170,38 @@ def load_runtime_registry(data_dir: Path) -> list[str]:
 
     ensure_synced(data_dir)
     return load_into_registry(data_dir)
+
+
+def reload_runtime_registry(data_dir: Path) -> list[str]:
+    """配置备份恢复等盘上更新后刷新扩展因子与动态自定义/复合因子注册表。
+
+    支持同名同版本覆盖导入: 先注销将被重装的动态因子 (保留旧快照供失败回滚),
+    再按依赖拓扑多轮注册, 避免 register_factor 因版本未升而静默保留旧定义。
+    """
+    from app.factors import materialize_cache
+    from app.factors.ext_factors import ensure_synced, invalidate_ext_caches
+
+    invalidate_ext_caches(data_dir, keep_strategy_cache=True)
+    ensure_synced(data_dir)
+    disk_defs = list(load_all(data_dir))
+    previous: dict[str, FactorSpec] = {}
+    for definition in disk_defs:
+        fid = str(definition.get("id") or "")
+        if not fid or not (CUSTOM_ID_PATTERN.match(fid) or COMPOSITE_ID_PATTERN.match(fid)):
+            continue
+        existing = get_factor(fid)
+        if existing is not None:
+            previous[fid] = existing
+            unregister_factor(fid)
+
+    loaded = load_into_registry(data_dir)
+    loaded_set = set(loaded)
+    for fid, old_spec in previous.items():
+        if fid not in loaded_set and get_factor(fid) is None:
+            with suppress(ValueError):
+                register_factor(old_spec)
+    materialize_cache.invalidate()
+    return loaded
 
 
 def load_into_registry(data_dir: Path) -> list[str]:

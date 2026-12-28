@@ -80,20 +80,39 @@ class ChartOutput(ChartModel):
     hidden: bool = False
 
 
+class ChartExternalField(ChartModel):
+    alias: str = Identifier
+    config_id: str = Field(pattern=r"^[A-Za-z0-9_]+$", max_length=128)
+    field: str = Field(min_length=1, max_length=256, pattern=r"^[^\x00]+$")
+
+    @property
+    def column(self) -> str:
+        # 别名只在一个指标内有效。同批计算不同指标时，按来源共享输入列。
+        return f"__ext_{self.config_id}.{self.field}"
+
+
 class ChartIndicator(ChartModel):
     id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")
     name: str = Field(min_length=1, max_length=40)
     pane: Literal["main", "sub"] = "sub"
     format: Literal["price", "number", "percent", "volume"] = "number"
     precision: int = Field(default=2, ge=0, le=6)
+    invert_scale: bool = False
     reset_daily: bool = False
     syntax: Literal["expression", "tdx"] = "expression"
     source: str = Field(default="", max_length=40000)
     parameters: list[ChartParameter] = Field(default_factory=list, max_length=8)
+    external_fields: list[ChartExternalField] = Field(default_factory=list, max_length=8)
     outputs: list[ChartOutput] = Field(default_factory=list, max_length=6)
 
     @model_validator(mode="after")
     def unique_names(self):
+        if self.pane == "main" and self.invert_scale:
+            raise ValueError("反转纵轴仅适用于独立副图")
+        external = {f.alias.upper() for f in self.external_fields}
+        occupied = {p.name.upper() for p in self.parameters} | {o.key.upper() for o in self.outputs}
+        if len(external) != len(self.external_fields) or external & (occupied | ALIASES.keys()):
+            raise ValueError("扩展字段变量不能重复或与行情、函数、参数、输出变量重名")
         if self.syntax == "tdx":
             names = [p.name.upper() for p in self.parameters]
             if len(set(names)) != len(names):
@@ -176,6 +195,7 @@ def _compile(serialized: str) -> tuple[tuple[CompiledFormula | Program, ...], in
         program = compile_source(
             definition.source,
             tuple((p.name.upper(), float(p.value)) for p in definition.parameters),
+            tuple((f.alias.upper(), f.column) for f in definition.external_fields),
         )
         return (program,), program.warmup, program.dependencies
     constants = {
@@ -185,6 +205,10 @@ def _compile(serialized: str) -> tuple[tuple[CompiledFormula | Program, ...], in
     }
     aliases = {**ALIASES, **{p.name: p.name for p in definition.parameters}}
     inputs = set(BASE_COLUMNS)
+    for field in definition.external_fields:
+        inputs.add(field.column)
+        for name in (field.alias, field.alias.upper(), field.alias.lower()):
+            aliases[name] = field.column
     warmups: dict[str, int] = {name: 1 for name in inputs}
     roots = {name: {name} for name in inputs}
     result = []
@@ -222,7 +246,11 @@ def _compile(serialized: str) -> tuple[tuple[CompiledFormula | Program, ...], in
 
 
 def compile_indicator(definition: ChartIndicator):
-    return _compile(definition.model_dump_json())
+    compiled = _compile(definition.model_dump_json())
+    for field in definition.external_fields:
+        if field.column not in compiled[2]:
+            raise ValueError(f"请在公式中使用扩展字段变量 {field.alias}，或移除该引用")
+    return compiled
 
 
 def evaluate_frame(
@@ -238,6 +266,9 @@ def evaluate_frame(
         if name not in frame.columns or frame[name].null_count() == frame.height
     ]
     if missing:
+        for field in definition.external_fields:
+            if field.column in missing:
+                raise ValueError(f"扩展字段 {field.alias}（{field.field}）在当前区间没有有效数据")
         raise ValueError("当前行情缺少字段：" + "、".join(sorted(missing)))
     work = frame
     if definition.reset_daily and timeframe == "minute":

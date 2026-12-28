@@ -127,6 +127,21 @@ async def test_auto_approve_skips_confirm_and_executes(monkeypatch: pytest.Monke
     assert any(e.get("type") == "tool_result" and e.get("ok") for e in events)
 
 
+@pytest.mark.parametrize("name", ["get_lots", "get_watchlist", "list_signals", "list_ext_tables", "query_ext_table"])
+async def test_private_reads_need_consent_even_when_actions_auto_approved(monkeypatch, name):
+    monkeypatch.setattr(assistant_actions, "auto_approve_enabled", lambda: True)
+    monkeypatch.setattr(assistant_actions.registry, "timeout_s", 0.02)
+
+    async def never(*args):
+        pytest.fail("未经确认不应读取私人数据")
+
+    calls = [{"id": "c1", "name": name, "arguments": "{}"}]
+    events = await _drive_chat(monkeypatch, calls, never)
+    [confirm] = [e for e in events if e["type"] == "action_confirm"]
+    assert "AI 服务" in confirm["risk"]
+    assert any(e["type"] == "tool_result" and not e["ok"] for e in events)
+
+
 # ── create_strategy: 复用保存校验 ─────────────────────────────
 
 def _valid_strategy_code(sid: str = "ai_test") -> str:
@@ -439,3 +454,26 @@ def test_show_guide_call_is_not_marked_as_action() -> None:
         "create_strategy", {"show_guide": True}, {"guide": "...", "next": "..."},
     )
     assert "action_ok" not in out
+
+
+@pytest.mark.parametrize("message", [
+    "request to https://test.invalid/?api_key=private-value",
+    "Authorization: Bearer private-value",
+    "token=private-value",
+    "error /Users/private-value/test",
+])
+def test_provider_errors_do_not_echo_request_details(message: str) -> None:
+    event = chat_service._classify_exception(ValueError(message))
+    assert "private-value" not in str(event)
+    assert "已隐藏" in str(event)
+
+
+async def test_assistant_does_not_relay_credentials_from_core_tools(monkeypatch, tmp_path):
+    def fail(**kwargs):
+        raise RuntimeError("https://example.invalid/?key=private-value")
+
+    monkeypatch.setattr(assistant_tools.tool_catalog, "list_factors", fail)
+    ctx = assistant_tools.ToolContext.build(data_dir=tmp_path)
+    result = await assistant_tools.execute_assistant_tool("list_factors", {}, ctx)
+    assert not result["ok"] and "private-value" not in str(result)
+    assert "已隐藏" in result["error"]

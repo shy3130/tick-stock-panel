@@ -1,6 +1,6 @@
 /** RunningHub 折扣文案: 从模型定价动态聚合成区间, 不再写死折数。 */
 import { expect, it } from 'vitest'
-import { DEEPSEEK_FALLBACK_RANGE, bandDiscountLabel, discountRangeLabel, fmtFold, maxDiscountPct } from './sponsor-discount'
+import { bandDiscountLabel, discountRangeLabel, fmtFold, maxDiscountPct } from './sponsor-discount'
 import type { SponsorModelItem } from './api'
 
 const item = (id: string, discount_rate?: number): SponsorModelItem => ({ id, discount_rate })
@@ -45,10 +45,6 @@ it('全站最大优惠取最低折扣', () => {
   const items = [item('a', 0.6), item('b', 0.2), item('c', 1)]
   expect(maxDiscountPct(items)).toBe(80)
   expect(maxDiscountPct([])).toBeNull()
-})
-
-it('兜底区间集中在模块常量, 供取数失败时使用', () => {
-  expect(DEEPSEEK_FALLBACK_RANGE).toBe('3-6折')
 })
 
 // ── 忙闲时定价 ──────────────────────────────────────────────

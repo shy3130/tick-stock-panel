@@ -142,7 +142,7 @@ anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) els
 
 ## minute_filter 分钟策略
 
-分钟条件使用独立入口，当前仅支持 A 股。输入是当日分钟 K 窗口，列为
+分钟条件使用独立入口。工作台回测支持 A 股和 ETF。ETF 分钟回测声明 `asset_types = ["etf"]`，函数返回入场信号，回测页控制 T+0 定时离场、止盈止损、限价、排队和仓位。选策略信号限价时入场行提供未复权 `limit_price` 或 `sell_limit_price`，精确到 0.001 元。输入是当日分钟 K 窗口，列为
 `symbol/datetime/open/high/low/close/volume/amount`，按 `symbol/datetime` 排序。
 datetime 是北京时间墙钟，volume 为手，amount 为元，价格沿用仓库的复权口径。
 
@@ -175,6 +175,8 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 通用：`symbol`, `date`, `name`
 
+日线涨跌幅 change_pct 为小数（0.04 表示 4%），换手率 turnover_rate 为百分点（5 表示 5%）。change_pct_min/max 建议声明 `"unit": "ratio"`，步长 0.01，标签可写「涨幅下限（小数，0.03 表示 3%）」，用参数直接比较。若沿用百分数输入（4 代表 4%），只把参数除以 100 一次。切勿按数值大小猜测单位。
+
 价格：`open`, `high`, `low`, `close`, `raw_close`, `raw_high`, `raw_low`, `prev_close`, `change_pct`, `change_amount`, `amount`, `amplitude`
 
 均线：`ma5`, `ma10`, `ma20`, `ma30`, `ma60`, `ema5`, `ema10`, `ema20`, `ema30`, `ema60`
@@ -185,7 +187,7 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 动量与波动：`momentum_5d`, `momentum_10d`, `momentum_20d`, `momentum_30d`, `momentum_60d`, `annual_vol_20d`, `high_60d`, `low_60d`
 
-虚拟评分：`ma20_bias = close / ma20 - 1`（仅内存计算）。
+虚拟评分：`ma20_bias = close / ma20 - 1` 仅在内存计算。评分可直接用 `ma20_bias`，日线筛选建议用 `pl.col("close") / pl.col("ma20") - 1`，排除均线为空或非正的行。
 
 涨跌停：`consecutive_limit_ups`, `consecutive_limit_downs`
 

@@ -150,7 +150,7 @@ def test_manual_minute_range_persists_only_selected_dates_as_batches_arrive(mark
         with pytest.raises(ProviderRequestError, match="下一批分钟取数失败"):
             run()
     else:
-        assert run() == 4
+        assert run() == 3  # 两批共 3 根，已有其他标的不重复累计
 
     assert repo.get_minute(SYM, DAY)["close"].to_list() == [5.25, 5.25]
     assert repo.get_minute("000001.SZ", DAY)["close"].to_list() == [5.0]
@@ -196,7 +196,7 @@ def test_day_reload_updates_only_valid_returned_minutes_and_preserves_local_valu
 
     assert reload() == {
         "minute_rows": 2, "minute_added": 1, "minute_updated": 1,
-        "minute_received": 3, "minute_missing": 236,
+        "minute_received": 3, "minute_missing": 236, "minute_rejected": 6,
     }
     path = folder / f"date={DAY}" / "part.parquet"
     result = pl.read_parquet(path)

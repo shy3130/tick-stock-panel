@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import math
 import threading
 from collections import OrderedDict
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
 from time import perf_counter
 from typing import Literal
 
@@ -19,6 +22,7 @@ from app.factors.dsl import BASE_COLUMNS
 from app.indicators.chart import (
     MAX_ACTIVE,
     MAX_DEFINITIONS,
+    ChartExternalField,
     ChartIndicator,
     ChartLibrary,
     ChartModel,
@@ -33,7 +37,9 @@ from app.indicators.chart_presets import (
     migrate_library,
 )
 from app.services import preferences
+from app.services.ext_data import ExtConfig, ExtConfigStore
 
+logger = logging.getLogger(__name__)
 _CACHE: OrderedDict[str, tuple[pl.DataFrame, dict, int]] = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 _CACHE_POINTS = 300_000
@@ -217,6 +223,70 @@ def clear_cache():
     with _CACHE_LOCK:
         _CACHE.clear()
         _HISTORY_CACHE.clear()
+    _external_partition.cache_clear()
+
+
+@lru_cache(maxsize=512)
+def _external_partition(
+    path: Path,
+    day: str,
+    field: str,
+    date_field: str | None,
+    market_level: bool,
+    version: tuple[int, int],
+) -> pl.DataFrame:
+    # 只读需要的列。按字段、分区版本缓存，切股可复用；历史补录仅重读变动的分区。
+    columns = {field}
+    if date_field:
+        columns.add(date_field)
+    if not market_level:
+        columns.add("symbol")
+    data = pl.read_parquet(path, columns=sorted(columns), glob=False, hive_partitioning=False)
+    if date_field:
+        business_day = data[date_field].cast(pl.String).str.slice(0, 10)
+        data = data.filter(business_day == day)
+    value = data[field].cast(pl.Float64, strict=False).alias("value")
+    # 写入端按标的、盘次时间升序落盘。末个有效值适用于多盘和单行补录。
+    if market_level:
+        return value.filter(value.is_finite()).tail(1).to_frame()
+    return (
+        pl.DataFrame([data["symbol"], value])
+        .filter(pl.col("value").is_finite())
+        .unique("symbol", keep="last")
+    )
+
+
+def _external_series(
+    data_dir: Path, config: ExtConfig | None, source: ChartExternalField, symbol: str, days: list[str]
+) -> pl.Series:
+    if not config or config.id != source.config_id or config.mode != "timeseries":
+        raise ValueError(f"找不到时序扩展表 {source.config_id}，请重新选择")
+    if not any(f.name == source.field and f.dtype in {"float", "int"} for f in config.fields):
+        raise ValueError(f"扩展表「{config.label}」缺少数值字段「{source.field}」")
+    mapping = config.pull.field_map if config.pull else {}
+    date_field = mapping.get("date") or next(
+        (f.name for f in config.fields if f.name in {"日期", "date", "data_date", "trade_date"}), None
+    )
+    root = data_dir / "ext_data" / config.id / "timeseries"
+    values: list[float | None] = []
+    for day in days:
+        path = root / f"date={day}" / "part.parquet"
+        try:
+            stat = path.stat()
+            data = _external_partition(
+                path, day, source.field, date_field, config.market_level,
+                (stat.st_mtime_ns, stat.st_size),
+            )
+            if not config.market_level:
+                data = data.filter(pl.col("symbol") == symbol)
+            values.append(data.item(0, "value") if data.height else None)
+        except FileNotFoundError:
+            values.append(None)
+        except (OSError, pl.exceptions.PolarsError) as exc:
+            logger.warning("跳过图表扩展分区 %s %s: %s", config.id, day, type(exc).__name__)
+            values.append(None)
+    return pl.Series(source.column, values, dtype=pl.Float64)
+
 
 
 def _warmup(
@@ -316,16 +386,23 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
     valid = []
     count = 0
     dependencies: set[str] = set()
+    external: dict[str, ChartExternalField] = {}
     for definition in request.definitions:
         try:
             _, warmup, required = compile_indicator(definition)
+            if definition.external_fields:
+                if request.timeframe != "daily" or request.period_code not in (None, 5):
+                    raise ValueError("扩展字段仅支持日 K")
+                if repo is None:
+                    raise ValueError("未连接扩展数据")
+                external.update({field.column: field for field in definition.external_fields})
             valid.append(definition)
             dependencies.update(required)
             if not (definition.reset_daily and request.timeframe == "minute"):
                 count = max(count, warmup)
         except ValueError as exc:
             errors.append({"id": definition.id, "name": definition.name, "message": str(exc)})
-    history = _warmup(repo, request, source[0]["time"], count, dependencies)
+    history = _warmup(repo, request, source[0]["time"], count, dependencies - external.keys())
     history = (
         sorted({r["time"]: r for r in history}.values(), key=lambda r: r["time"])[-count:]
         if count
@@ -350,6 +427,29 @@ def evaluate(request: EvaluateRequest, repo=None) -> dict:
         .alias(column)
         for column in ("volume", "amount")
     )
+    if external:
+        data_dir = repo.store.data_dir
+        store = ExtConfigStore(data_dir)
+        configs = {key: store.get(key) for key in {field.config_id for field in external.values()}}
+        days = frame["date"].to_list()
+        failures = {}
+        inputs = []
+        for column, field in external.items():
+            try:
+                inputs.append(_external_series(data_dir, configs[field.config_id], field, request.symbol, days))
+            except (ValueError, OSError) as exc:
+                failures[column] = str(exc) if isinstance(exc, ValueError) else "无法读取扩展数据"
+        if failures:
+            # 一个来源失效只影响使用它的指标，行情公式和其他表继续计算。
+            available = []
+            for definition in valid:
+                missing = [failures[f.column] for f in definition.external_fields if f.column in failures]
+                if missing:
+                    errors.append({"id": definition.id, "name": definition.name, "message": "；".join(missing)})
+                else:
+                    available.append(definition)
+            valid = available
+        frame = frame.with_columns(inputs)
     key = hashlib.sha256(
         (
             request.symbol

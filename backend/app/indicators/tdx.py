@@ -628,6 +628,9 @@ def evaluate(
     period_code: int | None = None,
 ):
     worker = Evaluator(frame, timeframe, parameters, precision, period_code=period_code)
+    for alias, column in program.external_fields:
+        if column in program.dependencies:
+            worker.env[alias] = frame[column].cast(pl.Float64).to_numpy()
     outputs = []
     drawings = []
     with np.errstate(all="ignore"):

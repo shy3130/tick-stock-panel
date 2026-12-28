@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { StrategyParamDef } from '@/lib/api'
-import { groupParams, isParamVisible, paramDisplayLabel, visibleParams } from '@/lib/strategyParams'
+import { changeUnitHint, groupParams, isParamVisible, paramDisplayLabel, visibleParams } from '@/lib/strategyParams'
 
 const p = (id: string, extra: Partial<StrategyParamDef> = {}): StrategyParamDef => ({
   id,
@@ -8,6 +8,25 @@ const p = (id: string, extra: Partial<StrategyParamDef> = {}): StrategyParamDef 
   type: 'float',
   default: 0,
   ...extra,
+})
+
+it('区分涨跌幅小数和显式百分数输入', () => {
+  expect(changeUnitHint(p('change_pct_min'), 1)).toContain('核对单位')
+  expect(changeUnitHint(p('change_pct_max'), 0.04)).toContain('0.04')
+  expect(changeUnitHint(p('min_change', { label: '最低涨幅%' }), 4)).toContain('输入 4 表示 4%')
+  expect(changeUnitHint(p('volume'), 4)).toBe('')
+})
+
+it('区分小数单位、百分比例子和显示精度', () => {
+  for (const example of ['3%', '3％', '百分之三']) {
+    const def = p('change_pct_min', { label: `涨幅下限（小数，0.03 表示 ${example}）` })
+    expect(changeUnitHint(def, 0.03)).toBe('输入 0.04 表示 4%')
+    expect(changeUnitHint(def, 3)).toContain('核对单位')
+  }
+  const pct = p('change_pct_max', { label: '涨幅（保留两位小数，单位为%）' })
+  expect(changeUnitHint(pct, 0.5)).toBe('输入 4 表示 4%')
+  expect(changeUnitHint({ ...pct, unit: 'ratio' }, 0.04)).toBe('输入 0.04 表示 4%')
+  expect(changeUnitHint({ ...pct, unit: 'percent', label: '涨幅（小数示例）' }, 4)).toBe('输入 4 表示 4%')
 })
 
 describe('isParamVisible', () => {

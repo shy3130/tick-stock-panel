@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core'
+import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
 import { Reorder, useDragControls } from 'framer-motion'
-import { Archive, ArchiveRestore, ArrowDown, ArrowUp, FolderPlus, GripVertical, Layers, Loader2, Plus, Search, Trash2, X } from 'lucide-react'
+import { Archive, ArchiveRestore, ArrowDown, ArrowUp, ChevronDown, FolderOpen, GripVertical, Layers, ListOrdered, Loader2, Plus, Search, Settings2, Trash2, X } from 'lucide-react'
 import { Modal } from '@/components/Modal'
 import { toast } from '@/components/Toast'
 import { api, type StrategyDetail, type StrategyPoolGroup } from '@/lib/api'
@@ -9,17 +12,22 @@ import { storage } from '@/lib/storage'
 import type { StrategyPool } from '@/lib/useStrategyPool'
 import './StrategyPoolDialog.css'
 
+interface EmptyGroupDisplay {
+  visible: ReadonlySet<string>
+  onChange: (id: string, visible: boolean) => void
+}
+
 interface Props {
   pool: StrategyPool
+  emptyGroups: EmptyGroupDisplay
   /** 新加入池的策略 ID (勾选/批量加入时回调, 页面决定是否立即扫描) */
   onAdded?: (ids: string[]) => void
   onClose: () => void
 }
 
-const SOURCE_LABEL: Record<string, string> = { custom: '自定义', ai: 'AI', composite: '叠加' }
-const SOURCE_CLS: Record<string, string> = { custom: 'border-amber-400/25 text-amber-500', ai: 'border-purple-500/25 text-purple-400', composite: 'border-teal-500/25 text-teal-500' }
-const BUTTON = 'inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-btn border border-border px-2.5 text-xs text-secondary transition-colors hover:bg-elevated hover:text-foreground disabled:cursor-not-allowed disabled:opacity-40'
-const SELECT_CLS = 'h-7 rounded border border-border bg-base px-1 text-[10px] text-secondary focus:border-accent focus:outline-none disabled:opacity-40'
+const SOURCE_LABEL: Record<string, string> = { ai: 'AI', composite: '叠加' }
+const SOURCE_CLS: Record<string, string> = { ai: 'border-purple-500/25 text-purple-400', composite: 'border-teal-500/25 text-teal-500' }
+const SELECT_CLS = 'h-9 min-w-0 rounded-btn border border-border bg-base px-2 text-xs text-secondary focus:border-accent focus:outline-none'
 type SourceTab = 'all' | 'custom' | 'ai' | 'composite'
 const TABS: { id: SourceTab; label: string }[] = [{ id: 'all', label: '全部' }, { id: 'custom', label: '自定义' }, { id: 'ai', label: 'AI' }, { id: 'composite', label: '叠加' }]
 
@@ -46,38 +54,40 @@ function fmtTime(iso: string | null | undefined): string {
 
 // ── 已选策略行 (纯顺序管理: 拖拽/上下移/移出; 分组与归档在左侧库管理) ──
 
-function SelectedRow({ id, label, strategy, addedAt, groupName, index, count, disabled, resolved, onMove, onRemove }: {
+function SelectedRow({ id, label, strategy, addedAt, groupName, index, count, disabled, resolved, onMove, onRemove, onLocate }: {
   id: string; label: string; strategy?: StrategyDetail; addedAt: string; groupName?: string
   index: number; count: number; disabled: boolean; resolved: boolean
-  onMove: (from: number, offset: number) => void; onRemove: (id: string) => void
+  onLocate?: (id: string) => void; onMove: (from: number, offset: number) => void; onRemove: (id: string) => void
 }) {
   const controls = useDragControls()
   const valid = strategy && !strategy.research_only
-  return <Reorder.Item value={id} dragListener={false} dragControls={controls} data-strategy-id={id}
-    className={cn('flex items-center gap-1.5 rounded-btn px-2 py-2', valid || !resolved ? 'hover:bg-elevated/60' : 'bg-danger/5')}
+  return <Reorder.Item value={id} dragListener={false} dragControls={controls} data-strategy-id={id} tabIndex={-1}
+    className={cn('flex items-center gap-1 rounded-btn px-1.5 py-2 focus:bg-accent/10 focus:outline-none', valid || !resolved ? 'hover:bg-elevated/60' : 'bg-danger/5')}
     whileDrag={{ zIndex: 1, boxShadow: '0 4px 12px rgba(0,0,0,.2)' }}>
-    <span onPointerDown={event => { if (!disabled) controls.start(event) }} title="拖动排序，也可使用右侧上下移动按钮" className="inline-flex h-8 w-5 shrink-0 touch-none select-none cursor-grab items-center justify-center text-muted active:cursor-grabbing"><GripVertical className="h-4 w-4" /></span>
-    <span className="w-4 shrink-0 text-center text-[10px] tabular-nums text-muted">{index + 1}</span>
+    {!onLocate && <span onPointerDown={event => { if (!disabled) controls.start(event) }} title="拖动排序，也可使用右侧上下移动按钮" className="inline-flex h-8 w-5 shrink-0 touch-none select-none cursor-grab items-center justify-center text-muted active:cursor-grabbing"><GripVertical className="h-4 w-4" /></span>}
+    <span className="w-5 shrink-0 text-center text-[11px] tabular-nums text-muted">{index + 1}</span>
     <div className="min-w-0 flex-1">
-      <div className="flex items-center gap-1.5">
-        <p className="truncate text-xs font-medium text-foreground" title={label}>{label}</p>
-        {groupName && <span className="max-w-20 shrink-0 truncate rounded border border-border px-1 text-[9px] text-muted" title={`分组：${groupName}`}>{groupName}</span>}
+      <p className="truncate text-[13px] font-medium text-foreground" title={label}>{label}</p>
+      <div className="mt-0.5 flex items-center gap-1.5 text-[11px] leading-4 text-muted">
+        {groupName && <span className="max-w-[55%] shrink-0 truncate text-secondary" title={groupName}>{groupName}</span>}
+        <span className="truncate" title={`${id}${addedAt ? ` · 加入于 ${addedAt}` : ''}`}>{id}</span>
       </div>
-      <p className="mt-0.5 truncate text-[10px] leading-4 text-muted" title={`${id}${addedAt ? ` · 加入于 ${addedAt}` : ''}`}>{id}</p>
       {!valid && resolved && <p className="mt-1 text-[10px] text-danger">失效策略 · 已删除或尚未发布</p>}
     </div>
     <div className="flex shrink-0 items-center gap-0.5">
+      {onLocate ? <button type="button" onClick={() => onLocate(id)} className="px-2 py-1 text-xs text-accent">定位</button> : <>
       <button type="button" aria-label={`上移：${label}`} title="上移" disabled={disabled || index === 0} onClick={() => onMove(index, -1)} className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-elevated hover:text-accent disabled:opacity-25"><ArrowUp className="h-3.5 w-3.5" /></button>
       <button type="button" aria-label={`下移：${label}`} title="下移" disabled={disabled || index === count - 1} onClick={() => onMove(index, 1)} className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-elevated hover:text-accent disabled:opacity-25"><ArrowDown className="h-3.5 w-3.5" /></button>
+      </>}
       <button type="button" aria-label={`移出策略池：${label}`} title="移出策略池，不删除策略" disabled={disabled} onClick={() => onRemove(id)} className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-danger/10 hover:text-danger disabled:opacity-25"><X className="h-3.5 w-3.5" /></button>
     </div>
   </Reorder.Item>
 }
 
 /** 档案库行: 恢复回库 (不回池) / 移出记录 */
-function ArchivedRow({ strategy, addedAt, archivedAt, groupName, onRestore, onDiscard }: {
+function ArchivedRow({ strategy, addedAt, archivedAt, groupName, disabled, onRestore, onDiscard }: {
   strategy: StrategyDetail; addedAt: string; archivedAt: string; groupName?: string
-  onRestore: (id: string) => void; onDiscard: (id: string) => void
+  disabled: boolean; onRestore: (id: string) => void; onDiscard: (id: string) => void
 }) {
   return <div className="flex items-center gap-3 rounded-btn px-3 py-2.5 hover:bg-elevated/60">
     <Archive className="h-3.5 w-3.5 shrink-0 text-muted/70" />
@@ -87,15 +97,15 @@ function ArchivedRow({ strategy, addedAt, archivedAt, groupName, onRestore, onDi
         {groupName && <span className="max-w-24 shrink-0 truncate rounded border border-border px-1 text-[9px] text-muted" title={groupName}>{groupName}</span>}
       </div>
       <p className="mt-1 truncate text-[10px] text-muted">
-        归档于 {archivedAt || '—'}{addedAt && ` · 加入于 ${addedAt}`}
+        归档于 {archivedAt || '—'}{addedAt && ` · 加入于 ${addedAt}`} · {strategy.id}
       </p>
     </div>
     <div className="flex shrink-0 items-center gap-1">
-      <button type="button" onClick={() => onRestore(strategy.id)} title="恢复到策略库 (需重新勾选入池)"
+      <button type="button" disabled={disabled} onClick={() => onRestore(strategy.id)} title="恢复到策略库 (需重新勾选入池)"
         className="inline-flex h-7 items-center gap-1 rounded border border-accent/30 px-2 text-[10px] text-accent transition-colors hover:bg-accent/10">
         <ArchiveRestore className="h-3 w-3" />恢复
       </button>
-      <button type="button" aria-label={`移出档案库：${strategy.name}`} onClick={() => onDiscard(strategy.id)}
+      <button type="button" aria-label={`移出档案库：${strategy.name}`} disabled={disabled} onClick={() => onDiscard(strategy.id)}
         title="移出档案库记录 (策略本身不受影响)"
         className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-danger/10 hover:text-danger">
         <X className="h-3.5 w-3.5" />
@@ -104,9 +114,23 @@ function ArchivedRow({ strategy, addedAt, archivedAt, groupName, onRestore, onDi
   </div>
 }
 
+function EmptyGroupCheckbox({ id, name, emptyGroups, disabled, compact }: {
+  id: string; name: string; emptyGroups: EmptyGroupDisplay; disabled: boolean; compact?: boolean
+}) {
+  return <label title="没有已选策略时也在策略页显示此分组"
+    className={cn('inline-flex shrink-0 cursor-pointer items-center gap-1 text-[11px]', compact ? 'h-10 pl-2 pr-[11px]' : 'self-start py-0.5',
+      emptyGroups.visible.has(id) ? 'text-accent' : 'text-secondary')}>
+    {compact ? '显示' : '空组也显示'}
+    <input type="checkbox" aria-label={`在策略页显示空分组：${name}`} disabled={disabled}
+      checked={emptyGroups.visible.has(id)} onChange={event => emptyGroups.onChange(id, event.target.checked)}
+      className="h-3.5 w-3.5 cursor-pointer accent-accent disabled:cursor-not-allowed disabled:opacity-40" />
+  </label>
+}
+
 /** 分组管理弹窗: 新建/重命名/排序/删除 (即时生效; 删除分组不删除组内策略)。 */
-function GroupsManagerModal({ groups, active, onClose, onCreate, onRename, onReorder, onDelete }: {
+function GroupsManagerModal({ groups, emptyGroups, active, onClose, onCreate, onRename, onReorder, onDelete }: {
   groups: StrategyPoolGroup[]; active: boolean; onClose: () => void
+  emptyGroups: EmptyGroupDisplay
   onCreate: (name: string) => Promise<unknown>
   onRename: (groupId: string, name: string) => Promise<unknown>
   onReorder: (orderedIds: string[]) => Promise<unknown>
@@ -130,6 +154,13 @@ function GroupsManagerModal({ groups, active, onClose, onCreate, onRename, onReo
     const trimmed = renameDraft.trim()
     if (!trimmed) return
     void guard(async () => { await onRename(groupId, trimmed); setRenamingId(null) })
+  }
+  const submitDelete = (groupId: string) => {
+    void guard(async () => {
+      await onDelete(groupId)
+      if (emptyGroups.visible.has(groupId)) emptyGroups.onChange(groupId, false)
+      setConfirmDeleteId(null)
+    })
   }
   const move = (index: number, offset: number) => {
     const next = [...groups]
@@ -167,12 +198,15 @@ function GroupsManagerModal({ groups, active, onClose, onCreate, onRename, onReo
             </>
           ) : (
             <>
-              <span className="min-w-0 flex-1 truncate text-xs text-foreground" title={group.name}>{group.name}</span>
+              <div className="flex min-w-0 flex-1 flex-col gap-1">
+                <span className="break-words text-xs font-medium text-foreground">{group.name}</span>
+                <EmptyGroupCheckbox id={group.id} name={group.name} emptyGroups={emptyGroups} disabled={busy} />
+              </div>
               <button type="button" aria-label={`上移分组：${group.name}`} disabled={busy || index === 0} onClick={() => move(index, -1)} title="上移" className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-elevated hover:text-accent disabled:opacity-25"><ArrowUp className="h-3 w-3" /></button>
               <button type="button" aria-label={`下移分组：${group.name}`} disabled={busy || index === groups.length - 1} onClick={() => move(index, 1)} title="下移" className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-elevated hover:text-accent disabled:opacity-25"><ArrowDown className="h-3 w-3" /></button>
               <button type="button" onClick={() => { setRenamingId(group.id); setRenameDraft(group.name) }} title="重命名" className="rounded px-1.5 py-1 text-[11px] text-secondary hover:text-accent">改名</button>
               {confirmDeleteId === group.id ? (
-                <button type="button" disabled={busy} onClick={() => { void guard(async () => { await onDelete(group.id); setConfirmDeleteId(null) }) }}
+                <button type="button" disabled={busy} onClick={() => submitDelete(group.id)}
                   className="rounded border border-danger/40 bg-danger/10 px-1.5 py-1 text-[11px] text-danger disabled:opacity-40">确认删除</button>
               ) : (
                 <button type="button" onClick={() => setConfirmDeleteId(group.id)} title="删除分组 (组内策略保留, 转为未分组)"
@@ -189,7 +223,205 @@ function GroupsManagerModal({ groups, active, onClose, onCreate, onRename, onReo
   </Modal>
 }
 
-export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
+function SearchBox({ label, placeholder, value, onChange }: {
+  label: string; placeholder?: string; value: string; onChange: (value: string) => void
+}) {
+  const input = useRef<HTMLInputElement>(null)
+  return <div className="relative min-w-0">
+    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted" />
+    <input ref={input} aria-label={label} placeholder={placeholder ?? label} value={value}
+      onChange={event => onChange(event.target.value)}
+      className="h-9 w-full rounded-btn border border-border bg-base pl-8 pr-7 text-xs placeholder:text-muted focus:border-accent focus:outline-none" />
+    {value && <button type="button" aria-label={`清除${label}`} onClick={() => { onChange(''); input.current?.focus() }}
+      className="absolute inset-y-0 right-0 grid w-8 place-items-center text-muted hover:text-foreground">
+      <X className="h-3.5 w-3.5" />
+    </button>}
+  </div>
+}
+
+function SortableGroup({ group, disabled, children }: {
+  group: StrategyPoolGroup; disabled: boolean; children: ReactNode
+}) {
+  const { setNodeRef, setActivatorNodeRef, listeners, attributes, transform, transition, isDragging } =
+    useSortable({ id: group.id, disabled })
+  return <div ref={setNodeRef} style={{ transform: CSS.Translate.toString(transform), transition }}
+    className={cn('relative flex min-w-0 items-center rounded-btn', isDragging && 'z-10 bg-elevated shadow-lg ring-1 ring-accent/50')}>
+    <button type="button" ref={setActivatorNodeRef} {...attributes} {...listeners} disabled={disabled}
+      aria-label={`拖动分组排序：${group.name}`} title="拖动调整分组顺序"
+      className="grid h-10 w-6 shrink-0 touch-none cursor-grab place-items-center rounded text-muted hover:bg-elevated hover:text-accent active:cursor-grabbing disabled:cursor-not-allowed disabled:opacity-30">
+      <GripVertical className="h-4 w-4" aria-hidden="true" />
+    </button>
+    {children}
+  </div>
+}
+
+function GroupBrowser({ groups, active, onPick, onManage, onReorder, onDragging, members, poolSet, onToggle, disabled, emptyGroups }: {
+  groups: StrategyPoolGroup[]; active: string; onPick: (id: string) => void; onManage: () => void
+  onReorder: (ids: string[]) => Promise<void>; onDragging: (dragging: boolean) => void
+  emptyGroups?: EmptyGroupDisplay
+  members: Map<string, string[]>; poolSet: Set<string>; onToggle: (ids: string[]) => void; disabled: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const showSearch = groups.length > 7
+  const query = showSearch ? search.trim().toLowerCase() : ''
+  const current = active === 'none' ? '未分组' : groups.find(g => g.id === active)?.name ?? '全部分组'
+  const [pendingOrder, setPendingOrder] = useState<StrategyPoolGroup[] | null>(null)
+  const matches = (pendingOrder ?? groups).filter(g => g.name.toLowerCase().includes(query))
+  const sortDisabled = disabled || !!pendingOrder || !!query || groups.length < 2
+  const sensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
+  )
+  const dropGroup = async ({ active: dragged, over }: DragEndEvent) => {
+    onDragging(false)
+    if (sortDisabled || !over || dragged.id === over.id) return
+    const from = groups.findIndex(group => group.id === dragged.id)
+    const to = groups.findIndex(group => group.id === over.id)
+    if (from < 0 || to < 0) return
+    const next = arrayMove(groups, from, to)
+    setPendingOrder(next)
+    try {
+      await onReorder(next.map(group => group.id))
+    } catch (error) {
+      toast(`分组排序失败：${error instanceof Error ? error.message : '请重试'}`, 'error')
+    } finally {
+      setPendingOrder(null)
+    }
+  }
+  const trigger = useRef<HTMLButtonElement>(null)
+  const activeButton = useRef<HTMLButtonElement>(null)
+  // 搜索选中分组后会恢复完整列表，保持当前分组可见。
+  useEffect(() => {
+    if (!query) activeButton.current?.scrollIntoView?.({ block: 'nearest' })
+  }, [active, query, open])
+  const close = () => {
+    setOpen(false)
+    setSearch('')
+    if (trigger.current?.offsetParent) trigger.current.focus()
+  }
+  const groupRow = (id: string, name: string) => {
+    const ids = members.get(id) ?? []
+    const selected = ids.filter(sid => poolSet.has(sid)).length
+    const checked = ids.length > 0 && selected === ids.length
+    const action = checked ? '移出' : '加入'
+    return <div key={id} role="group" aria-label={`分组：${name}`}
+      className={cn('flex min-w-0 flex-1 items-center rounded-btn', active === id ? 'bg-accent/10 text-accent' : 'text-secondary hover:bg-elevated')}>
+      <button type="button" aria-pressed={active === id} aria-label={`查看分组：${name}`}
+        ref={active === id ? activeButton : undefined} onClick={() => { onPick(id); close() }}
+        className={cn('flex min-h-10 min-w-0 flex-1 items-center justify-between gap-2 py-2 text-left text-[13px]',
+          id === 'all' || id === 'none' ? 'pl-2.5' : 'pl-1')}>
+        <span className={cn('min-w-0 break-words leading-5', active === id && 'font-semibold')}>{name}</span>
+        <span className="shrink-0 text-[11px] tabular-nums" title={`已选 ${selected} 项，共 ${ids.length} 项`}>
+          <span className={cn(selected > 0 && 'text-accent')}>{selected}</span><span className="mx-0.5 text-muted">/</span><span>{ids.length}</span>
+        </span>
+      </button>
+      {emptyGroups && !ids.length && id !== 'all' && id !== 'none'
+        ? <EmptyGroupCheckbox id={id} name={name} emptyGroups={emptyGroups} disabled={disabled} compact />
+        : <label className="grid h-10 w-9 shrink-0 cursor-pointer place-items-center rounded-btn hover:bg-accent/10"
+            title={ids.length ? `${action}当前筛选下的${checked ? selected : ids.length - selected}个策略` : '当前筛选下没有可选策略'}>
+            <input type="checkbox" aria-label={`${name}全选反选`} checked={checked} disabled={disabled || !ids.length}
+              ref={el => { if (el) el.indeterminate = selected > 0 && !checked }}
+              onChange={() => onToggle(ids)} className="h-3.5 w-3.5 cursor-pointer accent-accent disabled:cursor-not-allowed disabled:opacity-40" />
+          </label>}
+    </div>
+  }
+  return <aside aria-label="策略分组" className="strategy-library-groups flex min-h-0 min-w-0 flex-col bg-base/25" data-open={open}>
+    <div className="flex shrink-0 items-center justify-between gap-2 px-3 py-2.5">
+      <h3 className="strategy-library-groups-heading text-[13px] font-semibold">策略分组</h3>
+      <button type="button" ref={trigger} aria-expanded={open} aria-label="切换分组"
+        onClick={() => open ? close() : setOpen(true)}
+        className="strategy-library-picker min-w-0 flex-1 items-center gap-2 rounded-btn border border-border bg-surface px-3 py-2 text-xs font-medium text-accent">
+        <FolderOpen className="h-4 w-4 shrink-0" /><span className="truncate">{current}</span>
+        <ChevronDown className={cn('ml-auto h-4 w-4 shrink-0', open && 'rotate-180')} />
+      </button>
+      <button type="button" onClick={onManage} disabled={disabled || !!pendingOrder}
+        className="inline-flex h-8 shrink-0 items-center gap-1 rounded-btn px-1.5 text-xs text-secondary hover:bg-elevated hover:text-accent disabled:opacity-40">
+        <Settings2 className="h-3.5 w-3.5" />管理分组
+      </button>
+    </div>
+    <div className="strategy-library-group-body min-h-0 flex-1 flex-col">
+      {showSearch && <div className="px-3 pb-2"><SearchBox label="搜索分组" value={search} onChange={setSearch} /></div>}
+      <div className="flex items-center justify-between gap-2 px-4 py-1.5 text-[11px] text-secondary">
+        <span>分组名称</span><span>已选 / 总数<span className="ml-3">全选</span></span>
+      </div>
+      <div role="region" aria-label="分组列表" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
+        {groupRow('all', '全部')}
+        {groupRow('none', '未分组')}
+        {groups.length > 0 && <div className="mx-2 my-1 border-t border-border" />}
+        <DndContext sensors={sensors} collisionDetection={closestCenter} modifiers={[({ transform }) => ({ ...transform, x: 0 })]}
+          onDragStart={() => onDragging(true)} onDragCancel={() => onDragging(false)} onDragEnd={dropGroup}
+          accessibility={{
+            screenReaderInstructions: { draggable: '按空格开始排序，上下键移动，再按空格放下，按 Esc 取消。' },
+            announcements: {
+              onDragStart: () => '开始调整分组顺序。',
+              onDragOver: ({ over }) => over ? `移至第 ${groups.findIndex(g => g.id === over.id) + 1} 位。` : undefined,
+              onDragEnd: () => '结束分组排序。',
+              onDragCancel: () => '已取消排序。',
+            },
+          }}>
+          <SortableContext items={matches} strategy={verticalListSortingStrategy}>
+            {matches.map(group => (
+              <SortableGroup key={group.id} group={group} disabled={sortDisabled}>
+                {groupRow(group.id, group.name)}
+              </SortableGroup>
+            ))}
+          </SortableContext>
+        </DndContext>
+        {query && !matches.length && <p className="py-5 text-center text-xs text-secondary">未找到分组</p>}
+      </div>
+      {groups.length > 1 && <p className="shrink-0 border-t border-border px-3 py-2 text-[11px] text-secondary">
+        {pendingOrder ? '正在保存分组顺序…' : query ? '清除分组搜索后可拖动排序' : '拖动手柄调整分组顺序'}
+      </p>}
+    </div>
+  </aside>
+}
+
+function StrategyRow({ strategy, group, addedAt, groups, checked, disabled, onToggle, onGroup, onArchive }: {
+  strategy: StrategyDetail; group: string | null; addedAt: string; groups: StrategyPoolGroup[]
+  checked: boolean; disabled: boolean; onToggle: () => void; onGroup: (value: string | null) => void; onArchive: () => void
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const { name, source, id, description } = strategy
+  return <div className={cn('strategy-library-strategy-row grid min-w-0 gap-x-3 gap-y-1 px-3 py-2.5 hover:bg-elevated/60', checked && 'bg-accent/5')}>
+    <div className="flex min-w-0 items-start gap-2.5">
+      <label className="flex min-w-0 cursor-pointer items-start gap-2.5">
+        <input type="checkbox" aria-label={`选择策略：${name}`} checked={checked} disabled={disabled}
+          onChange={onToggle} className="mt-[3px] h-3.5 w-3.5 shrink-0 cursor-pointer accent-accent disabled:cursor-not-allowed" />
+        <span className="min-w-0 break-words text-[13px] font-semibold leading-5" title={id}>{name}</span>
+      </label>
+      {source !== 'custom' && <span className={cn('shrink-0 rounded border px-1 text-[10px] leading-[18px]', SOURCE_CLS[source])}>{SOURCE_LABEL[source] ?? source}</span>}
+      <span className="shrink-0 text-[11px] leading-5 text-secondary">{strategy.timeframes?.includes('1m') ? '分钟' : '日线'}</span>
+    </div>
+    <div className="strategy-library-row-actions flex min-w-0 items-center justify-end gap-1.5">
+      <select aria-label={`分组：${name}`} value={group ?? ''} disabled={disabled || groups.length === 0}
+        onChange={event => onGroup(event.target.value || null)}
+        title={groups.length ? groups.find(g => g.id === group)?.name ?? '未分组' : '请先在管理分组中创建分组'}
+        className="h-8 w-36 min-w-0 max-w-full cursor-pointer truncate rounded-btn border border-border bg-surface px-1.5 text-xs text-secondary hover:border-accent/50 disabled:cursor-not-allowed disabled:opacity-50">
+        <option value="">未分组</option>
+        {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+      </select>
+      <button type="button" aria-label={`归档：${name}`} disabled={disabled} onClick={onArchive} title="归档到档案库，可恢复"
+        className="grid h-8 w-8 shrink-0 place-items-center rounded-btn text-muted hover:bg-warning/10 hover:text-warning disabled:opacity-40">
+        <Archive className="h-4 w-4" />
+      </button>
+    </div>
+    <button type="button" aria-expanded={expanded} aria-label={`${expanded ? '收起' : '展开'}详情：${name}`}
+      onClick={() => setExpanded(v => !v)}
+      className="strategy-library-description ml-6 flex min-w-0 items-start gap-1.5 rounded text-left text-xs leading-5 text-secondary hover:text-foreground">
+      <span className="min-w-0 flex-1">
+        {description && <span className={cn('block', expanded ? 'whitespace-pre-line break-words' : 'truncate')}>{description}</span>}
+        {!description && !expanded && <span>查看详情</span>}
+        {expanded && <span className={cn('block break-all text-[11px] text-secondary', description && 'mt-1')}>
+          {id}{addedAt && <span className="ml-2 inline-block">加入于 {addedAt}</span>}
+        </span>}
+      </span>
+      <ChevronDown className={cn('mt-0.5 h-4 w-4 shrink-0 text-muted', expanded && 'rotate-180')} />
+    </button>
+  </div>
+}
+
+export function StrategyPoolDialog({ pool, emptyGroups, onAdded, onClose }: Props) {
   const { pool: poolIds, groups, groupNames, metaMap, archivedIds } = pool
   const [allStrategies, setAllStrategies] = useState<StrategyDetail[]>([])
   const [loading, setLoading] = useState(true)
@@ -199,14 +431,16 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
   const [publishError, setPublishError] = useState('')
   const [publishingId, setPublishingId] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<SourceTab>('all')
-  const [groupFilter, setGroupFilter] = useState<string>('all')
+  const [selectedGroup, setGroupFilter] = useState<string>('all')
+  const groupFilter = selectedGroup === 'none' || groupNames.has(selectedGroup) ? selectedGroup : 'all'
   const [sort, setSort] = useState<LibrarySort>(loadLibrarySort)
   const [search, setSearch] = useState('')
   const [timeframe, setTimeframe] = useState('all')
-  // 左侧视图: 策略库 / 档案库 (桌面与移动共用; 移动端另有 library 切换)
+  // 宽屏常驻已选栏，窄屏通过顶部标签切换到已选栏。
   const [leftPane, setLeftPane] = useState<'library' | 'archive'>('library')
   const [mobilePane, setMobilePane] = useState<'library' | 'selected' | 'archive'>('library')
   const [showGroups, setShowGroups] = useState(false)
+  const [draggingGroup, setDraggingGroup] = useState(false)
   const [clearedPool, setClearedPool] = useState<string[] | null>(null)
 
   const changeSort = (mode: LibrarySort) => {
@@ -229,7 +463,7 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
   const poolSet = useMemo(() => new Set(poolIds), [poolIds])
   const archivedSet = useMemo(() => new Set(archivedIds), [archivedIds])
   const ready = loaded && !loading && !loadError
-  const disabled = !ready || publishingId !== null
+  const disabled = !ready || pool.isLoading || pool.isError || publishingId !== null
 
   // 策略库: 只列未归档的公开策略 (归档的在左侧档案库视图)
   const publicStrategies = useMemo(
@@ -260,13 +494,15 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
     && !archivedSet.has(strategy.id) && matches(strategy) && matchesGroup(strategy, groupFilter))
 
   // 分组数量、勾选状态与批量操作均按当前来源/周期/搜索范围计算。
-  const groupMemberIds = (filter: string): string[] => matchingStrategies
-    .filter(strategy => matchesGroup(strategy, filter))
-    .map(strategy => strategy.id)
-  const groupChipState = (ids: string[]) => {
-    const inPool = ids.filter(id => poolSet.has(id))
-    return { count: ids.length, checked: ids.length > 0 && inPool.length === ids.length, indeterminate: inPool.length > 0 && inPool.length < ids.length }
-  }
+  const members = useMemo(() => {
+    const result = new Map<string, string[]>([['all', matchingStrategies.map(s => s.id)]])
+    for (const strategy of matchingStrategies) {
+      const key = metaMap.get(strategy.id)?.group ?? 'none'
+      if (!result.has(key)) result.set(key, [])
+      result.get(key)!.push(strategy.id)
+    }
+    return result
+  }, [matchingStrategies, metaMap])
   /** 全选/反选: 有未入池的 → 补齐全部; 已全在池中 → 整组移出 */
   const toggleGroupPool = (ids: string[]) => {
     const fresh = ids.filter(id => !poolSet.has(id))
@@ -319,177 +555,191 @@ export function StrategyPoolDialog({ pool, onAdded, onClose }: Props) {
   }
 
   const labelOf = (id: string) => stratMap.get(id)?.name ?? id
-  const leftTabBar = (pane: 'library' | 'archive') => (
-    <div className="strategy-library-desktop-tabs shrink-0 items-stretch border-b border-border px-1" role="tablist" aria-label="策略池视图">
-      {([['library', `策略库 ${publicStrategies.length}`], ['archive', `档案库 ${archivedRows.length}`]] as const).map(([paneId, label]) => (
-        <button type="button" key={paneId} role="tab" aria-selected={pane === paneId}
-          onClick={() => { setLeftPane(paneId); setMobilePane(paneId) }}
-          className={cn('border-b-2 px-3 py-2 text-xs font-medium transition-colors', pane === paneId ? 'border-accent text-accent' : 'border-transparent text-secondary hover:text-foreground')}>
-          {label}
-        </button>
-      ))}
-    </div>
-  )
+  const [selectedSearch, setSelectedSearch] = useState('')
+  const [archiveSearch, setArchiveSearch] = useState('')
+  const contains = (id: string, text: string) => {
+    const group = metaMap.get(id)?.group
+    return [labelOf(id), id, group ? groupNames.get(group) : '未分组'].some(value => value?.toLowerCase().includes(text.trim().toLowerCase()))
+  }
+  const archiveResults = archivedRows.filter(row => contains(row.id, archiveSearch))
+  const finding = !!selectedSearch.trim()
+  const selectedList = useRef<HTMLOListElement>(null)
+  const locateTarget = useRef<string | null>(null)
+  const selectedIds = finding ? poolIds.filter(id => contains(id, selectedSearch)) : poolIds
+  const locate = (id: string) => {
+    locateTarget.current = id
+    setSelectedSearch('')
+  }
+  useLayoutEffect(() => {
+    const id = locateTarget.current
+    if (finding || !id) return
+    locateTarget.current = null
+    const row = Array.from(selectedList.current?.children ?? []).find(el => el.getAttribute('data-strategy-id') === id)
+    if (row instanceof HTMLElement) {
+      row.scrollIntoView?.({ block: 'center' })
+      row.focus({ preventScroll: true })
+    }
+  }, [finding])
+  const filteringMembers = !!query || activeTab !== 'all' || timeframe !== 'all'
+  const filtered = filteringMembers || groupFilter !== 'all'
+  const resetFilters = () => {
+    setSearch(''); setTimeframe('all'); setActiveTab('all'); setGroupFilter('all')
+  }
+  const listRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (listRef.current) listRef.current.scrollTop = 0
+  }, [query, activeTab, groupFilter, timeframe, sort])
+  const draftCount = allStrategies.filter(s => s.research_only && s.source === 'ai' && !archivedSet.has(s.id)).length
+  const tabs = [
+    { id: 'library', label: '策略库', count: publicStrategies.length, Icon: Layers },
+    { id: 'selected', label: '已选', count: poolIds.length, Icon: ListOrdered },
+    { id: 'archive', label: '档案库', count: archivedRows.length, Icon: Archive },
+  ] as const
 
   return <>
-    <Modal ariaLabel="策略库" active={!showGroups} onClose={() => { if (!publishingId) onClose() }} closeOnBackdrop={!publishingId}
-      panelClassName="strategy-library-dialog flex h-[92%] w-[96%] max-w-[1440px] max-h-[900px] flex-col overflow-hidden rounded-card border border-border bg-surface shadow-2xl">
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-4 py-2.5 sm:px-5">
-        <div className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-1"><h2 className="flex shrink-0 items-center gap-2 text-sm font-semibold text-foreground"><Layers className="h-4 w-4 self-center text-accent" />策略库</h2><p className="text-[11px] leading-5 text-muted">勾选参与扫描，拖动调整顺序；分组与归档即时生效。</p></div>
-        <button type="button" aria-label="关闭" disabled={!!publishingId} onClick={onClose} className="rounded-btn p-1.5 text-muted hover:bg-elevated hover:text-foreground disabled:opacity-40"><X className="h-4 w-4" /></button>
+    <Modal ariaLabel="策略库" active={!showGroups && !draggingGroup} onClose={() => { if (!publishingId) onClose() }} closeOnBackdrop={!publishingId}
+      panelClassName="strategy-library-dialog flex h-[92%] w-[96%] max-w-[1440px] max-h-[900px] flex-col overflow-hidden rounded-dialog border border-border bg-surface shadow-2xl">
+      <header className="strategy-library-header flex shrink-0 items-center gap-2 border-b border-border">
+        <nav className="flex min-w-0 flex-1 self-stretch" aria-label="策略池视图">
+          {tabs.map(({ id, label, count, Icon }) => (
+            <button type="button" key={id} aria-pressed={mobilePane === id} data-pane={id}
+              data-catalog-active={leftPane === id}
+              onClick={() => { setMobilePane(id); if (id !== 'selected') setLeftPane(id) }}
+              className="flex items-center justify-center gap-1 border-b-2 border-transparent font-medium text-secondary hover:text-foreground">
+              <Icon className="h-4 w-4" />{label} <span className="text-xs tabular-nums">{count}</span>
+            </button>
+          ))}
+        </nav>
+        <p className="strategy-library-hint mr-2 text-xs text-secondary">勾选参与扫描，修改即时生效</p>
+        <button type="button" disabled={!!publishingId} onClick={onClose}
+          className="h-8 shrink-0 rounded-btn bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40">完成</button>
       </header>
+      {pool.isError && <p role="alert" className="border-b border-border px-4 py-2 text-xs text-danger">策略池加载失败，请关闭后重试。</p>}
       {loadError && <div role="alert" className="flex shrink-0 items-center gap-3 border-b border-danger/20 bg-danger/5 px-4 py-3 text-xs text-danger"><span className="min-w-0 flex-1 break-words">策略列表加载失败：{loadError}</span><button type="button" onClick={() => void loadStrategies()} className="shrink-0 underline">重试</button></div>}
       {publishError && <p role="alert" className="shrink-0 border-b border-danger/20 bg-danger/5 px-4 py-2 text-xs text-danger">发布失败：{publishError}</p>}
       {message && <p role="status" className="shrink-0 border-b border-border bg-accent/5 px-4 py-2 text-xs text-accent">{message}</p>}
-      <div className="strategy-library-mobile-tabs flex shrink-0 border-b border-border px-3" aria-label="策略池视图">
-        {([['library', `策略库 ${publicStrategies.length}`], ['selected', `已选 ${poolIds.length}`], ['archive', `档案库 ${archivedRows.length}`]] as const).map(([pane, label]) => (
-          <button type="button" key={pane} aria-pressed={mobilePane === pane}
-            onClick={() => { setMobilePane(pane); if (pane !== 'selected') setLeftPane(pane) }}
-            className={cn('flex-1 border-b-2 px-3 py-2.5 text-xs font-medium', mobilePane === pane ? 'border-accent text-accent' : 'border-transparent text-secondary')}>{label}</button>
-        ))}
-      </div>
       <div className="strategy-library-panels grid min-h-0 flex-1 overflow-hidden">
-        {/* 左: 策略库 / 档案库 (分组与归档都在这里) */}
-        <section aria-label="策略库与档案库" className={cn('strategy-library-pane strategy-library-catalog min-h-0 min-w-0 flex-col overflow-hidden', mobilePane === 'library' || mobilePane === 'archive' ? 'flex' : 'hidden')}>
-          {leftTabBar(leftPane)}
-          <div className={cn('min-h-0 flex-1 flex-col overflow-hidden', leftPane === 'library' ? 'flex' : 'hidden')} aria-label="策略池">
-            <div aria-label="策略筛选" className="shrink-0 space-y-2 border-b border-border bg-surface px-3 py-2.5">
-              <div className="strategy-library-filter-fields grid grid-cols-2 gap-2">
-                <div className="strategy-library-search relative col-span-2 min-w-0"><Search className="pointer-events-none absolute left-2 top-2 h-3.5 w-3.5 text-muted" /><input aria-label="搜索策略" placeholder="搜索名称、ID 或描述" value={search} onChange={event => setSearch(event.target.value)} className="h-8 w-full rounded-input border border-border bg-base pl-7 pr-3 text-xs focus:border-accent focus:outline-none" /></div>
-                <select aria-label="策略周期" value={timeframe} onChange={event => setTimeframe(event.target.value)} className="h-8 rounded-input border border-border bg-base px-2 text-xs text-secondary focus:border-accent focus:outline-none"><option value="all">全部周期</option><option value="1d">日线</option><option value="1m">分钟</option></select>
-                <select aria-label="策略池排序" value={sort} onChange={event => changeSort(event.target.value as LibrarySort)} className="h-8 rounded-input border border-border bg-base px-2 text-xs text-secondary focus:border-accent focus:outline-none">
-                  {SORT_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
-                </select>
-              </div>
-              {/* 来源分类: 切换时重置下级分组筛选 */}
-              <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1" aria-label="策略来源分类">
-                <span className="mr-0.5 text-[10px] text-muted/80">来源</span>
-                {TABS.map(tab => {
-                const count = allStrategies.filter(strategy => (!strategy.research_only || strategy.source === 'ai') && !archivedSet.has(strategy.id) && (tab.id === 'all' || strategy.source === tab.id)).length
-                return <button type="button" key={tab.id} aria-pressed={activeTab === tab.id} onClick={() => { setActiveTab(tab.id); setGroupFilter('all') }} className={cn('rounded-btn px-2 py-0.5 text-[11px] transition-colors', activeTab === tab.id ? 'bg-accent/10 font-medium text-accent' : 'text-secondary hover:bg-elevated')}>{tab.label}<span className="ml-1 tabular-nums text-muted">{count}</span></button>
-              })}</div>
-              {/* 分组横向铺开: 点名称筛选该分组, 勾选框整组入池/出池 (全选/反选) */}
-              <div className="flex items-center gap-2" aria-label="策略分组">
-                <span className="shrink-0 text-[10px] text-muted/80">分组</span>
-                <div role="region" aria-label="分组列表" tabIndex={0} className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto overscroll-x-contain py-0.5 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent/50">
-                {([['all', '全部'], ['none', '未分组'], ...groups.map(group => [group.id, group.name] as const)] as const).map(([key, label]) => {
-                  const ids = groupMemberIds(key)
-                  const state = groupChipState(ids)
-                  return (
-                    <div key={key} role="group" aria-label={`分组：${label}`} title="点击筛选该分组；勾选框按当前来源、周期及搜索结果入池 / 出池（仅已发布策略）"
-                      onClick={() => setGroupFilter(key)}
-                      className={cn('flex shrink-0 cursor-pointer select-none items-center gap-1.5 whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] transition-colors',
-                        groupFilter === key ? 'border-accent/50 bg-accent/10 text-accent' : 'border-border bg-base/60 text-secondary hover:border-accent/30 hover:text-foreground')}>
-                      <input type="checkbox" aria-label={`${label}全选反选`} checked={state.checked} disabled={disabled || state.count === 0}
-                        title={state.count ? '全选或移出当前筛选范围内的组内策略' : '当前筛选下没有可选策略'}
-                        ref={el => { if (el) el.indeterminate = state.indeterminate }}
-                        onClick={event => event.stopPropagation()}
-                        onChange={() => toggleGroupPool(ids)}
-                        className="h-3 w-3 cursor-pointer accent-accent disabled:cursor-not-allowed" />
-                      <span className="font-medium">{label}</span>
-                      <span className="tabular-nums text-muted">{state.count}</span>
-                    </div>
-                  )
-                })}
+        <section aria-label="策略库与档案库" className={cn('strategy-library-pane min-h-0 min-w-0 flex-col overflow-hidden', mobilePane === 'selected' ? 'hidden' : 'flex')}>
+          <div className={cn('strategy-library-workspace min-h-0 flex-1 overflow-hidden', leftPane === 'library' ? 'grid' : 'hidden')} aria-label="策略池">
+            <GroupBrowser groups={groups} active={groupFilter} onPick={setGroupFilter} onManage={() => setShowGroups(true)}
+              onReorder={pool.reorderGroups} onDragging={setDraggingGroup}
+              emptyGroups={ready && !filteringMembers ? emptyGroups : undefined}
+              members={members} poolSet={poolSet} onToggle={toggleGroupPool} disabled={disabled} />
+            <section className="strategy-library-results flex min-h-0 min-w-0 flex-col" aria-label="可选策略">
+              <div aria-label="策略筛选" className="strategy-library-tools shrink-0 space-y-2 border-b border-border px-3 py-3">
+                <div className="strategy-library-filter-fields grid gap-2">
+                  <SearchBox label="搜索策略" placeholder="搜索名称、ID 或描述" value={search} onChange={setSearch} />
+                  <select aria-label="策略周期" value={timeframe} onChange={event => setTimeframe(event.target.value)} className={SELECT_CLS}>
+                    <option value="all">全部周期</option><option value="1d">日线</option><option value="1m">分钟</option>
+                  </select>
+                  <select aria-label="策略池排序" value={sort} onChange={event => changeSort(event.target.value as LibrarySort)} className={SELECT_CLS}>
+                    {SORT_OPTIONS.map(option => <option key={option.id} value={option.id}>{option.label}</option>)}
+                  </select>
                 </div>
-                <button type="button" onClick={() => setShowGroups(true)}
-                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded border border-border px-2 text-[10px] text-muted transition-colors hover:border-accent/40 hover:text-accent">
-                  <FolderPlus className="h-3 w-3" />管理分组
-                </button>
-              </div>
-            </div>
-            <div role="region" aria-label="策略列表" tabIndex={0} className="scrollbar-gutter-stable min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 py-1 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent/50">
-              {loading && <p role="status" className="flex items-center justify-center gap-2 py-8 text-xs text-muted"><Loader2 className="h-4 w-4 animate-spin" />策略列表加载中…</p>}
-              {!loading && !loadError && !visible.length && !drafts.length && <p className="px-3 py-10 text-center text-xs leading-6 text-muted">{publicStrategies.length || search || activeTab !== 'all' || timeframe !== 'all' || groupFilter !== 'all' ? '没有符合条件的策略，试试其他筛选条件。' : '暂无策略，可先创建或导入策略。'}</p>}
-              <div className="divide-y divide-border/60">{visible.map(strategy => {
-                const checked = poolSet.has(strategy.id)
-                const meta = metaMap.get(strategy.id)
-                return <div key={strategy.id} className={cn('strategy-library-strategy-row flex flex-col gap-2 rounded-btn px-2.5 py-2 transition-colors', checked ? 'bg-accent/5' : 'hover:bg-elevated/60')}>
-                  <label className="flex min-w-0 flex-1 cursor-pointer items-start gap-2.5">
-                    <input type="checkbox" aria-label={`选择策略：${strategy.name}`} checked={checked} disabled={disabled} onChange={() => toggle(strategy.id)} className="mt-1 shrink-0 accent-accent" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-start gap-2">
-                        <span className="strategy-library-strategy-name min-w-0 break-words text-xs font-medium text-foreground" title={strategy.name}>{strategy.name}</span>
-                        <span className={cn('shrink-0 rounded border px-1 py-px text-[10px] leading-tight', SOURCE_CLS[strategy.source] ?? SOURCE_CLS.custom)}>{SOURCE_LABEL[strategy.source] ?? strategy.source}</span>
-                        <span className="shrink-0 text-[10px] text-muted">{strategy.timeframes?.includes('1m') ? '分钟' : '日线'}</span>
-                      </div>
-                      <p className="mt-0.5 truncate text-[10px] leading-4 text-muted" title={`${strategy.id}${meta?.added_at ? ` · 加入于 ${fmtTime(meta.added_at)}` : ''}`}>{strategy.id}{meta?.added_at && <span className="ml-2">加入于 {fmtTime(meta.added_at)}</span>}</p>
-                      {strategy.description && <p className="mt-0.5 truncate text-[11px] leading-4 text-secondary" title={strategy.description}>{strategy.description}</p>}
-                    </div>
-                  </label>
-                  <div className="strategy-library-row-actions ml-6 flex shrink-0 items-center justify-end gap-1.5">
-                    <select aria-label={`分组：${strategy.name}`} value={meta?.group ?? ''}
-                      disabled={disabled || groups.length === 0}
-                      onChange={event => pool.setStrategyGroup(strategy.id, event.target.value || null)}
-                      title={groups.length === 0 ? '暂无分组，点击「管理分组」新建' : '所属分组'}
-                      className={cn(SELECT_CLS, 'w-24 max-w-28')}>
-                      <option value="">未分组</option>
-                      {groups.map(group => <option key={group.id} value={group.id}>{group.name}</option>)}
-                    </select>
-                    <button type="button" aria-label={`归档：${strategy.name}`} disabled={disabled}
-                      onClick={() => pool.archiveStrategy(strategy.id)}
-                      title="归档到档案库 (可恢复, 不删除策略)"
-                      className="inline-flex h-7 w-7 items-center justify-center rounded text-muted hover:bg-warning/10 hover:text-warning disabled:opacity-25">
-                      <Archive className="h-3.5 w-3.5" />
+                <div className="flex flex-wrap items-center gap-x-1 gap-y-1 text-xs" aria-label="策略来源分类">
+                  {TABS.map(tab => {
+                    const count = publicStrategies.filter(s => tab.id === 'all' || s.source === tab.id).length
+                    const showDrafts = tab.id === 'ai' && draftCount > 0
+                    return <button type="button" key={tab.id} aria-pressed={activeTab === tab.id}
+                      onClick={() => { setActiveTab(tab.id); setGroupFilter('all') }}
+                      className={cn('rounded-btn px-2 py-1.5', activeTab === tab.id ? 'bg-accent/10 font-medium text-accent' : 'text-secondary hover:bg-elevated')}>
+                      {tab.label}
+                      {(!showDrafts || count > 0) && <span className="ml-1 tabular-nums">{count}</span>}
+                      {showDrafts && <span className="ml-1 text-[11px]">{count > 0 && '+'}{draftCount} 草稿</span>}
                     </button>
-                  </div>
+                  })}
+                  {filtered && <button type="button" onClick={resetFilters} className="ml-auto rounded-btn px-1.5 py-1 text-accent hover:bg-accent/10">重置筛选</button>}
                 </div>
-              })}</div>
-              {drafts.length > 0 && <div className="mt-4 border-t border-border px-2 pt-3"><h4 className="text-[11px] font-medium text-secondary">AI 草稿 · 发布后可加入</h4><p className="mt-1 text-[10px] leading-5 text-muted">发布会立即生效；发布后勾选即可入池。</p><div className="mt-2 space-y-1">{drafts.map(strategy => <div key={strategy.id} className="flex items-center gap-3 rounded-btn border border-purple-500/15 bg-purple-500/5 px-3 py-3"><div className="min-w-0 flex-1"><p className="break-words text-xs text-foreground">{strategy.name}</p><p className="mt-1 break-all text-[10px] text-muted">{strategy.id}</p></div><button type="button" disabled={disabled} onClick={() => void publish(strategy)} className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-purple-500/25 px-2 py-1 text-[11px] text-purple-400 disabled:opacity-40">{publishingId === strategy.id && <Loader2 className="h-3 w-3 animate-spin" />}发布</button></div>)}</div></div>}
-            </div>
+              </div>
+              <div ref={listRef} role="region" aria-label="策略列表" tabIndex={0} aria-busy={loading}
+                className="scrollbar-gutter-stable min-h-0 flex-1 overflow-y-auto overscroll-contain">
+                {loading && <p role="status" className="flex items-center justify-center gap-2 py-8 text-xs text-muted"><Loader2 className="h-4 w-4 animate-spin" />策略列表加载中…</p>}
+                {!loading && !loadError && !visible.length && !drafts.length && (
+                  <div className="px-3 py-10 text-center text-xs leading-6 text-secondary">
+                    {filtered ? <>没有符合条件的策略。<button type="button" onClick={resetFilters} className="text-accent hover:underline">查看全部策略</button></>
+                      : '暂无策略，可先创建或导入策略。'}
+                  </div>
+                )}
+                <div className="divide-y divide-border/60">
+                  {visible.map(strategy => {
+                    const meta = metaMap.get(strategy.id)
+                    return <StrategyRow key={strategy.id} strategy={strategy} addedAt={fmtTime(meta?.added_at)}
+                      groups={groups} group={meta?.group ?? null} checked={poolSet.has(strategy.id)} disabled={disabled}
+                      onToggle={() => toggle(strategy.id)} onGroup={group => pool.setStrategyGroup(strategy.id, group)}
+                      onArchive={() => pool.archiveStrategy(strategy.id)} />
+                  })}
+                </div>
+                {drafts.length > 0 && <div className="mt-4 border-t border-border px-3 py-3">
+                  <h4 className="text-xs font-medium text-secondary">AI 草稿 · 发布后可加入</h4>
+                  <div className="mt-2 space-y-1">
+                    {drafts.map(strategy => (
+                      <div key={strategy.id} className="flex items-center gap-3 rounded-btn border border-purple-500/15 bg-purple-500/5 p-3">
+                        <div className="min-w-0 flex-1">
+                          <p className="break-words text-xs text-foreground">{strategy.name}</p>
+                          <p className="mt-1 break-all text-[11px] text-muted">{strategy.id}</p>
+                        </div>
+                        <button type="button" disabled={disabled} onClick={() => void publish(strategy)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-btn border border-purple-500/25 px-2 py-1 text-xs text-purple-400 disabled:opacity-40">
+                          {publishingId === strategy.id && <Loader2 className="h-3 w-3 animate-spin" />}发布
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>}
+              </div>
+            </section>
           </div>
-          <div className={cn('scrollbar-gutter-stable min-h-0 flex-1 overflow-y-auto overscroll-contain p-2', leftPane === 'archive' ? 'block' : 'hidden')} aria-label="档案库">
-            {archivedRows.length === 0
-              ? <p className="px-2 py-10 text-center text-xs leading-6 text-muted">档案库为空。策略行的归档按钮可把不用的策略收进这里，可随时恢复。</p>
-              : <div className="divide-y divide-border/60">
-                {archivedRows.map(({ id, strategy }) => {
-                  const meta = metaMap.get(id)
-                  return <ArchivedRow
-                    key={id}
-                    strategy={strategy}
-                    addedAt={fmtTime(meta?.added_at)}
-                    archivedAt={fmtTime(meta?.archived_at)}
-                    groupName={meta?.group ? groupNames.get(meta.group) : undefined}
-                    onRestore={pool.unarchiveStrategy}
-                    onDiscard={pool.discardRecord}
-                  />
-                })}
-              </div>}
+          <div className={cn('min-h-0 flex-1 flex-col', leftPane === 'archive' ? 'flex' : 'hidden')} aria-label="档案库">
+            <div className="border-b border-border p-3">
+              <SearchBox label="搜索档案库" placeholder="搜索归档策略名称、ID 或分组" value={archiveSearch} onChange={setArchiveSearch} />
+            </div>
+            <div className="scrollbar-gutter-stable min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto overscroll-contain p-2">
+              {!loading && !loadError && !archiveResults.length && <p className="px-2 py-10 text-center text-xs leading-6 text-secondary">
+                {archiveSearch ? '没有匹配的归档策略' : '档案库为空。已归档的策略可以在这里恢复。'}
+              </p>}
+              {archiveResults.map(({ id, strategy }) => {
+                const meta = metaMap.get(id)
+                return <ArchivedRow key={id} strategy={strategy}
+                  addedAt={fmtTime(meta?.added_at)} archivedAt={fmtTime(meta?.archived_at)}
+                  groupName={meta?.group ? groupNames.get(meta.group) : undefined}
+                  disabled={disabled} onRestore={pool.unarchiveStrategy} onDiscard={pool.discardRecord} />
+              })}
+            </div>
           </div>
         </section>
-        {/* 右: 已选策略 (纯顺序) */}
-        <section aria-label="已选策略" className={cn('strategy-library-pane min-h-0 min-w-0 flex-col overflow-hidden bg-base/30', mobilePane === 'selected' ? 'flex' : 'hidden')}>
-          <div className="flex shrink-0 items-center justify-between gap-3 border-b border-border px-3 py-2.5">
-            <div>
-              <h3 className="text-xs font-semibold text-foreground">已选策略 <span className="ml-1 tabular-nums text-accent">{poolIds.length}</span></h3>
-              <p className="mt-0.5 text-[10px] leading-4 text-muted">拖动手柄排序，或用箭头微调。</p>
+        <section aria-label="已选策略" className={cn('strategy-library-pane min-h-0 min-w-0 flex-col overflow-hidden bg-base/25', mobilePane === 'selected' ? 'flex' : 'hidden')}>
+          <div className="shrink-0 border-b border-border px-3 py-2.5">
+            <div className="flex h-8 items-center justify-between gap-2">
+              <h3 className="text-[13px] font-semibold">已选策略 <span className="ml-1 tabular-nums text-accent">{poolIds.length}</span></h3>
+              {finding ? <span className="text-xs text-secondary">匹配 {selectedIds.length} 项</span>
+                : clearedPool && poolIds.length === 0
+                  ? <button type="button" disabled={disabled} onClick={undoClear} className="text-xs text-accent disabled:opacity-40">撤销清空</button>
+                  : <button type="button" disabled={disabled || !poolIds.length} onClick={clearSelected} className="rounded-btn px-1.5 py-1 text-xs text-secondary hover:text-danger disabled:opacity-40">清空所选</button>}
             </div>
-            {clearedPool && poolIds.length === 0
-              ? <button type="button" disabled={disabled} onClick={undoClear} className="shrink-0 text-[11px] text-accent disabled:opacity-40">撤销清空</button>
-              : <button type="button" disabled={disabled || !poolIds.length} onClick={clearSelected} className="shrink-0 text-[11px] text-muted hover:text-danger disabled:opacity-40">清空所选</button>}
+            <div className="mt-2"><SearchBox label="搜索已选策略" placeholder="搜索已选名称、ID 或分组" value={selectedSearch} onChange={setSelectedSearch} /></div>
           </div>
-          <Reorder.Group as="ol" axis="y" layoutScroll aria-label="已选策略列表" tabIndex={0}
-            values={poolIds} onReorder={next => { if (!disabled) pool.reorderPool(next) }}
-            className="scrollbar-gutter-stable min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto overscroll-contain px-2 py-1 focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent/50">
-            {!poolIds.length
-              ? <li className="px-2 py-10 text-center text-xs leading-6 text-muted">尚未选择策略，在策略库勾选后会出现在这里。</li>
-              : poolIds.map((id, index) => {
-                  const meta = metaMap.get(id)
-                  return <SelectedRow key={id} id={id} label={labelOf(id)} strategy={stratMap.get(id)}
-                    addedAt={fmtTime(meta?.added_at)}
-                    groupName={meta?.group ? groupNames.get(meta.group) : undefined}
-                    index={index} count={poolIds.length} disabled={disabled} resolved={!!ready}
-                    onMove={move} onRemove={pool.removeFromPool} />
-                })}
+          {/* 切换搜索结果与完整列表时重建排序容器，避免排序动画让定位滚到搜索时的旧位置。 */}
+          <Reorder.Group key={finding ? 'matches' : 'all'} ref={selectedList} as="ol" axis="y" layoutScroll aria-label="已选策略列表" tabIndex={0}
+            values={selectedIds} onReorder={next => { if (!disabled && !finding) pool.reorderPool(next) }}
+            className="scrollbar-gutter-stable min-h-0 flex-1 divide-y divide-border/60 overflow-y-auto overscroll-contain px-1 py-1">
+            {!selectedIds.length && <li className="px-2 py-10 text-center text-xs leading-6 text-secondary">
+              {finding ? '没有匹配的已选策略' : '尚未选择策略，在策略库勾选后会出现在这里。'}
+            </li>}
+            {selectedIds.map((id, index) => {
+              const meta = metaMap.get(id)
+              return <SelectedRow key={id} id={id} label={labelOf(id)} strategy={stratMap.get(id)}
+                addedAt={fmtTime(meta?.added_at)} groupName={meta?.group ? groupNames.get(meta.group) : undefined}
+                index={finding ? poolIds.indexOf(id) : index} count={poolIds.length} disabled={disabled} resolved={!!ready}
+                onLocate={finding ? locate : undefined} onMove={move} onRemove={pool.removeFromPool} />
+            })}
           </Reorder.Group>
+          {poolIds.length > 1 && <p className="shrink-0 border-t border-border px-3 py-2 text-[11px] text-secondary">
+            {finding ? '点击定位，回到完整列表调整顺序' : '拖动手柄排序，或用上下箭头微调'}
+          </p>}
         </section>
       </div>
-      <footer className="flex shrink-0 items-center justify-between gap-3 border-t border-border px-4 py-2 sm:px-5">
-        <p className="text-[11px] text-muted" aria-live="polite">已选 <strong className="font-medium tabular-nums text-foreground">{poolIds.length}</strong> 项 · 档案 <strong className="font-medium tabular-nums text-foreground">{archivedRows.length}</strong> 项 · 调整即时生效</p>
-        <button type="button" disabled={!!publishingId} onClick={onClose} className={cn(BUTTON, 'border-blue-600 bg-blue-600 font-medium text-white hover:bg-blue-700 hover:text-white')}>完成</button>
-      </footer>
     </Modal>
-    {showGroups && <GroupsManagerModal groups={groups} active onClose={() => setShowGroups(false)}
+    {showGroups && <GroupsManagerModal groups={groups} emptyGroups={emptyGroups} active onClose={() => setShowGroups(false)}
       onCreate={pool.createGroup} onRename={pool.renameGroup} onReorder={pool.reorderGroups} onDelete={pool.deleteGroup} />}
   </>
 }

@@ -25,6 +25,8 @@ import { useCapabilityMatrix, usePreferences } from '@/lib/useSharedQueries'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
 import { storage } from '@/lib/storage'
 import { navItemKey, type NavItem } from '@/lib/listNav'
+import { loadChartIndicatorLibrary } from '@/lib/chart-indicator-library'
+import type { PreviewPrefetch } from '@/lib/stockPreviewPrefetch'
 import { useListNav } from '@/lib/useListNav'
 import { DEFAULT_INTRADAY_DAYS, cnToday, klineDateRange } from '@/lib/kline'
 import {
@@ -173,7 +175,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   const [latestPrice, setLatestPrice] = useState<number | null>(null)
 
   const periodMenuRef = useRef<HTMLDivElement>(null)
-  const rangeMenuRef = useRef<HTMLDivElement>(null)
+  const rangeMenuMouseDown = useRef<MouseEvent | null>(null)
 
   const clock = useQuoteClock()
   const today = cnToday(new Date(clock))
@@ -310,7 +312,11 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
     wrapHints: { head: '已到榜首', tail: '已到末尾' },
   })
 
-  const prefetchSymbols = useMemo(() => nav.neighbors.map(n => n.symbol), [nav.neighbors])
+  const prefetchEnabled = prefs?.stock_preview_prefetch ?? true
+  const prefetchSymbols = useMemo(
+    () => prefs && prefetchEnabled ? [...new Set(nav.neighbors.map(n => n.symbol))] : [],
+    [prefs, prefetchEnabled, nav.neighbors],
+  )
 
   // ESC 分层关闭：先关最高层子面板，再关详情弹窗本身
   useEffect(() => {
@@ -345,9 +351,10 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
       if (periodMenuOpen && periodMenuRef.current && !periodMenuRef.current.contains(target)) {
         setPeriodMenuOpen(false)
       }
-      if (rangeMenuOpen && rangeMenuRef.current && !rangeMenuRef.current.contains(target)) {
+      if (rangeMenuOpen && rangeMenuMouseDown.current !== e) {
         setRangeMenuOpen(false)
       }
+      rangeMenuMouseDown.current = null
     }
     document.addEventListener('mousedown', onDown)
     return () => document.removeEventListener('mousedown', onDown)
@@ -403,7 +410,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   const defaultSideVisible = periodConfig.side_intraday === 'always' || (periodConfig.side_intraday === 'daily_only' && isNativeDaily)
   const sideId = activeSpec ? resolveSidePanel(sideConfig, activeSpec, sideExtensions.map(item => item.id), minuteUsable) : 'intraday'
   const sideExtension = sideExtensions.find(item => sideId === `extension:${item.id}`)
-  const sideSpec = sideExtension ? undefined : findPeriodSpec(periodConfig, sideId)
+  const sideSpec = useMemo(() => sideExtension ? undefined : findPeriodSpec(periodConfig, sideId), [sideExtension, periodConfig, sideId])
   const sideIsIntraday = sideSpec?.family === 'intraday'
   const sideLabel = sideExtension?.label ?? sideSpec?.label ?? '分时'
   const visibleSide = isKlineView && (sideVisibilityOverride ?? defaultSideVisible)
@@ -419,6 +426,27 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   const sharedMinuteDays = visibleSide && activeSpec?.family === 'minute' && sideMinuteDays !== undefined
     ? Math.max(effectiveMinuteKlineDays, sideMinuteDays) : undefined
   const sideDays = dayOptions.includes(sideIntradayDays) ? sideIntradayDays : 1
+
+  // 只观察图表自己的查询。首次慢加载或用户更改指标方案后，按新方案重新安排预取。
+  const { data: indicatorLibrary } = useQuery({
+    queryKey: QK.chartIndicatorLibrary, queryFn: loadChartIndicatorLibrary,
+    enabled: false, subscribed: prefetchSymbols.length > 0,
+  })
+  const prefetchView = useMemo<PreviewPrefetch>(() => ({
+    today, strategyDate, library: indicatorLibrary?.library,
+    primary: activeSpec && (minuteUsable || !activeSpec.requiresMinuteCap) ? {
+      period: activeSpec, range: dateRange, historyRange: sharedDailyRange,
+      days: isIntradayView ? effectiveIntradayDays : effectiveMinuteKlineDays,
+      queryDays: sharedMinuteDays, indicators: true,
+    } : undefined,
+    side: visibleSide && sideSpec && (minuteUsable || !sideSpec.requiresMinuteCap) ? {
+      period: sideSpec, range: sideDateRange, historyRange: sharedDailyRange,
+      days: sideMinuteDays ?? sideDays, queryDays: sharedMinuteDays,
+      indicators: sideIsIntraday || sideConfig.side_indicator_mode === 'custom',
+    } : undefined,
+  }), [today, strategyDate, indicatorLibrary?.library, activeSpec, minuteUsable, dateRange, sharedDailyRange, isIntradayView,
+    effectiveIntradayDays, effectiveMinuteKlineDays, sharedMinuteDays, visibleSide, sideSpec, sideDateRange,
+    sideMinuteDays, sideDays, sideIsIntraday, sideConfig.side_indicator_mode])
 
   const pinnedSpecs = useMemo(
     () => periodConfig.pinned.map(id => findPeriodSpec(periodConfig, id)),
@@ -646,7 +674,13 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
   }, [activeSpec, isDailyPlus, rangePresets, today, dateRange])
 
   const rangeControl = isDailyPlus ? (
-    <div ref={rangeMenuRef} className="relative flex flex-wrap items-center gap-1">
+    <div
+      className="relative flex flex-wrap items-center gap-1"
+      onMouseDownCapture={event => {
+        // 日历通过 Portal 挂在 body 下，沿 React 组件树捕获才能识别区间内的按下事件。
+        if (rangeMenuOpen) rangeMenuMouseDown.current = event.nativeEvent
+      }}
+    >
       <div className="inline-flex items-center rounded border border-border/60 bg-base/60 p-0.5">
         {rangePresets.map(p => {
           const isActive = matchedPreset?.months === p.months
@@ -1193,7 +1227,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
                 infoBarOnly
                 strategyDate={strategyDate}
                 prefetchSymbols={prefetchSymbols}
-                intradayDays={effectiveIntradayDays}
+                prefetchView={prefetchView}
                 addedDate={addedDate}
               />
             </div>
@@ -1310,8 +1344,6 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
                   priceLines={monitorPriceLines}
                   onPriceDoubleClick={openPriceAlert}
                   refetchIntervalMs={historical ? undefined : intradayRefetchMs}
-                  prefetchSymbols={prefetchSymbols}
-                  intradayDays={effectiveIntradayDays}
                   addedDate={addedDate}
                 />
               ) : isIntradayView ? (
@@ -1389,6 +1421,7 @@ export function StockPreviewDialogContent({ symbol, name, strategyDate, onClose,
         <StockPreviewSettingsDialog
           key={`default-settings-${settingsDialog.tab ?? 'general'}`}
           dailyVisibleBars={dailyVisibleBars}
+          prefetchEnabled={prefetchEnabled}
           periodConfig={periodConfig}
           sideExtensions={sideExtensions}
           initialTab={settingsDialog.tab ?? 'general'}

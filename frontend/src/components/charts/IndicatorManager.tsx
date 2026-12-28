@@ -12,7 +12,7 @@ import { useMediaQuery } from '@/lib/useMediaQuery'
 import { legacyVolumeCompareSettings, loadChartIndicatorLibrary, migrateVolumeCompare } from '@/lib/chart-indicator-library'
 import { volumeRatioLabels, volumeRatioReadout } from '@/lib/chart-indicators'
 import {
-  copyChartIndicator, hasVolumeOutput, indicatorBars, indicatorPlotSeries, indicatorPaneDrawings, newChartIndicator,
+  copyChartIndicator, hasVolumeOutput, indicatorBars, indicatorPlotSeries, indicatorPaneDrawings, newChartIndicator, hasExternalFields, externalFieldError,
   MAX_ACTIVE_INDICATORS, MAX_INDICATOR_DEFINITIONS,
   type ChartIndicatorDefinition, type ChartIndicatorLibrary, type IndicatorBar, type IndicatorEvaluation,
   type IndicatorLibraryResponse, type IndicatorOutput, type IndicatorParameter, type IndicatorView, type VolumeCompareSettings,
@@ -21,6 +21,7 @@ import { isFlatBearishCandle } from '@/lib/chart-types'
 import { CHART_COLORS, chartBarTime, type PlotSeries } from '@/lib/lightweight-model'
 import { Modal } from '@/components/Modal'
 import { FinancialPlot } from './FinancialPlot'
+import { IndicatorExternalFields } from './IndicatorExternalFields'
 
 const INPUT = 'h-9 w-full min-w-0 rounded-btn border border-border bg-base px-2 text-[16px] leading-5 text-foreground outline-none selection:bg-accent/20 focus:border-accent focus-visible:ring-2 focus-visible:ring-accent/20 sm:h-7 sm:text-xs'
 const BUTTON = 'inline-flex min-h-9 items-center justify-center gap-1.5 rounded-btn border border-border px-2.5 text-xs text-secondary transition-colors hover:bg-elevated hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-7'
@@ -166,7 +167,7 @@ export function IndicatorManager({ initial, initialId, symbol, view, evalTimefra
   const orderedDefinitions = useMemo(() => {
     const ids = new Set(draft.views[view].map(s => s.id))
     return [...draft.views[view].flatMap(s => draft.definitions.filter(d => d.id === s.id)),
-      ...draft.definitions.filter(d => !ids.has(d.id))]
+      ...draft.definitions.filter(d => !ids.has(d.id) && (view === 'daily' || !hasExternalFields(d)))]
   }, [draft, view])
   const presets = saved.presets ?? []
   const availableBuiltIns = presets.filter(preset => !draft.definitions.some(d => d.id === preset.id))
@@ -278,6 +279,8 @@ export function IndicatorManager({ initial, initialId, symbol, view, evalTimefra
   }
   const save = async () => {
     if (!dirty || saving || exporting) return
+    const issue = draft.definitions.map(externalFieldError).find(Boolean)
+    if (issue) { setError(issue); return }
     setSaving(true); setError(''); setConflict(false)
     try {
       const result = await api.saveChartIndicatorLibrary(migrateVolumeCompare(draft), saved.revision)
@@ -300,6 +303,8 @@ export function IndicatorManager({ initial, initialId, symbol, view, evalTimefra
   }
   const runPreview = async () => {
     if (!resolved || saving || exporting || previewPending) return
+    const issue = externalFieldError(resolved)
+    if (issue) { setError(issue); return }
     const bars = indicatorBars(sourceRows, activeTimeframe)
     previewController.current?.abort()
     const controller = new AbortController()
@@ -472,6 +477,9 @@ export function IndicatorManager({ initial, initialId, symbol, view, evalTimefra
               <section aria-label="指标编辑区" id={`${titleId}-editor-panel`} role="tabpanel" aria-labelledby={`${titleId}-tab-${editorSection}`} hidden={showPreview}
                 className={`${showPreview ? 'hidden' : 'flex'} min-h-0 min-w-0 flex-col`}>
                 <fieldset key={`${selectedId}:${editorSection}`} disabled={busy} aria-label="指标定义" className="m-0 flex min-h-0 flex-1 flex-col overflow-y-auto border-0 p-3 sm:p-4">
+                  {editorSection === 'formula' && view === 'daily' && (
+                    <IndicatorExternalFields definition={definition} onChange={updateDefinition} />
+                  )}
                   {editorSection === 'formula' && (definition.syntax === 'tdx' ? <div className="flex min-h-full flex-1 flex-col gap-2">
                     <SourceEditor key={definition.id} value={definition.source ?? ''} onChange={source => updateDefinition({ source })} inputRef={sourceRef} />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-secondary"><span>修改后需重新解析预览</span><button type="button" onClick={() => { setHelpOpen(true); setMobilePreview(true) }} className="inline-flex min-h-8 sm:min-h-6 items-center gap-1.5 text-secondary hover:text-foreground focus-visible:ring-2 focus-visible:ring-accent/50"><BookOpen className="h-3.5 w-3.5" />语法与示例</button></div>
@@ -538,11 +546,16 @@ export function IndicatorManager({ initial, initialId, symbol, view, evalTimefra
                     <div className="grid grid-cols-2 gap-3">
                       <label className="col-span-2 text-xs text-secondary">显示位置<select aria-label="显示位置" value={definition.pane} className={`${INPUT} mt-1.5`} onChange={e => {
                         const pane = e.target.value as ChartIndicatorDefinition['pane']
-                        updateDefinition({ pane, ...(pane === 'main' ? { format: 'price', outputs: definition.outputs.map(o => ({ ...o, style: 'line' })) } : {}) })
+                        updateDefinition({ pane, ...(pane === 'main' ? { format: 'price', invert_scale: false, outputs: definition.outputs.map(o => ({ ...o, style: 'line' })) } : {}) })
                       }}><option value="main">主图叠加</option><option value="sub">独立副图</option></select><span className="mt-2 block leading-5">{definition.pane === 'main' ? '与价格曲线共享主图，不占用额外副图。' : '在价格图下方单独显示，可通过指标列表调整上下顺序。'}</span></label>
                       <label className="text-xs text-secondary">数值单位<select aria-label="数值单位" value={definition.format} disabled={definition.pane === 'main'} className={`${INPUT} mt-1.5 disabled:opacity-50`} onChange={e => updateDefinition({ format: e.target.value as ChartIndicatorDefinition['format'] })}><option value="price">价格</option><option value="number">数值</option><option value="percent">百分数（3表示3%）</option><option value="volume">成交量</option></select></label>
                       <label className="text-xs text-secondary">小数位<input aria-label="小数位" type="number" min={0} max={6} value={definition.precision} className={`${INPUT} mt-1.5`} onChange={e => updateDefinition({ precision: Number(e.target.value) })} /></label>
                     </div>
+                    {definition.pane === 'sub' && <label className="flex cursor-pointer items-start gap-2 border-t border-border/60 pt-5 text-xs text-foreground">
+                      <input type="checkbox" aria-label="反转纵轴" className="mt-1 h-3.5 w-3.5 accent-accent"
+                        checked={definition.invert_scale ?? false} onChange={e => updateDefinition({ invert_scale: e.target.checked })} />
+                      <span>反转纵轴<span className="mt-1 block text-xs leading-6 text-secondary">数值越小，位置越高。适合排名类指标，读数保留原值。</span></span>
+                    </label>}
                     {view === 'minute' && <label className="flex cursor-pointer items-start gap-2 border-t border-border/60 pt-5 text-xs text-foreground"><input type="checkbox" className="mt-1 h-3.5 w-3.5 accent-accent" checked={definition.reset_daily} onChange={e => updateDefinition({ reset_daily: e.target.checked })} /><span>每天重新计算<span className="mt-1 block text-xs leading-6 text-secondary">关闭时跨交易日连续计算；午休不重置周期。</span></span></label>}
                     {volumeCompare && <section aria-label="成交量量比设置" className="space-y-4 border-t border-border/60 pt-5">
                       <div><h4 className="text-xs font-medium text-foreground">量比 · 本图设置</h4><p className="mt-1 text-xs leading-6 text-secondary">当日成交量 ÷ 前 N 个交易日平均成交量，不含当日。不额外绘制曲线。</p></div>

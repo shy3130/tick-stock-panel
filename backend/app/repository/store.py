@@ -8,7 +8,7 @@ from pathlib import Path
 import duckdb
 
 from app.config import settings
-from app.parquet import parquet_glob
+from app.parquet import is_appledouble, parquet_glob
 from app.repository.storage import _parquet_view_sql
 from app.startup_diagnostics import startup_phase
 
@@ -121,7 +121,10 @@ class DataStore:
             self._register_unified_views(db)
 
     def _has_parquet(self, subdir: str) -> bool:
-        return any((self.data_dir / subdir).rglob("*.parquet"))
+        return any(
+            not is_appledouble(path)
+            for path in (self.data_dir / subdir).rglob("*.parquet")
+        )
 
     def _register_unified_views(self, con=None) -> None:
         """Register optional all-asset views when their backing parquet exists.

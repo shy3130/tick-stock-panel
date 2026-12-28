@@ -82,6 +82,13 @@ it('renders a lightweight plot with candle, volume and the default level groups'
   expect(host.textContent).toContain('压力位 ↑')
 })
 
+it('keeps ETF prices at three decimals on the axis, labels and overview', async () => {
+  await renderChart({ precision: 3, levels: { ...levels, sr: [{ ...levels.sr[0], value: 12.431 }] } })
+  expect(lastPlot().pricePrecision).toBe(3)
+  expect(lastPlot().annotations.priceLines.find((line: any) => line.value === 12.431).label).toContain('12.431')
+  expect(host.textContent).toContain('12.431')
+})
+
 it('switches level groups and pivot ranks from the toolbar', async () => {
   await renderChart()
   await act(async () => button('布林带3').click())

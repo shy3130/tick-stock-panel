@@ -176,7 +176,7 @@ datas += collect_data_files("tivelo_data", include_py_files=True, includes=[
     "adapters/stock_history.py", "adapters/cn_daily.py", "adapters/cn_observation.py", "adapters/v1.py",
     "legacy/fuyao_history.py", "legacy/frame.py", "legacy/pacing.py",
 ])
-datas += collect_data_files("tivelo_market_cn", includes=["calendar_presets/*.json", "quantity_presets/*.json", "fee_presets/*.json", "price_presets/*.json"])
+datas += collect_data_files("tivelo_market_cn", includes=["calendar_presets/*.json", "quantity_presets/*.json", "fee_presets/*.json", "price_presets/*.json", "etf_presets/*.json"])
 datas += collect_data_files("tzdata")
 
 # ── 随包资源 (只读, 放进 _MEIPASS) ────────────────────────────────────

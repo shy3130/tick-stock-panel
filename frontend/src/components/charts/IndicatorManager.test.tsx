@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { IndicatorManager } from './IndicatorManager'
 import { ApiError } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
 import { EMPTY_INDICATOR_LIBRARY, type IndicatorLibraryResponse, type IndicatorSelection, type IndicatorView } from '@/lib/custom-chart-indicators'
 import { legacyChartIndicator as newChartIndicator } from '@/lib/chart-indicator-fixtures'
 
@@ -52,6 +53,47 @@ beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
 })
 afterEach(async () => { await act(async () => root.unmount()); client.clear(); host.remove(); vi.restoreAllMocks() })
+
+it('binds numeric time series fields in the formula editor, previews and saves the same references', async () => {
+  const fields = [{ name: 'pos', label: '名次', dtype: 'int' }, { name: 'name', label: '简称', dtype: 'string' }]
+  client.setQueryData(QK.extData, { items: [
+    { id: 'snap', label: '快照', mode: 'snapshot', fields },
+    { id: 'ranks', label: '排名表', mode: 'timeseries', fields },
+    { id: 'another', label: '另一个表', mode: 'timeseries', fields },
+  ] })
+  const select = async (label: string, value: string) => {
+    const node = document.querySelector<HTMLSelectElement>(`[aria-label="${label}"]`)!
+    await act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+  calls.evaluate.mockResolvedValue({ times: [], results: [], errors: [], warnings: [], elapsed_ms: 1, cache_hit: false })
+  await mount()
+  await click('创建空白指标')
+  await click('引用扩展字段')
+  await click('保存方案')
+  expect(document.body.textContent).toContain('请选择扩展表和数值字段')
+  expect(calls.save).not.toHaveBeenCalled()
+  expect(document.querySelector('[aria-label="扩展表1"]')?.textContent).not.toContain('快照')
+  await select('扩展表1', 'ranks')
+  expect(document.querySelector('[aria-label="数值字段1"]')?.textContent).not.toContain('简称')
+  await select('数值字段1', 'pos')
+  const formula = () => document.querySelector<HTMLTextAreaElement>('[aria-label="输出1公式"]')!.value
+  expect(formula()).toBe('EXT1')
+  expect(document.querySelector<HTMLInputElement>('[aria-label="输出1名称"]')!.value).toBe('名次')
+  await input('扩展变量1', 'POS')
+  expect(formula()).toBe('POS')
+  await input('输出1公式', 'MA(POS,5)')
+  await select('扩展表1', 'another')
+  await select('数值字段1', 'pos')
+  expect(formula()).toBe('MA(POS,5)')
+  await click('显示')
+  await act(async () => document.querySelector<HTMLInputElement>('[aria-label="反转纵轴"]')!.click())
+  await click('解析并预览')
+  const preview = calls.evaluate.mock.calls[0][0].definitions[0]
+  expect(preview.invert_scale).toBe(true)
+  expect(preview.external_fields).toEqual([{ alias: 'POS', config_id: 'another', field: 'pos' }])
+  await click('保存方案')
+  expect(calls.save.mock.calls[0][0].definitions[0]).toEqual(preview)
+})
 
 it('creates and saves a blank expression indicator without seeding presets', async () => {
   await mount()

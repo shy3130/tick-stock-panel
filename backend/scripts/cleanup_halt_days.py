@@ -14,17 +14,17 @@ from __future__ import annotations
 
 import argparse
 import logging
-from pathlib import Path
 
 import polars as pl
 
+from app.config import settings
 from app.parquet import parquet_glob
 
 logger = logging.getLogger(__name__)
 
 # kline_daily 原始表与 enriched 表的脏数据都在这些分区里
 HALT_TABLES = ["kline_daily", "kline_daily_enriched"]
-DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
+DATA_DIR = settings.data_dir
 HALT_PRED = (pl.col("open") == 0) & (pl.col("high") == 0)
 
 
