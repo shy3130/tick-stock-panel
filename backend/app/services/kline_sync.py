@@ -1540,7 +1540,7 @@ def _fetch_minute_single(
     )
     if not fallback:
         # 见 sync_minute_batch 同分支注释: df 在此必非 None。
-        return df if df is not None else pl.DataFrame()
+        return _valid_live_minutes(df, [symbol], start_time, end_time) if df is not None else pl.DataFrame()
 
     if not capset.has(Cap.KLINE_MINUTE_BY_SYMBOL):
         return pl.DataFrame()
@@ -1553,7 +1553,8 @@ def _fetch_minute_single(
         minute_options=TickFlowMinuteOptions(batch_size=1, rpm=limit.rpm, raw_basis=raw_basis),
     )
     try:
-        return provider.get_minute([symbol], start_time, end_time, asset_type=asset_type)
+        frame = provider.get_minute([symbol], start_time, end_time, asset_type=asset_type)
+        return _valid_live_minutes(frame, [symbol], start_time, end_time)
     except ProviderRequestError as e:
         logger.warning("fetch_minute_single(%s, %s) failed: %s", symbol, trade_date, e)
         return pl.DataFrame()
@@ -1874,6 +1875,33 @@ def _minute_date_window(start_day: date, end_day: date, now: datetime) -> tuple[
     return start, end
 
 
+def _minute_request_scope(symbols: list[str], start: datetime, end: datetime) -> pl.Expr:
+    timestamp = pl.col("datetime")
+    time = timestamp.dt.time()
+    return (
+        pl.col("symbol").is_in(symbols)
+        & timestamp.is_between(start.replace(tzinfo=None), end.replace(tzinfo=None))
+        & (timestamp == timestamp.dt.truncate("1m"))
+        & (time.is_between(pl.time(9, 25), pl.time(11, 30)) | time.is_between(pl.time(13), pl.time(15)))
+    )
+
+
+def _valid_live_minutes(
+    frame: pl.DataFrame, symbols: list[str], start: datetime, end: datetime,
+) -> pl.DataFrame:
+    if frame.is_empty() or not {"symbol", "datetime"}.issubset(frame.columns):
+        return frame.clear()
+    frame = frame.filter(
+        _minute_request_scope(symbols, start, end),
+        *(pl.col(col).is_finite() for col in ("open", "high", "low", "close", "volume")
+          if col in frame.columns),
+    )
+    if "amount" in frame.columns:
+        amount = pl.col("amount")
+        frame = frame.with_columns(pl.when(amount.is_finite()).then(amount).alias("amount"))
+    return frame
+
+
 def _valid_reload_minutes(
     frame: pl.DataFrame, symbols: list[str], start: datetime, end: datetime,
 ) -> pl.DataFrame:
@@ -1882,17 +1910,12 @@ def _valid_reload_minutes(
     required = set(CANONICAL_MINUTE_COLS) - {"amount"}
     if required - set(frame.columns):
         raise ProviderRequestError("分钟数据源缺少必要行情字段")
-    timestamp = pl.col("datetime")
-    time = timestamp.dt.time()
     # 源在单位/复权换算后可能有浮点尾差。只修正极小的越界，不对价格取整。
     tolerance = 1e-10
     upper = pl.max_horizontal("open", "close")
     lower = pl.min_horizontal("open", "close")
     return frame.filter(
-        pl.col("symbol").is_in(symbols)
-        & timestamp.is_between(start.replace(tzinfo=None), end.replace(tzinfo=None))
-        & (timestamp == timestamp.dt.truncate("1m"))
-        & (time.is_between(pl.time(9, 25), pl.time(11, 30)) | time.is_between(pl.time(13), pl.time(15)))
+        _minute_request_scope(symbols, start, end)
         & pl.all_horizontal(pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("open", "high", "low", "close"))
         & (pl.col("high") + tolerance >= pl.max_horizontal(upper, "low"))
         & (pl.col("low") - tolerance <= lower)

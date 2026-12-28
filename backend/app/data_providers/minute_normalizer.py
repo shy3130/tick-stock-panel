@@ -8,9 +8,8 @@ import polars as pl
 
 logger = logging.getLogger(__name__)
 
-CANONICAL_MINUTE_COLS = [
-    "symbol", "datetime", "open", "high", "low", "close", "volume", "amount",
-]
+MINUTE_NUMERIC_COLUMNS = ("open", "high", "low", "close", "volume", "amount")
+CANONICAL_MINUTE_COLS = ["symbol", "datetime", *MINUTE_NUMERIC_COLUMNS]
 
 
 # 北京墙钟特征时段(含集合竞价 09:15 与收盘 15:00): 上午 09-11, 下午 13-15
@@ -85,6 +84,13 @@ def _enforce_minute_beijing_wallclock(df: pl.DataFrame, *, source: str) -> pl.Da
     return df
 
 
+def _minute_number(column: str, dtype: pl.DataType) -> pl.Expr:
+    # Casting Boolean directly would turn a malformed quote into a plausible 0 or 1.
+    if dtype == pl.Boolean:
+        return pl.lit(None, dtype=pl.Float64).alias(column)
+    return pl.col(column).cast(pl.Float64, strict=False)
+
+
 def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str = "tickflow") -> pl.DataFrame:
     """把 SDK 返回的分钟 K 数据规范成 canonical 列 (datetime 收口为北京墙钟)。"""
     if df_in is None or len(df_in) == 0:
@@ -136,12 +142,11 @@ def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str =
         if not isinstance(dt_type, pl.Datetime) or dt_type.time_unit != "us":
             df = df.with_columns(pl.col("datetime").cast(pl.Datetime("us"), strict=False))
 
-    for col in ("open", "high", "low", "close"):
-        if col in df.columns:
-            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
-    for col in ("volume", "amount"):
-        if col in df.columns:
-            df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
+    df = df.with_columns(
+        _minute_number(col, dtype)
+        for col, dtype in df.schema.items()
+        if col in MINUTE_NUMERIC_COLUMNS
+    )
 
     keep = [c for c in CANONICAL_MINUTE_COLS if c in df.columns]
     return df.select(keep)

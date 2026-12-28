@@ -957,9 +957,14 @@ def test_sync_minute_single_rejects_index_symbol():
 
 def _mock_minute_rows(symbol: str, n: int) -> pl.DataFrame:
     """n 根分钟K (同日递增分钟), 用于构造'部分完整'的本地分区数据。"""
+    morning = datetime(2026, 1, 15, 9, 31)
+    afternoon = datetime(2026, 1, 15, 13, 1)
     return pl.DataFrame({
         "symbol": [symbol] * n,
-        "datetime": [datetime(2026, 1, 15, 9, 31, 0) + timedelta(minutes=i) for i in range(n)],
+        "datetime": [
+            *(morning + timedelta(minutes=i) for i in range(min(n, 120))),
+            *(afternoon + timedelta(minutes=i) for i in range(n - 120)),
+        ],
         "open": [100.0] * n, "high": [101.0] * n, "low": [99.5] * n, "close": [100.5] * n,
         "volume": [1000.0] * n, "amount": [100500.0] * n,
     })

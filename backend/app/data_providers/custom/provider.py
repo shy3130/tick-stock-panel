@@ -20,6 +20,7 @@ from app.data_providers.custom.mapper import (
     apply_transforms,
     map_rows,
 )
+from app.data_providers.minute_normalizer import MINUTE_NUMERIC_COLUMNS
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
 from app.data_providers.rate_limits import chunked, sleep_between_batches
 from app.market_time import cn_now
@@ -390,6 +391,7 @@ class GenericHTTPProvider(CheckedDailyClient):
             override[cfg.asset_type_param] = asset_type
         if cfg.freq_param:
             override[cfg.freq_param] = freq
+        numeric_fields = [field for field, target in cfg.field_map.items() if target in MINUTE_NUMERIC_COLUMNS]
         chunks = chunked(symbols, cfg.batch)
         for i, chunk in enumerate(chunks):
             self._minute_pacer.wait(ds_name, cfg.rpm,
@@ -401,6 +403,11 @@ class GenericHTTPProvider(CheckedDailyClient):
                 )
             except Exception as exc:  # history failures must reach the task
                 raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
+            # Polars schema inference can coerce mixed booleans and numbers before transforms run.
+            for row in rows:
+                for field in numeric_fields:
+                    if isinstance(row.get(field), bool):
+                        row[field] = None
             df = self._mapped_frame(cfg, rows)
             df = self._normalize_minute(df)
             yield df
@@ -453,7 +460,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 # Series 级立即解析: 表达式错误要到 collect 才抛, 无法按格式回退
                 df = df.with_columns(cls._parse_datetime_series(df["datetime"]))
             df = df.with_columns(pl.col("datetime").cast(pl.Datetime("us"), strict=False))
-        for col in ("open", "high", "low", "close", "volume", "amount"):
+        for col in MINUTE_NUMERIC_COLUMNS:
             if col in df.columns:
                 df = df.with_columns(pl.col(col).cast(pl.Float64, strict=False))
         keep = [c for c in ("symbol", "datetime", "open", "high", "low", "close", "volume", "amount") if c in df.columns]
