@@ -757,9 +757,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
             const installing = installMut.isPending && installMut.variables === item.name
             const uninstalling = uninstallMut.isPending && uninstallMut.variables === item.name
             const declared = new Set(item.datasets)
-            // TickFlow 展示注册表全量能力 (含档位锁定态); 其余源按声明过滤
+            // TickFlow 展示可提供的能力 (含档位锁定态); 其余源按声明过滤
             const chipCaps = isTf
-              ? matrixCaps
+              ? matrixCaps.filter(c => c.tf_tier !== 'never')
               : matrixCaps.filter(c => declared.has(c.id))
             return (
               <div
@@ -1170,8 +1170,8 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
             )}
           </div>
           <p className="text-xs text-secondary mt-1.5 leading-relaxed">
-            默认数据源,每个能力所需订阅档位见下表 — 当前档位未解锁的能力不会出现在上方「能力路由」的选项里。
-            未单独设置的能力默认由 TickFlow 提供;也可在数据源区接入插件替换任意能力。
+            默认数据源，支持的能力所需订阅档位见下表。当前档位未解锁的能力不会出现在上方「能力路由」的选项里。
+            也可在数据源区接入插件，为能力选择其他数据源。
           </p>
         </div>
       </div>
@@ -1187,6 +1187,7 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
             <div className="rounded-lg border border-border/60 bg-elevated/20 divide-y divide-border/50">
               {caps.map(cap => {
                 const Icon = CAP_ICON[cap.id] ?? Database
+                const supported = cap.tf_tier !== 'never'
                 return (
                   <div key={cap.id} className="flex items-center gap-2.5 px-3 py-1.5">
                     <Icon className="h-3.5 w-3.5 text-secondary shrink-0" />
@@ -1194,8 +1195,10 @@ function TickFlowDetail({ active, matrix }: { active: boolean; matrix?: Capabili
                       <span className="text-xs text-foreground">{cap.label}</span>
                       <span className="ml-1.5 text-[10px] text-muted/60">{cap.desc}</span>
                     </div>
-                    <TierReqChip tier={cap.tf_tier} currentLabel={tier} />
-                    {cap.tf_available ? (
+                    {supported && <TierReqChip tier={cap.tf_tier} currentLabel={tier} />}
+                    {!supported ? (
+                      <span className="w-[52px] text-right text-[10px] text-muted/60 shrink-0">不提供</span>
+                    ) : cap.tf_available ? (
                       <span className="w-[52px] text-right text-[10px] text-bear inline-flex items-center justify-end gap-0.5 shrink-0">
                         <Check className="h-2.5 w-2.5" />可用
                       </span>
