@@ -11,6 +11,8 @@ const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
   { id: 'depth5', field: 'depth5_data_provider' },
   { id: 'financial', field: 'financial_data_provider' },
   { id: 'full_minute', field: 'full_minute_data_provider' },
+  { id: 'auction_process', field: 'auction_process_data_provider' },
+  { id: 'auction_match', field: 'auction_match_data_provider' },
 ]
 
 const ALL_FIELDS: ProviderField[] = [
@@ -21,11 +23,29 @@ const ALL_FIELDS: ProviderField[] = [
   'depth5_data_provider',
   'financial_data_provider',
   'full_minute_data_provider',
+  'auction_process_data_provider',
+  'auction_match_data_provider',
 ]
 
 const DEMO = 'demo_source'
 
 describe('buildProviderRouting', () => {
+  it('一键切换到仅实时源时显式重置两项竞价路由', () => {
+    const routing = buildProviderRouting('other_source', ['realtime'], CAPS)
+    expect(JSON.parse(JSON.stringify(routing))).toEqual({
+      ...DEFAULT_ROUTING,
+      realtime_data_provider: 'other_source',
+      auction_process_data_provider: 'tickflow',
+      auction_match_data_provider: 'tickflow',
+    })
+  })
+
+  it('独立路由两项竞价能力', () => {
+    const routing = buildProviderRouting(DEMO, ['auction_match'], CAPS)
+    expect(routing.auction_process_data_provider).toBe('tickflow')
+    expect(routing.auction_match_data_provider).toBe(DEMO)
+  })
+
   it('接管声明过的全部能力, 包括 depth5 与 full_minute', () => {
     const routing = buildProviderRouting(
       DEMO,

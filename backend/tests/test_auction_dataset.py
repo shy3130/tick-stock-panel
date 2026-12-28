@@ -29,6 +29,10 @@ def _set_datasets(monkeypatch, datasets: set[str]) -> None:
         "app.data_providers.custom.provider_has_dataset",
         lambda name, ds: name != "tickflow" and ds in datasets,
     )
+    monkeypatch.setattr(
+        "app.data_providers.custom.list_plugins",
+        lambda: [{"name": "eltdx_rpc", "datasets": datasets, "available": True}],
+    )
 
 
 # ── 能力枚举与映射 ──────────────────────────────────────────────
@@ -117,11 +121,11 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
-def _mock_provider(rows=None, error=None):
+def _mock_provider(rows, error=None):
     provider = SimpleNamespace()
     provider.get_auction_process = MagicMock(
-        side_effect=error) if error else MagicMock(return_value=rows or [])
-    provider.get_auction_match = MagicMock(return_value=rows or [])
+        side_effect=error) if error else MagicMock(return_value=rows)
+    provider.get_auction_match = MagicMock(return_value=rows)
     return provider
 
 
@@ -142,9 +146,7 @@ def test_api_process_with_provider(monkeypatch):
              "price": 1501.0, "matched_volume": 300.0, "unmatched_volume": None,
              "unmatched_dir": None, "order_count": 42.0, "collected_at": "x"}]
     _set_providers(monkeypatch, process="eltdx_rpc")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: name == "eltdx_rpc" and ds == "auction_process")
+    _set_datasets(monkeypatch, {"auction_process"})
     provider = _mock_provider(rows=rows)
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
 
@@ -162,9 +164,7 @@ def test_api_match_with_provider(monkeypatch):
     rows = [{"symbol": "600519.SH", "time": "09:25:00", "kind": "match",
              "price": 1501.0, "matched_volume": 300.0}]
     _set_providers(monkeypatch, match="eltdx_rpc")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: name == "eltdx_rpc" and ds == "auction_match")
+    _set_datasets(monkeypatch, {"auction_match"})
     provider = _mock_provider(rows=rows)
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
 
@@ -180,10 +180,8 @@ def test_api_provider_error_502(monkeypatch):
     from app.data_providers.base import ProviderRequestError
 
     _set_providers(monkeypatch, process="eltdx_rpc")
-    monkeypatch.setattr(
-        "app.data_providers.custom.provider_has_dataset",
-        lambda name, ds: True)
-    provider = _mock_provider(error=ProviderRequestError("gateway down"))
+    _set_datasets(monkeypatch, {"auction_process"})
+    provider = _mock_provider([], error=ProviderRequestError("gateway down"))
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
 
     resp = _client().get("/api/auction/process", params={"symbol": "600519.SH"})
@@ -191,7 +189,42 @@ def test_api_provider_error_502(monkeypatch):
     assert "gateway down" in resp.json()["detail"]
 
 
-def test_api_bad_date_400(monkeypatch):
+def test_api_unexpected_provider_error_502(monkeypatch):
+    _set_providers(monkeypatch, process="eltdx_rpc")
+    _set_datasets(monkeypatch, {"auction_process"})
+    provider = _mock_provider([], error=RuntimeError("private plugin diagnostics"))
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
+
+    response = _client().get("/api/auction/process", params={"symbol": "600519.SH"})
+    assert response.status_code == 502
+    assert "private plugin diagnostics" not in response.text
+
+
+@pytest.mark.parametrize("bad_date", ["20261210", "2026-02-30", "2026-W09-1"])
+def test_api_bad_date_400(monkeypatch, bad_date):
+    _set_providers(monkeypatch, process="eltdx_rpc")
+    _set_datasets(monkeypatch, {"auction_process"})
+    get_provider = MagicMock(return_value=_mock_provider([]))
+    monkeypatch.setattr("app.data_providers.custom.get_provider", get_provider)
     resp = _client().get("/api/auction/process",
-                         params={"symbol": "600519.SH", "date": "20261210"})
+                         params={"symbol": "600519.SH", "date": bad_date})
     assert resp.status_code == 400
+    get_provider.assert_not_called()
+
+
+@pytest.mark.parametrize(("rows", "status"), [
+    ({"error": "missing rows"}, 502),
+    ([{"symbol": "600519.SH"}, "bad row"], 502),
+    (({"symbol": "600519.SH"},), 502),
+    (None, 502),
+    ([], 200),
+])
+def test_api_match_distinguishes_invalid_payload_from_empty_list(monkeypatch, rows, status):
+    _set_providers(monkeypatch, match="eltdx_rpc")
+    _set_datasets(monkeypatch, {"auction_match"})
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: _mock_provider(rows))
+    response = _client().get("/api/auction/match", params={"symbols": "600519.SH"})
+    assert response.status_code == status
+    if status == 200:
+        assert response.json()["count"] == 0
+        assert response.json()["rows"] == []

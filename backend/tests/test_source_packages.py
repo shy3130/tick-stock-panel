@@ -33,6 +33,13 @@ class Provider:
         pass
 '''
 
+AUCTION_DATASETS = ["auction_process", "auction_match"]
+AUCTION_CODE = CODE + '''
+Provider.config.datasets = dict.fromkeys(("auction_process", "auction_match"))
+Provider.get_auction_process = lambda self, symbol, date: []
+Provider.get_auction_match = lambda self, symbols, date: []
+'''
+
 
 @pytest.fixture
 def isolated(monkeypatch, tmp_path):
@@ -498,6 +505,67 @@ def test_external_capability_matrix_marks_unconfigured_route_unusable(isolated):
     assert realtime["current"] == "demo_source"
     assert not realtime["usable"]
     assert realtime["pending"][0]["name"] == "demo_source"
+
+
+def test_auction_api_and_capabilities_reject_source_without_key(isolated, monkeypatch):
+    from app.data_providers.capability_set import Cap
+
+    monkeypatch.delenv("DEMO_AUCTION_KEY", raising=False)
+    install(bundle(name="pending_source", code=AUCTION_CODE.replace("demo_source", "pending_source"),
+                   datasets=AUCTION_DATASETS, api_key_env="DEMO_AUCTION_KEY"))
+
+    with _auction_client() as client:
+        routes = {
+            "auction_process_data_provider": "pending_source",
+            "auction_match_data_provider": "pending_source",
+        }
+        assert client.put("/api/settings/preferences/data-providers", json=routes).status_code == 200
+        matrix = client.get("/api/settings/capability-matrix").json()["capabilities"]
+        for row in matrix:
+            if row["id"] in AUCTION_DATASETS:
+                assert row["effective"] == "pending_source"
+                assert not row["usable"]
+                assert row["pending"][0]["name"] == "pending_source"
+        assert client.get("/api/auction/process", params={"symbol": "600000.SH"}).status_code == 503
+        assert client.get("/api/auction/match", params={"symbols": "600000.SH"}).status_code == 503
+        assert not client.app.state.capabilities.has(Cap.AUCTION_PROCESS)
+        assert not client.app.state.capabilities.has(Cap.AUCTION_MATCH)
+
+
+def _auction_client():
+    from app.api.auction import router as auction_router
+    from app.api.settings import router as settings_router
+
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(settings_router)
+    app.include_router(auction_router)
+    return TestClient(app, base_url="http://localhost", client=("127.0.0.1", 40000))
+
+
+@pytest.mark.parametrize("apply_other_source", [False, True], ids=["reset", "apply"])
+def test_reset_or_apply_releases_auction_plugin(isolated, apply_other_source):
+    install(bundle(code=AUCTION_CODE, datasets=AUCTION_DATASETS))
+    install(bundle(name="other_source", code=CODE.replace("demo_source", "other_source")))
+    route_url = "/api/settings/preferences/data-providers"
+    manage_url = "/api/custom/source-packages/demo_source/manage"
+    auction_url = "/api/auction/process?symbol=600000.SH"
+    with _auction_client() as client:
+        matrix = client.get("/api/settings/capability-matrix").json()["capabilities"]
+        auction_fields = {row["field"] for row in matrix if row["id"] in AUCTION_DATASETS}
+        saved = client.put(route_url, json=dict.fromkeys(auction_fields, "demo_source"))
+        assert saved.status_code == 200
+        assert client.get(auction_url).json()["provider"] == "demo_source"
+        assert client.post(manage_url, json={"action": "disable"}).status_code == 400
+
+        routing = {row["field"]: row["default"] for row in matrix}
+        if apply_other_source:
+            routing["realtime_data_provider"] = "other_source"
+        saved = client.put(route_url, json=routing)
+        assert saved.status_code == 200
+        assert saved.json() == routing
+        assert client.get(auction_url).status_code == 503
+        assert client.post(manage_url, json={"action": "disable"}).status_code == 200
 
 
 def test_reload_picks_up_manually_changed_credentials(isolated):

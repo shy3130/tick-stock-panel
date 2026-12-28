@@ -318,6 +318,9 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 >
 > API 暴露:`GET /api/auction/process?symbol=&date=` 与
 > `GET /api/auction/match?symbols=&date=`(逗号分隔),经 preferences 路由。
+> 日期须为有效的 `YYYY-MM-DD`，无效输入返回 400。当前路由无可用源（例如插件还未配置
+> API Key）返回 503。已就绪的源请求失败或返回非字典列表时返回 502，成功且无记录时
+> 返回空列表（200）。
 > 参考实现:eltdx_rpc 插件(通达信 0x056A 竞价过程 + 09:25 撮合)。
 
 ### 异常语义
