@@ -1,8 +1,11 @@
 import json
+import multiprocessing
+import os
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -13,6 +16,7 @@ from test_engine_jobs import make_manager as make_manager
 from test_engine_jobs import seed as seed
 
 from app.api.engine_jobs import router
+from app.services.engine_jobs.manager import EngineJobManager
 from app.services.engine_jobs.schedule_models import IntervalTrigger, ScheduleRequest
 from app.services.engine_jobs.storage import JobError
 
@@ -234,6 +238,88 @@ def test_schedule_api_and_paused_creation(make_manager):
             ).status_code
             == 422
         )
+
+
+def test_idle_scheduler_reuses_wal_files_without_blocking_checkpoints(make_manager, monkeypatch):
+    manager = make_manager(autostart=True)
+    stores = (manager.store, manager.schedules)
+    files = [Path(f"{store.database}{suffix}") for store in stores for suffix in ("-wal", "-shm")]
+    jobs_polled, schedules_polled = threading.Event(), threading.Event()
+
+    def observe(poll, done):
+        def checked():
+            result = poll()
+            done.set()
+            return result
+
+        return checked
+
+    monkeypatch.setattr(manager, "run_once", observe(manager.run_once, jobs_polled))
+    monkeypatch.setattr(manager, "dispatch_due", observe(manager.dispatch_due, schedules_polled))
+    identities = []
+    for _ in range(3):
+        jobs_polled.clear()
+        schedules_polled.clear()
+        manager._wake.set()
+        manager._schedule_wake.set()
+        assert jobs_polled.wait(5) and schedules_polled.wait(5)
+        assert all(path.is_file() for path in files)
+        identities.append([path.stat().st_ino for path in files])
+    assert identities[0] == identities[1] == identities[2]
+
+    # Force a committed WAL frame. An idle reader must not pin an old snapshot.
+    for store in stores:
+        with store.connection() as db:
+            db.execute("PRAGMA busy_timeout=1000")
+            db.execute("PRAGMA user_version=1")
+            assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() == (0, 0, 0)
+    assert manager.shutdown()
+    assert not any(path.exists() for path in files)
+
+
+def _interrupt_after_admission(data_dir):
+    class InterruptedManager(EngineJobManager):
+        def run_once(self):
+            return False  # Leave execution to the next owner.
+
+        def _submit_plan(self, plan):
+            super()._submit_plan(plan)
+            # Simulate process loss before the dispatch receipt or final checkpoints.
+            os._exit(23)
+
+    manager = InterruptedManager(data_dir)
+    manager._thread.join(10)
+
+
+def test_restart_recovers_uncheckpointed_job_and_dispatch_once(make_manager):
+    manager = make_manager()
+    tick = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=1)
+    saved = enabled(manager, trigger={"starts_at": tick, "interval_seconds": 60, "ends_at": tick})
+    assert manager.shutdown()
+
+    child = multiprocessing.get_context("spawn").Process(
+        target=_interrupt_after_admission, args=(manager.data_dir,)
+    )
+    child.start()
+    child.join(30)
+    if child.is_alive():
+        child.terminate()
+        child.join(5)
+        pytest.fail("scheduler did not admit the due job")
+    assert child.exitcode == 23
+    for store in (manager.store, manager.schedules):
+        assert Path(f"{store.database}-wal").stat().st_size > 0
+
+    restored = make_manager()
+    (job,) = restored.store.list()
+    (pending,) = restored.schedules.deliveries(saved["schedule_id"])
+    assert pending["status"] == "prepared" and pending["plan_id"] == job["job_id"]
+    assert restored.dispatch_due() == 1
+    assert restored.dispatch_due() == 0
+    (receipt,) = restored.schedules.deliveries(saved["schedule_id"])
+    assert receipt["status"] == "submitted" and receipt["job_id"] == job["job_id"]
+    assert restored.store.list() == [job]
+    assert drain(restored, job["job_id"])["status"] == "succeeded"
 
 
 def test_background_trigger_runs_while_worker_is_busy_and_shutdown_holds_owner(
