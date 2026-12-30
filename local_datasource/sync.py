@@ -53,17 +53,22 @@ def upsert(conn, stage: pd.DataFrame, table: str, keys: list[str], exprs: list[t
     names = [n for n, _ in exprs]
     select = ", ".join(f"{expr} AS {q(n)}" for n, expr in exprs)
     try:
-        conn.execute(f"CREATE OR REPLACE TEMP TABLE stage AS SELECT {select}, ? AS source FROM stage_raw", [source])
+        # 每条语句都 fetchall 消费结果：残留未完成结果会让下次 register 报 ResourceInUse（实测复现）
+        conn.execute(f"CREATE OR REPLACE TEMP TABLE stage AS SELECT {select}, ? AS source FROM stage_raw",
+                     [source]).fetchall()
         if keys:
             on = " AND ".join(f"t.{q(k)}=s.{q(k)}" for k in keys)
-            conn.execute(f"DELETE FROM {table} t USING stage s WHERE {on} AND src_prio(t.source) <= src_prio(s.source)")
+            conn.execute(f"DELETE FROM {table} t USING stage s WHERE {on} AND src_prio(t.source) <= src_prio(s.source)").fetchall()
         cols = names + ["source"]
         conn.execute(f"INSERT INTO {table} ({', '.join(q(c) for c in cols)}, synced_at) "
-                     f"SELECT {', '.join(q(c) for c in cols)}, now() FROM stage")
-        return int(conn.execute("SELECT count(*) FROM stage").fetchone()[0])
+                     f"SELECT {', '.join(q(c) for c in cols)}, now() FROM stage").fetchall()
+        return int(conn.execute("SELECT count(*) FROM stage").fetchall()[0][0])
     finally:
-        conn.execute("DROP TABLE IF EXISTS stage")
-        conn.unregister("stage_raw")
+        # 兜底：DROP 失败也要 unregister，避免半完成 staging 残留
+        try:
+            conn.execute("DROP TABLE IF EXISTS stage").fetchall()
+        finally:
+            conn.unregister("stage_raw")
 
 
 def replace_rows(conn, stage: pd.DataFrame, table: str, cols: list[str], source: str) -> int:
@@ -71,7 +76,7 @@ def replace_rows(conn, stage: pd.DataFrame, table: str, cols: list[str], source:
     if stage is None or stage.empty:
         return 0
     conn.execute(f"INSERT OR REPLACE INTO {table} ({', '.join(q(c) for c in cols)}, source) "
-                 f"SELECT {', '.join(q(c) for c in cols)}, ? FROM stage", [source])
+                 f"SELECT {', '.join(q(c) for c in cols)}, ? FROM stage", [source]).fetchall()
     return len(stage)
 
 
@@ -94,13 +99,13 @@ def sync_instruments(conn, cfg) -> dict:
     df["source"] = "vipdoc"
     conn.register("stage_raw", df)
     conn.execute("CREATE OR REPLACE TEMP TABLE stage AS SELECT "
-                 "symbol, code, name, exchange, market, asset_type, source, now() AS updated_at FROM stage_raw")
+                 "symbol, code, name, exchange, market, asset_type, source, now() AS updated_at FROM stage_raw").fetchall()
     conn.execute("INSERT INTO instruments SELECT * FROM stage "
-                 "ON CONFLICT(symbol) DO NOTHING")     # 只补新代码，名称由协议侧回填
+                 "ON CONFLICT(symbol) DO NOTHING").fetchall()     # 只补新代码，名称由协议侧回填
     vip_n = len(df)
     conn.execute("UPDATE instruments SET asset_type = 'index', updated_at = now() "
-                 "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'")
-    conn.execute("DROP TABLE IF EXISTS stage")
+                 "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'").fetchall()
+    conn.execute("DROP TABLE IF EXISTS stage").fetchall()
     conn.unregister("stage_raw")
 
     names_n = 0
@@ -114,9 +119,9 @@ def sync_instruments(conn, cfg) -> dict:
             conn.register("nm", nd)
             conn.execute("UPDATE instruments t SET name = s.name, updated_at = now() "
                          "FROM (SELECT DISTINCT symbol, name FROM nm WHERE name IS NOT NULL AND name <> '') s "
-                         "WHERE t.symbol = s.symbol")
+                         "WHERE t.symbol = s.symbol").fetchall()
             conn.unregister("nm")
-            names_n = int(conn.execute("SELECT count(*) FROM instruments WHERE name IS NOT NULL").fetchone()[0])
+            names_n = int(conn.execute("SELECT count(*) FROM instruments WHERE name IS NOT NULL").fetchall()[0][0])
     except Exception as e:  # noqa: BLE000
         log_sync(conn, "instruments", "tdx_down", "failed", 0, time.time() - t0, f"名称表失败: {e}")
         names_n = -1
@@ -205,13 +210,13 @@ def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
     bad_n = int(conn.execute(
         "SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' "
         "AND source='tdx_down' AND close <= 0"
-    ).fetchone()[0])
+    ).fetchall()[0][0])
     if bad_n:
         conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' "
-                     "AND source='tdx_down' AND close <= 0")
+                     "AND source='tdx_down' AND close <= 0").fetchall()
     window = int(cfg.get("daily", {}).get("lag_window_days", 30))
     gap_bars = int(cfg.get("daily", {}).get("gap_bars", 15))
-    newest = conn.execute("SELECT max(trade_date) FROM kline_daily").fetchone()[0]
+    newest = conn.execute("SELECT max(trade_date) FROM kline_daily").fetchall()[0][0]
     if newest is None:
         log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0, "kline_daily 为空，先跑 --full")
         return 0
@@ -284,11 +289,11 @@ def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
         return {"purged": 0, "rows": 0}
     # 脏数据自愈：88 段协议行一旦出现非正值（旧解码残留），整段清掉重拉
     n_bad = conn.execute("SELECT count(*) FROM kline_daily WHERE symbol LIKE '88%.SH' AND source='tdx_down' "
-                         "AND (close<=0 OR open<=0 OR high<=0 OR low<=0)").fetchone()[0]
+                         "AND (close<=0 OR open<=0 OR high<=0 OR low<=0)").fetchall()[0][0]
     purged = 0
     if n_bad:
         purged = conn.execute("DELETE FROM kline_daily WHERE symbol LIKE '88%.SH' "
-                              "AND source='tdx_down'").fetchone()[0]
+                              "AND source='tdx_down'").fetchall()[0][0]
     # 水位用 vipdoc 行（协议行可能被旧解码污染/只写过零星 bar0）；
     # 重复写入由 upsert 优先级覆盖（tdx_down 替换 tdx_down，不动 vipdoc），幂等。
     floor = {s: int(str(d).replace("-", "")) for s, d in conn.execute(
@@ -342,8 +347,9 @@ def sync_sector_index(conn, cfg, symbols: list[str] | None = None) -> dict:
                     ("volume", "volume"), ("amount", "amount")], "tdx_down")
     # 历史上 88 段被 classify 归 other → instruments 里修正为 index
     try:
-        n_inst = conn.execute("UPDATE instruments SET asset_type='index', updated_at=now() "
-                              "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'").fetchone()[0]
+        upd = conn.execute("UPDATE instruments SET asset_type='index', updated_at=now() "
+                           "WHERE symbol LIKE '88%.SH' AND asset_type <> 'index'").fetchall()
+        n_inst = int(upd[0][0]) if upd else 0
     except Exception:  # noqa: BLE001
         n_inst = -1
     log_sync(conn, "sector_index", "tdx_down", "ok" if (n or purged or done) else "skipped",
@@ -762,6 +768,13 @@ def run(mode: str, cfg, symbols: list[str] | None = None, quiet=False) -> dict:
             raise SystemExit(f"未知模式: {mode}")
         for key, val in out.items():
             say(key, val)
+    except BaseException:
+        # 异常路径先回滚（autocommit 下为空操作），避免未提交事务与残留结果随连接关闭
+        try:
+            conn.rollback()
+        except Exception:  # noqa: BLE000
+            pass
+        raise
     finally:
         conn.close()
     return out

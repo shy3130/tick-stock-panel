@@ -18,12 +18,15 @@
 """
 from __future__ import annotations
 
+import copy
+import glob
 import json
 import logging
 import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
@@ -57,6 +60,14 @@ _SUBPROCESS_TIMEOUT_S = 90 * 60
 
 LOCAL_DATASETS = ("daily", "minute5", "adj_factor", "financial")
 _CHAIN_STAGES = ("download", "ingest", "import")
+
+# 状态接口每次要对源库跑 8 次 count(*)/max() (kline_daily 近两千万行, 单次 count 约
+# 0.9s), 一次要 6s; 前端在任务进行中每 5s 轮询 → 请求首尾相接, 把源库读满。
+# TTL 必须大于单次计算耗时, 否则每次都 miss (5s 时实测仍然每次 6s);
+# 取 30s + 单飞 (同一时刻只有一次计算), 同步结束后显式 invalidate。
+_STATUS_TTL_S = 30.0
+_STATUS_LOCK = threading.Lock()
+_STATUS_CACHE: tuple[float, dict] | None = None
 
 
 def _noop(stage: str, pct: int, msg: str, stage_pct: int | None = None,
@@ -467,6 +478,7 @@ def sync_local_datasets(
         pct = _Pct(emit, f"local_{ds}", 2 + i * span, span)
         results[ds] = importers[ds](repo, pct, codes, mode)
     emit("local_import", 100, f"本地同步完成, 用时 {_fmt_eta(time.time() - started)}", 100)
+    invalidate_status_cache()
     return {"mode": mode, "datasets": results, "duration_s": round(time.time() - started, 1)}
 
 
@@ -491,19 +503,53 @@ def _read_chain_config() -> dict:
 
 
 def resolve_tdx_down_python(tdx_down_root: str) -> str:
-    """解析能跑 tdx_down 的解释器: TDX_DOWN_PYTHON > PATH 上的 python, 并实测 import pytdx。"""
-    candidate = os.environ.get("TDX_DOWN_PYTHON") or shutil.which("python") or sys.executable
-    probe = subprocess.run(
-        [candidate, "-c", "import pytdx"],
-        cwd=tdx_down_root or None,
-        capture_output=True, text=True, timeout=60,
-        creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
-    if probe.returncode != 0:
-        raise RuntimeError(
-            f"tdx_down 解释器缺少 pytdx ({candidate}): {probe.stderr.strip()[:300]}; "
-            "可用环境变量 TDX_DOWN_PYTHON 指定")
-    return candidate
+    """解析能跑 tdx_down 的解释器: TDX_DOWN_PYTHON > PATH 上的 python, 并实测 import pytdx。
+
+    只试一个候选是不够的: PATH 上的 python 往往是别的 venv (实测本机 PATH 的 python 是
+    hermes venv, 没有 pytdx), 于是 `chain.python_ok=false` → download 阶段直接失败。
+    这里按顺序逐个探测, 用第一个能 import pytdx 的。
+    """
+    return _probe_pytdx(_pytdx_candidate_pythons())
+
+
+def _pytdx_candidate_pythons() -> list[str]:
+    cands: list[str] = []
+    env = os.environ.get("TDX_DOWN_PYTHON")
+    if env:
+        cands.append(env)
+    for name in ("python", "python3"):
+        found = shutil.which(name)
+        if found:
+            cands.append(found)
+    cands.append(sys.executable)          # 面板自己的 .venv 通常就带 pytdx
+    cands += sorted(glob.glob(r"C:\Python3*\python.exe"), reverse=True)
+    seen, uniq = set(), []
+    for c in cands:
+        key = os.path.normcase(os.path.abspath(c))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(c)
+    return uniq
+
+
+def _probe_pytdx(candidates: list[str]) -> str:
+    errs: list[str] = []
+    for candidate in candidates:
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "import pytdx"],
+                capture_output=True, text=True, timeout=60,
+                creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+        except Exception as e:                                    # noqa: BLE001
+            errs.append(f"{candidate}: 无法执行 ({e})")
+            continue
+        if probe.returncode == 0:
+            return candidate
+        errs.append(f"{candidate}: {probe.stderr.strip()[-160:]}")
+    raise RuntimeError(
+        "找不到带 pytdx 的解释器; 试过:\n  " + "\n  ".join(errs) +
+        "\n可用环境变量 TDX_DOWN_PYTHON 指定")
 
 
 def _run_subprocess_stream(cmd: list[str], cwd: str, pct: _Pct,
@@ -586,6 +632,7 @@ def run_download_chain(
                 on_progress=lambda s, p, m, _i=stage_index, **kw: emit(
                     s, min(98, 2 + _i * span + int(span * p / 100)), m, **kw))
     emit("local_chain", 100, f"本地数据链完成, 用时 {_fmt_eta(time.time() - started)}", 100)
+    invalidate_status_cache()
     return {"stages_run": run_stages, "detail": out["stages"], "duration_s": round(time.time() - started, 1)}
 
 
@@ -634,7 +681,27 @@ def _latest_day_rows_short(repo, ds: str, day_iso: str) -> bool:
 
 
 def local_import_status(repo) -> dict:
-    """源/平台两侧的数据集概况, 供前端卡片展示缺口。"""
+    """源/平台两侧的数据集概况, 供前端卡片展示缺口 (30s TTL + 单飞, 见 _STATUS_TTL_S)。"""
+    global _STATUS_CACHE
+    with _STATUS_LOCK:
+        cached = _STATUS_CACHE
+        if cached is not None and time.monotonic() - cached[0] < _STATUS_TTL_S:
+            return copy.deepcopy(cached[1])
+        # 持锁计算: 并发轮询排队等同一次结果, 不会各算一遍把源库读满
+        value = _build_local_import_status(repo)
+        _STATUS_CACHE = (time.monotonic(), value)
+    return copy.deepcopy(value)
+
+
+def invalidate_status_cache() -> None:
+    """清空状态缓存 (本地同步/下载链跑完后调用, 让下一次查询立刻看到新数据)。"""
+    global _STATUS_CACHE
+    with _STATUS_LOCK:
+        _STATUS_CACHE = None
+
+
+def _build_local_import_status(repo) -> dict:
+    """源/平台两侧的数据集概况 (未缓存的实际计算, 每次约 5~6s)。"""
     db_path = source_db_path()
     exists = db_path.exists()
     cfg = _read_chain_config()

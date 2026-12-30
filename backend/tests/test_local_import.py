@@ -85,6 +85,42 @@ def source_env(tmp_path, monkeypatch):
     yield db
 
 
+@pytest.fixture(autouse=True)
+def _reset_status_cache():
+    """状态接口带 30s 进程内缓存, 每个用例都换源库/平台目录 → 用例前后清缓存。"""
+    from app.services import local_import as mod
+
+    mod.invalidate_status_cache()
+    yield
+    mod.invalidate_status_cache()
+
+
+def test_status_cached_within_ttl_and_invalidated(tmp_path, source_env, monkeypatch):
+    """状态接口单次约 6s, 前端任务进行中每 5s 轮询 → TTL 内必须复用同一次计算。"""
+    from app.services import local_import as mod
+
+    repo = _repo(tmp_path)
+    calls = {"n": 0}
+    real = mod._build_local_import_status
+
+    def counting(r):
+        calls["n"] += 1
+        return real(r)
+
+    monkeypatch.setattr(mod, "_build_local_import_status", counting)
+    mod.invalidate_status_cache()
+
+    first = mod.local_import_status(repo)
+    second = mod.local_import_status(repo)
+    assert calls["n"] == 1          # TTL 内复用, 不重复扫源库
+    assert first == second
+    assert first["datasets"]["daily"]["source_rows"] == 6
+
+    mod.invalidate_status_cache()   # 同步/下载链跑完会显式失效
+    mod.local_import_status(repo)
+    assert calls["n"] == 2
+
+
 def _repo(tmp_path) -> KlineRepository:
     return KlineRepository(DataStore(tmp_path))
 

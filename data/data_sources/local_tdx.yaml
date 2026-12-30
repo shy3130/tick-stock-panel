@@ -47,6 +47,10 @@ datasets:
     rpm: 200
     timeout: 120
     response_path: data
+    # /realtime 的 change_pct / amplitude / turnover_rate 都是小数制
+    # (例 change_pct=-0.01087 即 -1.09%, amplitude=0.0217 即 2.17%)。
+    # 不声明会让每次拉实时都打 WARNING 并把 amplitude/turnover_rate 置 None。
+    pct_unit: decimal
     field_map:
       symbol: symbol
       name: name
