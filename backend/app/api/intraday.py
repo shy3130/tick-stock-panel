@@ -65,41 +65,11 @@ def _fallback_index_quotes_from_daily(request: Request, symbols: list[str] | Non
     if not repo:
         return []
 
-    params: list[str] = []
-    symbol_filter = ""
-    if symbols:
-        placeholders = ", ".join("?" for _ in symbols)
-        symbol_filter = f"WHERE symbol IN ({placeholders})"
-        params.extend(symbols)
+    from app.services import index_quote_cache
 
-    try:
-        rows = repo.execute_all(
-            f"""
-            WITH ranked AS (
-                SELECT symbol, date, close,
-                       row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                FROM kline_index_daily
-                {symbol_filter}
-            ), latest AS (
-                SELECT symbol,
-                       max(CASE WHEN rn = 1 THEN date END) AS date,
-                       max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                       max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                FROM ranked
-                WHERE rn <= 2
-                GROUP BY symbol
-            )
-            SELECT latest.symbol, latest.date, latest.last_price, latest.prev_close
-            FROM latest
-            ORDER BY latest.symbol
-            """,
-            params,
-        )
-    except Exception:  # noqa: BLE001
-        return []
-
+    latest = index_quote_cache.latest_two_closes(repo, symbols)
     out: list[dict] = []
-    for symbol, dt, last_price, prev_close in rows:
+    for symbol, (dt, last_price, prev_close) in latest.items():
         change_amount = None
         change_pct = None
         if last_price is not None and prev_close not in (None, 0):

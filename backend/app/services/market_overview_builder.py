@@ -94,32 +94,15 @@ def _index_quotes(repo, quote_service, as_of: date | None = None) -> list[dict]:
             rows = df.to_dicts()
 
     if not rows and repo:
-        placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-        try:
-            db_rows = repo.execute_all(
-                f"""
-                WITH ranked AS (
-                    SELECT symbol, date, close,
-                           row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                    FROM kline_index_daily
-                    WHERE symbol IN ({placeholders})
-                      AND (? IS NULL OR date <= ?)
-                ), latest AS (
-                    SELECT symbol,
-                           max(CASE WHEN rn = 1 THEN date END) AS date,
-                           max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                           max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                    FROM ranked
-                    WHERE rn <= 2
-                    GROUP BY symbol
-                )
-                SELECT symbol, date, last_price, prev_close
-                FROM latest
-                """,
-                [*CORE_INDEX_SYMBOLS, as_of, as_of],
-            )
-        except Exception:  # noqa: BLE001
-            db_rows = []
+        from app.services import index_quote_cache
+
+        latest = index_quote_cache.latest_two_closes(
+            repo, list(CORE_INDEX_SYMBOLS), as_of=as_of,
+        )
+        db_rows = [
+            (symbol, dt, last_price, prev_close)
+            for symbol, (dt, last_price, prev_close) in latest.items()
+        ]
         for symbol, dt, last_price, prev_close in db_rows:
             change_amount = None
             change_pct = None
@@ -199,7 +182,9 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
     if sig is not None:
         cached = _EXT_ROWS_CACHE.get(sig)
         if cached is not None:
-            return copy.deepcopy(cached)
+            # 只读不写: 调用方 (_dimension_rank) 从不改 ext_row; deepcopy 曾占
+            # 总耗时 ~19% (82k 行 × dict 深拷), 改为直接返回缓存本身。
+            return cached
     try:
         df = pl.read_parquet(files, hive_partitioning=True)
     except TypeError:
@@ -230,7 +215,7 @@ def _read_ext_rows(data_dir, config: ExtConfig, dimension_field: str) -> list[di
         if len(_EXT_ROWS_CACHE) >= _EXT_ROWS_CACHE_MAX:
             _EXT_ROWS_CACHE.clear()
         _EXT_ROWS_CACHE[sig] = rows
-    return copy.deepcopy(rows)
+    return rows
 
 
 def _dimension_values(raw: Any) -> list[str]:
@@ -244,11 +229,18 @@ def _dimension_values(raw: Any) -> list[str]:
     return values
 
 
-def _symbol_keys(row: dict, config: ExtConfig) -> list[str]:
+def _symbol_fields(config: ExtConfig) -> list[str]:
+    """候选代码列一次算好 (原 _symbol_keys 每次调用都重建这个 list, 82k 次浪费)。"""
     fields = ["symbol", "code", "股票代码", "代码"]
     for mapping in (config.symbol_map, config.code_map):
         if isinstance(mapping, dict) and mapping.get("type") == "mapped" and mapping.get("col"):
             fields.append(str(mapping["col"]))
+    return fields
+
+
+def _symbol_keys(row: dict, config: ExtConfig, fields: list[str] | None = None) -> list[str]:
+    if fields is None:
+        fields = _symbol_fields(config)
 
     keys: list[str] = []
     for field in fields:
@@ -294,9 +286,10 @@ def _dimension_rank(rows: list[dict], repo, kind: str, limit: int = 5, level: in
         if not field:
             continue
         source_field = f"{config.id}.{field}"
+        fields = _symbol_fields(config)
         for ext_row in _read_ext_rows(repo.store.data_dir, config, field):
             quote = None
-            for key in _symbol_keys(ext_row, config):
+            for key in _symbol_keys(ext_row, config, fields):
                 quote = quote_map.get(key)
                 if quote:
                     break

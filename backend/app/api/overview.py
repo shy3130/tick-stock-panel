@@ -30,15 +30,16 @@ _inflight: dict[tuple[int, str], Future] = {}
 
 
 def invalidate_overview_cache() -> None:
-    """清空总览聚合结果缓存。
+    """把总览聚合结果标记过期（**保留旧值**作 stale-while-revalidate 用）。
 
-    清除数据后调用, 避免看板在 TTL 窗口内继续返回旧的聚合结果。
+    行情刷新每轮都会调它; 直接 _cache=None 会把缓存变成永远命中率为 0:
+    前端每次 SSE 重取都要同步重算 3-7s (看板这轮"慢"的直接根因)。
+    现改为只置过期 (ts=0, generation+1): 下一次请求立刻回旧值, 后台线程重建。
     """
-    global _cache, _cache_key, _cache_ts, _cache_generation
+    global _cache_ts, _cache_generation
     with _cache_lock:
-        _cache = None
-        _cache_key = None
-        _cache_ts = 0.0
+        if _cache is not None:
+            _cache_ts = 0.0
         _cache_generation += 1
 
 
@@ -246,32 +247,15 @@ def _index_quotes(request: Request, as_of: date | None = None) -> list[dict]:
     if not rows:
         repo = getattr(request.app.state, "repo", None)
         if repo:
-            placeholders = ", ".join("?" for _ in CORE_INDEX_SYMBOLS)
-            try:
-                db_rows = repo.execute_all(
-                    f"""
-                    WITH ranked AS (
-                        SELECT symbol, date, close,
-                               row_number() OVER (PARTITION BY symbol ORDER BY date DESC) AS rn
-                        FROM kline_index_daily
-                        WHERE symbol IN ({placeholders})
-                          AND (? IS NULL OR date <= ?)
-                    ), latest AS (
-                        SELECT symbol,
-                               max(CASE WHEN rn = 1 THEN date END) AS date,
-                               max(CASE WHEN rn = 1 THEN close END) AS last_price,
-                               max(CASE WHEN rn = 2 THEN close END) AS prev_close
-                        FROM ranked
-                        WHERE rn <= 2
-                        GROUP BY symbol
-                    )
-                    SELECT symbol, date, last_price, prev_close
-                    FROM latest
-                    """,
-                    [*CORE_INDEX_SYMBOLS, as_of, as_of],
-                )
-            except Exception:  # noqa: BLE001
-                db_rows = []
+            from app.services import index_quote_cache
+
+            latest = index_quote_cache.latest_two_closes(
+                repo, list(CORE_INDEX_SYMBOLS), as_of=as_of,
+            )
+            db_rows = [
+                (symbol, dt, last_price, prev_close)
+                for symbol, (dt, last_price, prev_close) in latest.items()
+            ]
             for symbol, dt, last_price, prev_close in db_rows:
                 change_amount = None
                 change_pct = None
@@ -363,9 +347,34 @@ def _build_overview(request: Request, as_of: date | None = None) -> dict:
     )
 
 
+def _rebuild_overview(request: Request, as_of, generation: int, flight_key: tuple[int, str],
+                      flight: Future, cache_key: str) -> None:
+    """后台重建总览缓存 (staled-while-revalidate 的单飞体)。"""
+    global _cache, _cache_key, _cache_ts
+    try:
+        data = _build_overview(request, as_of)
+    except BaseException as exc:
+        with _cache_lock:
+            _inflight.pop(flight_key, None)
+        flight.set_exception(exc)
+        return
+    with _cache_lock:
+        # A refresh may have invalidated this build while it was running.
+        if generation == _cache_generation:
+            _cache = data
+            _cache_key = cache_key
+            _cache_ts = time.monotonic()
+        _inflight.pop(flight_key, None)
+    flight.set_result(data)
+
+
 @router.get("/market")
 def market_overview(request: Request, as_of: date | None = None):
-    """总览页单次请求聚合数据，避免前端拉全市场明细后再计算。"""
+    """总览页单次请求聚合数据，避免前端拉全市场明细后再计算。
+
+    staled-while-revalidate: 有过期旧值就立刻返回旧值 + 后台线程重建
+    (_build_overview 3-7s, 等它会把看板首屏卡住); 无旧值 (首次/清数据后) 才同步建。
+    """
     global _cache, _cache_key, _cache_ts
     now = time.monotonic()
     cache_key = as_of.isoformat() if as_of else "latest"
@@ -373,6 +382,7 @@ def market_overview(request: Request, as_of: date | None = None):
     with _cache_lock:
         if _cache is not None and _cache_key == cache_key and (now - _cache_ts) < _CACHE_TTL:
             return _cache
+        stale = _cache if (_cache is not None and _cache_key == cache_key) else None
         generation = _cache_generation
         flight_key = (generation, cache_key)
         flight = _inflight.get(flight_key)
@@ -380,6 +390,15 @@ def market_overview(request: Request, as_of: date | None = None):
         if leader:
             flight = Future()
             _inflight[flight_key] = flight
+    if stale is not None:
+        # 旧值立返; leader 在后台重建, 建好换缓存 (失败只在下次重试, 不影响本次)
+        if leader:
+            threading.Thread(
+                target=_rebuild_overview,
+                args=(request, as_of, generation, flight_key, flight, cache_key),
+                daemon=True,
+            ).start()
+        return stale
     if not leader:
         return flight.result()
     # Both computation and follower waits stay outside the cache lock.
@@ -395,7 +414,7 @@ def market_overview(request: Request, as_of: date | None = None):
         if generation == _cache_generation:
             _cache = data
             _cache_key = cache_key
-            _cache_ts = now
+            _cache_ts = time.monotonic()
         _inflight.pop(flight_key, None)
     flight.set_result(data)
     return data
