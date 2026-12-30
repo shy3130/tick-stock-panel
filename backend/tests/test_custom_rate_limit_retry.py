@@ -135,3 +135,63 @@ def test_request_rows_retry_non_429_keeps_short_backoff(monkeypatch) -> None:
         assert e.response.status_code == 502
     assert calls == 2  # 普通重试仍为 retries=1 次
     assert sleeps == [1.0]
+
+
+# ---------- 评审 2026-12-30 P2: 实时五档整轮 429 等待上限 ----------
+
+
+def _depth_provider() -> GenericHTTPProvider:
+    return GenericHTTPProvider(CustomSourceConfig(
+        name="test_depth",
+        display_name="Test Depth",
+        datasets={"depth5": DatasetConfig(
+            url="https://example.test/depth5",
+            field_map={"code": "symbol", "asks": "asks", "bids": "bids"},
+            batch=1,
+        )},
+    ))
+
+
+def test_depth_round_continuous_429_shares_round_wait_cap(monkeypatch) -> None:
+    """两批都持续 429 Retry-After:30: 整轮共享短预算, 不再每批各等 60s。"""
+    provider = _depth_provider()
+    sleeps: list[float] = []
+    monkeypatch.setattr(provider_mod.time, "sleep", lambda s: sleeps.append(s))
+    calls = 0
+
+    def request_rows(cfg, symbols=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise _httpx_429(header="30")
+
+    monkeypatch.setattr(provider, "_request_rows", request_rows)
+    assert provider.get_depth_batch(["600000.SH", "000001.SZ"]) == {}
+    # 首批按整轮预算(6s)等待后重试一次, 第二批预算已耗尽直接失败
+    assert sleeps == [provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S]
+    assert sum(sleeps) <= provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S
+    assert calls == 3
+
+
+def test_depth_round_429_recovers_within_round_budget(monkeypatch) -> None:
+    """首批 429 后按整轮预算等待重试成功, 后续批次不再消耗预算, 全部正常返回。"""
+    provider = _depth_provider()
+    sleeps: list[float] = []
+    monkeypatch.setattr(provider_mod.time, "sleep", lambda s: sleeps.append(s))
+    calls = 0
+
+    def request_rows(cfg, symbols=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _httpx_429(header="30")
+        return [
+            {"code": symbol, "asks": [[10.0, 100.0]], "bids": [[9.9, 200.0]]}
+            for symbol in (symbols or [])
+        ]
+
+    monkeypatch.setattr(provider, "_request_rows", request_rows)
+    books = provider.get_depth_batch(["600000.SH", "000001.SZ"])
+    assert set(books) == {"600000.SH", "000001.SZ"}
+    assert books["600000.SH"]["ask_volumes"] == [100.0]
+    assert sleeps == [provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S]
+    assert calls == 3

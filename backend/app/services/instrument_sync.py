@@ -7,9 +7,13 @@ Starter+ 盘后可用 quotes.get(universes) 顺便补充 name。
 
 取数路径两条(互相独立, 由「标的维表数据源」偏好 ``instruments_data_provider`` 决定):
 - 显式选择了声明 ``instruments`` 数据集的可用插件 / 声明式 YAML 源(或偏好沿用日 K 源):
-  逐个候选源拉取全量快照(见 ``_instrument_source_candidates``), 抛错/空响应/无有效股票
-  继续下一个候选;
-- 显式选 TickFlow(或候选源全部落空): 走 TickFlow 直连, 三市分别请求并各自重试。
+  显式指定时只使用该源(兼容旧插件直接实现 ``get_instruments`` 的实际接口),
+  超时/空响应/残缺名单均按整份快照重试 ``_RETRY_DELAYS`` 次, 仍失败抛错并保留原表,
+  不切换其他数据源;
+- 自动选择(未单独设置维表偏好, 跟随日 K 源或偏好源无维表能力):
+  按候选顺序(实际实现 ``get_instruments`` 的跟随源优先, 其后是声明了 ``instruments``
+  的可用插件/YAML 源)逐个尝试, 超时/空响应/残缺名单继续下一候选, 全部落空才回退
+  TickFlow 直连(三市分别请求并各自重试); 显式选 TickFlow 时直接走 TickFlow。
 
 两条路径最后都过同一道完整性门禁(唯一有效股票代码下限 + 三市覆盖 + 深市 00/30
 分段校验), 不达标重试, 重试耗尽抛 ``InstrumentSyncError`` 且绝不覆盖既有维表。
@@ -189,27 +193,54 @@ def _instrument_declaring_sources() -> list[str]:
     return names
 
 
+def _provider_has_instruments_interface(name: str) -> bool:
+    """该自定义源实际是否实现了 ``get_instruments``(兼容未声明 datasets 的旧插件)。"""
+    from app.data_providers import custom as custom_sources
+
+    if not custom_sources.is_custom_provider(name):
+        return False
+    for plugin in custom_sources.list_plugins():
+        if plugin.get("name") == name and not plugin.get("available"):
+            return False
+    try:
+        provider = custom_sources.get_provider(name)
+    except Exception as exc:  # noqa: BLE001 — 只记录异常类型, 不格式化异常文本
+        logger.warning(
+            "维表源 %s 取 provider 失败(阶段=get_provider, 异常类型=%s)",
+            name, type(exc).__name__,
+        )
+        return False
+    return callable(getattr(provider, "get_instruments", None))
+
+
 def _instrument_source_candidates() -> list[str]:
     """维表取数候选源(按优先级), 严格区分「显式选择」与「自动回退」。
 
-    - 显式选 tickflow → 返回空: 直接走 TickFlow 直连。旧实现仍会扫描声明了
-      instruments 的 YAML 源并把它们排在 tickflow 之前, 用户选的 tickflow 并
-      没有生效(评审 2026-12-22 P2);
-    - 显式选某个具备维表能力的源 (YAML 源或可用插件) → 它排第一并被直接调用,
-      其后才是其他声明了 instruments 的源(空响应/报错时按空源回退继续试下一个);
-    - 选中的源没有维表能力(日K走插件源 fuyao 等, 或偏好落在一个未声明
-      instruments 的 YAML 源/不可用插件上) → 只能自动回退到其他声明了
-      instruments 的源。
-
-    候选逐个尝试, 空行/抛错/无有效股票都继续下一个; 全部落空才回退 TickFlow。
+    - 显式选 tickflow → 返回空: 直接走 TickFlow 直连, 不扫描其他声明了 instruments 的源;
+    - 显式选某个具备维表能力的源 (YAML 源/可用插件, 含只声明 daily 但实际实现了
+      ``get_instruments`` 的旧插件) → 只返回它: 由调用方按文档重试同一源, 失败保留
+      旧表不切换数据源;
+    - 显式选的源没有名单接口(或不可用) → 回退 TickFlow;
+    - 未单独设置维表偏好(跟随日 K 源/默认偏好) → 实际实现 ``get_instruments`` 的跟随源
+      排第一 (升级兼容旧插件), 其余声明了 ``instruments`` 的可用源依次排在后面,
+      自动选择时逐个尝试; 跟随源没有名单接口则只列声明了 instruments 的源。
     """
     from app.services import preferences
 
+    explicit = bool(preferences.explicit_instruments_data_provider())
     preferred = str(preferences.get_instruments_data_provider() or "tickflow").lower()
     if preferred == "tickflow":
         return []
     declaring = _instrument_declaring_sources()
+    if explicit:
+        if preferred in declaring or _provider_has_instruments_interface(preferred):
+            return [preferred]
+        logger.warning("显式维表源 %s 未实现 get_instruments, 回退 TickFlow", preferred)
+        return []
     if preferred in declaring:
+        return [preferred, *(name for name in declaring if name != preferred)]
+    if _provider_has_instruments_interface(preferred):
+        logger.info("维表跟随源 %s 未声明 instruments 但实现了 get_instruments, 作为候选", preferred)
         return [preferred, *(name for name in declaring if name != preferred)]
     logger.info(
         "维表偏好源 %s 不可提供维表能力(未声明 instruments 或不可用), 自动回退到 %s",
@@ -257,50 +288,56 @@ def _unique_instrument_rows(rows: list[dict], *, log: bool = True) -> list[dict]
     return list(best.values())
 
 
-def _fetch_instruments_via_provider() -> list[dict] | None:
-    """按候选顺序拉标的维表, 返回 flatten+归一+去重行; 全部未命中返回 None(走 tickflow)。
-
-    首个候选抛错、返回空行、或没有任何有效股票时继续下一个 —— 空响应不能被当成
-    「这个源就是空的」而提前终止。插件路径同样经 ``get_provider`` (ManagedProvider
-    代理): 代理属性抛错 / 不可用插件的 ``_UnavailableProvider`` 抛
-    ``ProviderRequestError`` 都会被下面的 try/except 捕获并回退到下一候选。
+def _fetch_instruments_from_source(name: str) -> list[dict] | None:
+    """从单个自定义源拉一次维表并归一/去重; 失败、无接口、空/无有效股票返回 None。
 
     日志只记录「源名 + 失败阶段 + 异常类型」: 第三方异常文本可能带请求 URL 与
     凭据 (评审 2026-12-27 P0), 绝不格式化异常对象。
     """
     from app.data_providers import custom as custom_sources
 
+    try:
+        provider = custom_sources.get_provider(name)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "维表候选源 %s 取 provider 失败(阶段=get_provider, 异常类型=%s)",
+            name, type(exc).__name__,
+        )
+        return None
+    if not callable(getattr(provider, "get_instruments", None)):
+        return None
+    try:
+        items = provider.get_instruments("stock") or []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "维表候选源 %s 获取失败(阶段=get_instruments, 异常类型=%s)",
+            name, type(exc).__name__,
+        )
+        return None
+    rows = _flatten_instruments(items, limit_date=cn_today().isoformat())
+    # 只有 ETF/指数的源不算命中: 与完整性校验同一「有效股票」口径;
+    # 顺手归一 symbol 并合并重复行, 让日志里的股票数与最终落库量一致。
+    valid = _unique_instrument_rows(rows)
+    if not valid:
+        logger.warning(
+            "维表候选源 %s 返回空或无有效股票(阶段=get_instruments, 样本行数=%d)",
+            name, len(items),
+        )
+        return None
+    return valid
+
+
+def _fetch_instruments_via_provider() -> list[dict] | None:
+    """按候选顺序单轮尝试自定义源, 返回首个非空有效名单; 全部未命中返回 None。
+
+    只做单轮尝试(不做整份重试): 供直接查询用, 快照重试策略见
+    ``_fetch_explicit_provider_snapshot`` / ``_fetch_auto_provider_snapshot``。
+    """
     for name in _instrument_source_candidates():
-        try:
-            provider = custom_sources.get_provider(name)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "维表候选源 %s 取 provider 失败(阶段=get_provider, 异常类型=%s), 尝试下一个源",
-                name, type(exc).__name__,
-            )
-            continue
-        if not hasattr(provider, "get_instruments"):
-            continue
-        try:
-            items = provider.get_instruments("stock") or []
-        except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                "维表候选源 %s 获取失败(阶段=get_instruments, 异常类型=%s), 尝试下一个源",
-                name, type(exc).__name__,
-            )
-            continue
-        rows = _flatten_instruments(items, limit_date=cn_today().isoformat())
-        # 只有 ETF/指数的源不算命中: 与完整性校验同一「有效股票」口径;
-        # 顺手归一 symbol 并合并重复行, 让日志里的股票数与最终落库量一致。
-        valid = _unique_instrument_rows(rows)
-        if not valid:
-            logger.warning(
-                "维表候选源 %s 返回空或无有效股票(阶段=get_instruments, 样本行数=%d), 尝试下一个源",
-                name, len(items),
-            )
-            continue
-        logger.info("instruments via %s: %d unique stocks", name, len(valid))
-        return valid
+        valid = _fetch_instruments_from_source(name)
+        if valid is not None:
+            logger.info("instruments via %s: %d unique stocks", name, len(valid))
+            return valid
     return None
 
 
@@ -369,27 +406,70 @@ def _can_reuse(path: Path) -> bool:
     ) is None
 
 
-def _fetch_provider_snapshot(path: Path) -> list[dict] | None:
-    """插件/声明式候选源快照: 整表完整才返回, 不完整重试 ``_RETRY_DELAYS`` 次后抛错。
+def _fetch_explicit_provider_snapshot(name: str, path: Path) -> list[dict]:
+    """显式指定的维表源: 整份快照按 ``_RETRY_DELAYS`` 重试, 失败保留旧表不换源。
 
-    候选源一次返回全量, 不能拼接不同轮次的残缺名单, 所以重试的是「整份快照」。
-    返回 None 表示没有可用候选源(显式选 TickFlow, 或候选全部抛错/空/无效), 由调用方
-    回退 TickFlow 直连。
+    超时/请求异常、空响应(无有效股票)、残缺名单(覆盖不足) 都视为该次尝试失败。
     """
-    reason = ""
+    summary = f"数据源 {name} 未返回有效股票名单"
     for attempt, delay in enumerate((0, *_RETRY_DELAYS), start=1):
         if delay:
             sleep(delay)
-        rows = _fetch_instruments_via_provider()
+        rows = _fetch_instruments_from_source(name)
         if rows is None:
-            return None
-        reason = _coverage_error(rows, log=False) or ""
+            logger.warning("股票名单第 %d 次同步未完成: %s", attempt, summary)
+            continue
+        reason = _coverage_error(rows, log=False)
         if not reason:
+            logger.info("instruments via %s: %d unique stocks", name, len(rows))
             return rows
+        summary = reason
         logger.warning("股票名单第 %d 次同步未完成: %s", attempt, reason)
     raise InstrumentSyncError(
-        f"{reason}，已重试 {len(_RETRY_DELAYS)} 次", can_reuse=_can_reuse(path),
+        f"{summary}，已重试 {len(_RETRY_DELAYS)} 次", can_reuse=_can_reuse(path),
     )
+
+
+def _fetch_auto_provider_snapshot(candidates: list[str]) -> list[dict] | None:
+    """自动选择的候选源: 每轮按顺序逐个尝试, 每个候选失败后继续下一个。
+
+    超时/异常、空响应、残缺名单都只淘汰该候选的本次尝试; 下一轮(间隔
+    ``_RETRY_DELAYS``)再试全部候选, 全部落空返回 None 由调用方回退 TickFlow。
+    """
+    summary = "无可用候选源"
+    for attempt, delay in enumerate((0, *_RETRY_DELAYS), start=1):
+        if delay:
+            sleep(delay)
+        for name in candidates:
+            rows = _fetch_instruments_from_source(name)
+            if rows is None:
+                summary = f"数据源 {name} 获取失败或返回空名单"
+                continue
+            reason = _coverage_error(rows, log=False)
+            if not reason:
+                logger.info("instruments via %s: %d unique stocks", name, len(rows))
+                return rows
+            summary = reason
+            logger.warning("维表候选源 %s 返回名单不完整: %s", name, reason)
+        logger.warning("股票名单第 %d 次同步未完成: %s", attempt, summary)
+    logger.warning("维表候选源均未返回完整名单, 回退 TickFlow")
+    return None
+
+
+def _fetch_provider_snapshot(path: Path) -> list[dict] | None:
+    """插件/声明式候选源快照: 完整才返回, 否则按显式/自动语义处理。
+
+    显式指定维表源时重试同一源, 重试耗尽抛 ``InstrumentSyncError`` 并保留旧表;
+    自动选择时逐个候选尝试, 全部落空返回 None 由调用方回退 TickFlow。
+    """
+    from app.services import preferences
+
+    candidates = _instrument_source_candidates()
+    if not candidates:
+        return None
+    if preferences.explicit_instruments_data_provider():
+        return _fetch_explicit_provider_snapshot(candidates[0], path)
+    return _fetch_auto_provider_snapshot(candidates)
 
 
 def _fetch_tickflow_snapshot(path: Path) -> list[dict]:
@@ -465,7 +545,9 @@ def sync_instruments(data_dir: Path) -> int:
     if reason:
         raise InstrumentSyncError(reason, can_reuse=_can_reuse(out))
 
-    df = pl.DataFrame(rows)
+    # 完整行推断: 前若干行某列为空、后续行才出现数值(如 float_shares 前 3200 行为
+    # null, 之后为整数)时, 默认只采样前 100 行会把列推断成 Null 再构造失败。
+    df = pl.DataFrame(rows, infer_schema_length=None)
     df = _preserve_instrument_fields(df, data_dir)
     df = df.with_columns(pl.lit(cn_today()).alias("as_of"))
 
