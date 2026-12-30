@@ -18,7 +18,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.5.3'
+        default: 'v0.5.4'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -401,6 +401,7 @@ jobs:
                   protected = {
                       data / "user_data/preferences.json": b'{"onboarding_completed":true,"nav_hidden":["/watchlist"]}',
                       data / "strategies/custom/trend_breakout.py": Path("backend/app/strategy/seeds/trend_breakout.py").read_bytes(),
+                      data / "plugins/example-1.0.dist-info/METADATA": b"Name: example\nVersion: 1.0\n",
                   }
                   for path, content in protected.items():
                       path.parent.mkdir(parents=True, exist_ok=True)
@@ -423,6 +424,12 @@ jobs:
               else:
                   install(installer, destination)
               assert installed_version(destination) == desktop_version
+              expected = {p.name for p in Path("backend/dist/TSP/_internal").glob("*.dist-info")}
+              installed = {p.name for p in (destination / "_internal").glob("*.dist-info")}
+              assert expected and installed == expected, (
+                  f"Windows package metadata mismatch: stale={sorted(installed - expected)}, "
+                  f"missing={sorted(expected - installed)}"
+              )
 
           subprocess.run([executable, "--engine", "--report", report, "status"], check=True, timeout=120)
           status = json.loads(report.read_text(encoding="utf-8"))
@@ -430,7 +437,12 @@ jobs:
           assert {wheel["name"] for wheel in status["engines"]} == {"tivelo-data", "tivelo-backtest"}
 
           report = report.with_name("engine-check.json")
-          subprocess.run([executable, "--engine", "--report", report, "check"], check=True, timeout=240)
+          try:
+              subprocess.run([executable, "--engine", "--report", report, "check"], check=True, timeout=240)
+          except subprocess.CalledProcessError:
+              if report.is_file():
+                  print("Engine check failed:", report.read_text(encoding="utf-8")[:1000])
+              raise
           result = json.loads(report.read_text(encoding="utf-8"))
           assert set(result["prices"]) == {"qfq", "hfq"}
           assert all(price["filled_orders"] > 0 for price in result["prices"].values())

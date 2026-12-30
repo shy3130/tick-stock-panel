@@ -167,7 +167,7 @@ def test_unavailable_plugin_is_not_a_candidate(monkeypatch, register_plugin):
 def test_failing_plugin_falls_back_to_next_declaring_plugin(
     monkeypatch, tmp_path, register_plugin
 ):
-    """首选插件抛错 → 回退到下一个声明了 instruments 的可用插件。"""
+    """自动选择: 跟随日K源抛错 → 同轮继续尝试下一个声明了 instruments 的可用插件。"""
     from app.services import preferences
 
     broken_calls: list = []
@@ -175,7 +175,7 @@ def test_failing_plugin_falls_back_to_next_declaring_plugin(
     rows = _plugin_rows(n_sh=2100, n_sz=1000, n_bj=300)
     register_plugin(PLUGIN_NAME, _plugin_provider(broken_calls, error=RuntimeError("boom")))
     register_plugin(BACKUP_NAME, _plugin_provider(backup_calls, items=rows))
-    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    preferences.save({"daily_data_provider": PLUGIN_NAME})
     tf_calls = _forbid_tickflow(monkeypatch)
 
     assert isync._instrument_source_candidates() == [PLUGIN_NAME, BACKUP_NAME]
@@ -188,10 +188,10 @@ def test_failing_plugin_falls_back_to_next_declaring_plugin(
     assert written == 3400
 
 
-def test_plugin_without_valid_stocks_falls_back_to_tickflow(
+def test_explicit_plugin_without_valid_stocks_retries_then_keeps_old(
     monkeypatch, tmp_path, register_plugin
 ):
-    """插件只返回 ETF 或空列表 → 视为未命中, 全部候选落空后回退 TickFlow 直连。"""
+    """显式指定的源只返回 ETF/空列表 → 重试同一源, 不切 TickFlow, 失败不写盘。"""
     from app.services import preferences
 
     plugin_calls: list = []
@@ -203,13 +203,16 @@ def test_plugin_without_valid_stocks_falls_back_to_tickflow(
         ),
     )
     preferences.save({"instruments_data_provider": PLUGIN_NAME})
-    tf_calls = _fake_tickflow(monkeypatch, _plugin_rows(n_sh=3200, n_sz=2000, n_bj=400))
+    tf_calls = _forbid_tickflow(monkeypatch)
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
 
-    written = isync.sync_instruments(tmp_path / "panel")
+    with pytest.raises(isync.InstrumentSyncError) as failure:
+        isync.sync_instruments(tmp_path / "panel")
 
-    assert plugin_calls == ["stock"]
-    assert {exchange for exchange, _ in tf_calls} == {"SH", "SZ", "BJ"}
-    assert written == 5600
+    assert failure.value.can_reuse is False
+    assert plugin_calls == ["stock"] * 3
+    assert tf_calls == []
+    assert not (tmp_path / "panel" / "instruments" / "instruments.parquet").exists()
 
 
 # ---------- 评审 2026-12-27 [P0]: 插件异常文本不得进日志 ----------
@@ -239,7 +242,8 @@ def test_plugin_http_failure_log_omits_exception_text(
     calls: list = []
     register_plugin(PLUGIN_NAME, _plugin_provider(calls, error=_status_error_with_fake_credential()))
     register_plugin(BACKUP_NAME, _plugin_provider([], items=_plugin_rows()))
-    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    # 自动选择(跟随日K源): 失败后同轮继续下一个候选, 日志仍不得泄漏异常文本
+    preferences.save({"daily_data_provider": PLUGIN_NAME})
     _forbid_tickflow(monkeypatch)
 
     with caplog.at_level(logging.WARNING, logger="app.services.instrument_sync"):
@@ -345,3 +349,239 @@ def test_chinext_gap_keeps_full_table_after_grown_sync(
     assert saved.height == 6600
     expected_thirty = sum(1 for row in _rows_with_extra_chinext() if row["symbol"].startswith("30"))
     assert saved.filter(pl.col("symbol").str.starts_with("30")).height == expected_thirty
+
+
+# ---------- 评审 2026-12-30: 旧插件兼容 / 显式与自动选择 / 超时空响应残缺规则 ----------
+
+
+def _named_rows(rows: list[dict], name: str) -> list[dict]:
+    return [{**row, "name": name} for row in rows]
+
+
+def _replies_provider(calls: list, replies: list, *, include_daily: bool = False):
+    """按顺序回复(末项重复)的模拟插件; 可附带一个不会被同步调用的 get_daily。"""
+    daily_calls: list = []
+
+    def get_instruments(_asset_type: str = "stock"):
+        calls.append(_asset_type)
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    provider = SimpleNamespace(get_instruments=get_instruments, close=lambda: None)
+    if include_daily:
+        provider.get_daily = lambda *a, **k: daily_calls.append("daily") or pl.DataFrame()
+    provider.daily_calls = daily_calls
+    return provider
+
+
+def test_legacy_daily_plugin_with_instruments_interface_is_used(
+    monkeypatch, tmp_path, register_plugin
+):
+    """旧插件只声明 daily 但实现 get_instruments: 未单独设维表偏好时跟随日K源使用。"""
+    from app.services import preferences
+
+    plugin_calls: list = []
+    rows = _named_rows(_plugin_rows(), "selected")
+    provider = _replies_provider(plugin_calls, [rows], include_daily=True)
+    register_plugin(PLUGIN_NAME, provider, datasets=("daily",))
+    preferences.save({"daily_data_provider": PLUGIN_NAME})
+    tf_calls = _fake_tickflow(monkeypatch, _named_rows(_plugin_rows(), "fallback"))
+
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert plugin_calls == ["stock"]
+    assert tf_calls == []
+    assert provider.daily_calls == []
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"selected"}
+
+
+def test_explicit_tickflow_overrides_legacy_daily_plugin(monkeypatch, tmp_path, register_plugin):
+    """显式选 TickFlow 时即使跟随日K插件有名单接口也不调用它。"""
+    from app.services import preferences
+
+    plugin_calls: list = []
+    register_plugin(
+        PLUGIN_NAME,
+        _replies_provider(plugin_calls, [_named_rows(_plugin_rows(), "selected")]),
+        datasets=("daily",),
+    )
+    preferences.save({
+        "daily_data_provider": PLUGIN_NAME,
+        "instruments_data_provider": "tickflow",
+    })
+    tf_calls = _fake_tickflow(monkeypatch, _named_rows(_plugin_rows(), "fallback"))
+
+    assert isync._instrument_source_candidates() == []
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert plugin_calls == []
+    assert {exchange for exchange, _ in tf_calls} == {"SH", "SZ", "BJ"}
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"fallback"}
+
+
+def test_explicit_instruments_provider_legacy_plugin_used_directly(
+    monkeypatch, tmp_path, register_plugin
+):
+    """显式把只声明 daily 的旧插件设为维表源: 按其实际接口使用, 不请求 TickFlow。"""
+    from app.services import preferences
+
+    plugin_calls: list = []
+    register_plugin(
+        PLUGIN_NAME,
+        _replies_provider(plugin_calls, [_named_rows(_plugin_rows(), "selected")]),
+        datasets=("daily",),
+    )
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    tf_calls = _forbid_tickflow(monkeypatch)
+
+    assert isync._instrument_source_candidates() == [PLUGIN_NAME]
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert plugin_calls == ["stock"]
+    assert tf_calls == []
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"selected"}
+
+
+def test_daily_plugin_without_instruments_interface_falls_back_to_tickflow(
+    monkeypatch, tmp_path, register_plugin
+):
+    """旧插件只有 get_daily 没有名单接口: 自动回退 TickFlow, 不调用 get_daily。"""
+    from app.services import preferences
+
+    daily_calls: list = []
+    provider = SimpleNamespace(
+        get_daily=lambda *a, **k: daily_calls.append("daily") or pl.DataFrame(),
+        close=lambda: None,
+    )
+    register_plugin(PLUGIN_NAME, provider, datasets=("daily",))
+    preferences.save({"daily_data_provider": PLUGIN_NAME})
+    tf_calls = _fake_tickflow(monkeypatch, _named_rows(_plugin_rows(), "fallback"))
+
+    assert isync._instrument_source_candidates() == []
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert daily_calls == []
+    assert {exchange for exchange, _ in tf_calls} == {"SH", "SZ", "BJ"}
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"fallback"}
+
+
+def test_explicit_provider_timeout_retries_same_source(
+    monkeypatch, tmp_path, register_plugin
+):
+    """显式指定维表源: 首次超时后按文档重试同一源, 第二次成功即落盘, 不切源。"""
+    from app.services import preferences
+
+    plugin_calls: list = []
+    rows = _named_rows(_plugin_rows(), "selected")
+    register_plugin(PLUGIN_NAME, _replies_provider(plugin_calls, [TimeoutError("t"), rows]))
+    preferences.save({
+        "daily_data_provider": PLUGIN_NAME,
+        "instruments_data_provider": PLUGIN_NAME,
+    })
+    tf_calls = _forbid_tickflow(monkeypatch)
+    sleeps: list[float] = []
+    monkeypatch.setattr(isync, "sleep", lambda seconds: sleeps.append(seconds))
+
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert plugin_calls == ["stock", "stock"]
+    assert sleeps == [1]
+    assert tf_calls == []
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"selected"}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("timeout"), [], "partial"],
+    ids=["timeout", "empty", "partial"],
+)
+def test_explicit_provider_failure_retries_then_raises_without_switching(
+    monkeypatch, tmp_path, register_plugin, failure
+):
+    """显式指定: 超时/空响应/残缺名单统一重试 3 次后抛错保留旧表, 不切换 TickFlow。"""
+    from app.services import preferences
+
+    plugin_calls: list = []
+    if failure == "partial":
+        reply: object = _plugin_rows(n_sh=3200, n_sz=0, n_bj=0)  # 仅沪市, 残缺名单
+    else:
+        reply = failure
+    register_plugin(PLUGIN_NAME, _replies_provider(plugin_calls, [reply]))
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    tf_calls = _forbid_tickflow(monkeypatch)
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
+
+    with pytest.raises(isync.InstrumentSyncError) as failure_info:
+        isync.sync_instruments(tmp_path / "panel")
+
+    assert failure_info.value.can_reuse is False
+    assert plugin_calls == ["stock"] * 3
+    assert tf_calls == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("timeout"), [], "partial"],
+    ids=["timeout", "empty", "partial"],
+)
+def test_auto_selection_failure_continues_to_next_candidate(
+    monkeypatch, tmp_path, register_plugin, failure
+):
+    """自动选择: 首选源超时/空响应/残缺名单后同轮继续下一个候选, 成功即不切 TickFlow。"""
+    from app.services import preferences
+
+    first_calls: list = []
+    backup_calls: list = []
+    if failure == "partial":
+        reply: object = _plugin_rows(n_sh=3200, n_sz=0, n_bj=0)
+    else:
+        reply = failure
+    register_plugin(PLUGIN_NAME, _replies_provider(first_calls, [reply]), datasets=("daily",))
+    register_plugin(
+        BACKUP_NAME,
+        _replies_provider(backup_calls, [_named_rows(_plugin_rows(), "selected")]),
+    )
+    preferences.save({"daily_data_provider": PLUGIN_NAME})
+    tf_calls = _forbid_tickflow(monkeypatch)
+    monkeypatch.setattr(isync, "sleep", lambda *_: None)
+
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert first_calls == ["stock"]
+    assert backup_calls == ["stock"]
+    assert tf_calls == []
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert set(saved["name"].unique()) == {"selected"}
+
+
+def test_instrument_frame_handles_late_numeric_share_column(tmp_path, monkeypatch, register_plugin):
+    """float_shares 前 3200 行为空、后续行为整数时构造 DataFrame 不得失败。"""
+    from app.services import preferences
+
+    rows = _plugin_rows()
+    for i, row in enumerate(rows):
+        if i >= 3200:
+            row["float_shares"] = 120000000
+    register_plugin(PLUGIN_NAME, _replies_provider([], [rows]))
+    preferences.save({"instruments_data_provider": PLUGIN_NAME})
+    _forbid_tickflow(monkeypatch)
+
+    written = isync.sync_instruments(tmp_path / "panel")
+
+    assert written == 5600
+    saved = pl.read_parquet(tmp_path / "panel" / "instruments" / "instruments.parquet")
+    assert saved["float_shares"][0] is None
+    assert saved["float_shares"][-1] == 120000000

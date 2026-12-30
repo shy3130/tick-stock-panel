@@ -45,15 +45,6 @@
   <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格&nbsp;→</a></strong>
 </p>
 
-<p id="x6-ai" align="center">
-  <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/x6-ai-banner-zh.svg" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
-  </a><br>
-  <strong>合作伙伴 x6.ai</strong> · 一个 Key 直连 Claude、GPT、Gemini、Grok 及国产主流模型等 100+ 模型，缓存命中率保底 91%。<br>
-  专用客户端一键下载登录，免配置。会员 US$5/月起，支持支付宝、Visa 和万事达卡。<br>
-  <strong><a href="https://console.x6.ai/register?code=tuSkEebA">专属链接注册，领 8 折、9 折优惠券&nbsp;→</a></strong>
-</p>
-
 <table width="100%" aria-label="合作伙伴与服务简介">
   <tr id="opendesign-go">
     <td width="26%" height="68" align="center" valign="middle">
@@ -70,6 +61,14 @@
       </a>
     </td>
     <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
+  </tr>
+  <tr id="x6-ai">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/x6-ai-logo.svg" alt="x6.ai" title="支持 Claude、GPT、Gemini、Grok 及国产主流模型" width="178">
+      </a>
+    </td>
+    <td>一个 Key 接入 Claude、GPT 等 100+ 款模型，缓存命中率保底&nbsp;91%。客户端免配置，会员 US$5/月起，支持支付宝、Visa 和万事达卡。注册领 8&nbsp;折、9&nbsp;折券。</td>
   </tr>
 </table>
 
@@ -329,7 +328,7 @@ git fetch origin && git reset --hard origin/main
 
 TSP 工作台采用 [MIT 许可](./LICENSE)。分发副本或实质部分须保留原版权声明和许可文本。贡献请遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 的 DCO 和贡献再许可条款。
 
-**Tivelo 不提供商业授权。** 个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资获利不影响这项许可。个人自用许可不涵盖代客理财、企业经营或对外收费服务。
+**Tivelo 不提供商业授权。** 使用仅限个人学习和研究。
 
 - **Tivelo** 自有实现采用 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)。许可原文允许的其他用途和已授予的 MIT 权利继续有效。具体范围见各组件的 LICENSE、LICENSE-MIT 和 [NOTICE](./packages/tivelo-data/NOTICE)。
 

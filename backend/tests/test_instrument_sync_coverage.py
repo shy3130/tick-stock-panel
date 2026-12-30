@@ -206,6 +206,9 @@ def _patch_sources(monkeypatch, *, preferred: str, providers: dict, declared: li
     monkeypatch.setattr(
         "app.services.preferences.get_instruments_data_provider", lambda: preferred
     )
+    monkeypatch.setattr(
+        "app.services.preferences.explicit_instruments_data_provider", lambda: ""
+    )
     monkeypatch.setattr(custom_sources, "is_custom_provider", lambda n: n in providers)
     monkeypatch.setattr(custom_sources, "list_plugins", lambda: [])
     monkeypatch.setattr(
@@ -322,12 +325,12 @@ def test_explicit_yaml_source_is_used_directly(monkeypatch):
 
 
 def test_source_without_instruments_falls_back_to_declaring_source(monkeypatch):
-    """偏好源本身没有维表能力(日K插件源/未声明 instruments) → 自动回退到声明了 instruments 的源。"""
+    """偏好源本身没有维表接口(日K插件源/未实现 get_instruments) → 自动回退到声明了 instruments 的源。"""
     calls: list = []
     _patch_sources(
         monkeypatch, preferred="fuyao",
         providers={
-            "fuyao": _recording_provider(calls, []),
+            "fuyao": SimpleNamespace(close=lambda: None),
             "tdxapi": _recording_provider(calls, _flat_rows(n_sh=2, n_sz=2, n_bj=1)),
         },
         declared=["tdxapi"],
@@ -359,8 +362,8 @@ def test_incomplete_sync_keeps_existing_table(tmp_path, monkeypatch):
     before = (tmp_path / "instruments" / "instruments.parquet").read_bytes()
     monkeypatch.setattr(isync, "sleep", lambda *_: None)
     monkeypatch.setattr(
-        isync, "_fetch_instruments_via_provider",
-        lambda: _flat_rows(n_sh=2000, n_sz=800, n_bj=0),
+        isync, "_fetch_provider_snapshot",
+        lambda _path: _flat_rows(n_sh=2000, n_sz=800, n_bj=0),
     )
     with pytest.raises(isync.InstrumentSyncError) as failure:
         isync.sync_instruments(tmp_path)
@@ -370,7 +373,7 @@ def test_incomplete_sync_keeps_existing_table(tmp_path, monkeypatch):
 
 def test_complete_sync_writes_table(tmp_path, monkeypatch):
     _seed(tmp_path)
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: _flat_rows())
+    monkeypatch.setattr(isync, "_fetch_provider_snapshot", lambda _path: _flat_rows())
     assert isync.sync_instruments(tmp_path) > 3000
     df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")
     assert set(df["exchange"].unique()) == {"SH", "SZ", "BJ"}
@@ -394,7 +397,7 @@ def test_repeated_rows_cannot_overwrite_existing_table(tmp_path, monkeypatch):
     ] * 1000
     assert len(repeated) == 3000  # 行数已到下限, 唯一代码只有 3 个
     monkeypatch.setattr(isync, "sleep", lambda *_: None)
-    monkeypatch.setattr(isync, "_fetch_instruments_via_provider", lambda: repeated)
+    monkeypatch.setattr(isync, "_fetch_provider_snapshot", lambda _path: repeated)
 
     with pytest.raises(isync.InstrumentSyncError) as failure:
         isync.sync_instruments(tmp_path)
@@ -406,7 +409,7 @@ def test_sync_writes_unique_symbols_when_source_repeats(tmp_path, monkeypatch):
     """正向: 候选源有重复行, 但唯一代码仍覆盖 SH/SZ/BJ 且过下限 → 正常写盘且 key 唯一。"""
     rows = _flat_rows(n_sh=2100, n_sz=1000, n_bj=300)
     monkeypatch.setattr(
-        isync, "_fetch_instruments_via_provider", lambda: rows + rows[:2000]
+        isync, "_fetch_provider_snapshot", lambda _path: rows + rows[:2000]
     )
     written = isync.sync_instruments(tmp_path)
     df = pl.read_parquet(tmp_path / "instruments" / "instruments.parquet")

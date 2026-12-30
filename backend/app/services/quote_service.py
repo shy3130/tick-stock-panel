@@ -41,6 +41,7 @@ from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.strategy import auction
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -1506,16 +1507,7 @@ class QuoteService:
         与 _is_continuous_trading 的区别: 那段窗口专供价格类告警, 竞价指示价不是
         成交价不能用来触发价格告警; 而竞价策略读的是 9:25 定型盘 (撮合结果), 口径正确。
         """
-        from app.services import preferences
-
-        enabled, start, end = preferences.get_auction_strategy_window()
-        if not enabled:
-            return False
-        now = cn_now()
-        if now.weekday() >= 5:
-            return False
-        clock = now.strftime("%H:%M:%S")
-        return start <= clock < end
+        return auction.in_window(cn_now())
 
     @staticmethod
     def _save_enabled(enabled: bool) -> None:
@@ -1644,6 +1636,14 @@ class QuoteService:
                     # 模拟盘钩子, 不进告警流 (留痕/SSE/系统通知/webhook/扩展格式化)。
                     from app.strategy.paper_watch import is_paper_watch_event
 
+                    # 同轮其他规则也可能耗时，送往留痕、前端、模拟盘和通知通道前再守一次边界。
+                    if rule_events and auction_only and not auction.is_open():
+                        strategies = getattr(self._app_state, "strategy_engine", None)
+                        closed_ids = getattr(strategies, "auction_only_ids", ())
+                        rule_events = [
+                            ev for ev in rule_events
+                            if ev.get("asset_type", "stock") != "stock" or ev.get("strategy_id") not in closed_ids
+                        ]
                     paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
                     rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
                     if rule_events:

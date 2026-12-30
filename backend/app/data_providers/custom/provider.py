@@ -65,6 +65,14 @@ _RATE_LIMIT_MAX_WAIT_S = 60.0
 _RATE_LIMIT_DEFAULT_WAIT_S = 2.0
 _RATE_LIMIT_MIN_WAIT_S = 0.2
 _RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+# 实时五档沿轮询周期刷新: 整轮(含所有分批)共享一个短等待预算, 避免每批重新累计
+# 长退避把实时轮次拖到分钟级; 盘后日K/除权等批量任务仍用 _RATE_LIMIT_MAX_WAIT_S。
+_DEPTH_ROUND_RATE_LIMIT_WAIT_S = 6.0
+
+
+def _new_rate_limit_budget(max_wait_s: float = _RATE_LIMIT_MAX_WAIT_S) -> dict:
+    """一次调用内的 429 等待预算(跨分批共享)。"""
+    return {"max_wait": float(max_wait_s), "waited": 0.0}
 
 
 def _rate_limit_wait(exc: Exception) -> float | None:
@@ -198,18 +206,19 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def _request_rows_retry(
         self, cfg, symbols: list[str], *, start_time=None, end_time=None, retries: int = 1,
-        asset_type: str = "stock",
+        asset_type: str = "stock", rate_limit_budget: dict | None = None,
     ) -> list[dict]:
         """单批请求 + 退避重试。仍失败抛出, 由调用方决定隔离粒度 (#226)。
 
         普通异常短退避(1s 起)最多重试 retries 次; 429 限流按 retry_after(响应头或
-        JSON body)退避, 独立配额: 最多 _RATE_LIMIT_MAX_RETRIES 次且累计等待不超过
-        _RATE_LIMIT_MAX_WAIT_S, 耗尽后照常抛出由上层隔离。
+        JSON body)退避, 独立配额: 单批最多重试 _RATE_LIMIT_MAX_RETRIES 次, 累计等待
+        不超过 budget(默认本次调用 _RATE_LIMIT_MAX_WAIT_S, 实时盘口整轮共享更短上限),
+        耗尽后照常抛出由上层隔离。超出剩余预算时按剩余额度等待后重试一次。
         """
         scope = {cfg.asset_type_param: asset_type} if cfg.asset_type_param else None
         ordinary = 0
         rate_retries = 0
-        rate_waited = 0.0
+        budget = rate_limit_budget if rate_limit_budget is not None else _new_rate_limit_budget()
         while True:
             try:
                 return self._request_rows(
@@ -220,16 +229,17 @@ class GenericHTTPProvider(CheckedDailyClient):
                 # 每条路径都 raise 或退避后重试, 不会吞掉异常 —— 无需 BLE001 豁免
                 wait = _rate_limit_wait(e)
                 if wait is not None:
-                    if (rate_retries >= _RATE_LIMIT_MAX_RETRIES
-                            or rate_waited + wait > _RATE_LIMIT_MAX_WAIT_S):
+                    remaining = max(0.0, budget["max_wait"] - budget["waited"])
+                    if rate_retries >= _RATE_LIMIT_MAX_RETRIES or remaining <= 0:
                         raise
+                    actual_wait = min(wait, remaining)
                     rate_retries += 1
-                    rate_waited += wait
+                    budget["waited"] += actual_wait
                     logger.warning(
                         "custom %s: 429 限流, 按 retry_after 等待 %.1fs 后重试(%d/%d)",
-                        self.name, wait, rate_retries, _RATE_LIMIT_MAX_RETRIES,
+                        self.name, actual_wait, rate_retries, _RATE_LIMIT_MAX_RETRIES,
                     )
-                    time.sleep(wait)
+                    time.sleep(actual_wait)
                     continue
                 if ordinary >= retries:
                     raise
@@ -349,10 +359,12 @@ class GenericHTTPProvider(CheckedDailyClient):
         cfg = self._dataset("depth5")
         result: dict[str, dict] = {}
         chunks = chunked(symbols, cfg.batch)
+        # 整轮所有分批共享一个短 429 等待预算, 避免每批各等 60s 拖垮实时轮询。
+        budget = _new_rate_limit_budget(_DEPTH_ROUND_RATE_LIMIT_WAIT_S)
         for i, chunk in enumerate(chunks):
             sleep_between_batches(i, cfg.rpm)
             try:
-                rows = self._request_rows_retry(cfg, chunk)
+                rows = self._request_rows_retry(cfg, chunk, rate_limit_budget=budget)
             except Exception as e:  # noqa: BLE001
                 logger.warning(
                     "custom depth5: batch %d/%d failed (%d symbols), skipped: %s",

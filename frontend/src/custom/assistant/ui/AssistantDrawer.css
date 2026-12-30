@@ -2,8 +2,8 @@
   container: assistant-header / inline-size;
 }
 
-/* 抽屉可单独调宽，按标题栏的实际可用宽度换行。 */
-@container assistant-header (max-width: 540px) {
+/* 抽屉可单独调宽，标题栏变窄时把横幅移到操作按钮下方。 */
+@container assistant-header (max-width: 840px) {
   .assistant-promo {
     order: 1;
     flex-basis: 100%;

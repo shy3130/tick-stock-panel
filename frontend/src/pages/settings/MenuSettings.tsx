@@ -11,7 +11,7 @@ import { toast } from '@/components/Toast'
 import { QK } from '@/lib/queryKeys'
 import { usePreferences } from '@/lib/useSharedQueries'
 import { getNavigationEntries, type NavigationEntry } from '@/lib/navigation'
-import { canonicalNavId, dissolveNavGroup, moveNavPage, navPageIds, removeNavPages, resolveNavLayout, type NavGroup, type NavLayout, type NavNode } from '@/lib/navLayout'
+import { canonicalNavId, defaultNavLayout, dissolveNavGroup, moveNavPage, navPageIds, removeNavPages, resolveNavLayout, type NavGroup, type NavLayout, type NavNode } from '@/lib/navLayout'
 import { cn } from '@/lib/cn'
 
 function SortableMenuRow({ node, entry, parentId, groups, hidden, busy, focusNew, onMove, onHide, onRename, onDissolve,
@@ -94,8 +94,8 @@ export function SettingsMenuSettingsPanel() {
   const [newGroupId, setNewGroupId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
-  const layout = resolveNavLayout(draft ?? prefs?.nav_layout, entries, prefs?.nav_order)
   const hidden = hiddenDraft ?? (prefs?.nav_hidden ?? []).map(canonicalNavId).filter(id => id !== '/' && id !== '/settings')
+  const layout = resolveNavLayout(draft ?? prefs?.nav_layout, entries, prefs?.nav_order, hidden)
   // 暂时未加载的页面仍可恢复。只清理用户明确选中、保存时仍未注册的记录。
   const pendingRemovals = new Set(removalDraft.filter(id => !entryMap.has(id)))
   const dirty = draft !== null || hiddenDraft !== null || pendingRemovals.size > 0
@@ -192,7 +192,7 @@ export function SettingsMenuSettingsPanel() {
   return <div className="max-w-5xl space-y-5">
     <div className="flex flex-wrap items-start justify-between gap-4">
       <div><h2 className="text-xl font-semibold text-foreground">组织左侧菜单</h2>
-        <p className="mt-2 max-w-2xl text-sm leading-6 text-secondary">把常用页面归入分类，缩短侧栏。看板固定置顶，设置固定在侧栏底部；其他菜单可拖动或选择归属，自选保留原有分组。</p></div>
+        <p className="mt-2 max-w-2xl text-sm leading-6 text-secondary">看板固定置顶，设置固定在侧栏底部。其他菜单可拖动或选择归属，自选保留原有分组。</p></div>
       <Link to="/settings?tab=pages&section=ext-pages" className="rounded-lg border border-border px-3 py-2 text-xs text-secondary hover:bg-elevated">管理扩展页面</Link>
     </div>
     <div className="flex flex-wrap items-center gap-2">
@@ -214,12 +214,18 @@ export function SettingsMenuSettingsPanel() {
     </DndContext>
     {error && <p role="alert" className="rounded-lg bg-danger/10 p-3 text-sm text-danger">{error}</p>}
     <div className="sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-border bg-base py-3">
-      <span role="status" className="mr-auto text-xs text-muted">
+      <span role="status" className="mr-auto w-full text-xs text-muted sm:w-auto">
         {!prefs || menus.isLoading ? '正在读取菜单…' : save.isPending ? '正在保存…' : dirty ? '有未保存的修改' : saved ? '布局已保存' : '修改后点击保存，侧栏立即更新'}
         {!busy && pendingRemovals.size > 0 && <span className="ml-2 text-warning">待移除 {pendingRemovals.size} 条菜单记录</span>}
       </span>
-      <button type="button" disabled={busy} onClick={() => change({ v: 1, items: layout.items.flatMap<NavNode>(node => node.type === 'group' ? node.children : [node]) })}
-        className="rounded-lg px-3 py-2 text-xs text-secondary hover:bg-elevated disabled:opacity-40">恢复平铺</button>
+      {groups.length ? (
+        <button type="button" disabled={busy} onClick={() => change(dissolveNavGroup(layout, null))}
+          className="rounded-lg px-3 py-2 text-xs text-secondary hover:bg-elevated disabled:opacity-40">恢复平铺</button>
+      ) : (
+        <button type="button" disabled={busy} onClick={() => change(defaultNavLayout(layout.items, entries))}
+          title="按默认顺序分组，保留隐藏设置。保存布局后生效"
+          className="rounded-lg px-3 py-2 text-xs text-secondary hover:bg-elevated disabled:opacity-40">应用默认分组</button>
+      )}
       <button type="button" disabled={busy || !dirty} onClick={clearDraft}
         className="rounded-lg border border-border px-3 py-2 text-xs text-secondary hover:bg-elevated disabled:opacity-40">撤销修改</button>
       <button type="button" disabled={busy || !dirty} onClick={() => save.mutate()} className="rounded-lg bg-accent px-4 py-2 text-xs font-medium text-white hover:bg-accent/90 disabled:opacity-40">保存布局</button>
