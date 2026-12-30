@@ -773,11 +773,16 @@ it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', 
   await number('ETF 滑点档数', '0.5')
   expect(runButton()!.disabled).toBe(true)
   await number('ETF 滑点档数', '2')
+  const timed = [...host.querySelectorAll('label')].find(label => label.textContent?.includes('T+1 到期定时离场'))!
+  await act(async () => timed.querySelector('input')!.click())
+  await number('T+1 离场信号时间', '12:10')
+  expect(runButton()!.disabled).toBe(true)
+  await number('T+1 离场信号时间', '10:15')
   await act(async () => runButton()!.click())
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
     slippage_bps: 0,
     overrides: expect.objectContaining({ etf_orders: expect.objectContaining({
-      slippage_model: 'ticks', slippage_ticks: 2, queue: 'depth',
+      slippage_model: 'ticks', slippage_ticks: 2, t1_exit_time: '10:15', queue: 'depth',
     }) }),
   }))
   await select('ETF 滑点模型', 'bps')
@@ -788,7 +793,7 @@ it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', 
   expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
     slippage_bps: 2.5,
     overrides: expect.objectContaining({ etf_orders: {
-      slippage_model: 'bps', queue: 'depth', ahead_lots: 20,
+      slippage_model: 'bps', t1_exit_time: '10:15', queue: 'depth', ahead_lots: 20,
       buy: { signal: true }, sell: { signal: true },
     } }),
   }))

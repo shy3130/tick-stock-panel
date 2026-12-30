@@ -832,7 +832,8 @@ class _Portfolio:
                 reason = (
                     lot.risk(bars[s].close, self.cfg, closing=hm == cutoff) if s in bars else None
                 )
-                if not reason and hm == cutoff:
+                due = self.orders.t1_exit_time if lot.lag and self.orders.t1_exit_time else cutoff
+                if not reason and hm == due:
                     if flatten and not lot.lag:
                         reason = "etf_timed"
                     elif age >= self.cfg.max_hold_days:
@@ -863,6 +864,7 @@ class _Portfolio:
                         self.counts["sell_limit_expired"] += 1
                 elif (
                     self.cfg.exit_fill == "open_t+1"
+                    and not (lot.lag and self.orders.t1_exit_time)
                     and self.index - lot.day_index + 1 >= self.cfg.max_hold_days
                 ):
                     lot.sell = (_at(self.day, "15:00"), "max_hold")
@@ -1031,7 +1033,8 @@ def run_etf_minute(
         groups = defaultdict(list)
         for hit in signals[day]:
             groups[hit.trigger_time].append(hit)
-        for hm in sorted(set(portfolio.events) | set(groups) | {cutoff}):
+        clocks = {cutoff, order_options.t1_exit_time or cutoff}
+        for hm in sorted(set(portfolio.events) | set(groups) | clocks):
             if cancel_event is not None and cancel_event.is_set():
                 raise TiveloError(ErrorCode.CANCELLED, "cancelled")
             portfolio.step(hm, groups.get(hm), cutoff, flatten)

@@ -989,6 +989,7 @@ export interface SlippageOptions {
 }
 
 export interface EtfOrders extends SlippageOptions {
+  t1_exit_time?: string | null
   buy?: EtfLimit | null
   sell?: EtfLimit | null
   queue?: 'off' | 'estimate' | 'depth'

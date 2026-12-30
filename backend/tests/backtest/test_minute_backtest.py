@@ -1005,10 +1005,31 @@ def test_etf_slippage_respects_both_limit_prices_and_partial_fills(tmp_path, mod
     assert result.stats["etf_costs"]["slippage"] == 0.3
 
 
+@pytest.mark.parametrize("mode", ["full", "position"])
+def test_etf_t1_timed_exit_observes_unlock_and_next_print(tmp_path, mode):
+    result = _etf_run(
+        tmp_path, [("09:35", 10, 100), ("09:36", 10, 100), ("10:31", 9.9, 100)],
+        symbol="510300.SH", mode=mode, max_positions=1, initial_capital=10000, commission_pct=0,
+        overrides={"etf_orders": {"t1_exit_time": "10:30"}, "etf_exit_time": "10:00"},
+        next_bars=[("09:30", 9.95, 100), ("10:30", 10, 100), ("10:31", 10, 0), ("10:32", 10.1, 100)],
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert trade["duration"] == 1
+    assert trade["exit_signal_time"] == "10:30" and trade["exit_fill_time"] == "10:32"
+    if mode == "position":
+        costs = result.stats["etf_costs"]
+        assert costs["gross_pnl"] == 100 and costs["overnight_pnl"] == -50
+        assert costs["intraday_pnl"] == 150 and costs["net_pnl"] == 100
+    else:
+        assert "etf_costs" not in result.stats
+
+
 @pytest.mark.parametrize("options", [
     {"slippage_model": "unknown"}, {"slippage_ticks": -1}, {"slippage_ticks": 1.5},
+    {"t1_exit_time": "11:31"}, {"t1_exit_time": "12:10"}, {"t1_exit_time": "14:56"},
 ])
-def test_etf_rejects_invalid_slippage(tmp_path, options):
+def test_etf_rejects_invalid_slippage_or_t1_clock(tmp_path, options):
     result = _etf_run(tmp_path, [("09:35", 10, 100)], overrides={"etf_orders": options})
     assert result.error
 

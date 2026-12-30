@@ -1408,7 +1408,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const etfTimedExit = (overrides.etf_exit_time === undefined ? strategyDetail.data?.etf_exit_time : overrides.etf_exit_time) !== null
   const etfExitTime = String(etfTimedExit ? overrides.etf_exit_time ?? strategyDetail.data?.etf_exit_time ?? '14:50' : '14:50')
   const etfClockValid = !isEtfMinute || validEtfTime(etfExitTime)
-  const etfSettingsValid = !isEtfMinute || (validEtfOrders(etfOrders) && !costProblem(etfOrders, fees, slippage))
+  const t1Time = etfOrders.t1_exit_time
+  const t1Timed = t1Time != null
+  const t1ExitLabel = t1Timed ? `${t1Time} 触发` : exitFill === 'open_t+1' ? '到期日开盘' : `${etfExitTime} 触发`
+  const etfSettingsValid = !isEtfMinute || (validEtfOrders(etfOrders) && (!t1Timed || validEtfTime(t1Time))
+    && !costProblem(etfOrders, fees, slippage))
   const isMinuteLimit = isMinuteStrategy && !isEtfMinute && strategyDetail.data?.minute_entry === 'next_minute_limit'
   const maxHoldDays = overrides.max_hold_days ?? (isMinuteLimit ? strategyDetail.data?.max_hold_days : null)
   const expiryOpen = maxHoldDays == null ? '到期日开盘' : `T+${maxHoldDays} 开盘`
@@ -2125,6 +2129,21 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                     </span>
                   </div>
                 )}
+                {isEtfMinute && (
+                  <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs">
+                    <label className="inline-flex items-center gap-1">
+                      <input type="checkbox" checked={t1Timed} onChange={e => updateOverride('etf_orders',
+                        { ...etfOrders, t1_exit_time: e.target.checked ? '10:30' : null })} />
+                      T+1 到期定时离场
+                    </label>
+                    <input type="time" disabled={!t1Timed} min="09:30" max="14:55" aria-label="T+1 离场信号时间"
+                      value={t1Time ?? '10:30'} onChange={e => updateOverride('etf_orders', { ...etfOrders, t1_exit_time: e.target.value })}
+                      className="rounded-btn border border-border bg-base px-2 py-1 text-foreground" />
+                    {t1Timed && !validEtfTime(t1Time)
+                      ? <span className="text-danger">可选 09:30–11:30 或 13:00–14:55</span>
+                      : <span className="text-secondary">{t1Timed ? '到期日触发，风控可在解锁后提前卖出。' : `按到期退出设置执行，${t1ExitLabel}。`}</span>}
+                  </div>
+                )}
                 {minuteStartMismatch && (
                   <span className="mt-0.5 block text-amber-400">
                     当前开始日期 {start} 早于分钟数据起点 {minuteEarliest}。
@@ -2333,9 +2352,11 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
               )}
             </div>
             <div>
-              <label className="mb-1 block text-[11px] text-secondary">{isEtfMinute ? (etfTimedExit ? 'T+1 到期退出' : '到期退出') : '清仓口径'}</label>
+              <label className="mb-1 block text-[11px] text-secondary">{isEtfMinute ? (etfTimedExit ? 'T+1 到期退出' : t1Timed ? 'T+0 到期退出' : '到期退出') : '清仓口径'}</label>
               {isPostAuction ? (
                 <div className={`${INPUT_CLS} text-secondary`}>到期日开盘</div>
+              ) : isEtfMinute && etfTimedExit && t1Timed ? (
+                <div className={`${INPUT_CLS} text-secondary`}>{t1ExitLabel}</div>
               ) : isMinuteLimit ? (
                 <div className={`${INPUT_CLS} truncate text-secondary`} title={minuteExitHint}>
                   {minuteExit}
@@ -2816,7 +2837,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       <dd className="mt-0.5 text-foreground">
                         {isPostAuction ? '09:30 连续竞价限价' : isMinuteStrategy ? minuteEntry : entryFill === 'open_t' ? '当日开盘' : entryFill === 'close_t' ? '信号日收盘' : '次日开盘'}
                         {' / '}
-                        {isPostAuction ? '到期日开盘' : isEtfMinute ? (etfTimedExit ? `T+0 ${etfExitTime} 触发` : '风控或到期退出') : isMinuteLimit ? minuteExit : isMinuteStrategy ? minuteExpiry : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
+                        {isPostAuction ? '到期日开盘' : isEtfMinute ? `T+0 ${etfTimedExit ? etfExitTime : '风控或到期'} · T+1 ${t1ExitLabel}` : isMinuteLimit ? minuteExit : isMinuteStrategy ? minuteExpiry : exitFill === 'signal_next_minute' ? '分钟触发' : exitFill === 'open_t+1' ? '次日开盘' : '信号日收盘'}
                       </dd>
                     </div>
                   </dl>
