@@ -547,3 +547,101 @@ def test_depth5_drops_unmapped_extra_fields_and_keeps_legacy_configs():
     assert book["ask_volumes"] == [100.0]
     assert book["timestamp"] == 1764820800000.0
     assert book["datetime"] == "2026-11-12 14:32:11"   # 旧配置没声明时间映射 → 两者都透传
+
+
+# ---------- 同一原始值不得赋给买卖两侧 / 同名 timestamp 显式选择 (评审 2026-12-30 P1) ----------
+
+
+def test_explicit_source_missing_does_not_reuse_raw_key_assigned_to_other_side(tmp_path):
+    """原始 asks 已显式映射到 bids: 卖一缺 sells 时保持未知, 不能拿原始 asks 兜底。"""
+    field_map = {"code": "symbol", "sells": "asks", "asks": "bids"}
+    raw_asks = [[10.0, 0.0]]
+    provider = _provider(field_map, [{"code": "600000.SH", "asks": raw_asks}])
+
+    books = provider.get_depth_batch(["600000.SH"])
+    book = books["600000.SH"]
+    assert book["asks"] == [] and book["ask_volumes"] == []
+    assert book["bids"] == [[10.0, 0.0]] and book["bid_volumes"] == [0.0]
+
+    service = _service(tmp_path)
+    service._seal_locked(books, ["600000.SH"], [], _cn_today(), persist=True)
+    row = _persisted(tmp_path)["600000.SH"]
+    assert row["ask1_vol"] is None      # 缺失侧未知, 不写成原始 asks 的 0
+    assert row["bid1_vol"] == 0.0       # 该原始值只赋给买盘一侧, 真实 0 保留
+    assert row["sealed_up"] is None     # 卖一量未知不能误判封板
+
+
+def test_explicit_source_missing_symmetric_buy_side_unknown(tmp_path):
+    """对称场景: 原始 bids 已显式映射到 asks, 买一缺 buys 时保持未知。"""
+    field_map = {"code": "symbol", "buys": "bids", "bids": "asks"}
+    provider = _provider(field_map, [{"code": "000001.SZ", "bids": [[9.99, 0.0]]}])
+
+    books = provider.get_depth_batch(["000001.SZ"])
+    book = books["000001.SZ"]
+    assert book["asks"] == [[9.99, 0.0]] and book["ask_volumes"] == [0.0]
+    assert book["bids"] == [] and book["bid_volumes"] == []
+
+    service = _service(tmp_path)
+    service._seal_locked(books, [], ["000001.SZ"], _cn_today(), persist=True)
+    row = _persisted(tmp_path)["000001.SZ"]
+    assert row["bid1_vol"] is None      # 缺失侧未知
+    assert row["ask1_vol"] == 0.0       # 真实 0 保留在正确一侧
+    assert row["sealed_down"] is None
+
+
+def test_real_zero_ask_volume_still_judged_sealed(tmp_path):
+    """映射明确且卖一真实为 0 时仍判封板, 与缺失 (None) 区分。"""
+    field_map = {"code": "symbol", "sells": "asks", "buys": "bids"}
+    provider = _provider(
+        field_map,
+        [{"code": "600000.SH", "sells": [[10.0, 0.0]], "buys": [[9.9, 50.0]]}],
+    )
+    books = provider.get_depth_batch(["600000.SH"])
+    service = _service(tmp_path)
+    service._seal_locked(books, ["600000.SH"], [], _cn_today(), persist=True)
+    row = _persisted(tmp_path)["600000.SH"]
+    assert row["ask1_vol"] == 0.0
+    assert row["bid1_vol"] == 50.0
+    assert row["sealed_up"] is True
+
+
+def test_same_name_timestamp_mapping_counts_as_explicit_selection(monkeypatch):
+    """显式同名 timestamp 映射视作用户选择时间字段, 未选中的旧 datetime 不读。"""
+    from app.services import etf_depth
+
+    payload = [{
+        "code": "510300.SH", "asks": [[4.101, 100.0]], "bids": [[4.099, 200.0]],
+        "timestamp": 1797818400000,               # 北京时间 2026-12-21 10:00
+        "datetime": "2026-12-18 14:55:00",        # 未选中, 不能进结果
+    }]
+    field_map = {"code": "symbol", "asks": "asks", "bids": "bids", "timestamp": "timestamp"}
+    provider = _provider(field_map, payload)
+    book = provider.get_depth_batch(["510300.SH"])["510300.SH"]
+    assert "datetime" not in book
+    assert book["timestamp"] == 1797818400000.0
+    rows = _live_books_for(provider, monkeypatch, ["510300.SH"])
+    assert rows[0]["datetime"] == datetime(2026, 12, 21, 10, 0)
+    assert etf_depth.local_time(rows[0]["datetime"]) == datetime(2026, 12, 21, 10, 0)
+
+    # 对照组: 改名 ts→timestamp 同样读取 timestamp
+    control = _provider(
+        {"code": "symbol", "asks": "asks", "bids": "bids", "ts": "timestamp"},
+        [{
+            "code": "510300.SH", "asks": [[4.101, 100.0]], "bids": [[4.099, 200.0]],
+            "ts": 1797818400000, "datetime": "2026-12-18 14:55:00",
+        }],
+    )
+    control_rows = _live_books_for(control, monkeypatch, ["510300.SH"])
+    assert control_rows[0]["datetime"] == datetime(2026, 12, 21, 10, 0)
+
+    # 兼容旧配置: 只映射代码时两个时间字段仍原样透传
+    legacy = _provider(
+        {"code": "symbol"},
+        [{
+            "code": "510300.SH", "asks": [[4.101, 100.0]], "bids": [[4.099, 200.0]],
+            "timestamp": 1797818400000, "datetime": "2026-12-18 14:55:00",
+        }],
+    )
+    legacy_book = legacy.get_depth_batch(["510300.SH"])["510300.SH"]
+    assert legacy_book["timestamp"] == 1797818400000.0
+    assert legacy_book["datetime"] == "2026-12-18 14:55:00"

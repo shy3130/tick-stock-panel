@@ -731,13 +731,15 @@ _DEPTH_FAMILY: dict[str, str] = {
 
 
 def _depth_explicit_targets(field_map: dict[str, str]) -> dict[str, list[str]]:
-    """field_map 里显式改名 (src != dst) 的目标列 → 源字段列表。"""
+    """field_map 显式选择的 目标列 → 源字段列表。
+
+    同名映射 (src == dst) 也算用户显式选择了该列 (如 ``timestamp→timestamp``):
+    同语义族其余原始键不得再透传, 避免未选用的旧 datetime 被读到; 空映射或只
+    映射代码等旧配置不产生目标列, 保持原样透传兼容 (评审 2026-12-30 P1)。
+    """
     targets: dict[str, list[str]] = {}
     for src, dst in field_map.items():
-        src_key, dst_key = str(src), str(dst)
-        if src_key == dst_key:
-            continue
-        targets.setdefault(dst_key, []).append(src_key)
+        targets.setdefault(str(dst), []).append(str(src))
     return targets
 
 
@@ -751,13 +753,17 @@ def _depth_ambiguous_targets(field_map: dict[str, str]) -> list[str]:
 def _depth_map_rows(rows: list[dict], field_map: dict[str, str]) -> tuple[list[dict], int]:
     """五档行的字段映射: 显式映射优先, 原始同名键按键语义族透传。
 
-    规则 (评审 2026-12-27 P1/P2):
-    - 显式映射 ``src→dst`` 的值优先; 源字段缺省时才退回原始同名键 ``dst``。
+    规则 (评审 2026-12-27 P1/P2, 2026-12-30 P1):
+    - 显式映射 ``src→dst`` 的值优先; 源字段缺省时才退回原始同名键 ``dst``,
+      且该同名键不得已被显式分配给其它目标列 —— 同一原始值绝不能同时赋给
+      买卖两侧 (如 asks 已显式映射到 bids 时, asks 目标缺 sells 只能保持未知,
+      不能拿原始 asks 兜底)。
       同一目标列被多个显式源映射时, 只有恰好一个源出现在该行才可采用, 两个都在
       即无法消歧 → 整条拒绝, 绝不按键顺序选值 (否则同一份盘口换个 JSON 键顺序
       读写结果就不同, 封板判断随之反转)。
-    - 被显式改名消耗掉的源字段不再按原名保留; 同一语义族已有显式映射时该族其余
-      原始键不透传 (未选用的字段不能混进结果)。
+    - 被显式改名消耗掉的源字段不再按原名保留; 同一语义族已有显式映射 (含同名
+      映射, 如 timestamp→timestamp) 时该族其余原始键不透传 (未选用的字段不能
+      混进结果)。
     - 没有显式映射的原始五档列 (旧配置如 ``field_map={}`` 或只映射 symbol) 仍
       按原名透传, 老配置照常工作。
 
@@ -780,7 +786,7 @@ def _depth_map_rows(rows: list[dict], field_map: dict[str, str]) -> tuple[list[d
                 break
             if available:
                 values[dst] = row[available[0]]
-            elif dst in row:
+            elif dst in row and dst not in consumed:
                 values[dst] = row[dst]
         if ambiguous:
             rejected += 1
