@@ -12,6 +12,12 @@ from app.api import hub as hub_api
 from app.services import trading_calendar
 
 
+@pytest.fixture(autouse=True)
+def _force_http_path(monkeypatch: pytest.MonkeyPatch):
+    """这些用例验证 HTTP 转发分支: 屏蔽进程内直调 (data_hub_local), 免得真打 data-hub。"""
+    monkeypatch.setattr(hub_api.data_hub_local, "call", lambda *a, **k: None)
+
+
 class FakeResponse:
     def __init__(self, payload: dict):
         self._payload = payload

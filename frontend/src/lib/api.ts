@@ -2794,6 +2794,50 @@ export interface HubUpdownData {
   points: HubUpdownPoint[]
   summary?: Record<string, unknown>
 }
+/** data-hub limit_up 域 (打板情绪): 涨停/炸板/跌停/昨涨停四池 + 涨停原因 + 连板梯队。
+ * 口径 = 剔 ST (12-28: 东财四池 44 只 = 同花顺 44 只); fuyao limit_up_pool 53 只是含 ST 口径。 */
+export interface HubLimitUpItem {
+  code: string
+  name: string
+  price?: number
+  pct?: number
+  amount?: number
+  float_cap?: number
+  turnover?: number
+  limit_days?: number
+  first_seal?: string
+  last_seal?: string
+  seal_fund?: number
+  break_times?: number
+  industry?: string
+  zt_stat?: string
+  reason?: string
+  board_type?: string
+  seal_rate?: number
+  ths_high_days?: string
+  dt_days?: number
+  open_times?: number
+  limit_price?: number
+  amplitude?: number
+  speed?: number
+  y_limit_days?: number
+}
+export interface HubLimitUpSentiment {
+  zt_count: number
+  zb_count: number
+  dt_count: number
+  break_rate: number
+  max_height: number
+  ladder: Record<string, number>
+}
+export interface HubLimitUpData {
+  zt: HubLimitUpItem[]
+  zb: HubLimitUpItem[]
+  dt: HubLimitUpItem[]
+  yzt: HubLimitUpItem[]
+  sentiment: HubLimitUpSentiment
+}
+
 export interface HubLhbMarket {
   date: string
   total_records: number
@@ -3601,7 +3645,8 @@ export const api = {
   syncIndexDaily: (days = 365) =>
     request<{ status: string; index_count: number; rows_written: number }>(
       `/api/index/sync_daily?days=${days}`,
-      { method: 'POST' },
+      // 同步阻塞接口: 全指数日K拉取+写盘常超默认 30s, 放宽到计算型超时 (后端仍在跑, 30s 弹窗是假报错)
+      { method: 'POST', timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS },
     ),
   syncSymbol: (symbol: string, days = 250) =>
     request<{ symbol: string; rows_written: number }>(
@@ -3825,6 +3870,11 @@ export const api = {
     request<HubResult<HubLhbMarket>>(
       `/api/hub/lhb${date ? `?date=${encodeURIComponent(date)}` : ''}`,
       { timeoutMs: 15_000, quiet: true },
+    ),
+  hubLimitUp: (date?: string, withThs?: boolean) =>
+    request<HubResult<HubLimitUpData>>(
+      `/api/hub/limit_up${date ? `?date=${encodeURIComponent(date)}` : ''}${withThs === false ? `${date ? '&' : '?'}with_ths=0` : ''}`,
+      { timeoutMs: 20_000, quiet: true },
     ),
   hubConcepts: (code: string) =>
     request<HubResult<Record<string, HubConceptItem[]>>>(`/api/hub/concepts?code=${encodeURIComponent(code)}`, { timeoutMs: 15_000, quiet: true }),

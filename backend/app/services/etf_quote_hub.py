@@ -12,6 +12,7 @@ from datetime import datetime
 import httpx
 
 from app.config import settings
+from app.services import data_hub_local
 from app.market_time import CN_TZ
 
 logger = logging.getLogger(__name__)
@@ -81,16 +82,19 @@ def fetch_etf_realtime(symbols: list[str]) -> list[dict]:
     """按 symbol 列表补拉 ETF 实时快照。失败逐只跳过, 全部失败返回 []。"""
     records: list[dict] = []
     for symbol in symbols:
-        try:
-            resp = _client.get(
-                f"{settings.data_hub_url}/api/hub/fund_etf_quote",
-                params={"symbol": _to_tencent_symbol(symbol)},
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception as e:  # noqa: BLE001 — 兜底源不可达不阻塞行情轮
-            logger.warning("ETF 实时兜底拉取失败 %s: %s", symbol, e)
-            continue
+        params = {"symbol": _to_tencent_symbol(symbol)}
+        payload = data_hub_local.call("/api/hub/fund_etf_quote", params)
+        if payload is None:  # 本地 data-hub 不可用 → 退回 :3022 HTTP 转发
+            try:
+                resp = _client.get(
+                    f"{settings.data_hub_url}/api/hub/fund_etf_quote",
+                    params=params,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            except Exception as e:  # noqa: BLE001 — 兜底源不可达不阻塞行情轮
+                logger.warning("ETF 实时兜底拉取失败 %s: %s", symbol, e)
+                continue
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             continue

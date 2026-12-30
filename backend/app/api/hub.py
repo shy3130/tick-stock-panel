@@ -1,9 +1,11 @@
-"""data-hub (:3022) 代理 — 在线事件类数据 (Wind 资金流/涨跌统计、东财龙虎榜/概念)。
+"""在线事件类数据 (Wind 资金流/涨跌统计/K线、东财龙虎榜/概念) — data-hub 域。
 
-平台后端 (.venv, python 3.14) 不能 import data_hub, 统一经本代理 HTTP 转发;
-限流/缓存/双源校验全在 data-hub 服务内, 本模块只做转发与降级:
+**默认进程内直调** data-hub 的域函数 (`app.services.data_hub_local`), 不需要 :3022
+常驻进程。限流/缓存/双源校验全在 data_hub 域函数内, 本模块只做转发与降级:
 超时/不可达一律返回 {"data": [], "error": ...} (HTTP 200), 前端降级显示
 「数据暂不可用」, 不崩页、不弹错。
+
+本地 data-hub 源码不可用时 (打包/容器) 退回按 settings.data_hub_url 走 HTTP 转发。
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ import httpx
 from fastapi import APIRouter, Query
 
 from app.config import settings
-from app.services import trading_calendar
+from app.services import data_hub_local, trading_calendar
 
 router = APIRouter(prefix="/api/hub", tags=["hub"])
 
@@ -24,7 +26,14 @@ _ext_client = httpx.Client(timeout=_HUB_EXT_TIMEOUT)
 
 
 def _proxy(path: str, params: dict[str, str] | None = None) -> dict:
-    """转发 :3022; 任何失败都折叠成空数据 + error, 不抛 5xx。"""
+    """走 data-hub; 任何失败都折叠成空数据 + error, 不抛 5xx。
+
+    默认**进程内**直调 data-hub 域函数 (不再需要 :3022 常驻进程);
+    本地 data-hub 源码不可用时才退回 settings.data_hub_url 的 HTTP 转发。
+    """
+    local = data_hub_local.call(path, params)
+    if local is not None:
+        return local
     try:
         resp = _client.get(f"{settings.data_hub_url}{path}", params=params)
         resp.raise_for_status()
@@ -58,7 +67,10 @@ def _lhb_date_param(raw_date: str) -> str:
     return raw_date
 
 def _proxy_ext(path: str, params: dict[str, str] | None = None) -> dict:
-    """扩展域转发: 与 _proxy 同降级语义 (HTTP 200 + 空数据 + error), 但走 30s 超时客户端。"""
+    """扩展域: 与 _proxy 同降级语义 (HTTP 200 + 空数据 + error), 同样优先进程内直调。"""
+    local = data_hub_local.call(path, params)
+    if local is not None:
+        return local
     try:
         resp = _ext_client.get(f"{settings.data_hub_url}{path}", params=params)
         resp.raise_for_status()
@@ -94,6 +106,23 @@ def lhb(date: str | None = Query(default=None, max_length=10)):
     if not date:
         return _proxy("/lhb")
     return _proxy("/lhb", {"date": _lhb_date_param(date)})
+
+
+@router.get("/limit_up")
+def limit_up(date: str | None = Query(default=None, max_length=10),
+             with_ths: int = Query(default=1, ge=0, le=1)):
+    """打板情绪域: 涨停/炸板/跌停/昨涨停四池 + 涨停原因 + 照相梯队 (口径: 剔 ST)。
+
+    date: YYYYMMDD 或 YYYY-MM-DD; 缺省 = 当日 (盘中即时)。
+    口径提示: 12-28 东财四池 44 只 (= 同花顺 44 只); fuyao limit_up_pool 53 只是
+    含 ST 口径, 差的 9 只全是 ST —— 不是漏数。with_ths=0 不调同花顺增强 (更快)。
+    """
+    params: dict[str, str] = {}
+    if date:
+        params["date"] = date
+    if with_ths == 0:
+        params["with_ths"] = "0"
+    return _proxy("/limit_up", params)
 
 
 @router.get("/concepts")

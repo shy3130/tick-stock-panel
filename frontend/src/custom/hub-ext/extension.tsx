@@ -15,15 +15,18 @@ const BlockTradeTab = lazy(() => import('./BlockTradeTab'))
 const LockupTab = lazy(() => import('./LockupTab'))
 const ReportsTab = lazy(() => import('./ReportsTab'))
 const MarketLhbPage = lazy(() => import('./MarketLhbPage').then(m => ({ default: m.MarketLhbPage })))
+const MarketLimitUpPage = lazy(() => import('./MarketLimitUpPage').then(m => ({ default: m.MarketLimitUpPage })))
 
 const extension: FrontendExtension = {
   id: 'official.hub-ext',
   apiVersion: 1,
   routes: [
     { id: 'market-lhb', path: '/market-lhb', component: MarketLhbPage },
+    { id: 'market-limit-up', path: '/market-limit-up', component: MarketLimitUpPage },
   ],
   navigation: [
     { id: 'market-lhb', routeId: 'market-lhb', label: '龙虎榜', icon: Landmark },
+    { id: 'market-limit-up', routeId: 'market-limit-up', label: '打板情绪', icon: Landmark },
   ],
   slots: [
     { name: 'stock-preview.tabs', id: 'hub-ext.money-flow', label: '资金流', order: 110, component: MoneyFlowTab },
