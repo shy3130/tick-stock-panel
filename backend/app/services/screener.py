@@ -521,6 +521,14 @@ class ScreenerService:
         from app.strategy.engine import StrategyDataContext
 
         self._assert_integrity(as_of)
+        fixed_ids = getattr(engine, "auction_only_ids", ())
+        if strategy_ids and fixed_ids and self.asset_type == "stock" and timeframe == "1d":
+            from app.strategy import auction
+
+            if auction.frozen(as_of):
+                strategy_ids = [sid for sid in strategy_ids if sid not in fixed_ids]
+                if not strategy_ids:
+                    return StrategyDataContext(self.asset_type, timeframe, as_of, current=pl.DataFrame())
         if current is None:
             current = self._load_enriched_for_date(as_of)
         if timeframe == "1m":

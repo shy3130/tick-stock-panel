@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import copy
 import importlib.util
 import logging
 import sys
@@ -24,6 +25,7 @@ import polars as pl
 from tivelo_backtest.research.panel_selection import sort_strategy_rows
 
 from app.config import settings
+from app.strategy import auction
 from app.strategy.scoring import (
     MA_BIAS_FACTORS,
     SCORING_DIRECTION_LOW,
@@ -297,6 +299,7 @@ class StrategyEngine:
         self.definition_revision = 0
         self._load_errors: list[dict] = []  # 加载失败的策略 [{file, error}]
         self._strategy_dirs = strategy_dirs or []
+        self.auction_results = auction.AuctionResults(self._user_data_dir())
         self._realtime_matrices: dict[str, _RealtimeMatrixEntry] = {}
         self._realtime_matrix_lock = threading.RLock()
         self._opening_session = None
@@ -682,6 +685,15 @@ class StrategyEngine:
     # 查询
     # ================================================================
 
+    @property
+    def auction_only_ids(self) -> frozenset[str]:
+        return frozenset(
+            sid for sid, s in self._strategies.items()
+            if s.meta.get("auction_only") is True
+            and "stock" in s.meta.get("asset_types", ["stock"])
+            and "1d" in s.meta.get("timeframes", ["1d"])
+        )
+
     def list_strategies(self, *, include_research: bool = False) -> list[dict]:
         """Return public strategy metadata unless research templates are requested."""
         result = []
@@ -994,6 +1006,20 @@ class StrategyEngine:
         s = self.get(strategy_id)
         self.validate_context(s, context)
         as_of = context.as_of
+        if (
+            s.meta.get("auction_only") is True and context.asset_type == "stock"
+            and context.timeframe == "1d" and auction.frozen(as_of)
+        ):
+            # 当日重扫只读取定格结果。漏过竞价时不能用盘中行情补选或重新发出买卖信号。
+            snapshot = self.auction_results.get(strategy_id, as_of)
+            rows = snapshot["rows"] if snapshot else []
+            if pool:
+                allowed = set(pool)
+                rows = [r for r in rows if r["symbol"] in allowed]
+            return StrategyResult(
+                as_of=as_of, strategy_id=strategy_id, rows=copy.deepcopy(rows), total=len(rows),
+                scores={r["symbol"]: r["score"] for r in rows if r.get("score") is not None},
+            )
         overrides = overrides or {}
         params = self.resolve_params(s, params, overrides)
         if s.meta.get("entry_execution") == "post_auction":
@@ -1339,20 +1365,24 @@ class StrategyEngine:
         for _, strategy in selected:
             self.validate_context(strategy, context)
 
-        history_strats = [
-            (sid, strategy)
-            for sid, strategy in selected
-            if strategy.filter_history_fn
-            or strategy.execution_backend in ("matrix_native", "minute_filter")
-        ]
+        active = selected
+        if (
+            context.asset_type == "stock" and context.timeframe == "1d"
+            and any(s.meta.get("auction_only") is True for _, s in selected)
+            and auction.frozen(context.as_of)
+        ):
+            active = [(sid, s) for sid, s in selected if s.meta.get("auction_only") is not True]
         shared_history = context.history
-        if history_strats and shared_history is None:
+        if shared_history is None and any(
+            s.filter_history_fn or s.execution_backend in ("matrix_native", "minute_filter")
+            for _, s in active
+        ):
             raise ValueError("selected strategies require history data")
 
         shared_matrix = context.market
         if shared_matrix is None:
             shared_matrix = self.build_shared_matrix(
-                context, selected, params_map, overrides_map
+                context, active, params_map, overrides_map
             )
 
         results: dict[str, StrategyResult] = {}

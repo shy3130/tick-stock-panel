@@ -22,6 +22,7 @@ from typing import Any, Callable
 import polars as pl
 
 from app.market_time import cn_today
+from app.strategy import auction
 from app.strategy import config as _strategy_config
 from app.strategy.custom_signals import _OP_BUILDERS  # type: ignore  # 复用运算符构造器
 from app.strategy.custom_signals import signal_names as _custom_signal_names
@@ -664,6 +665,7 @@ class MonitorRuleEngine:
             self._building_strategy_results = {}
             self._latest_strategy_result_ids.clear()
 
+        skip_rules: set[str] = set()
         matrix_rules: list[dict] = []
         params_map: dict[str, dict] = {}
         overrides_map: dict[str, dict] = {}
@@ -678,6 +680,14 @@ class MonitorRuleEngine:
                     strategy = self._strategy_engine.get(sid)
                 except Exception:
                     continue
+                if asset_type == "stock" and getattr(strategy, "meta", {}).get("auction_only") is True:
+                    # 在加载历史、准备矩阵之前截断。失败或关窗时沿用当天最后一次成功结果。
+                    previous = self._strategy_engine.auction_results.get(sid, cn_today())
+                    if previous is not None:
+                        self._building_strategy_results[sid] = previous
+                    if not auction.is_open():
+                        skip_rules.add(rule["id"])
+                        continue
                 if getattr(strategy, "execution_backend", "polars_expr") != "matrix_native":
                     continue
                 overrides = {}
@@ -738,9 +748,12 @@ class MonitorRuleEngine:
                 self._active_matrix_snapshots.pop(asset_type, None)
                 logger.warning("%s 矩阵策略实时缓存准备失败: %s", asset_type, e)
 
+        auction_runs: dict[str, tuple] = {}
         for rule_id, rule in rules.items():
+            if rule_id in skip_rules:
+                continue
             try:
-                for event in self._evaluate_rule(df, rule, now):
+                for event in self._evaluate_rule(df, rule, now, auction_runs):
                     event["asset_type"] = asset_type
                     events.append(event)
             except Exception as e:
@@ -1110,7 +1123,7 @@ class MonitorRuleEngine:
             f"接近度{closeness * 100:.0f}%, {state}"
         )
 
-    def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float) -> list[dict]:
+    def _evaluate_rule(self, df: pl.DataFrame, rule: dict, now: float, auction_runs: dict) -> list[dict]:
         """评估单条规则,返回触发的 events。"""
         # 1. 按 scope 过滤作用域
         scoped = self._apply_scope(df, rule)
@@ -1124,7 +1137,7 @@ class MonitorRuleEngine:
         rtype = rule.get("type", "signal")
         if rtype == "strategy":
             # 策略类型: 跑策略, 同时产出所选的信号和结果池变更事件
-            hit_rows = self._match_strategy(scoped, rule)
+            hit_rows = self._match_strategy(scoped, rule, df, auction_runs)
         elif rtype == "ladder":
             # 连板梯队封单监控: 独立处理 (需带预警封单值, 走专属 message)
             return self._evaluate_ladder(scoped, rule, now)
@@ -1225,32 +1238,9 @@ class MonitorRuleEngine:
             return df.head(0)
         return df
 
-    def _match_strategy(
-        self, df: pl.DataFrame, rule: dict,
-    ) -> list[tuple[str, str, Any, Any, Any, list[str]]]:
-        """策略类型评估: 一次执行同时产出交易信号和结果池变更事件。
-
-        返回 [(event_type, symbol, name, price, pct, signals)]
-        event_type: buy_signal | sell_signal | pool_entry | pool_exit
-        同类事件超过 5 只时合并为一条批量事件 (symbol="_batch")
-        """
-        if self._strategy_engine is None:
-            return []
-        sid = rule.get("strategy_id")
-        if not sid:
-            return []
+    def _run_monitored_strategy(self, df: pl.DataFrame, rule: dict, s):
+        sid = rule["strategy_id"]
         at = rule.get("asset_type", "stock")
-        pool_key = (str(rule.get("id", sid)), sid, at)
-        try:
-            s = self._strategy_engine.get(sid)
-        except Exception:
-            # 规则引用了不存在的策略(内置策略已下线): 静默空转最容易骗人,
-            # 至少留一条 debug 线索, 避免"看起来在监控其实什么都没跑" (#490)
-            logger.debug("monitor: 策略 %s 不存在, 规则 %s 本轮跳过", sid, rule.get("id"))
-            return []
-        if s is None:
-            return []
-
         # 运行策略: 复用当前 enriched DataFrame 跳过数据加载
         overrides = {}
         if self._data_dir:
@@ -1275,12 +1265,12 @@ class MonitorRuleEngine:
             # 违反"实时热路径不得随历史数据量线性增长"约束。fail-closed 跳过本轮,
             # /cached 端点回退到盘后 strategy_cache.json 的批量结果。
             logger.debug("叠加策略 %s 暂不支持实时监控, 跳过", sid)
-            return []
+            return None
         if getattr(s, "execution_backend", "polars_expr") == "matrix_native":
             matrix = self._active_matrix_snapshots.get(at)
             if matrix is None:
                 logger.debug("策略 %s 缺少本轮实时矩阵快照, 跳过", sid)
-                return []
+                return None
             current_context = StrategyDataContext(
                 asset_type=at,
                 timeframe="1d",
@@ -1314,7 +1304,7 @@ class MonitorRuleEngine:
             if history_loader is None:
                 logger.debug("策略 %s 需要历史数据但未注入 history_loader (asset_type=%s), 跳过实时监控",
                              sid, rule.get("asset_type", "stock"))
-                return []
+                return None
             try:
                 today = cn_today()
                 lookback = max(1, getattr(s, "lookback_days", 1), required_history_bars)
@@ -1324,7 +1314,7 @@ class MonitorRuleEngine:
                 hist_df = history_loader(today, lookback)
                 if hist_df is None or hist_df.is_empty():
                     logger.debug("策略 %s 历史数据为空, 跳过本轮实时监控", sid)
-                    return []
+                    return None
                 # 历史窗口可能与今日已落盘数据重叠: 排掉 hist_df 中 date==today 的行,
                 # 今日行情始终以实时 df 为准 (盘中逐轮更新, 最接近收盘真相)。
                 # 否则 today 行重复会污染 filter_history 的 .over("symbol") 窗口判定。
@@ -1346,9 +1336,9 @@ class MonitorRuleEngine:
                 )
             except Exception as e:
                 logger.warning("策略 %s 加载历史窗口失败, 跳过: %s", sid, e)
-                return []
+                return None
         try:
-            result = self._strategy_engine.run(
+            return self._strategy_engine.run(
                 sid,
                 current_context,
                 pool=(df["symbol"].cast(pl.Utf8).to_list()
@@ -1359,14 +1349,60 @@ class MonitorRuleEngine:
             )
         except Exception as e:
             logger.warning("策略 %s 执行失败: %s", sid, e)
+            return None
+
+    def _match_strategy(
+        self, df: pl.DataFrame, rule: dict, market: pl.DataFrame, auction_runs: dict,
+    ) -> list[tuple[str, str, Any, Any, Any, list[str]]]:
+        """策略类型评估: 一次执行同时产出交易信号和结果池变更事件。
+
+        返回 [(event_type, symbol, name, price, pct, signals)]
+        event_type: buy_signal | sell_signal | pool_entry | pool_exit
+        同类事件超过 5 只时合并为一条批量事件 (symbol="_batch")
+        """
+        if self._strategy_engine is None:
+            return []
+        sid = rule.get("strategy_id")
+        if not sid:
+            return []
+        at = rule.get("asset_type", "stock")
+        pool_key = (str(rule.get("id", sid)), sid, at)
+        try:
+            s = self._strategy_engine.get(sid)
+        except Exception:
+            # 规则引用了不存在的策略(内置策略已下线): 静默空转最容易骗人,
+            # 至少留一条 debug 线索, 避免"看起来在监控其实什么都没跑" (#490)
+            logger.debug("monitor: 策略 %s 不存在, 规则 %s 本轮跳过", sid, rule.get("id"))
+            return []
+        if s is None:
             return []
 
-        # 记录本轮完整策略结果 (供策略页实时回显: /cached 端点直接读取, 不落盘)。
+        # 其他规则可能已消耗完窗口，在预热历史之前再检查当前时刻。
+        auction_only = at == "stock" and s.meta.get("auction_only") is True
+        if auction_only and not auction.is_open():
+            return []
+
+        # 每轮每个竞价策略只计算并保存一次完整结果。各规则仅对自己的范围发通知。
+        cached = auction_runs.get(sid)
+        if cached is None:
+            previous_result = self._building_strategy_results.get(sid)
+            result = self._run_monitored_strategy(market if auction_only else df, rule, s)
+            if auction_only:
+                auction_runs[sid] = (result, previous_result)
+        else:
+            result, previous_result = cached
+        if result is None:
+            return []
+
+        if auction_only and not auction.is_open():
+            # 09:29:59 开始的慢计算也不能在开盘后替换结果或产生告警。
+            return []
+        # 记录本轮完整策略结果 (供策略页实时回显: /cached 端点直接读取)。
         # 与下面的事件无关, 无论是否产生通知结果都用于策略页实时回显。
         # 策略结果缓存仅用于股票策略页 /cached 回显; ETF 策略页走实时单跑, 不写入。
         # 写到 evaluate 提供的临时容器 (_building_strategy_results), 算完后整体替换,
         # 避免并发读到半填充状态。
-        if at == "stock":
+        if at == "stock" and cached is None:
             try:
                 self._building_strategy_results[sid] = {
                     "total": result.total,
@@ -1377,18 +1413,29 @@ class MonitorRuleEngine:
                         for row in result.rows
                     ],
                 }
+                if auction_only:
+                    self._strategy_engine.auction_results.publish(sid, self._building_strategy_results[sid])
                 self._latest_strategy_result_ids.add(sid)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception:
+                logger.warning("策略 %s 结果快照保存失败", sid, exc_info=True)
+                if auction_only:
+                    return []
 
         score_min = rule.get("score_min")
         score_max = rule.get("score_max")
         score_filter_enabled = score_min is not None or score_max is not None
-        eligible_symbols: set[str] = set()
-        if score_filter_enabled:
-            for row in result.rows:
+        allowed = set(df["symbol"]) if auction_only and rule.get("scope") != "all" else None
+
+        def eligible(rows, scores):
+            symbols = set()
+            for row in rows:
                 symbol = str(row.get("symbol", ""))
-                score = row.get("score", result.scores.get(symbol))
+                if allowed is not None and symbol not in allowed:
+                    continue
+                if not score_filter_enabled:
+                    symbols.add(symbol)
+                    continue
+                score = row.get("score", scores.get(symbol))
                 if isinstance(score, bool) or not isinstance(score, (int, float)):
                     continue
                 if not math.isfinite(score):
@@ -1397,12 +1444,17 @@ class MonitorRuleEngine:
                     continue
                 if score_max is not None and score > score_max:
                     continue
-                eligible_symbols.add(symbol)
-        else:
-            eligible_symbols = {str(row["symbol"]) for row in result.rows}
+                symbols.add(symbol)
+            return symbols
 
-        current_pool = eligible_symbols
+        current_pool = eligible(result.rows, result.scores)
         prev_pool = self._strategy_pools.get(pool_key)
+        if auction_only:
+            # 首轮已有命中也要提示。重启用同日快照去重，次日不产生昨天名单的移出事件。
+            if previous_result is None:
+                prev_pool = set()
+            elif prev_pool is None:
+                prev_pool = eligible(previous_result["rows"], {})
         self._strategy_pools[pool_key] = current_pool
 
         notify_events = set(rule.get("notify_events") or ("pool_entry", "pool_exit"))
@@ -1415,17 +1467,21 @@ class MonitorRuleEngine:
             pass
 
         entry_signal_hits = result.entry_signal_hits
+        exit_signal_hits = result.exit_signal_hits
+        if allowed is not None:
+            entry_signal_hits = [h for h in entry_signal_hits if h["symbol"] in allowed]
+            exit_signal_hits = [h for h in exit_signal_hits if h["symbol"] in allowed]
         if score_filter_enabled:
             entry_signal_hits = [
                 hit for hit in entry_signal_hits
-                if str(hit.get("symbol", "")) in eligible_symbols
+                if str(hit.get("symbol", "")) in current_pool
             ]
         changes: dict[str, set[str]] = {
             "buy_signal": self._new_strategy_signals(
                 pool_key, "buy_signal", result.as_of, entry_signal_hits,
             ),
             "sell_signal": self._new_strategy_signals(
-                pool_key, "sell_signal", result.as_of, result.exit_signal_hits,
+                pool_key, "sell_signal", result.as_of, exit_signal_hits,
             ),
             "pool_entry": set() if prev_pool is None else current_pool - prev_pool,
             "pool_exit": set() if prev_pool is None else prev_pool - current_pool,
@@ -1439,7 +1495,7 @@ class MonitorRuleEngine:
             },
             "sell_signal": {
                 str(hit["symbol"]): list(hit.get("signals") or [])
-                for hit in result.exit_signal_hits
+                for hit in exit_signal_hits
             },
         }
         action_labels = {
