@@ -112,3 +112,19 @@ reports/cursor_tickflow_pro_rate_limit_p0.bundle
 
 # 协议变更工作文档 (含贡献者个人信息, 自述不入库 — CONTRIBUTING §8/§14.4)
 relicensing/
+
+# ===== 本地数据源 DuckDB 二进制 (3GB, 由 sync 生成, 不入库) =====
+local_datasource/data/local.duckdb
+local_datasource/*.duckdb
+local_datasource/*.duckdb.wal
+
+# ===== 临时 / 调试产物 (2) =====
+tmp/
+ops/
+backend/.fast/
+TASK*.txt
+TASK*.md
+CODEX_*
+local_datasource/_chk*.py
+runtime/logs/_prof_*.py
+runtime/logs/_time_*.py
