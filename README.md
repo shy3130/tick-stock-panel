@@ -45,15 +45,6 @@
   <strong><a href="https://www.runninghub.ai/zh-cn/call-api?source=github&amp;inviteCode=edt5wh7c" rel="sponsored">查看模型与价格&nbsp;→</a></strong>
 </p>
 
-<p id="x6-ai" align="center">
-  <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="noopener noreferrer">
-    <img src="docs/sponsors/x6-ai-banner-zh.svg" alt="x6.ai · 一个 Key 直连 100+ 模型 · ¥33 包月" width="100%">
-  </a><br>
-  <strong>合作伙伴 x6.ai</strong> · 一个 Key 直连 Claude、GPT、Gemini、Grok 及国产主流模型等 100+ 模型，缓存命中率保底 91%。<br>
-  专用客户端一键下载登录，免配置。会员 US$5/月起，支持支付宝、Visa 和万事达卡。<br>
-  <strong><a href="https://console.x6.ai/register?code=tuSkEebA">专属链接注册，领 8 折、9 折优惠券&nbsp;→</a></strong>
-</p>
-
 <table width="100%" aria-label="合作伙伴与服务简介">
   <tr id="opendesign-go">
     <td width="26%" height="68" align="center" valign="middle">
@@ -70,6 +61,14 @@
       </a>
     </td>
     <td>低成本接入 GPT、Claude、Gemini 等主流模型，调用失败不收费。单笔充值满 US$20 可解锁 GPT&nbsp;0.015x 分组，满 US$50 可解锁 Claude&nbsp;0.1x 分组。</td>
+  </tr>
+  <tr id="x6-ai">
+    <td width="26%" height="68" align="center" valign="middle">
+      <a href="https://console.x6.ai/register?code=tuSkEebA" target="_blank" rel="sponsored noopener noreferrer">
+        <img src="docs/sponsors/x6-ai-logo.svg" alt="x6.ai" title="支持 Claude、GPT、Gemini、Grok 及国产主流模型" width="178">
+      </a>
+    </td>
+    <td>一个 Key 接入 Claude、GPT 等 100+ 款模型，缓存命中率保底&nbsp;91%。客户端免配置，会员 US$5/月起，支持支付宝、Visa 和万事达卡。注册领 8&nbsp;折、9&nbsp;折券。</td>
   </tr>
 </table>
 
