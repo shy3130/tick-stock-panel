@@ -267,7 +267,8 @@ class CacheMixin:
                 # 按扫描 schema 筛选而非仅看最新日分区, 避免最新日缺列拖累历史分区 (#622)
                 read_cols = [c for c in ["symbol", "date", "open", "high", "low", "close",
                                          "volume", "amount", "quote_ts", "raw_close", "raw_high", "raw_low",
-                                         "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs"]
+                                         "turnover_rate", "consecutive_limit_ups", "consecutive_limit_downs",
+                                         "dividend_yield", "dividend_count", "payout_ratio"]
                              if c in lf_cols]
 
                 step = time.perf_counter()
