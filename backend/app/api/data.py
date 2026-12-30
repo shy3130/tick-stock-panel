@@ -148,14 +148,16 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
 
 # 表统计仍沿用 TTL + 写入事件失效; 请求只返回快照, 重统计由单个后台线程执行。
 _TABLE_TTLS = {
-    name: 120.0 if name == "minute" else 30.0
+    # 全量重聚合一次约 20-25s; TTL 若只有 30s 缓存刚发布就又过期, 前端 (stats_pending 时 2s 轮询)
+    # 会一直显示「统计刷新中」并持续触发后台重算。TTL 明显大于一次刷新耗时才能稳定下来。
+    name: 600.0 if name == "minute" else 180.0
     for name in (
         "daily", "enriched", "index_daily", "index_enriched", "index_instruments",
         "etf_daily", "etf_enriched", "etf_instruments", "minute", "adj_factor",
         "instruments", "financials",
     )
 }
-_status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 60.0, "last_runs": float("inf")})
+_status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 300.0, "last_runs": float("inf")})
 
 
 def invalidate_data_cache(table: str | None = None, *, discard_stale: bool = False) -> None:

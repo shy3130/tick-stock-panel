@@ -18,6 +18,15 @@ from app.tickflow.repository import KlineRepository
 
 logger = logging.getLogger(__name__)
 
+# 修补时数据源当天确实没有记录的标的 (停牌等) 属正常, 不该让整天的修补整批失败;
+# 但源丢批 (几百只一起没回来) 必须继续失败, 所以只容忍极小比例。
+UNRESOLVED_TOLERANCE_MIN = 10
+UNRESOLVED_TOLERANCE_RATIO = 0.02
+
+
+def _unresolved_tolerance(required: set[str]) -> int:
+    return max(UNRESOLVED_TOLERANCE_MIN, int(len(required) * UNRESOLVED_TOLERANCE_RATIO))
+
 
 @dataclass(frozen=True)
 class DailyRepairTarget:
@@ -58,6 +67,7 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
     targets = plan_daily_repair(issues)
     staging = root / ".daily_repair_staging" / backup_dir.name
     removals = {}
+    skipped: dict = {}
 
     def emit(stage, pct, message, *, stage_pct=0):
         if on_progress:
@@ -100,6 +110,17 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             missing = required - set(frame["symbol"].to_list())
             confirmed = repo.daily_repair_nontrading_symbols(target.asset_type, target.day, sorted(missing))
             unresolved = missing - confirmed
+            tolerated: set[str] = set()
+            if unresolved and not frame.is_empty():
+                if len(unresolved) > _unresolved_tolerance(required):
+                    codes = ", ".join(sorted(unresolved)[:10])
+                    raise ValueError(f"{target.day} 缺少修补股票: {codes}, 原数据保持不变")
+                # 源里当天没有记录的少量标的 (停牌) 不写行、不阻塞整天修补。
+                tolerated = set(unresolved)
+                unresolved = set()
+                logger.warning("修补 %s %s: 源里当天没有记录, 跳过 %d 只: %s",
+                               target.asset_type, target.day, len(tolerated),
+                               ", ".join(sorted(tolerated)[:10]))
             if unresolved or (frame.is_empty() and not confirmed):
                 codes = ", ".join(sorted(unresolved)[:10])
                 if not frames:
@@ -107,6 +128,7 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                                      "且无法确认原记录为非交易记录。请核对日K数据源的历史覆盖和权限, 原数据保持不变")
                 raise ValueError(f"{target.day} 缺少修补股票: {codes}, 原数据保持不变")
             removals[target] = sorted(confirmed)
+            skipped[target] = sorted(tolerated)
             part = staging / daily_dirname(target.asset_type) / f"date={target.day}"
             part.mkdir(parents=True, exist_ok=True)
             frame.write_parquet(part / "part.parquet")
@@ -117,10 +139,16 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             emit("sync_daily", 45 + int(10 * i / max(len(targets), 1)), f"写入已校验的 {target.day} 修补日K")
             table = daily_dirname(target.asset_type)
             frame = pl.read_parquet(staging / table / f"date={target.day}/part.parquet")
+            write_symbols = list(target.symbols) if target.symbols is not None else None
+            if write_symbols is not None and skipped[target]:
+                drop = set(skipped[target])
+                write_symbols = [s for s in write_symbols if s not in drop]
             repo.replace_daily_rows(target.asset_type, target.day, frame,
-                                    symbols=list(target.symbols) if target.symbols is not None else None,
+                                    symbols=write_symbols,
                                     backup_dir=backup_dir / table / f"date={target.day}",
                                     remove_symbols=removals[target])
+            if skipped[target]:
+                emit("sync_daily", 55, f"跳过 {target.day} 源里没有记录的 {len(skipped[target])} 只标的")
             if removals[target]:
                 emit("sync_daily", 55, f"已备份并清理 {target.day} 的非交易遗留记录 ({len(removals[target])} 只)")
             remaining = data_integrity.inspect_daily_partition(root, table, target.day)
@@ -162,7 +190,11 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
         for asset in assets:
             day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
             daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
-        return {"repaired_partitions": len(targets)}
+        return {
+            "repaired_partitions": len(targets),
+            "skipped_symbols": {f"{t.asset_type}:{t.day.isoformat()}": list(skipped[t])
+                                for t in targets if skipped.get(t)},
+        }
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 

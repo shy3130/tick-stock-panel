@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -50,6 +50,14 @@ def _placeholders(n: int) -> str:
     return ", ".join("?" * n)
 
 
+_BUSY_HINTS = ("db busy", "cannot open file", "being used by another process")
+
+
+def _is_busy(err: str | None) -> bool:
+    e = (err or "").lower()
+    return any(h in e for h in _BUSY_HINTS)
+
+
 def _symbols(body: BatchBody) -> tuple[list[str], list[str]]:
     return normalize_symbols(body.symbols[: int(CFG.get("request", {}).get("max_symbols", 2000))])
 
@@ -60,10 +68,13 @@ def _window(body: BatchBody) -> tuple[str | None, str | None]:
     return (start.isoformat() if start else None, end.isoformat() if end else None)
 
 
-def _query(sql: str, params: list, date_keys=(), datetime_keys=()) -> tuple[list[dict], str | None]:
+def _query(sql: str, params: list, date_keys=(), datetime_keys=(), busy_503: bool = False) -> tuple[list[dict], str | None]:
     try:
         conn = connect_read(CFG)
     except Exception as e:  # noqa: BLE000
+        if busy_503 and _is_busy(str(e)):
+            # 静默返回空数组会被上层当成「源里没有这只票」, 一定要报错让调用方重试
+            raise HTTPException(status_code=503, detail=str(e)) from e
         return [], str(e)
     try:
         cur = conn.execute(sql, params)
@@ -95,6 +106,28 @@ def _empty_note(errs: list[str | None], rows, what: str) -> str | None:
         return _note(errs)
     msgs = [e for e in errs if e]
     return "; ".join(msgs) if msgs else f"no data: {what}"
+
+
+def _sanitize_ohlc(rows: list[dict]) -> tuple[list[dict], int]:
+    """OHLC 包络一致性修正：low/high 夹回四价包络内（通达信 8800 系板块指数早期脏K）。
+
+    ponytail: 仅机械包络修正，不造价格；若需源头级修复应在 sync.py 落库前做。
+    """
+    fixed = 0
+    for r in rows:
+        vals = [v for v in (r.get("open"), r.get("high"), r.get("low"), r.get("close"))
+                if isinstance(v, (int, float))]
+        if len(vals) < 2:
+            continue
+        lo, hi = min(vals), max(vals)
+        l, h = r.get("low"), r.get("high")
+        if isinstance(l, (int, float)) and l > lo:
+            r["low"] = lo
+            fixed += 1
+        if isinstance(h, (int, float)) and h < hi:
+            r["high"] = hi
+            fixed += 1
+    return rows, fixed
 
 
 # ---------------------------------------------------------------- 端点
@@ -139,8 +172,11 @@ def daily(body: BatchBody):
         params.append(end)
     sql = (f"SELECT symbol, trade_date AS \"date\", open, high, low, close, volume, amount FROM kline_daily "
            f"WHERE {' AND '.join(conds)} ORDER BY symbol, trade_date LIMIT {max_rows + 1}")
-    rows, err = _query(sql, params, date_keys=("date",))
+    rows, err = _query(sql, params, date_keys=("date",), busy_503=True)
     errs = [err]
+    rows, fixed = _sanitize_ohlc(rows)
+    if fixed:
+        errs.append("sanitized %d bars (low/high clamped into OHLC envelope)" % fixed)
     if unresolved:
         errs.append("unresolved symbols: %s" % ",".join(unresolved[:20]))
     if rows and len(rows) > max_rows:
@@ -163,7 +199,7 @@ def adj_factor(body: BatchBody):
         conds.append("trade_date <= ?")
         params.append(end)
     rows, err = _query(f"SELECT symbol, trade_date, ex_factor FROM adj_factor WHERE {' AND '.join(conds)} "
-                       f"ORDER BY symbol, trade_date", params, date_keys=("trade_date",))
+                       f"ORDER BY symbol, trade_date", params, date_keys=("trade_date",), busy_503=True)
     errs = [err]
     if unresolved:
         errs.append("unresolved symbols: %s" % ",".join(unresolved[:20]))
@@ -191,7 +227,7 @@ def minute(body: BatchBody):
             params.append(end + " 23:59:59")
         sql = (f"SELECT symbol, bar_time AS \"datetime\", open, high, low, close, volume, amount FROM kline_minute "
                f"WHERE {' AND '.join(conds)} ORDER BY symbol, bar_time LIMIT {max_rows + 1}")
-        return _query(sql, params, datetime_keys=("datetime",))
+        return _query(sql, params, datetime_keys=("datetime",), busy_503=True)
 
     rows, err = fetch(want)
     errs = [err]
@@ -300,7 +336,7 @@ def financial(body: BatchBody):
     if body.latest:
         sql += " QUALIFY row_number() OVER (PARTITION BY symbol ORDER BY report_date DESC) = 1"
     sql += " ORDER BY symbol, report_date"
-    rows, err = _query(sql, params, date_keys=("report_date",))
+    rows, err = _query(sql, params, date_keys=("report_date",), busy_503=True)
     errs = [err]
     if unresolved:
         errs.append("unresolved symbols: %s" % ",".join(unresolved[:20]))

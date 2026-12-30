@@ -5,7 +5,8 @@ LOCAL_DATASOURCE_DB 可覆盖文件路径)。取不到一律返回 None / 空集
 回退周几近似 — 不编造交易日。
 
 两个口径:
-  - duckdb_trading_days(): 权威交易日集合 (kline_daily 的 distinct trade_date)。
+  - duckdb_trading_days(): 权威交易日集合 (kline_daily 的 distinct trade_date,
+    剔除「瘦日」: 行数不足邻域中位数 20% 的日期, 见 _THIN_DAY_RATIO)。
     进程内 TTL 缓存 + 失败沿用上次结果 (stale-while-error): 节假日表近乎不变,
     陈旧日历远好于退回工作日近似 (长假期内误报会让门禁反复死锁)。
   - partition_trading_days(): 平台自有日K parquet 分区日期 (= 本地已知交易日),
@@ -26,6 +27,26 @@ logger = logging.getLogger(__name__)
 _CAL_TTL_S = 1800.0
 _CAL_LOCK = threading.Lock()
 _CAL: tuple[float, set[date] | None] = (0.0, None)
+
+# 瘦日阈值: 某天行数不足「前后各 10 个交易日行数中位数」的 20% → 视为非交易日。
+# 源端个别标的会在休市日留下占位 K 线 (例: 2026-10-07 国庆假期仍有 57 行 16xxxx
+# 的 close=10/volume=0 无效记录), 只按 distinct 日期取日历会把休市日当交易日 →
+# 完整性自检永远报该日缺失、修补又拉不到数据 → 数据门禁 409 死锁。
+# 用邻域中位数而非全局阈值: 早期年份全市场只有十几只票 (逐日 15~18 行), 全局阈值
+# 会把它们整段误删。
+_THIN_DAY_RATIO = 0.2
+_THIN_DAY_SQL = f"""
+SELECT trade_date FROM (
+    SELECT trade_date,
+           count(*) AS day_rows,
+           median(count(*)) OVER (
+               ORDER BY trade_date ROWS BETWEEN 10 PRECEDING AND 10 FOLLOWING
+           ) AS neighbour_rows
+    FROM kline_daily
+    GROUP BY 1
+)
+WHERE day_rows >= neighbour_rows * {_THIN_DAY_RATIO}
+"""
 
 _DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
 
@@ -53,9 +74,7 @@ def duckdb_trading_days() -> set[date] | None:
 
             con = duckdb.connect(str(path), read_only=True)
             try:
-                rows = con.execute(
-                    "SELECT DISTINCT trade_date FROM kline_daily"
-                ).fetchall()
+                rows = con.execute(_THIN_DAY_SQL).fetchall()
                 fetched = {
                     v if isinstance(v, date) else date.fromisoformat(str(v))
                     for (v,) in rows

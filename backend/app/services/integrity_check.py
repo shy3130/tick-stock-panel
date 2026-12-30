@@ -18,7 +18,7 @@ ASSET_LABELS = {"stock": "股票", "etf": "ETF", "index": "指数"}
 KIND_LABELS = {
     "missing": "日期缺失", "snapshot": "盘中快照未定版", "corrupt": "文件损坏或为空",
     "invalid": "日K数值异常", "unconfirmed": "缺失日期待核实",
-    "recompute": "依赖指标待重算",
+    "recompute": "依赖指标待重算", "thin": "分区标的缺失",
 }
 
 
@@ -94,9 +94,31 @@ def _known_issues(root: Path, assets: list[str], end: date) -> list[data_integri
     return issues
 
 
+def _known_trading_days(root: Path) -> set[str]:
+    """有依据的交易日集合: 本地日历 ∪ 各日K资产已有分区日期。
+
+    用来判定 daily_integrity_state.json 里遗留的 pending 日是否真实存在 ——
+    2026-10-07 这种「源端占位行造出的假交易日」既不在日历里也没有任何平台分区,
+    留着它会让数据门禁永远 409 (修补也拉不到不存在的一天的数据)。
+    """
+    from app.services import data_integrity
+
+    days = {d.isoformat() for d in (data_integrity._trading_calendar() or ())}
+    for table in data_integrity.active_daily_tables():
+        base = root / table
+        if not base.is_dir():
+            continue
+        for part in base.glob("date=*"):
+            stamp = part.name[5:]
+            if part.is_dir() and len(stamp) == 10:
+                days.add(stamp)
+    return days
+
+
 def _make_report(root: Path, lookback_days: int, assets: list[str], end: date, issues: list) -> dict:
     daily_health.record_scan(root, issues, assets=assets,
-                            start=end - timedelta(days=lookback_days - 1), end=end)
+                            start=end - timedelta(days=lookback_days - 1), end=end,
+                            known_days=_known_trading_days(root) or None)
     seen = {(i.table, i.day) for i in issues}
     issues = [*issues, *(i for i in _known_issues(root, assets, end) if (i.table, i.day) not in seen)]
     no_data = [a for a in assets if not any(
@@ -141,6 +163,9 @@ def run_repair(repo, capset, report_id: str, on_progress: Callable | None = None
     # 更早自检已发现的异常也会影响当前窗口, 逐日重读以区分取数和仅需重算。
     for known in _known_issues(root, assets, end):
         current = data_integrity.inspect_daily_partition(root, known.table, known.day)
+        if current is None and known.kind == "thin":
+            # 覆盖度缺失只能按前后邻域判, 单分区重读说不了「已校验」, 否则会把待补标的抹掉。
+            continue
         found = [current] if current else []
         daily_health.record_scan(root, found, assets=[data_integrity.TABLE_FAMILY[known.table]],
                                 start=known.day, end=known.day)

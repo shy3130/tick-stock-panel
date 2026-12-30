@@ -41,7 +41,7 @@ def _read(path: str, mtime: int, size: int) -> dict:
                 raise ValueError("invalid symbol")
             if (not isinstance(entry["needs_raw"], bool)
                     or not isinstance(entry.get("needs_enriched", True), bool)
-                    or entry["kind"] not in {"missing", "snapshot", "corrupt", "invalid"}
+                    or entry["kind"] not in {"missing", "snapshot", "corrupt", "invalid", "thin"}
                     or not isinstance(entry["reason"], str)):
                 raise ValueError("invalid repair state")
         revisions = value.get("revisions", {})
@@ -114,7 +114,14 @@ def record_issues(root: Path, issues) -> None:
         _save(root, old, [*entries, *found.values()])
 
 
-def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date) -> None:
+def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date,
+                known_days: set[str] | None = None) -> None:
+    """记录一次自检结果。
+
+    known_days (有依据的交易日 ISO 集合, 空/None 时不做清理): 遗留 pending 里
+    日子根本不存在 (休市日被源端占位行造出来) 的条目直接丢弃 —— 这种日子永远
+    补不上, 留着只会把数据门禁锁死。
+    """
     found = _issue_entries(issues)
     with _LOCK:
         old = snapshot(root)
@@ -122,6 +129,8 @@ def record_scan(root: Path, issues, *, assets: list[str], start: date, end: date
         for entry in old["entries"]:
             key = _key(entry)
             if key in found:
+                continue
+            if known_days and entry["asset_type"] in assets and entry["day"] not in known_days:
                 continue
             entry = dict(entry)
             if entry["asset_type"] in assets and start.isoformat() <= entry["day"] <= end.isoformat():

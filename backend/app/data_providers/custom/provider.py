@@ -186,7 +186,7 @@ class GenericHTTPProvider:
                 # 单批失败只隔离该批 (#226): 之前任一批 502 会让整个 stage
                 # 抛异常, 已成功批次的结果留在内存里全部丢弃
                 failed.extend(chunk)
-                logger.warning(
+                logger.error(
                     "custom daily: batch %d/%d failed (%d symbols), skipped: %s",
                     i + 1, len(chunks), len(chunk), e,
                 )

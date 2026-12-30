@@ -75,7 +75,7 @@
     }
   },
   "request": {
-    "db_retry": 3,
+    "db_retry": 14,
     "max_symbols": 2000,
     "max_rows": 200000
   },

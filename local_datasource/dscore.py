@@ -205,7 +205,8 @@ def connect_read(cfg: dict, retries: int | None = None):
             return duckdb.connect(cfg["db_path"], read_only=True)
         except Exception as e:  # noqa: BLE000
             last = e
-            time.sleep(0.05 * (2**i))
+            # 30 秒一次的实时快照写库会让只读连接短时间打不开 (Windows 文件锁), 退避上限 0.3s
+            time.sleep(min(0.05 * (2**i), 0.3))
     raise RuntimeError(f"db busy: {last}")
 
 

@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import statistics
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -359,6 +360,125 @@ def inspect_daily_partition(data_dir: Path, table: str, day: date, *, deep: bool
     return None
 
 
+# ---------------------------------------------------------------------------
+# 覆盖度 (「瘦分区」) — 分区在有、行也合法, 但只装了一小部分标的。
+# inspect_daily_partition 只查「缺不缺 / 坏不坏 / 是不是盘中快照」, 完全不看行数,
+# 于是 2026-12-04 的股票分区只有 354 行 (全是 920xxx.BJ, SH/SZ 一只没有) 也一路
+# 放行, 直到人工翻目录才发现。判据用邻域 (前后各 COVERAGE_NEIGHBOR_SPAN 个已有分区)
+# 的行数中位数做基准: 用中位数而不是上一个分区, 避免前一日自己也是瘦分区时连锁误判;
+# 用邻域而不是全局, 才能适配早年只有十几行/日的老分区。
+# ---------------------------------------------------------------------------
+
+COVERAGE_MIN_RATIO = 0.2          # 低于邻域中位数的 20% 判为瘦分区
+COVERAGE_NEIGHBOR_SPAN = 10       # 每侧取多少个已有分区做基准
+COVERAGE_MIN_MEDIAN_ROWS = 50     # 邻域中位数本身太小 (早期分区/测试夹具) 时不下判语
+COVERAGE_MIN_NEIGHBORS = 3
+# 只按行数比例判会漏掉「少几百只」的日子 (5000/5500 行 = 91%, 远高于 20%),
+# 所以再按标的集合判一次: 前后邻域都有的标的, 这天却没有。
+COVERAGE_SYMBOL_SPAN = 3          # 每侧取几个分区算「期望标的」
+COVERAGE_MISSING_MIN = 20         # 少于这么多只属正常波动 (停牌/新股), 不下判语
+COVERAGE_MISSING_RATIO = 0.01     # 且要达到期望标的的 1%
+
+
+def _partition_row_count(part: Path) -> int:
+    """分区行数: 走 parquet 元数据快路径 (不解码数据列); 读不了返回 -1。"""
+    total = 0
+    for path in sorted(part.glob("*.parquet")):
+        try:
+            total += int(pl.scan_parquet(path).select(pl.len()).collect().item())
+        except Exception:                                        # noqa: BLE001
+            return -1
+    return total
+
+
+class _CoverageProbe:
+    """按需读分区行数/标的集合 (带缓存), 供 scan_recent_integrity 判定瘦分区。"""
+
+    def __init__(self, base: Path, existing: set[date]):
+        self.base = base
+        self.days = sorted(existing)
+        self._rows: dict[date, int] = {}
+        self._symbols: dict[date, set[str]] = {}
+
+    def rows(self, day: date) -> int:
+        if day not in self._rows:
+            self._rows[day] = _partition_row_count(self.base / f"date={day}")
+        return self._rows[day]
+
+    def symbols(self, day: date) -> set[str]:
+        if day not in self._symbols:
+            found: set[str] = set()
+            for path in sorted((self.base / f"date={day}").glob("*.parquet")):
+                try:
+                    found.update(pl.read_parquet(path, columns=["symbol"])["symbol"]
+                                 .drop_nulls().to_list())
+                except Exception:                                # noqa: BLE001
+                    found = set()
+                    break
+            self._symbols[day] = found
+        return self._symbols[day]
+
+    def _neighbors(self, day: date) -> list[date]:
+        try:
+            i = self.days.index(day)
+        except ValueError:
+            return []
+        lo = max(0, i - COVERAGE_NEIGHBOR_SPAN)
+        hi = min(len(self.days), i + COVERAGE_NEIGHBOR_SPAN + 1)
+        return [d for d in self.days[lo:hi] if d != day]
+
+    def check(self, day: date, table: str) -> IntegrityIssue | None:
+        rows = self.rows(day)
+        if rows < 0:
+            return None                      # 读不了 → 交给 _partition_problem 判 corrupt
+        neighbors = self._neighbors(day)
+        baseline = [c for c in (self.rows(d) for d in neighbors) if c >= 0]
+        if len(baseline) < COVERAGE_MIN_NEIGHBORS:
+            return None                      # 邻域样本不足, 不下判语
+        median = statistics.median(baseline)
+        rows_thin = (median >= COVERAGE_MIN_MEDIAN_ROWS
+                     and rows < median * COVERAGE_MIN_RATIO)
+        missing = self.missing_symbols(day)
+        if not rows_thin and not missing:
+            return None
+        if rows_thin:
+            reason = (f"分区只有 {rows} 行, 不足邻域中位数 {median:.0f} 行的 "
+                      f"{int(COVERAGE_MIN_RATIO * 100)}%")
+            if missing:
+                reason += f", 缺 {len(missing)} 只标的"
+        else:
+            reason = (f"分区 {rows} 行, 缺 {len(missing)} 只"
+                      f"前后邻域都有的标的")
+        return IntegrityIssue(day, table, "thin", symbols=missing, reason=reason)
+
+    def missing_symbols(self, day: date) -> tuple[str, ...]:
+        """前后邻域都有、这天却没有的标的。
+
+        用前后各 COVERAGE_SYMBOL_SPAN 个分区的并集交集做期望: 只取并集能把
+        「邻域里有一侧也不行」的信号补回来 (邻域自己少了几百只时并集仍有),
+        交集则滤掉只在一边出现的标的 (新上市/长期停牌), 避免误判。
+        """
+        try:
+            i = self.days.index(day)
+        except ValueError:
+            return ()
+        left = self.days[max(0, i - COVERAGE_SYMBOL_SPAN):i]
+        right = self.days[i + 1:i + 1 + COVERAGE_SYMBOL_SPAN]
+        if not left or not right:
+            return ()
+        expected: set[str] | None = None
+        for side in (left, right):
+            union: set[str] = set()
+            for d in side:
+                union |= self.symbols(d)
+            expected = union if expected is None else (expected & union)
+        assert expected is not None
+        missing = expected - self.symbols(day)
+        if len(missing) < COVERAGE_MISSING_MIN or len(missing) < len(expected) * COVERAGE_MISSING_RATIO:
+            return ()                        # 正常波动 (停牌/新股/退市) 不报
+        return tuple(sorted(missing))
+
+
 def _candidate_days(today: date, lookback_days: int) -> list[date]:
     """最近 lookback_days 自然日内、严格早于今天的交易日。
 
@@ -466,6 +586,7 @@ def scan_recent_integrity(
             continue
 
         earliest = min(existing)
+        coverage = _CoverageProbe(base, existing)
         for day in sorted(candidates):
             done += 1
             if on_progress:
@@ -479,6 +600,9 @@ def scan_recent_integrity(
                     ))
                 continue
             issue = inspect_daily_partition(data_dir, table, day, deep=deep)
+            if issue is None:
+                # 分区存在且行合法, 但可能只装了一小部分标的 (瘦分区)
+                issue = coverage.check(day, table)
             if issue is not None:
                 issues.append(issue)
 
@@ -589,6 +713,7 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
         reason = {
             "snapshot": "停机前的盘中快照", "missing": "缺失",
             "corrupt": "文件损坏或为空", "invalid": "日K数值异常", "unconfirmed": "缺失待核实",
+            "thin": "分区标的缺失",
         }.get(kind, "需要检查")
         parts.append(f"{labels.get(table, '日K')}：{day_text} 的数据为{reason}")
     return "；".join(parts)
