@@ -27,7 +27,11 @@ beforeEach(() => {
   client.setQueryData(QK.analysisMenus, { items: [] })
   vi.spyOn(api, 'preferences').mockResolvedValue(prefs)
   vi.spyOn(api, 'analysisMenus').mockResolvedValue({ items: [] })
-  vi.spyOn(api, 'saveNavLayout').mockImplementation(async (nav_layout, nav_hidden) => ({ nav_layout, nav_hidden, nav_order: [] }))
+  vi.spyOn(api, 'saveNavLayout').mockImplementation(async (nav_layout, nav_hidden) => {
+    const result = { nav_layout, nav_hidden, nav_order: nav_layout?.items.flatMap(navPageIds) ?? [] }
+    vi.mocked(api.preferences).mockResolvedValue({ ...prefs, ...result })
+    return result
+  })
 })
 afterEach(async () => {
   await act(async () => root.unmount())
@@ -58,6 +62,82 @@ async function moveWatchlist(group: string) {
   const select = host.querySelector<HTMLSelectElement>('select[aria-label="移动自选到"]')!
   await act(async () => { select.value = group; select.dispatchEvent(new Event('change', { bubbles: true })) })
 }
+
+it('shows default groups without saving and keeps a deliberate switch to flat after saving', async () => {
+  client.setQueryData(QK.preferences, { nav_order: [], nav_layout: null, nav_hidden: ['/indices'] })
+  await mount()
+  expect(host.querySelector('input[aria-label="分类名称：行情"]')).not.toBeNull()
+  expect(host.querySelector('input[aria-label="分类名称：监控"]')).toBeNull()
+  expect(host.querySelector('button[aria-label="显示指数"]')).not.toBeNull()
+  expect(api.saveNavLayout).not.toHaveBeenCalled()
+  await click('恢复平铺')
+  await click('保存布局')
+  const [saved, hidden] = vi.mocked(api.saveNavLayout).mock.calls[0]
+  expect(saved?.items.every(x => x.type === 'page')).toBe(true)
+  expect(saved?.items).toContainEqual({ type: 'page', id: '/indices', keep_top_level: true })
+  expect(hidden).toEqual(['/indices'])
+  expect(host.querySelector('input[aria-label^="分类名称："]')).toBeNull()
+})
+
+it('groups sorted menus without saving or changing hidden and unavailable pages', async () => {
+  client.setQueryData(QK.preferences, { nav_order: ['/', '/offline', '/indices', '/factors'], nav_hidden: ['/offline', '/indices'] })
+  await mount()
+  expect(host.querySelector('input[aria-label="分类名称：研究"]')).not.toBeNull()
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="移动指数到"]')?.value).toBe('')
+  expect(host.querySelector('button[aria-label="显示指数"]')).not.toBeNull()
+  expect(host.querySelector('button[aria-label="显示/offline"]')).not.toBeNull()
+  expect(api.saveNavLayout).not.toHaveBeenCalled()
+  await click('恢复平铺')
+  expect(host.querySelector('input[aria-label^="分类名称："]')).toBeNull()
+  await click('撤销修改')
+  expect(host.querySelector('input[aria-label="分类名称：研究"]')).not.toBeNull()
+})
+
+it('reuses a custom group on save without moving a hidden top-level page', async () => {
+  const layout: NavLayout = { v: 1, items: [
+    { type: 'page', id: '/' },
+    { type: 'group', id: 'group:quotes', label: '行情', children: [{ type: 'page', id: '/watchlist' }] },
+    { type: 'group', id: 'group:tools', label: '研究', children: [] },
+    { type: 'page', id: '/indices' }, { type: 'page', id: '/factors' },
+  ] }
+  client.setQueryData(QK.preferences, { nav_layout: layout, nav_hidden: ['/factors'] })
+  await mount()
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="移动指数到"]')?.value).toBe('group:quotes')
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="移动因子到"]')?.value).toBe('')
+  expect(api.saveNavLayout).not.toHaveBeenCalled()
+  const otherGroup = await createGroup()
+  await click('保存布局')
+  const [saved, hidden] = vi.mocked(api.saveNavLayout).mock.calls[0]
+  expect(saved?.items.filter(x => x.type === 'group').map(x => x.id)).toEqual([otherGroup, 'group:quotes', 'group:tools'])
+  expect(saved?.items.find(x => x.id === 'group:quotes')).toMatchObject({
+    children: [{ type: 'page', id: '/watchlist' }, { type: 'page', id: '/indices' }],
+  })
+  expect(saved?.items).toContainEqual({ type: 'page', id: '/factors' })
+  expect(hidden).toEqual(['/factors'])
+  expect(host.querySelectorAll('input[aria-label="分类名称：行情"]')).toHaveLength(1)
+})
+
+it('previews grouping on an explicitly flat layout and retains hidden and unavailable pages on save', async () => {
+  const ids = ['/', '/offline', '/indices', '/factors']
+  client.setQueryData(QK.preferences, {
+    nav_layout: { v: 1, items: ids.map(id => ({ type: 'page', id, keep_top_level: true })) },
+    nav_order: ids, nav_hidden: ['/offline', '/indices'],
+  })
+  await mount()
+  expect(host.querySelector('input[aria-label^="分类名称："]')).toBeNull()
+  await click('应用默认分组')
+  expect(host.querySelector('input[aria-label="分类名称：研究"]')).not.toBeNull()
+  expect(api.saveNavLayout).not.toHaveBeenCalled()
+  await click('撤销修改')
+  expect(host.querySelector('input[aria-label^="分类名称："]')).toBeNull()
+  await click('应用默认分组')
+  await click('保存布局')
+  const [saved, hidden] = vi.mocked(api.saveNavLayout).mock.calls[0]
+  expect(saved?.items).toContainEqual({ type: 'page', id: '/offline' })
+  expect(saved?.items.find(x => x.type === 'group' && x.label === '行情'))
+    .toMatchObject({ children: [{ type: 'page', id: '/indices' }] })
+  expect(hidden).toEqual(['/offline', '/indices'])
+})
 
 it('pins home and atomically saves a new group, child move, and visibility', async () => {
   await mount()
@@ -101,11 +181,14 @@ it('creates the category directly below home and focuses it instead of appending
   expect(document.activeElement).toBe(host.querySelector('input[aria-label="分类名称：交易工作台"]'))
 })
 
-it('dissolves a group without deleting child pages', async () => {
-  await mount(); const group = await createGroup(); await moveWatchlist(group)
+it('keeps a flat layout after dissolving the last group without deleting child pages', async () => {
+  await mount()
+  await click('恢复平铺')
+  const group = await createGroup(); await moveWatchlist(group)
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="解散交易工作台"]')!.click())
   await click('保存布局')
   const saved = vi.mocked(api.saveNavLayout).mock.calls[0][0]!
+  expect(saved.items).toContainEqual({ type: 'page', id: '/factors', keep_top_level: true })
   expect(saved.items.some(x => x.type === 'group')).toBe(false)
   expect(saved.items.some(x => x.id === '/watchlist')).toBe(true)
 })

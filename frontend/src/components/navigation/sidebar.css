@@ -245,14 +245,12 @@ html.dark :is(.tsp-sidebar, .tsp-nav-flyout, .tsp-sidebar-trigger) {
 }
 
 .tsp-nav-children {
-  margin: 3px 0 4px 21px;
-  padding-inline-start: 8px;
-  border-inline-start: 1px solid var(--sidebar-line);
+  margin-block: 3px 4px;
+  padding-inline-start: 12px;
 }
 
 .tsp-nav-subitem {
   min-height: var(--sidebar-row-height, 30px);
-  padding-inline-start: 11px;
   font-size: 0.75rem;
 }
 

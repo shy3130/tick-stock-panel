@@ -170,6 +170,7 @@ def test_free_sdk_does_not_multiply_retries(tmp_path, monkeypatch):
 def _patch_custom_instrument_source(monkeypatch, name: str, provider) -> None:
     """把维表候选源固定成单个自定义源: 声明了 instruments 且可用。"""
     monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: name)
+    monkeypatch.setattr(preferences, "explicit_instruments_data_provider", lambda: name)
     monkeypatch.setattr(custom, "is_custom_provider", lambda requested: requested == name)
     monkeypatch.setattr(custom, "list_plugins", lambda: [
         {"name": name, "datasets": ["instruments"], "available": True},
@@ -181,6 +182,7 @@ def _patch_custom_instrument_source(monkeypatch, name: str, provider) -> None:
 def test_custom_source_without_instrument_api_uses_tickflow(tmp_path, monkeypatch, requests_by_market):
     _, calls = requests_by_market
     monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: "customsrc")
+    monkeypatch.setattr(preferences, "explicit_instruments_data_provider", lambda: "customsrc")
     monkeypatch.setattr(custom, "is_custom_provider", lambda name: True)
     monkeypatch.setattr(custom, "get_provider", lambda name: object())
     # 候选源列表只收「声明了 instruments 数据集」的源; 该源未声明 → 直接回退 TickFlow

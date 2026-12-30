@@ -21,7 +21,7 @@ const BUTTON = 'inline-flex min-h-11 items-center justify-center gap-1.5 rounded
 const PRIMARY = cn(BUTTON, 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700 hover:text-white')
 const DANGER = cn(BUTTON, 'border-danger/40 text-danger hover:bg-danger/10 hover:text-danger')
 const PRO_DYNAMIC_EXTENSION_ID = 'tivelo.pro.dynamic-adjustment'
-const PRO_USAGE_NOTICE = 'Tivelo Pro 仅限个人自用，不提供商业授权。可免费申请本机使用凭证。'
+const PRO_USAGE_NOTICE = 'Tivelo Pro 仅限个人学习和研究，不提供商业授权。可免费申请本机使用凭证。'
 // 16px 用 text-[16px]: 主题色有 base, text-base 会生成 color 规则让文字变成背景色 (见 tailwind.config.ts)
 const INPUT = 'min-h-11 w-full min-w-0 rounded-input border border-border bg-base px-3 py-2 text-[16px] leading-6 text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent sm:min-h-9 sm:text-sm'
 const KIND = { strategy: '策略', factor: '因子', signal: '信号', settings: '调参', code: '辅助模块' }

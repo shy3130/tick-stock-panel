@@ -69,6 +69,22 @@ def test_unknown_pages_are_preserved_and_restore_flat_keeps_order():
     assert preferences.get_nav_hidden() == ["/monitor"]
 
 
+def test_explicit_top_level_choice_roundtrips_without_reclassifying_legacy_layouts():
+    flat = {"v": 1, "items": [{"type": "page", "id": path} for path in ("/", "/review", "/monitor")]}
+    preferences.save({"nav_layout": flat, "nav_hidden": ["/review"]})
+    assert preferences.get_nav_layout() == flat
+    explicit = copy.deepcopy(flat)
+    explicit["items"][1]["keep_top_level"] = True
+    assert preferences.set_nav_layout(explicit) == explicit
+    preferences._invalidate_cache()
+    assert preferences.get_nav_layout() == explicit
+    assert preferences.get_nav_order() == ["/", "/review", "/monitor"]
+    assert preferences.get_nav_hidden() == ["/review"]
+    grouped = layout()
+    grouped["items"][1]["children"][0]["keep_top_level"] = True
+    assert preferences.set_nav_layout(grouped) == layout()
+
+
 def test_future_version_is_not_overwritten():
     preferences.save({"nav_layout": {"v": 2, "items": []}})
     assert preferences.get_nav_layout() is None

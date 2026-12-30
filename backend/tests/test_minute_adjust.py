@@ -6,6 +6,7 @@
 
 from datetime import date, datetime, time
 from pathlib import Path
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -377,6 +378,43 @@ def test_migration_treats_intraday_today_as_already_raw(tmp_path, monkeypatch):
     assert minute_adjust.minute_basis_is_raw(tmp_path) is True
     today_stored = pl.read_parquet(tmp_path / "kline_minute" / f"date={today.isoformat()}" / "part.parquet")
     assert abs(today_stored["close"][0] - 8.0) < 1e-12
+
+
+@pytest.mark.parametrize("basis", ["qfq", "hfq"])
+def test_etf_liquidity_uses_raw_amount_without_changing_adjusted_amount(tmp_path, basis):
+    from tivelo_backtest.research.matrix import LEGACY_PRICE_SCALE
+
+    from app.backtest.minute_replay import MinuteSignalReplayer
+
+    symbol = "159558.SZ"
+    day = date(2026, 6, 30)
+    bars = _minute_frame(symbol, day, 12)
+    _write_minute_partition(tmp_path, day, bars, etf=True)
+    factors = tmp_path / "adj_factor_etf"
+    factors.mkdir()
+    pl.DataFrame({"symbol": [symbol], "trade_date": [EX_DATE], "ex_factor": [3.0]}).write_parquet(
+        factors / "all.parquet"
+    )
+    minute_adjust.mark_minute_basis_raw(tmp_path)
+    repo = KlineRepository(DataStore(tmp_path))
+    replayer = MinuteSignalReplayer(SimpleNamespace(repo=repo), None)
+    panel = pl.DataFrame({"symbol": [symbol], "date": [day], LEGACY_PRICE_SCALE: [2.0]})
+    strategy = SimpleNamespace(meta={}, minute_daily_bars=0)
+
+    def read():
+        inputs = replayer.inputs(
+            strategy, panel=panel, minute_days=[day], params={}, overrides={},
+            price_basis=basis, asset_type="etf",
+        )
+        return inputs["load_day"](day)
+
+    original = read()
+    assert "raw_amount" not in original.columns
+    strategy.meta["minute_raw_amount"] = True
+    history = read()
+    assert history.drop("raw_amount").equals(original)
+    assert history["raw_amount"].to_list() == bars["amount"].to_list()
+    assert history["amount"][0] == pytest.approx(40000 if basis == "qfq" else 240000)
 
 
 def test_ordered_minute_partition_preserves_evidence_and_exchange_prices(tmp_path):

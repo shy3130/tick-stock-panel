@@ -270,9 +270,14 @@ class MinuteQueryMixin:
                 df = merge_minute_rows(df, live.select(c for c in MINUTE_BAR_COLUMNS if c in live.columns)).sort(MINUTE_KEYS)
         return self._maybe_adjust_minute(df, asset_type)
 
-    def get_persisted_minute_by_dates(self, symbols, dates, asset_type="stock") -> pl.DataFrame:
+    def get_persisted_minute_by_dates(
+        self, symbols, dates, asset_type="stock", *, include_raw_amount=False,
+    ) -> pl.DataFrame:
         """Read the saved minute partitions in their chart-adjusted basis for replay."""
         frame = self._read_backtest_minute_dates(symbols, dates, asset_type)
+        if include_raw_amount and not frame.is_empty():
+            # 新旧分区的原始成交额均为交易当日的元。复权 amount 仍用于计算复权均价。
+            frame = frame.with_columns(pl.col("amount").alias("raw_amount"))
         return self._maybe_adjust_minute(frame, asset_type)
 
     def get_minute_for_backtest(self, symbols, dates, asset_type="stock") -> pl.DataFrame:

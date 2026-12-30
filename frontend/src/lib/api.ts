@@ -887,31 +887,33 @@ export interface ParamVisibleIf {
 }
 
 /** 仓位策略定义 (设置 → 定义 → 仓位策略 / 回测设置引用) */
+export type PositionPolicyParam = Omit<StrategyParamDef, 'type'> & { type: StrategyParamDef['type'] | 'date' }
+export type PositionPolicyValues = Record<string, number | boolean | string>
 export interface PositionPolicyMeta {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
 }
 export interface PositionPolicyInfo {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
   source_file: string
 }
 export interface PositionPolicyTemplate {
   key: string
   label: string
   description: string
-  meta: { id: string; label: string; description: string; params: StrategyParamDef[] }
+  meta: PositionPolicyMeta
   code: string
 }
 export interface PositionPolicySavePayload {
   id?: string
   label: string
   description?: string
-  params?: StrategyParamDef[]
+  params?: PositionPolicyParam[]
   code: string
 }
 
@@ -981,7 +983,13 @@ export interface EtfSyncStatus {
 
 export type EtfLimit = { ticks: number } | { price: number } | { signal: true }
 
-export interface EtfOrders {
+export interface SlippageOptions {
+  slippage_model?: 'rounded' | 'bps' | 'ticks'
+  slippage_ticks?: number
+}
+
+export interface EtfOrders extends SlippageOptions {
+  t1_exit_time?: string | null
   buy?: EtfLimit | null
   sell?: EtfLimit | null
   queue?: 'off' | 'estimate' | 'depth'
@@ -2089,6 +2097,8 @@ export interface StrategyBacktestTrade {
   dividend_amount?: number
   quantity_ratio?: number
   exit_fills?: {
+    reference_price?: number
+    slippage?: number
     limit_price?: number | null
     fee?: number
     queue_ahead?: number | null
@@ -2188,11 +2198,35 @@ export interface EtfOpenPosition extends Pick<StrategyBacktestTrade, 'symbol' | 
   queue_remaining: number | null
 }
 
+export interface EtfCosts {
+  gross_pnl: number
+  gross_return: number
+  net_pnl: number
+  commission: number
+  slippage: number
+  effective_slippage_bps: number
+  reference_notional: number
+  overnight_pnl: number | null
+  intraday_pnl: number | null
+  overnight_missing: number
+}
+
+export interface ExecutionCosts extends EtfCosts, SlippageOptions {
+  stamp_tax: number
+  slippage_bps: number
+  scope: 'portfolio' | 'candidates'
+  unattributed_positions: number
+  unattributed_pnl: number
+}
+
 export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
   stats: Record<string, any> & {
     etf_open_positions?: EtfOpenPosition[]
+    etf_costs?: EtfCosts
+    execution_costs?: ExecutionCosts
+    etf_orders?: EtfOrders
     benchmark_symbol?: string
     benchmark_return?: number | null
     excess_return?: number | null
@@ -2220,6 +2254,8 @@ export interface StrategyBacktestResult {
   strategy_info: {
     id: string
     name: string
+    position_policy_label?: string
+    position_policy_param_labels?: Record<string, string>
     description: string
     entry_signals: string[]
     exit_signals: string[]
@@ -3616,6 +3652,12 @@ export const api = {
     request<{ system_notify_enabled: boolean }>('/api/settings/preferences/system-notify', {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
+      quiet: true,
+    }),
+  testSystemNotify: () =>
+    request<{ accepted: boolean }>('/api/settings/preferences/system-notify/test', {
+      method: 'POST',
+      quiet: true,
     }),
   /** AI 助手「动作工具免确认」开关 (默认关闭) */
   updateAssistantAutoApprove: (enabled: boolean) =>
@@ -4536,6 +4578,11 @@ export const api = {
   positionPolicyGet: (id: string) => request<{ id: string; meta: PositionPolicyMeta; code: string }>(
     `/api/backtest/position-policies/${id}`,
   ),
+  positionPolicyPreview: (id: string, params: PositionPolicyValues) =>
+    request<{ weights: number[]; budget_scale: number }>(
+      `/api/backtest/position-policies/${encodeURIComponent(id)}/preview`,
+      { method: 'POST', body: JSON.stringify(params), quiet: true },
+    ),
   positionPolicyValidate: (payload: PositionPolicySavePayload) => request<{
     ok: boolean
     issues: string[]

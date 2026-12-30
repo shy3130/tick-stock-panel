@@ -175,6 +175,7 @@ class MinuteSignalReplayer:
             if bindings is not None:
                 scanner, active, resolver = bindings
         sampled_signal = False
+        raw_amount = asset_type == "etf" and strategy.meta.get("minute_raw_amount") is True
         reader = (
             repo.get_minute_for_backtest if dynamic or price_basis == "hfq"
             else getattr(repo, "get_persisted_minute_by_dates", None) or repo.get_minute_by_dates
@@ -186,7 +187,14 @@ class MinuteSignalReplayer:
                 if evidence is not None and not history.is_empty():
                     evidence.record_frame(f"minute_replay/{day}", history)
                 return history
-            history = reader(universe, [day], asset_type)
+            if raw_amount and price_basis == "qfq":
+                history = repo.get_persisted_minute_by_dates(
+                    universe, [day], asset_type, include_raw_amount=True,
+                )
+            else:
+                history = reader(universe, [day], asset_type)
+                if raw_amount and not history.is_empty():
+                    history = history.with_columns(pl.col("amount").alias("raw_amount"))
             if history.is_empty():
                 return history
             if price_basis == "hfq" and LEGACY_PRICE_SCALE in panel.columns:

@@ -67,13 +67,21 @@ const TARGET_FIELDS: Record<DatasetKey, string[]> = {
 }
 
 // 财务的映射下拉选项 = 五表 canonical 全列 (预填只给骨架, 下拉覆盖全部)
+// 维表/除权同样保留基础预填, 下拉补齐后端 _flatten_instruments / ADJ_DETAIL_COLS 支持的字段
 const TARGET_OPTIONS: Record<DatasetKey, string[]> = {
   ...Object.fromEntries(
-    (['daily', 'instruments', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
+    (['daily', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
       k => [k, TARGET_FIELDS[k]],
     ),
   ),
-  adj_factor: [...TARGET_FIELDS.adj_factor, 'event_status'],
+  instruments: [
+    ...TARGET_FIELDS.instruments,
+    'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down',
+  ],
+  adj_factor: [
+    ...TARGET_FIELDS.adj_factor,
+    'event_status', 'dividend', 'bonus', 'allot', 'allot_price', 'prev_close',
+  ],
   financial: [...FINANCIAL_ALL_FIELDS],
 } as Record<DatasetKey, string[]>
 
@@ -95,9 +103,17 @@ const FIELD_LABELS: Record<string, string> = {
   trade_date: '除权日期 (YYYY-MM-DD)',
   ex_factor: '复权因子',
   event_status: '除权事件状态（event / no_events）',
+  dividend: '每股现金分红 (元)',
+  bonus: '每股送转比例',
+  allot: '每股配股比例',
+  allot_price: '配股价 (元)',
+  listing_date: '上市日期 (YYYY-MM-DD)',
+  tick_size: '最小价差 (元)',
+  limit_up: '涨停价 (元)',
+  limit_down: '跌停价 (元)',
   name: '股票名称',
   last_price: '最新价',
-  prev_close: '昨收价',
+  prev_close: '昨收价 / 除权前收盘价 (元)',
   change_pct: '涨跌幅 (小数 0.0366=3.66%)',
   change_amount: '涨跌额',
   amplitude: '振幅 (小数)',
