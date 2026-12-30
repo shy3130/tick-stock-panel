@@ -768,6 +768,30 @@ it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', 
     overrides: expect.objectContaining({ etf_orders: expect.objectContaining({ buy: { signal: true }, sell: { signal: true }, queue: 'depth', public_actions: true }) }),
   }))
   expect(toggle.querySelector('input')!.checked).toBe(false)
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="ETF 滑点模型"]')!.value).toBe('rounded')
+  await select('ETF 滑点模型', 'ticks')
+  await number('ETF 滑点档数', '0.5')
+  expect(runButton()!.disabled).toBe(true)
+  await number('ETF 滑点档数', '2')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    slippage_bps: 0,
+    overrides: expect.objectContaining({ etf_orders: expect.objectContaining({
+      slippage_model: 'ticks', slippage_ticks: 2, queue: 'depth',
+    }) }),
+  }))
+  await select('ETF 滑点模型', 'bps')
+  await number('ETF 滑点基点', '')
+  expect(runButton()!.disabled).toBe(true)
+  await number('ETF 滑点基点', '2.5')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    slippage_bps: 2.5,
+    overrides: expect.objectContaining({ etf_orders: {
+      slippage_model: 'bps', queue: 'depth', ahead_lots: 20,
+      buy: { signal: true }, sell: { signal: true },
+    } }),
+  }))
 })
 
 async function renderPositionPage() {
@@ -789,6 +813,62 @@ async function renderPositionPage() {
   } as Parameters<typeof storage.strategyBacktestLast.set>[0])
   await renderPage()
 }
+
+it('股票滑点默认按成交额，按档校验并与仓位规则一同传入', async () => {
+  await renderPositionPage()
+  async function choose(label: string, value: string) {
+    const node = host.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!
+    await act(async () => { node.value = value; node.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+  await choose('仓位策略', 'up_a')
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('交易费率'))!.click())
+  expect(host.querySelector<HTMLSelectElement>('select[aria-label="A 股 滑点模型"]')!.value).toBe('bps')
+  await choose('A 股 滑点模型', 'ticks')
+  expect(host.textContent).toContain('每档 0.01 元')
+  const ticks = host.querySelector<HTMLInputElement>('input[aria-label="A 股 滑点档数"]')!
+  async function setTicks(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(ticks, value)
+      ticks.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await setTicks('0.5')
+  expect(runButton()!.disabled).toBe(true)
+  await setTicks('2')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    position_policy: 'up_a', slippage_bps: 0, stamp_tax_pct: .001,
+    overrides: expect.objectContaining({ execution_costs: { slippage_model: 'ticks', slippage_ticks: 2 } }),
+  }))
+  await choose('A 股 滑点模型', 'rounded')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    slippage_bps: 5, overrides: expect.objectContaining({ execution_costs: { slippage_model: 'rounded' } }),
+  }))
+})
+
+it('损益按已运行的模型展示印花税和缺价未拆分金额', async () => {
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 11, isPending: false, error: null, progress: null, reconnecting: false,
+    result: {
+      config: { mode: 'position', asset_type: 'stock' },
+      strategy_info: { id: 'old_stock', name: 'A 股检查' },
+      stats: { execution_costs: {
+        scope: 'portfolio', slippage_model: 'ticks', slippage_ticks: 3, slippage_bps: 0,
+        gross_pnl: 100, gross_return: 0.01, commission: 3, slippage: 13, stamp_tax: 5, net_pnl: 79,
+        effective_slippage_bps: 13, reference_notional: 10000, overnight_pnl: -75,
+        intraday_pnl: 150, overnight_missing: 2, unattributed_pnl: 25, unattributed_positions: 1,
+      } },
+      elapsed_ms: 2, error: null, run_id: 'costs', trades: [], equity_curve: [], drawdown_curve: [], per_symbol_stats: [],
+    } as unknown as StrategyBacktestResult,
+  })
+  await renderPositionPage()
+  const text = host.querySelector('[aria-label="损益拆分"]')!.textContent
+  expect(text).toContain('固定档数 3 档')
+  expect(text).toContain('印花税-5.00')
+  expect(text).toContain('净损益+79.00')
+  expect(text).toContain('未拆分 +25.00')
+})
 
 it('股票自定义仓位必须选择有效规则，参数切换和全量模拟不串用', async () => {
   await renderPositionPage()
@@ -848,6 +928,33 @@ it('股票结果按回测时的仓位规则显示并提示等权回退', async (
   await renderPositionPage()
   expect(host.textContent).toContain('历史规则')
   expect(host.textContent).toContain('2 批已回退等权')
+})
+
+it('按已完成的 ETF 成交结果拆分费用，切换编辑中的策略不改变历史滑点模型', async () => {
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 10, isPending: false, error: null, progress: null, reconnecting: false,
+    result: {
+      config: { mode: 'position', asset_type: 'etf', minute_exit: 'etf_intraday', slippage_bps: 0 },
+      strategy_info: { id: 'old_etf', name: 'ETF 检查' },
+      stats: {
+        etf_orders: { slippage_model: 'ticks', slippage_ticks: 2 },
+        etf_costs: {
+          gross_pnl: 100, gross_return: 0.01, commission: 3, slippage: 13, net_pnl: 84,
+          effective_slippage_bps: 13, reference_notional: 10000, overnight_pnl: -75,
+          intraday_pnl: 175, overnight_missing: 0,
+        },
+      },
+      elapsed_ms: 2, error: null, run_id: 'costs', trades: [], equity_curve: [], drawdown_curve: [], per_symbol_stats: [],
+    } as unknown as StrategyBacktestResult,
+  })
+  await renderPositionPage()
+  const text = host.querySelector('[aria-label="ETF 损益拆分"]')!.textContent
+  expect(text).toContain('固定档数 2 档')
+  expect(text).toContain('实际单边滑点 13.00 基点')
+  expect(text).toContain('佣金-3.00')
+  expect(text).toContain('滑点-13.00')
+  expect(text).toContain('净损益+84.00')
+  expect(text).toContain('隔夜毛损益 -75.00')
 })
 
 it('载入不同候选时分别恢复仓位策略，旧配置缺少编号或已删除的策略不能复测', async () => {

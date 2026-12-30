@@ -573,6 +573,7 @@ def runtime_version() -> dict:
         "backtest/matrix.py", "backtest/fundamentals.py", "backtest/minute_replay.py",
         "strategy_library.py", "strategy/market_data.py", "backtest/etf_minute.py", "etf_rules.py",
         "backtest/etf_orders.py", "backtest/etf_actions.py", "services/etf_distributions.py", "services/etf_depth.py",
+        "backtest/execution_costs.py", "backtest/tick_portfolio.py",
         "strategy/engine.py", "strategy/scoring.py", "indicators/pipeline.py",
     ]
     files = {

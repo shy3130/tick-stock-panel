@@ -983,7 +983,12 @@ export interface EtfSyncStatus {
 
 export type EtfLimit = { ticks: number } | { price: number } | { signal: true }
 
-export interface EtfOrders {
+export interface SlippageOptions {
+  slippage_model?: 'rounded' | 'bps' | 'ticks'
+  slippage_ticks?: number
+}
+
+export interface EtfOrders extends SlippageOptions {
   buy?: EtfLimit | null
   sell?: EtfLimit | null
   queue?: 'off' | 'estimate' | 'depth'
@@ -2089,6 +2094,8 @@ export interface StrategyBacktestTrade {
   dividend_amount?: number
   quantity_ratio?: number
   exit_fills?: {
+    reference_price?: number
+    slippage?: number
     limit_price?: number | null
     fee?: number
     queue_ahead?: number | null
@@ -2188,11 +2195,35 @@ export interface EtfOpenPosition extends Pick<StrategyBacktestTrade, 'symbol' | 
   queue_remaining: number | null
 }
 
+export interface EtfCosts {
+  gross_pnl: number
+  gross_return: number
+  net_pnl: number
+  commission: number
+  slippage: number
+  effective_slippage_bps: number
+  reference_notional: number
+  overnight_pnl: number | null
+  intraday_pnl: number | null
+  overnight_missing: number
+}
+
+export interface ExecutionCosts extends EtfCosts, SlippageOptions {
+  stamp_tax: number
+  slippage_bps: number
+  scope: 'portfolio' | 'candidates'
+  unattributed_positions: number
+  unattributed_pnl: number
+}
+
 export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
   stats: Record<string, any> & {
     etf_open_positions?: EtfOpenPosition[]
+    etf_costs?: EtfCosts
+    execution_costs?: ExecutionCosts
+    etf_orders?: EtfOrders
     benchmark_symbol?: string
     benchmark_return?: number | null
     excess_return?: number | null

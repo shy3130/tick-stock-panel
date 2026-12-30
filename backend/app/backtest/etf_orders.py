@@ -50,6 +50,8 @@ class OrderOptions(BaseModel):
     ahead_lots: int = Field(default=0, ge=0, le=100000000)
     participation_pct: float = Field(default=10, gt=0, le=100)
     public_actions: bool = False
+    slippage_model: Literal["rounded", "bps", "ticks"] = "rounded"
+    slippage_ticks: int = Field(default=1, ge=0, le=10000)
 
     @model_validator(mode="after")
     def check_limits(self):

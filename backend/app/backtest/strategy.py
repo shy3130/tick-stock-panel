@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import date, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Literal
 
@@ -29,6 +30,7 @@ from tivelo_backtest.research.panel_selection import (
 )
 from tivelo_contracts.errors import ErrorCode, TiveloError
 
+from app.backtest import execution_costs
 from app.backtest.dynamic_daily import REPLAY_SCALE, current_replay
 from app.backtest.engine import (
     BacktestEngine,
@@ -1456,6 +1458,15 @@ class StrategyBacktestService:
             return _err(str(e))
 
         opening_order = s.meta.get("entry_execution") == "post_auction"
+        etf_minute = config.asset_type == "etf" and s.execution_backend == "minute_filter"
+        try:
+            cost_options = execution_costs.CostOptions() if etf_minute else execution_costs.CostOptions.read(config)
+        except ValueError as exc:
+            return _err(str(exc))
+        if not etf_minute and cost_options.slippage_model == "ticks":
+            config = replace(config, slippage_bps=0)
+        if (opening_order or s.meta.get("minute_exit")) and cost_options.slippage_model != "bps":
+            return _err("竞价和自定义分钟退出扩展由专用撮合器定价，仅支持按成交额滑点")
         if opening_order:
             from app.strategy_library import required_adapter
 
@@ -1602,6 +1613,7 @@ class StrategyBacktestService:
             # 股票沿用原有离场模型，ETF 的买入和卖出都按分钟撮合。
             return self._run_minute_backtest(
                 config, s, params, overrides,
+                cost_options=cost_options,
                 position_policy_compute=position_policy_compute,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
@@ -2370,23 +2382,15 @@ class StrategyBacktestService:
         t_sim = time.perf_counter()
 
         # 撮合 — 两条生产路径共享同一只读 MarketMatrix。
-        if config.mode == "full":
-            result = self.engine.simulate_independent_market_matrix(
-                market_matrix,
-                opening_coverage["fillable"] if opening_order else raw_candidates,
-                matcher_config,
-                progress_cb,
-                cancel_event,
-                result_policy.simulation_options(),
+        try:
+            candidates = opening_coverage["fillable"] if opening_order else raw_candidates
+            result = execution_costs.simulate(
+                self.engine, market_matrix, matcher_config, cost_options,
+                candidates=candidates if config.mode == "full" else None,
+                progress_cb=progress_cb, cancel_event=cancel_event, options=result_policy.simulation_options(),
             )
-        else:
-            result = self.engine.simulate_market_matrix(
-                market_matrix,
-                matcher_config,
-                progress_cb,
-                cancel_event,
-                result_policy.simulation_options(),
-            )
+        except ValueError as exc:
+            return _err(str(exc))
         timing_ms["simulate"] = round((time.perf_counter() - t_sim) * 1000, 1)
         timing_ms["statistics"] = float(result.stats.pop("statistics_ms", 0.0))
 
@@ -2513,6 +2517,7 @@ class StrategyBacktestService:
         params: dict,
         overrides: dict,
         *,
+        cost_options: execution_costs.CostOptions,
         position_policy_compute: Callable | None,
         stop_loss,
         take_profit,
@@ -2689,11 +2694,11 @@ class StrategyBacktestService:
         )
 
         adapter = MinuteSignalReplayer(self.engine, self.strategy_engine)
-        runner = minute_strategy.run_minute_backtest
+        runner = partial(
+            execution_costs.run_stock_minute, engine=self.engine, cost_options=cost_options, limit_buy=next_limit,
+        )
         details = {}
         if etf:
-            from functools import partial
-
             from app.backtest.etf_minute import run_etf_minute
             from app.etf_rules import etf_rules
 
