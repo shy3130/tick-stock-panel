@@ -11,16 +11,9 @@ def _port_listening(port: int) -> bool:
         return False
 
 PS1 = r"D:\developer\apps\tickflow-stock-panel\scripts\launch_all.ps1"
-# data-hub 统一数据接口 :3022 (venv019 python 3.12; 平台后端 py3.14 不能 import data_hub)
-DH_PY = r"D:\hermes\venv019\Scripts\python.exe"
-DH_SRV = r"D:\developer\apps\data-hub\server.py"
 
-# 幂等: 端口已 LISTEN 则跳过 (launch_all.ps1 同样有 Test-Port 保护, 双保险)
-if not _port_listening(3022):
-    subprocess.Popen(
-        [DH_PY, DH_SRV],
-        creationflags=0x08000000,  # CREATE_NO_WINDOW
-    )
+# data-hub 已并入后端进程 (backend/app/services/data_hub_local.py), 不再起 :3022 独立服务;
+# 前端 dist 由后端 :3018 托管, 不再起 vite :3011。
 
 subprocess.Popen(
     ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",

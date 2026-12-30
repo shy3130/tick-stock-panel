@@ -6,7 +6,7 @@ $LogDir = Join-Path $Root 'runtime\logs'
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 
 # 端口占用检查（有活进程则先杀树）
-foreach ($port in 3018, 3011) {
+foreach ($port in 3018) {
     $conns = Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue
     if ($conns) {
         $conns.OwningProcess | Sort-Object -Unique | ForEach-Object {
@@ -23,16 +23,8 @@ $backend = Start-Process -FilePath (Join-Path $Root 'backend\.venv\Scripts\pytho
     -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDir 'backend.out.log') -RedirectStandardError (Join-Path $LogDir 'backend.err.log') `
     -PassThru
 
-# 前端 :3011（vite 在隐藏窗口下因 stdin 关闭自退 → 套 python 保活壳）
-$fePy = 'D:\developer\apps\tickflow-stock-panel\scripts\fe_keepalive.py'
-$feVenvPy = 'D:\developer\apps\tickflow-stock-panel\backend\.venv\Scripts\python.exe'
-$frontend = Start-Process -FilePath $feVenvPy `
-    -ArgumentList $fePy,'3011' `
-    -WorkingDirectory (Join-Path $Root 'frontend') `
-    -WindowStyle Hidden -RedirectStandardOutput (Join-Path $LogDir 'frontend.out.log') -RedirectStandardError (Join-Path $LogDir 'frontend.err.log') `
-    -PassThru
+# 前端不再单独起 :3011 — dist 由后端 :3018 托管 (改前端代码时才手动 `npm run dev`)。
 
-"backend PID=$($backend.Id)  frontend PID=$($frontend.Id)" | Out-File (Join-Path $LogDir 'pids.txt') -Encoding utf8
+"backend PID=$($backend.Id)" | Out-File (Join-Path $LogDir 'pids.txt') -Encoding utf8
 Write-Host "backend PID=$($backend.Id) -> http://localhost:3018"
-Write-Host "frontend PID=$($frontend.Id) -> http://localhost:3011"
 Write-Host "logs: $LogDir"
