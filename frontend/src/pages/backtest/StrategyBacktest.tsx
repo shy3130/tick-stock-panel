@@ -18,6 +18,7 @@ import {
   REGIME_STATE_LABELS,
 } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import { BudgetPreview, PositionPolicyPicker, PositionResult, budgetProblem, policyProblem } from './components/PositionSettings'
 import { EtfOrderSettings, validEtfOrders } from './components/EtfOrderSettings'
 import { PRO_DYNAMIC_PRICE_PROVIDER, type DailySnapshotRef, type DailySnapshotScope } from '@/lib/engineJobTypes'
 import { STRATEGY_SOURCE_BADGE_CLASSES, STRATEGY_SOURCE_LABELS } from '@/lib/strategyLibrary'
@@ -1074,12 +1075,6 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const [positionSizing, setPositionSizing] = useState<'equal' | 'score_weight' | 'policy'>(saved?.positionSizing ?? 'equal')
   const [positionPolicyId, setPositionPolicyId] = useState<string>(saved?.positionPolicyId ?? '')
   const [positionPolicyParams, setPositionPolicyParams] = useState<Record<string, number | boolean | string>>(saved?.positionPolicyParams ?? {})
-  const positionPoliciesQ = useQuery({
-    queryKey: QK.positionPolicies,
-    queryFn: api.positionPolicyList,
-    staleTime: 60_000,
-    enabled: positionSizing === 'policy',
-  })
   const [simMode, setSimMode] = useState<'position' | 'full'>(saved?.mode ?? 'position')
   const [holdingDays, setHoldingDays] = useState(saved?.holdingDays ?? '5')
   const [highGranularity, setHighGranularity] = useState(!snapshotInput && (saved?.minuteFill ?? false))
@@ -1146,15 +1141,14 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     if (cfg.asset_type !== 'etf' && cfg.stamp_tax_pct != null) setStampTax(String(Number(cfg.stamp_tax_pct) * 1000))
     if (cfg.slippage_bps != null) setSlippage(String(cfg.slippage_bps))
     if (cfg.max_positions != null) setMaxPositions(String(cfg.max_positions))
-    if (cfg.max_exposure_pct != null) setMaxExposure(String(Math.round(Number(cfg.max_exposure_pct) * 100)))
+    if (cfg.max_exposure_pct != null) setMaxExposure(String(round4(Number(cfg.max_exposure_pct) * 100)))
     if (cfg.initial_capital != null) setInitialCapital(String(cfg.initial_capital))
-    if (cfg.position_sizing === 'equal' || cfg.position_sizing === 'score_weight' || cfg.position_sizing === 'policy') {
-      setPositionSizing(cfg.position_sizing)
-      setPositionPolicyId(typeof cfg.position_policy === 'string' ? cfg.position_policy : '')
-      if (cfg.position_policy_params && typeof cfg.position_policy_params === 'object') {
-        setPositionPolicyParams(cfg.position_policy_params as Record<string, number | boolean | string>)
-      }
-    }
+    const sizing = cfg.position_sizing === 'policy' || cfg.position_sizing === 'score_weight' ? cfg.position_sizing : 'equal'
+    const policyId = sizing === 'policy' && typeof cfg.position_policy === 'string' ? cfg.position_policy : ''
+    setPositionSizing(sizing)
+    setPositionPolicyId(policyId)
+    setPositionPolicyParams(policyId && cfg.position_policy_params && typeof cfg.position_policy_params === 'object'
+      ? cfg.position_policy_params : {})
     if (cfg.mode === 'position' || cfg.mode === 'full') setSimMode(cfg.mode)
     if (cfg.holding_days != null) setHoldingDays(String(cfg.holding_days))
     if (cfg.minute_fill != null) setHighGranularity(Boolean(cfg.minute_fill))
@@ -1178,7 +1172,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       setRegimeMinScore('')
     }
     setMarketFilterSource(filters.market.length ? 'extension' : rf ? 'builtin' : 'off')
-    toast(`已载入「${loadCandidate.name}」配置，可直接复测`, 'success')
+    if (sizing === 'policy' && !policyId) toast('旧配置缺少仓位策略，请重新选择后复测。')
+    else toast(`已载入「${loadCandidate.name}」配置，可直接复测`, 'success')
     onLoadConsumed?.()
     // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在切换候选时执行一次性回填
   }, [loadCandidate])
@@ -1347,6 +1342,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       setDailyPage(0)
       setTradePage(0)
       if (snapshotInput) return
+      const run = backtestTask.result.config
       storage.strategyBacktestLast.set({
         selectedStrategy,
         symbols,
@@ -1360,13 +1356,13 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
         fees,
         stampTax,
         slippage,
-        maxPositions,
-        maxExposure,
-        initialCapital,
-        positionSizing,
-        positionPolicyId,
-        positionPolicyParams,
-        mode: simMode,
+        maxPositions: String(run?.max_positions ?? maxPositions),
+        maxExposure: run?.max_exposure_pct != null ? String(round4(run.max_exposure_pct * 100)) : maxExposure,
+        initialCapital: String(run?.initial_capital ?? initialCapital),
+        positionSizing: run?.position_sizing ?? positionSizing,
+        positionPolicyId: run?.position_policy ?? '',
+        positionPolicyParams: run?.position_policy_params ?? {},
+        mode: run?.mode ?? simMode,
         holdingDays,
         minuteFill: isMinuteStrategy ? false : highGranularity,
         regimeStates,
@@ -1457,8 +1453,18 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     && (lastFilterConfig?.asset_type ?? 'stock') === assetType
     && lastFilterConfig?.snapshot?.snapshot_id === snapshotInput?.ref.snapshot_id
     ? lastFilterConfig?.filter_data_version as string | undefined : undefined
-  const useEtfPolicy = isEtfMinute && simMode === 'position' && positionSizing === 'policy'
-  const canRun = etfClockValid && (!isEtfMinute || validEtfOrders(etfOrders)) && !(useEtfPolicy && !positionPolicyId) && !(isEtfMinute && minuteStartMismatch) && !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
+  const supportsPolicy = !isPostAuction && !hasMinuteExit
+  const effectiveSizing = simMode === 'full' || (!supportsPolicy && positionSizing === 'policy') ? 'equal' : positionSizing
+  const usePolicy = effectiveSizing === 'policy'
+  const positionPoliciesQ = useQuery({
+    queryKey: QK.positionPolicies,
+    queryFn: api.positionPolicyList,
+    enabled: usePolicy,
+    staleTime: 60_000,
+  })
+  const budgetError = simMode === 'position' ? budgetProblem(Number(initialCapital), Number(maxPositions), Number(maxExposure)) : null
+  const policyError = usePolicy ? policyProblem(positionPoliciesQ, positionPolicyId, positionPolicyParams) : null
+  const canRun = etfClockValid && (!isEtfMinute || validEtfOrders(etfOrders)) && !budgetError && !policyError && !(isEtfMinute && minuteStartMismatch) && !dynamicProblem && !filterProblem && !!selectedStrategy && !strategyDetail.isLoading && !backtestDataUnavailable
     && (!snapshotInput || (!!strategyDetail.data && !isMinuteStrategy && !isPostAuction))
   const handleRun = (force = false, useLatest = false) => {
     if (!canRun || !selectedStrategy) return
@@ -1482,10 +1488,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
       max_positions: Number(maxPositions),
       max_exposure_pct: Number(maxExposure) / 100,
       initial_capital: Number(initialCapital),
-      position_sizing: (isPostAuction || hasMinuteExit || (isEtfMinute && simMode === 'full')) && positionSizing === 'policy' ? 'equal' : positionSizing,
-      ...(!isPostAuction && !hasMinuteExit && (!isEtfMinute || useEtfPolicy) && positionSizing === 'policy' && positionPolicyId
-        ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams }
-        : {}),
+      position_sizing: effectiveSizing,
+      ...(usePolicy ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams } : {}),
       params: strategyParams,
       overrides: isEtfMinute ? { ...requestOverrides, etf_orders: queryEtfActions ? { ...etfOrders, public_actions: true } : etfOrders, etf_exit_time: etfTimedExit ? etfExitTime : null } : requestOverrides,
       mode: simMode,
@@ -1841,6 +1845,9 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   const trailingTakeProfitActivatePct = overrides.trailing_take_profit_activate == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_activate)) * 100))
   const trailingTakeProfitDrawdownPct = overrides.trailing_take_profit_drawdown == null ? '' : String(round4(Math.abs(Number(overrides.trailing_take_profit_drawdown)) * 100))
   const maxHoldDaysValue = maxHoldDays == null ? '' : String(maxHoldDays)
+  const positionCapacity = isMinuteLimit
+    ? Math.min(Number(maxPositions), Number(detail?.minute_position_limit ?? 1), Number(strategyParams.max_picks ?? Infinity))
+    : Number(maxPositions)
   const targetPositionPct = Number(maxPositions) > 0 ? Number(maxExposure) / Number(maxPositions) : 0
 
   const updateOverride = (key: string, value: any) => {
@@ -2055,7 +2062,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                       : minuteDisplay?.entry_hint ?? ' 只核验下一分钟限价成交。'}
                     {minuteExitHint}
                     {hasMinuteExit && ' 历史竞价按行情时间模拟，无法核实实时送达。'}
-                    {' '}仓位模拟最多持有 {Math.min(Number(maxPositions), Number(strategyParams.max_picks ?? detail?.minute_position_limit ?? 1))} 只，空余名额保留现金。
+                    {' '}仓位模拟最多持有 {positionCapacity} 只，空余名额保留现金。
                     {hasMinuteExit && preset && simMode === 'position' && (
                       <span className="mt-1 block">
                         当前单笔预算约为账户的 {targetPositionPct.toFixed(1)}%。
@@ -2345,77 +2352,52 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
 
         {/* 资金、仓位与交易费率 */}
         {simMode === 'position' && (
-          <div className="space-y-2.5 rounded-btn border border-border bg-surface p-2.5">
+          <fieldset disabled={isPending} className="min-w-0 space-y-2.5 rounded-btn border border-border bg-surface p-2.5 disabled:opacity-70">
             <div className="flex items-center justify-between">
               <span className="text-xs font-medium text-foreground">资金与仓位</span>
               <span className="rounded bg-elevated px-1.5 py-0.5 text-[10px] tabular-nums text-secondary">
-                单票约 {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(1) : '—'}%
+                {isEtfMinute ? '每个名额' : '单票上限'} {budgetError ? '—' : targetPositionPct.toFixed(1) + '%'}
               </span>
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-[11px] text-secondary">初始资金</label>
-                <input type="number" value={initialCapital} onChange={e => setInitialCapital(e.target.value)}
+                <input type="number" aria-label="初始资金" min={0.01} step="any" value={initialCapital} onChange={e => setInitialCapital(e.target.value)}
                   className={INPUT_CLS} />
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-secondary">买入权重</label>
-                <select value={(isPostAuction || hasMinuteExit) && positionSizing === 'policy' ? 'equal' : positionSizing} onChange={e => setPositionSizing(e.target.value as any)} className={INPUT_CLS}>
+                <select aria-label="买入权重" value={effectiveSizing} onChange={e => setPositionSizing(e.target.value as typeof positionSizing)} className={INPUT_CLS}>
                   <option value="equal">等权买入</option>
                   <option value="score_weight">评分加权</option>
-                  {!isPostAuction && !hasMinuteExit && <option value="policy">自定义策略</option>}
+                  {supportsPolicy && <option value="policy">自定义策略</option>}
                 </select>
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-secondary">最大持仓数</label>
-                <input type="number" value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
+                <input type="number" aria-label="最大持仓数" min={1} step={1} value={maxPositions} onChange={e => setMaxPositions(e.target.value)}
                   className={INPUT_CLS} />
               </div>
               <div>
                 <label className="mb-1 block text-[11px] text-secondary">最大总仓位(%)</label>
-                <input type="number" min={0} max={100} value={maxExposure} onChange={e => setMaxExposure(e.target.value)}
+                <input type="number" aria-label="最大总仓位(%)" min={0} max={100} step="any" value={maxExposure} onChange={e => setMaxExposure(e.target.value)}
                   className={INPUT_CLS} />
               </div>
             </div>
-            {!isPostAuction && !hasMinuteExit && positionSizing === 'policy' && (
-              <div className="space-y-2 rounded-input border border-border/70 bg-base/40 p-2">
-                {useEtfPolicy && <p className="text-[11px] text-secondary">每批信号独立分配可用预算，挂单占用资金和名额。{!positionPolicyId && '请选择仓位策略。'}</p>}
-                <select
-                  value={positionPolicyId}
-                  onChange={e => setPositionPolicyId(e.target.value)}
-                  className={INPUT_CLS}
-                >
-                  <option value="">选择仓位策略…</option>
-                  {(positionPoliciesQ.data?.policies ?? []).map(p => (
-                    <option key={p.id} value={p.id}>{p.label}</option>
-                  ))}
-                </select>
-                {(positionPoliciesQ.data?.policies ?? [])
-                  .find(p => p.id === positionPolicyId)
-                  ?.params.map(pd => (
-                    <label key={pd.id} className="flex items-center justify-between gap-2 text-xs text-secondary">
-                      <span className="truncate">{pd.label || pd.id}</span>
-                      {pd.type === 'bool' ? (
-                        <input
-                          type="checkbox"
-                          checked={Boolean(positionPolicyParams[pd.id] ?? pd.default)}
-                          onChange={e => setPositionPolicyParams(prev => ({ ...prev, [pd.id]: e.target.checked }))}
-                        />
-                      ) : (
-                        <input
-                          type="number"
-                          value={Number(positionPolicyParams[pd.id] ?? pd.default ?? 0)}
-                          step={pd.step ?? 'any'}
-                          onChange={e => setPositionPolicyParams(prev => ({ ...prev, [pd.id]: Number(e.target.value) }))}
-                          className={`${INPUT_CLS} w-24`}
-                        />
-                      )}
-                    </label>
-                  ))}
-                <div className="text-[10px] text-muted">
-                  在 设置 → 定义 → 仓位策略 创建与管理；建仓时按当日候选与历史表现动态分配资金。
-                </div>
-              </div>
+            {budgetError ? <p role="alert" className="text-[11px] text-danger">{budgetError}</p> : (
+              <BudgetPreview capital={Number(initialCapital)} positions={Number(maxPositions)} exposure={Number(maxExposure)}
+                capacity={positionCapacity} etf={isEtfMinute} sizing={effectiveSizing} />
+            )}
+            {!supportsPolicy && <p className="text-[11px] text-secondary">当前策略不支持自定义仓位，按上方买入权重运行。</p>}
+            {usePolicy && (
+              <PositionPolicyPicker
+                query={positionPoliciesQ}
+                id={positionPolicyId}
+                values={positionPolicyParams}
+                problem={policyError}
+                onSelect={id => { setPositionPolicyId(id); setPositionPolicyParams({}) }}
+                onChange={setPositionPolicyParams}
+              />
             )}
 
             <div className="border-t border-border/60 pt-2">
@@ -2448,7 +2430,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                 </div>
               )}
             </div>
-          </div>
+          </fieldset>
         )}
         {simMode === 'full' && (
           <div className="rounded-btn border border-accent/20 bg-accent/5 px-2.5 py-2 text-[11px] leading-relaxed text-secondary">
@@ -2903,7 +2885,6 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
             {result.stats?.etf_orders?.queue === 'estimate' && ' 按分钟量估算排队。'}
             {!!result.stats?.pending_shares && ` 期末还持有 ${result.stats.pending_shares.toLocaleString()} 份。`}
             {!!result.stats?.execution?.queue_wait_minutes && ` 触价后仍需排队的委托累计等待 ${result.stats.execution.queue_wait_minutes} 分钟。`}
-            {!!result.stats?.execution?.position_policy_fallback && ` 仓位策略异常，${result.stats.execution.position_policy_fallback} 批已回退等权。`}
             {!!result.stats?.etf_actions?.length && ` 分红已到账 ${fmtMoney(result.stats.dividend_paid)} 元，待到账 ${fmtMoney(result.stats.dividend_receivable)} 元，份额折算 ${result.stats.etf_actions.filter((a: { quantity_ratio: number }) => a.quantity_ratio !== 1).length} 次。`}
             {!!result.stats?.execution?.missing_holding_minutes && ` 有 ${result.stats.execution.missing_holding_minutes} 笔持仓日缺有效分钟行情，未模拟当日卖出。`}
           </p>
@@ -3066,6 +3047,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
                     </button>
                   </div>
                 </div>
+                <PositionResult result={result} />
                 {(
                   (result.strategy_info.composite_children && result.strategy_info.composite_children.length > 0)
                   || result.strategy_info.stop_loss != null

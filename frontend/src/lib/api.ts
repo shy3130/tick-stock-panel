@@ -887,31 +887,33 @@ export interface ParamVisibleIf {
 }
 
 /** 仓位策略定义 (设置 → 定义 → 仓位策略 / 回测设置引用) */
+export type PositionPolicyParam = Omit<StrategyParamDef, 'type'> & { type: StrategyParamDef['type'] | 'date' }
+export type PositionPolicyValues = Record<string, number | boolean | string>
 export interface PositionPolicyMeta {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
 }
 export interface PositionPolicyInfo {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
   source_file: string
 }
 export interface PositionPolicyTemplate {
   key: string
   label: string
   description: string
-  meta: { id: string; label: string; description: string; params: StrategyParamDef[] }
+  meta: PositionPolicyMeta
   code: string
 }
 export interface PositionPolicySavePayload {
   id?: string
   label: string
   description?: string
-  params?: StrategyParamDef[]
+  params?: PositionPolicyParam[]
   code: string
 }
 
@@ -2218,6 +2220,8 @@ export interface StrategyBacktestResult {
   strategy_info: {
     id: string
     name: string
+    position_policy_label?: string
+    position_policy_param_labels?: Record<string, string>
     description: string
     entry_signals: string[]
     exit_signals: string[]
@@ -4535,6 +4539,11 @@ export const api = {
   positionPolicyGet: (id: string) => request<{ id: string; meta: PositionPolicyMeta; code: string }>(
     `/api/backtest/position-policies/${id}`,
   ),
+  positionPolicyPreview: (id: string, params: PositionPolicyValues) =>
+    request<{ weights: number[]; budget_scale: number }>(
+      `/api/backtest/position-policies/${encodeURIComponent(id)}/preview`,
+      { method: 'POST', body: JSON.stringify(params), quiet: true },
+    ),
   positionPolicyValidate: (payload: PositionPolicySavePayload) => request<{
     ok: boolean
     issues: string[]

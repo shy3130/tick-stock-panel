@@ -708,30 +708,6 @@ class StrategyBacktestConfig:
             self.exit_fill = self.matching
 
 
-def _resolve_position_policy(
-    config: StrategyBacktestConfig,
-) -> tuple[Callable[..., object] | None, dict | None]:
-    """position_sizing="policy" 时解析用户仓位策略 → (compute, 合并参数)。
-
-    每次回测解析一次 (注册表有目录签名缓存); 策略不存在/不可用直接抛
-    ValueError — fail-closed 拒绝运行, 不静默回退等权 (见引擎侧兜底注释)。
-    """
-    if config.position_sizing != "policy" or not config.position_policy:
-        return None, None
-    from app.backtest import position_policies  # 按需导入: 默认路径零加载成本
-
-    policy = position_policies.get_policy(settings.data_dir, config.position_policy)
-    if policy is None:
-        raise ValueError(f"仓位策略不存在或不可用: {config.position_policy}")
-    defaults = {
-        str(p.get("id")): p.get("default")
-        for p in policy.params
-        if isinstance(p, dict) and p.get("id")
-    }
-    merged = {**defaults, **(config.position_policy_params or {})}
-    return policy.compute, merged
-
-
 @dataclass
 class StrategyBacktestResult:
     run_id: str
@@ -1400,11 +1376,42 @@ class StrategyBacktestService:
         prepared_panel: PreparedPanelBacktest | None = None,
         evidence=None,
     ) -> StrategyBacktestResult:
+        policy = None
+        calls = 0
+        if config.position_sizing == "policy":
+            from app.backtest.position_policies import resolve_policy
+
+            try:
+                if config.mode != "position":
+                    raise ValueError("自定义仓位策略请使用仓位模拟")
+                policy, merged = resolve_policy(settings.data_dir, config.position_policy, config.position_policy_params)
+            except ValueError as exc:
+                return StrategyBacktestResult(
+                    run_id=uuid.uuid4().hex[:10], config=self._config_to_dict(config), error=str(exc),
+                )
+            # 将实际参与撮合的默认值也保留在报告与候选中，不改写调用方的配置。
+            config = replace(config, position_policy_params=merged)
+
+        def compute(ctx):
+            nonlocal calls
+            calls += 1
+            return policy.compute(ctx)
+
         with ExitStack() as replay_scope:
-            return self._run(
+            result = self._run(
                 config, progress_cb, cancel_event, prepared, result_policy, prepared_panel, evidence,
-                replay_scope=replay_scope,
+                replay_scope=replay_scope, position_policy_compute=compute if policy else None,
             )
+        if policy and not result.error:
+            execution = result.stats.setdefault("execution", {})
+            execution.setdefault("position_policy_calls", calls)
+            execution.setdefault("position_policy_fallback", 0)
+            if result.strategy_info:
+                result.strategy_info["position_policy_label"] = getattr(policy, "label", config.position_policy)
+                result.strategy_info["position_policy_param_labels"] = {
+                    p["id"]: p.get("label") or p["id"] for p in policy.params
+                }
+        return result
 
     def _run(
         self,
@@ -1417,6 +1424,7 @@ class StrategyBacktestService:
         evidence=None,
         *,
         replay_scope: ExitStack,
+        position_policy_compute: Callable | None,
     ) -> StrategyBacktestResult:
         t0 = time.perf_counter()
         run_id = uuid.uuid4().hex[:10]
@@ -1594,6 +1602,7 @@ class StrategyBacktestService:
             # 股票沿用原有离场模型，ETF 的买入和卖出都按分钟撮合。
             return self._run_minute_backtest(
                 config, s, params, overrides,
+                position_policy_compute=position_policy_compute,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 hold_limit_up=hold_limit_up,
@@ -1864,7 +1873,6 @@ class StrategyBacktestService:
             progress_cb({"day": 0, "total": 0, "date": str(config.start), "equity": 0,
                          "phase": "dynamic_signals"})
 
-        position_policy_compute, position_policy_params = _resolve_position_policy(config)
         descending = bool(s.meta.get("descending", True))
         score_descending = descending if s.execution_backend == "composite" else True
         if _panel_backend(s.execution_backend):
@@ -1890,7 +1898,7 @@ class StrategyBacktestService:
             initial_capital=config.initial_capital,
             position_sizing=config.position_sizing,
             position_policy_compute=position_policy_compute,
-            position_policy_params=position_policy_params,
+            position_policy_params=config.position_policy_params,
             minute_fill=config.minute_fill,
             asset_type=config.asset_type,
             score_descending=score_descending,
@@ -2505,6 +2513,7 @@ class StrategyBacktestService:
         params: dict,
         overrides: dict,
         *,
+        position_policy_compute: Callable | None,
         stop_loss,
         take_profit,
         hold_limit_up: bool = False,
@@ -2547,11 +2556,6 @@ class StrategyBacktestService:
             return _err("股票专用的扩展卖点不适用于 ETF 分钟策略")
         if etf and config.regime_filter:
             return _err("ETF 分钟策略不支持市场环境过滤")
-        if etf and config.position_sizing == "policy":
-            if config.mode == "full":
-                return _err("全量模拟按候选独立统计，自定义仓位策略请使用仓位模拟")
-            if not config.position_policy:
-                return _err("请选择自定义仓位策略")
         if config.exit_fill == "signal_next_minute":
             return _err("分钟策略回测暂不支持「信号触发卖出」离场口径")
 
@@ -2655,10 +2659,6 @@ class StrategyBacktestService:
         timing_ms["load_panel"] = round((time.perf_counter() - t_load) * 1000, 1)
         if panel.is_empty():
             return _err("无日线数据, 请检查日期范围或先运行盘后管道")
-        try:
-            position_policy_compute, position_policy_params = _resolve_position_policy(config)
-        except ValueError as exc:
-            return _err(str(exc))
         matcher_config = MatcherConfig(
             matching=config.matching,
             entry_fill="close_t",
@@ -2680,7 +2680,7 @@ class StrategyBacktestService:
             initial_capital=config.initial_capital,
             position_sizing=config.position_sizing,
             position_policy_compute=position_policy_compute,
-            position_policy_params=position_policy_params,
+            position_policy_params=config.position_policy_params,
             # 分钟策略的成交价由 entry_price_override 提供 (分钟收盘或核验后的限价),
             # 不再叠加日线口径的分钟成交细化。
             minute_fill=False,

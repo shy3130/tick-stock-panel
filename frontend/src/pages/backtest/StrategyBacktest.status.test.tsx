@@ -8,7 +8,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { StrategyBacktest } from './StrategyBacktest'
-import type { DataStatus, StrategyBacktestResult, StrategyDetail } from '@/lib/api'
+import type { DataStatus, ResearchCandidate, StrategyBacktestResult, StrategyDetail } from '@/lib/api'
 import { startBacktest, useBacktestTask } from '@/lib/backtestTask'
 import { storage } from '@/lib/storage'
 import { QK } from '@/lib/queryKeys'
@@ -24,6 +24,7 @@ vi.mock('@/lib/api', () => ({
   watchlistList: vi.fn(async () => ({ items: [] })),
   watchlistGroups: vi.fn(async () => ({ groups: [] })),
   positionPolicyList: vi.fn(async () => ({ policies: [] })),
+  positionPolicyPreview: vi.fn(),
   etfSyncStatus: vi.fn(async () => ({ config: { allow_network: true, actions_source: 'route' }, direct_sources: [] })),
   factorColumns: vi.fn(async () => ({ columns: [] })),
   factorLibrary: vi.fn(async () => ({ factors: [] })),
@@ -767,4 +768,113 @@ it('ETF 限价、盘口、仓位策略和分红选项提交到工作台回测', 
     overrides: expect.objectContaining({ etf_orders: expect.objectContaining({ buy: { signal: true }, sell: { signal: true }, queue: 'depth', public_actions: true }) }),
   }))
   expect(toggle.querySelector('input')!.checked).toBe(false)
+})
+
+async function renderPositionPage() {
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.dataStatus).mockResolvedValue(busy)
+  vi.mocked(api.screenerStrategies).mockResolvedValue({ presets: libraryStrategies, load_errors: [], legacy_migration: undefined })
+  vi.mocked(api.strategyGet).mockResolvedValue({
+    ...libraryStrategies[0], params: [], params_defaults: {}, basic_filter: {}, scoring: {},
+    scoring_directions: {}, entry_signals: [], exit_signals: [], asset_types: ['stock'], timeframes: ['1d'],
+  } as StrategyDetail)
+  const policy = (id: string, scale: number) => ({
+    id, label: id, source_file: '', description: '按比例分配预算',
+    params: [{ id: 'scale', label: '最低预算比例', default: scale, min: 0.1, max: 1, type: 'float' as const }],
+  })
+  vi.mocked(api.positionPolicyList).mockResolvedValue({ policies: [policy('up_a', 0.5), policy('up_b', 0.8)], errors: {} })
+  storage.strategyBacktestLast.set({
+    selectedStrategy: 'grouped', mode: 'position', positionSizing: 'policy',
+    maxPositions: '2', maxExposure: '80', initialCapital: '100000',
+  } as Parameters<typeof storage.strategyBacktestLast.set>[0])
+  await renderPage()
+}
+
+it('股票自定义仓位必须选择有效规则，参数切换和全量模拟不串用', async () => {
+  await renderPositionPage()
+  expect(runButton()!.disabled).toBe(true)
+  expect(host.textContent).toContain('40,000')
+  const select = host.querySelector<HTMLSelectElement>('select[aria-label="仓位策略"]')!
+  async function choose(value: string) {
+    await act(async () => { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  }
+  const field = () => host.querySelector<HTMLInputElement>('input[aria-label="最低预算比例"]')!
+  async function setScale(value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field(), value)
+      field().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+  await choose('up_a')
+  expect(field().max).toBe('1')
+  await setScale('2')
+  expect(runButton()!.disabled).toBe(true)
+  await setScale('0.4')
+  const { api } = await import('@/lib/api')
+  vi.mocked(api.positionPolicyPreview).mockResolvedValue({ weights: [0.5, 0.3, 0.2], budget_scale: 0.4 })
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '试算权重')!.click())
+  await act(async () => { await new Promise(r => setTimeout(r, 10)) })
+  expect(api.positionPolicyPreview).toHaveBeenCalledWith('up_a', { scale: 0.4 })
+  expect(host.textContent).toContain('使用本批预算的 40%')
+  await act(async () => runButton()!.click())
+  expect(startBacktest).toHaveBeenLastCalledWith(expect.objectContaining({
+    position_policy: 'up_a', position_policy_params: { scale: 0.4 },
+  }))
+  await choose('up_b')
+  expect(host.textContent).not.toContain('使用本批预算的 40%')
+  expect(field().value).toBe('0.8')
+  await setScale('')
+  expect(runButton()!.disabled).toBe(true)
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '恢复默认')!.click())
+  expect(field().value).toBe('0.8')
+  expect(runButton()!.disabled).toBe(false)
+  await act(async () => [...host.querySelectorAll('button')].find(b => b.textContent === '全量模拟')!.click())
+  await act(async () => runButton()!.click())
+  const last = vi.mocked(startBacktest).mock.calls.at(-1)![0]
+  expect(last.position_sizing).toBe('equal')
+  expect(last).not.toHaveProperty('position_policy')
+})
+
+it('股票结果按回测时的仓位规则显示并提示等权回退', async () => {
+  vi.mocked(useBacktestTask).mockReturnValue({
+    id: 9, isPending: false, error: null, progress: null, reconnecting: false,
+    result: {
+      config: { mode: 'position', position_sizing: 'policy', position_policy: 'up_old' },
+      strategy_info: { id: 'grouped', name: '观察组策略', position_policy_label: '历史规则' },
+      stats: { execution: { position_policy_calls: 3, position_policy_fallback: 2 } },
+      elapsed_ms: 2, error: null, run_id: 'test', trades: [], equity_curve: [], drawdown_curve: [], per_symbol_stats: [],
+    } as unknown as StrategyBacktestResult,
+  })
+  await renderPositionPage()
+  expect(host.textContent).toContain('历史规则')
+  expect(host.textContent).toContain('2 批已回退等权')
+})
+
+it('载入不同候选时分别恢复仓位策略，旧配置缺少编号或已删除的策略不能复测', async () => {
+  await renderPositionPage()
+  const load = async (config: Record<string, unknown>) => {
+    const candidate: ResearchCandidate = {
+      id: 'candidate', name: '测试配置', kind: 'strategy', source_id: 'grouped',
+      metrics: {}, data_as_of: null, status: 'pending', created_at: '', updated_at: '',
+      config: { strategy_id: 'grouped', mode: 'position', position_sizing: 'policy', ...config },
+    }
+    await act(async () => root.render(
+      <MemoryRouter><QueryClientProvider client={client}><StrategyBacktest loadCandidate={candidate} /></QueryClientProvider></MemoryRouter>,
+    ))
+  }
+  const field = () => host.querySelector<HTMLInputElement>('input[aria-label="最低预算比例"]')!
+  await load({ position_policy: 'up_a', position_policy_params: { scale: 0.2 }, max_exposure_pct: 0.805 })
+  expect(field().value).toBe('0.2')
+  expect(host.textContent).toContain('40,250')
+  await load({ position_policy: 'up_b' })
+  expect(field().value).toBe('0.8')
+  await load({ position_policy: 'up_removed' })
+  expect(runButton()!.disabled).toBe(true)
+  expect(host.textContent).toContain('已删除或无法加载')
+  await load({})
+  expect(runButton()!.disabled).toBe(true)
+  expect(host.textContent).toContain('请选择仓位策略')
+  await load({ position_sizing: 'equal' })
+  await act(async () => runButton()!.click())
+  expect(vi.mocked(startBacktest).mock.calls.at(-1)![0]).not.toHaveProperty('position_policy')
 })

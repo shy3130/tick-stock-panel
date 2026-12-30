@@ -772,6 +772,7 @@ class EvidenceRecorder:
         }
         strategy["sha256"] = json_digest(strategy)
         runtime = self.runtime
+        execution = result.stats.get("execution") or {}
         return {
             "schema_version": 1, "run_id": result.run_id,
             "created_at": datetime.now(UTC).isoformat(),
@@ -798,6 +799,10 @@ class EvidenceRecorder:
                     "benchmark_symbol", "benchmark_return", "excess_return", "alpha",
                 )
             },
+            **({"position_policy_execution": {
+                "calls": execution["position_policy_calls"],
+                "fallback": execution.get("position_policy_fallback", 0),
+            }} if "position_policy_calls" in execution else {}),
             **({"opening_orders": result.stats["opening_orders"]} if "opening_orders" in result.stats else {}),
             "limitations": limitations,
         }

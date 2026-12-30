@@ -1,7 +1,8 @@
 """用户自定义仓位策略 API — 定义页「仓位策略」与回测设置的数据面。
 
 GET    /api/backtest/position-policies               → 列表 (含坏文件错误表)
-GET    /api/backtest/position-policies/templates     → 新建模板 (空白/波动率目标/回撤自适应)
+GET    /api/backtest/position-policies/templates     → 新建模板
+POST   /api/backtest/position-policies/{id}/preview  → 以本次参数试算固定样本
 GET    /api/backtest/position-policies/{id}          → 单条 (META + 用户代码区, 编辑回显)
 POST   /api/backtest/position-policies/validate      → 三关校验 (安全/结构/冒烟), 不落盘
 POST   /api/backtest/position-policies               → 保存 (三关全过才写盘)
@@ -98,10 +99,26 @@ def save_position_policy(req: PolicySaveRequest, request: Request) -> dict:
         if not path.exists():
             raise HTTPException(status_code=404, detail=f"仓位策略不存在: {req.id}")
         return {"ok": True, "id": req.id, "issues": []}
-    result = pp.save_policy(_data_dir(request), meta, req.code)
+    try:
+        result = pp.save_policy(_data_dir(request), meta, req.code)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
     if not result["ok"]:
-        raise HTTPException(status_code=422, detail={"message": "校验未通过", "issues": result["issues"]})
+        raise HTTPException(status_code=422, detail={"message": " ".join(result["issues"]), "issues": result["issues"]})
     return result
+
+
+@router.post("/{policy_id}/preview", dependencies=_MANAGE)
+def preview_position_policy(policy_id: str, params: dict, request: Request) -> dict:
+    _validate_policy_id(policy_id)
+    try:
+        policy, merged = pp.resolve_policy(_data_dir(request), policy_id, params)
+    except ValueError as exc:
+        raise HTTPException(400, detail=str(exc)) from exc
+    sample = pp.preview_policy(policy, merged)
+    if not sample["ok"]:
+        raise HTTPException(422, detail=" ".join(sample["issues"]))
+    return {"weights": sample["weights"], "budget_scale": sample["budget_scale"]}
 
 
 @router.delete("/{policy_id}", dependencies=_MANAGE)
