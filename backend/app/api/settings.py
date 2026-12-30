@@ -1644,6 +1644,22 @@ def update_system_notify(req: SystemNotifyPrefsIn) -> dict:
     return {"system_notify_enabled": saved}
 
 
+@router.post("/preferences/system-notify/test", dependencies=_MANAGE)
+def send_system_notification_test() -> dict[str, bool]:
+    """仅向运行面板后端的设备提交固定自检文案，不产生监控或交易事件。"""
+    from app.services import notify_adapter, preferences
+
+    if not preferences.get_system_notify_enabled():
+        raise HTTPException(status_code=409, detail="请先开启系统通知")
+    accepted = notify_adapter.notify(
+        "行情面板 · 系统通知测试",
+        "这是买入、卖出和风险提醒的通道自检。没有交易信号，未下单。",
+    )
+    if not accepted:
+        raise HTTPException(status_code=503, detail="系统通知提交失败，请检查后端设备的通知权限和桌面环境")
+    return {"accepted": True}
+
+
 class FeishuWebhookPrefsIn(BaseModel):
     url: str
     secret: str = ""

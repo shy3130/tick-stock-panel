@@ -3609,6 +3609,12 @@ export const api = {
     request<{ system_notify_enabled: boolean }>('/api/settings/preferences/system-notify', {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
+      quiet: true,
+    }),
+  testSystemNotify: () =>
+    request<{ accepted: boolean }>('/api/settings/preferences/system-notify/test', {
+      method: 'POST',
+      quiet: true,
     }),
   /** AI 助手「动作工具免确认」开关 (默认关闭) */
   updateAssistantAutoApprove: (enabled: boolean) =>
