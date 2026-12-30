@@ -96,20 +96,21 @@ def _markets(days, symbols, policy, rate):
     return markets
 
 
-def _buy_quantity(budget, opening, slippage, commission):
-    """与 Tivelo 的买入滑点向上取整、单笔佣金四舍五入保持一致。"""
+def _buy_quantity(budget, opening, slippage, commission, *, cash_per_unit=Decimal(0)):
+    """委托预算含单笔佣金和滑点。按金额计费时两项分别取整到分。"""
     price = (Decimal(str(opening)) * (1 + Decimal(str(slippage)) / 10000)).quantize(
         Decimal("0.001"), rounding=ROUND_CEILING
     )
     if budget <= 0 or price <= 0:
         return 0
     rate = Decimal(str(commission))
-    lots = min(10000, int(budget // (100 * price * (1 + rate))))
+    lots = min(10000, int(budget // (100 * (price * (1 + rate) + cash_per_unit))))
     # 分以下的佣金舍入可能刚好改变一手的可买量。
     for n in (min(10000, lots + 1), lots, lots - 1):
         value = price * (n * 100)
         fee = (value * rate).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        if n > 0 and value + fee <= budget:
+        slip = (cash_per_unit * n * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if n > 0 and value + fee + slip <= budget:
             return n * 100
     return 0
 
@@ -148,12 +149,52 @@ def _match(account, market, ref, side, decision, at, price, qty, slippage, limit
     return account.orders[-1]
 
 
-def _leg(order, amount, limit):
+@dataclass
+class _Costs:
+    notional: Decimal = Decimal(0)
+    commission: Decimal = Decimal(0)
+    slippage: Decimal = Decimal(0)
+    overnight: Decimal = Decimal(0)
+    missing: int = 0
+
+    def record(self, order, reference, cash_per_unit, amount, limit):
+        qty = order.filled_quantity
+        charge = (cash_per_unit * qty).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)
+        slip = abs(order.raw_fill_price - reference) * qty + charge
+        self.commission += order.fee
+        self.slippage += slip
+        self.notional += reference * qty
+        # 成交价内的滑点已在现金账户入账。仅按金额的模型另外扣款。
+        net = charge - amount if order.side == "buy" else amount - charge
+        return net, _leg(order, net, limit, reference, slip)
+
+    def summary(self, initial, final):
+        net = Decimal(str(final)) - Decimal(str(initial))
+        gross = net + self.commission + self.slippage
+        return dict(
+            gross_pnl=float(gross),
+            commission=float(self.commission),
+            slippage=float(self.slippage),
+            net_pnl=float(net),
+            gross_return=float(gross / Decimal(str(initial))),
+            reference_notional=float(self.notional),
+            effective_slippage_bps=float(10000 * self.slippage / self.notional)
+            if self.notional
+            else 0,
+            overnight_pnl=None if self.missing else float(self.overnight),
+            intraday_pnl=None if self.missing else float(gross - self.overnight),
+            overnight_missing=self.missing,
+        )
+
+
+def _leg(order, amount, limit, reference, slip):
     at = order.filled_at.astimezone(CN_TZ)
     return dict(
         date=str(at.date()),
         time=at.strftime("%H:%M"),
         price=float(order.raw_fill_price),
+        reference_price=float(reference),
+        slippage=float(slip),
         shares=int(order.filled_quantity),
         value=float(amount),
         fee=float(order.fee),
@@ -194,10 +235,9 @@ class _Lot:
     daily_cost: Decimal = Decimal(0)
     daily_proceeds: Decimal = Decimal(0)
 
-    def purchase(self, order, limit, equity):
-        cost = -self.account.ledger[-1].cash_delta
+    def purchase(self, order, cost, leg, equity):
         qty = int(order.filled_quantity)
-        self.entries.append(_leg(order, cost, limit))
+        self.entries.append(leg)
         self.basis = (self.basis * self.units + float(order.raw_fill_price) * qty) / (
             self.units + qty
         )
@@ -207,16 +247,13 @@ class _Lot:
         self.daily_cost += cost
         self.allocation += float(cost) / equity
         self.last_event = order.filled_at
-        return cost
 
-    def sale(self, order):
-        proceeds = self.account.ledger[-1].cash_delta
-        self.exits.append(_leg(order, proceeds, self.limit))
+    def sale(self, order, proceeds, leg):
+        self.exits.append(leg)
         self.units -= int(order.filled_quantity)
         self.proceeds += proceeds
         self.daily_proceeds += proceeds
         self.last_event = order.filled_at
-        return proceeds
 
     def mark_return(self, value):
         change = (value + float(self.daily_proceeds)) / (
@@ -447,6 +484,7 @@ class _Portfolio:
         self.marks = {}
         self.peak = cfg.initial_capital
         self.actions = Entitlements()
+        self.costs = _Costs()
         self.history = defaultdict(lambda: deque(maxlen=61))
         self.buys = []
         self.daily_returns = []
@@ -546,6 +584,21 @@ class _Portfolio:
                 limit = LimitOrder.place(price, True, self.orders, books, s, hm, self.counts)
             self.buys.append(_Buy(hit, at, budget, limit, qty, sell_spec))
 
+    def execution_terms(self, price, buy, limit):
+        """返回撮合价、交给引擎的基点和另按份额扣除的金额。只使用当前可见价。"""
+        reference = Decimal(str(price))
+        if self.orders.slippage_model == "rounded":
+            return reference, self.cfg.slippage_bps, Decimal(0)
+        if self.orders.slippage_model == "ticks":
+            distance = self.orders.slippage_ticks * Decimal("0.001")
+        else:
+            distance = reference * Decimal(str(self.cfg.slippage_bps)) / 10000
+        if limit:
+            distance = min(distance, abs(Decimal(str(limit.price)) - reference))
+        if self.orders.slippage_model == "ticks":
+            return reference + (distance if buy else -distance), 0, Decimal(0)
+        return reference, 0, distance
+
     def fill_buy(self, ticket, bar, at, ref, bounds):
         s = ticket.hit.symbol
         limit = ticket.limit
@@ -557,9 +610,11 @@ class _Portfolio:
             qty = min(qty, _buy_quantity(ticket.reserved, limit.price, 0, self.rate))
         else:
             price = bar.opening
-            qty = _buy_quantity(ticket.budget, price, self.cfg.slippage_bps, self.rate)
+        raw, bps, charge = self.execution_terms(price, True, limit)
+        if not limit:
+            qty = _buy_quantity(ticket.budget, raw, bps, self.rate, cash_per_unit=charge)
         up, down = bounds
-        if price >= up or price < down:
+        if price >= up or price < down or raw > Decimal(str(up)):
             self.counts["buy_limit_up"] += 1
             return not limit
         if qty < 100:
@@ -580,9 +635,9 @@ class _Portfolio:
             "buy",
             lot.last_event if lot else ticket.decision,
             at,
-            price,
+            raw,
             qty,
-            self.cfg.slippage_bps,
+            bps,
             limit,
         )
         if order.status != "filled":
@@ -593,7 +648,10 @@ class _Portfolio:
             lot = ticket.lot = _Lot(account, order, self.index, ticket.hit.score, lag)
             lot.sell_spec = ticket.sell_spec
             self.held[s].append(lot)
-        cost = lot.purchase(order, limit, self.start_equity)
+        cost, leg = self.costs.record(
+            order, Decimal(str(price)), charge, account.ledger[-1].cash_delta, limit
+        )
+        lot.purchase(order, cost, leg, self.start_equity)
         if not self.full:
             self.cash -= cost
         ticket.remaining -= qty
@@ -620,7 +678,13 @@ class _Portfolio:
             price, qty = match
         else:
             price, qty = bar.opening, min(lot.units, 1000000)
-        if price <= down or price > up or (self.cfg.hold_limit_up and price >= up):
+        raw, bps, charge = self.execution_terms(price, False, lot.limit)
+        if (
+            price <= down
+            or price > up
+            or raw < Decimal(str(down))
+            or (self.cfg.hold_limit_up and price >= up)
+        ):
             self.counts["sell_limit_down" if price <= down else "sell_blocked"] += 1
             return
         order = _match(
@@ -630,16 +694,19 @@ class _Portfolio:
             "sell",
             decision,
             at,
-            price,
+            raw,
             qty,
-            self.cfg.slippage_bps,
+            bps,
             lot.limit,
         )
         lot.last_event = at
         if order.status != "filled":
             self.counts[order.reason or "sell_blocked"] += 1
             return
-        proceeds = lot.sale(order)
+        proceeds, leg = self.costs.record(
+            order, Decimal(str(price)), charge, lot.account.ledger[-1].cash_delta, lot.limit
+        )
+        lot.sale(order, proceeds, leg)
         if not self.full:
             self.cash += proceeds
         if lot.units:
@@ -665,6 +732,11 @@ class _Portfolio:
         self.day, self.index = day, index
         self.daily_returns = []
         self.start_equity = self.cfg.initial_capital if self.full else self.equity()
+        # 在除息、份额折算之前记录昨收市值。只用于归因，不参与下单或估值。
+        self.carried = {
+            s: sum(Decimal(str(self.marks[s])) * lot.units + lot.dividends for lot in lots)
+            for s, lots in self.held.items()
+        }
         wanted = set(self.held) | {h.symbol for h in signals}
         for s in sorted(wanted):
             if s in actions and (s in self.held or (day, s) not in changes):
@@ -719,6 +791,11 @@ class _Portfolio:
         for s in list(self.held):
             if s not in bars:
                 continue
+            if s in self.carried:
+                opening = Decimal(str(bars[s].opening))
+                self.costs.overnight += sum(
+                    opening * lot.units + lot.dividends for lot in self.held[s]
+                ) - self.carried.pop(s)
             for lot in self.held[s][:]:
                 if lot.sell and lot.sell[0] < at:
                     self.fill_sell(lot, s, bars[s], at, self.refs[s], self.bounds[s])
@@ -755,7 +832,8 @@ class _Portfolio:
                 reason = (
                     lot.risk(bars[s].close, self.cfg, closing=hm == cutoff) if s in bars else None
                 )
-                if not reason and hm == cutoff:
+                due = self.orders.t1_exit_time if lot.lag and self.orders.t1_exit_time else cutoff
+                if not reason and hm == due:
                     if flatten and not lot.lag:
                         reason = "etf_timed"
                     elif age >= self.cfg.max_hold_days:
@@ -770,6 +848,7 @@ class _Portfolio:
             self.peak = max(self.peak, self.equity())
 
     def end_day(self):
+        self.costs.missing += len(self.carried)
         for b in self.buys:
             self.counts["buy_limit_expired" if b.limit else "buy_no_later_minute"] += 1
         self.buys.clear()
@@ -785,6 +864,7 @@ class _Portfolio:
                         self.counts["sell_limit_expired"] += 1
                 elif (
                     self.cfg.exit_fill == "open_t+1"
+                    and not (lot.lag and self.orders.t1_exit_time)
                     and self.index - lot.day_index + 1 >= self.cfg.max_hold_days
                 ):
                     lot.sell = (_at(self.day, "15:00"), "max_hold")
@@ -953,7 +1033,8 @@ def run_etf_minute(
         groups = defaultdict(list)
         for hit in signals[day]:
             groups[hit.trigger_time].append(hit)
-        for hm in sorted(set(portfolio.events) | set(groups) | {cutoff}):
+        clocks = {cutoff, order_options.t1_exit_time or cutoff}
+        for hm in sorted(set(portfolio.events) | set(groups) | clocks):
             if cancel_event is not None and cancel_event.is_set():
                 raise TiveloError(ErrorCode.CANCELLED, "cancelled")
             portfolio.step(hm, groups.get(hm), cutoff, flatten)
@@ -977,6 +1058,10 @@ def run_etf_minute(
         dividend_receivable=float(portfolio.actions.receivable),
         pending_shares=sum(lot.units for lots in portfolio.held.values() for lot in lots),
     )
+    if not portfolio.full:
+        result.stats["etf_costs"] = portfolio.costs.summary(
+            cfg.initial_capital, portfolio.curve[-1]["value"]
+        )
     if options.include_trades:
         result.stats["etf_open_positions"] = [
             dict(

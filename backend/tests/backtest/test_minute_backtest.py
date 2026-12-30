@@ -261,6 +261,24 @@ def test_entry_at_trigger_minute_price(scenario):
     assert trade["entry_date"].startswith(f"{days['t1']} 09:35")
 
 
+@pytest.mark.parametrize("mode", ["position", "full"])
+def test_stock_minute_costs_keep_trigger_and_t1(scenario, mode):
+    service, _, days, _ = scenario
+    cfg = _config(days["t1"], days["t3"], mode=mode)
+    original = service.run(cfg)
+    cfg.overrides["execution_costs"] = {"slippage_model": "ticks", "slippage_ticks": 2}
+    changed = service.run(cfg)
+    assert not changed.error, changed.error
+    old, new = original.trades[0], changed.trades[0]
+    assert old["entry_date"] == new["entry_date"] == f'{days["t1"]} 09:35'
+    assert old["exit_date"] == new["exit_date"] == str(days["t2"])
+    assert new["entry_price"] == pytest.approx(old["entry_price"] + .02)
+    assert new["exit_price"] == pytest.approx(old["exit_price"] - .02)
+    costs = changed.stats["execution_costs"]
+    assert costs["net_pnl"] == pytest.approx(sum(t["pnl_amount"] for t in changed.trades))
+    assert costs["slippage"] == pytest.approx(.04 * sum(t["shares"] for t in changed.trades))
+
+
 def test_daily_window_strictly_before_trigger_day(scenario):
     """因果性: 测试策略拒绝含触发日的日线窗口 — 有信号即证明窗口止于 T-1。"""
     service, _, days, _ = scenario
@@ -558,6 +576,21 @@ def test_dynamic_minute_uses_today_factor_for_history_and_raw_prices_for_fills(d
     assert trade["pnl_pct"] == pytest.approx(5.40 * 2 / 10.60 - 1, abs=1e-5)
     assert result.stats["execution_price_basis"] == "raw_minute_entry_daily_exit"
     assert result.config["price_basis"] == "dynamic"
+
+
+@pytest.mark.parametrize("mode", ["full", "position"])
+def test_tick_costs_use_share_count_after_split(dynamic_minute, mode):
+    service, cfg, _ = dynamic_minute
+    cfg.mode = mode
+    cfg.overrides["execution_costs"] = {"slippage_model": "ticks"}
+    result = service.run(cfg)
+    assert not result.error, result.error
+    trade, = result.trades
+    assert (trade["entry_price"], trade["exit_price"]) == (10.61, 5.39)
+    assert trade["pnl_amount"] == pytest.approx(.17 * trade["shares"])
+    costs = result.stats["execution_costs"]
+    assert costs["slippage"] == pytest.approx(.03 * trade["shares"])
+    assert costs["gross_pnl"] == pytest.approx(.20 * trade["shares"])
 
 
 def test_dynamic_minute_rejects_limit_up_on_the_effective_day(dynamic_minute):
@@ -908,10 +941,97 @@ def _etf_run(tmp_path, bars, *, symbol="518880.SH", next_bars=None, overrides=No
             tomorrow if next_bars else day,
             asset_type="etf",
             overrides={"max_hold_days": 1, **(overrides or {})},
-            slippage_bps=0,
+            slippage_bps=kwargs.pop("slippage_bps", 0),
             **kwargs,
         )
     )
+
+
+@pytest.mark.parametrize(
+    "model,buy,sell,slip",
+    [("rounded", 10.007, 9.995, 1.2), ("bps", 10.001, 10.001, 1), ("ticks", 10.003, 9.999, 0.4)],
+)
+def test_etf_costs_reconcile_single_lot(tmp_path, model, buy, sell, slip):
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10.001, 100), ("14:51", 10.001, 100)],
+        overrides={"etf_orders": {"slippage_model": model, "slippage_ticks": 2}},
+        max_positions=1, initial_capital=1100, slippage_bps=5, commission_pct=0.0002,
+    )
+    assert not result.error, result.error
+    (t,) = result.trades
+    assert (t["entry_price"], t["exit_price"]) == pytest.approx((buy, sell))
+    assert t["entry_fills"][0]["reference_price"] == t["exit_fills"][0]["reference_price"] == 10.001
+    assert t["pnl_amount"] == pytest.approx(-slip - 0.4)
+    costs = result.stats["etf_costs"]
+    assert costs["net_pnl"] == pytest.approx(result.equity_curve[-1]["cash"] - 1100)
+    assert costs["gross_pnl"] == costs["intraday_pnl"] == costs["overnight_pnl"] == 0
+    assert costs["commission"] == 0.4 and costs["slippage"] == slip
+    assert costs["effective_slippage_bps"] == pytest.approx(10000 * slip / 2000.2)
+
+
+def test_etf_proportional_slippage_reserves_cash_and_marks_open_lots(tmp_path):
+    result = _etf_run(
+        tmp_path, [("09:35", 10, 100), ("09:36", 10, 100)],
+        max_positions=1, initial_capital=2001, slippage_bps=5, commission_pct=0.0002,
+        overrides={"etf_orders": {"slippage_model": "bps"}},
+    )
+    assert not result.error, result.error
+    assert not result.trades and result.stats["pending_shares"] == 100
+    assert result.equity_curve[-1]["cash"] == 1000.3
+    assert result.stats["etf_costs"]["net_pnl"] == -0.7
+    assert result.stats["etf_costs"]["slippage"] == 0.5
+    assert result.stats["etf_costs"]["commission"] == 0.2
+
+
+@pytest.mark.parametrize("model", ["bps", "ticks"])
+def test_etf_slippage_respects_both_limit_prices_and_partial_fills(tmp_path, model):
+    options = {
+        "buy": {"price": 10.001}, "sell": {"price": 9.999}, "slippage_model": model,
+        "slippage_ticks": 5, "queue": "estimate", "participation_pct": 10,
+    }
+    result = _etf_run(
+        tmp_path,
+        [("09:35", 10, 100), ("09:36", 10, 10), ("09:37", 10, 10),
+         ("14:50", 10, 100), ("14:51", 10, 10)],
+        overrides={"etf_orders": options}, slippage_bps=5,
+        max_positions=1, initial_capital=2100, commission_pct=0,
+    )
+    assert not result.error, result.error
+    (lot,) = result.stats["etf_open_positions"]
+    assert lot["remaining_shares"] == 100 and not result.trades
+    assert [f["slippage"] for f in lot["entry_fills"] + lot["exit_fills"]] == [0.1] * 3
+    assert result.stats["etf_costs"]["net_pnl"] == -0.3
+    assert result.stats["etf_costs"]["slippage"] == 0.3
+
+
+@pytest.mark.parametrize("mode", ["full", "position"])
+def test_etf_t1_timed_exit_observes_unlock_and_next_print(tmp_path, mode):
+    result = _etf_run(
+        tmp_path, [("09:35", 10, 100), ("09:36", 10, 100), ("10:31", 9.9, 100)],
+        symbol="510300.SH", mode=mode, max_positions=1, initial_capital=10000, commission_pct=0,
+        overrides={"etf_orders": {"t1_exit_time": "10:30"}, "etf_exit_time": "10:00"},
+        next_bars=[("09:30", 9.95, 100), ("10:30", 10, 100), ("10:31", 10, 0), ("10:32", 10.1, 100)],
+    )
+    assert not result.error, result.error
+    (trade,) = result.trades
+    assert trade["duration"] == 1
+    assert trade["exit_signal_time"] == "10:30" and trade["exit_fill_time"] == "10:32"
+    if mode == "position":
+        costs = result.stats["etf_costs"]
+        assert costs["gross_pnl"] == 100 and costs["overnight_pnl"] == -50
+        assert costs["intraday_pnl"] == 150 and costs["net_pnl"] == 100
+    else:
+        assert "etf_costs" not in result.stats
+
+
+@pytest.mark.parametrize("options", [
+    {"slippage_model": "unknown"}, {"slippage_ticks": -1}, {"slippage_ticks": 1.5},
+    {"t1_exit_time": "11:31"}, {"t1_exit_time": "12:10"}, {"t1_exit_time": "14:56"},
+])
+def test_etf_rejects_invalid_slippage_or_t1_clock(tmp_path, options):
+    result = _etf_run(tmp_path, [("09:35", 10, 100)], overrides={"etf_orders": options})
+    assert result.error
 
 
 def test_etf_historical_unlock_changes_only_on_effective_day(tmp_path):
@@ -1236,6 +1356,8 @@ def test_etf_cash_and_split_adjust_ex_date_sale_without_spending_receivable(tmp_
     assert (trade["shares"], trade["exit_shares"]) == (1000, 2000)
     assert trade["dividend_amount"] == 200 and trade["pnl_amount"] == 0
     assert result.stats["dividend_receivable"] == 200
+    assert result.stats["etf_costs"]["overnight_pnl"] == 0
+    assert result.stats["etf_costs"]["gross_pnl"] == 0
     assert result.equity_curve[-1]["value"] == 10000
     assert result.equity_curve[-1]["cash"] == 9800
 
@@ -1426,6 +1548,9 @@ def test_etf_split_while_suspended_changes_units_once_and_delays_sale(tmp_path):
     (t,) = result.trades
     assert (t["shares"], t["exit_shares"], t["exit_date"]) == (1000, 5000, f"{resume} 09:30")
     assert [p["value"] for p in result.equity_curve] == [10000] * 3
+    assert result.stats["etf_costs"]["overnight_missing"] == 1
+    assert result.stats["etf_costs"]["overnight_pnl"] is None
+    assert result.stats["etf_costs"]["intraday_pnl"] is None
     assert result.stats["etf_actions"][0]["ex_date"] == str(halt)
 
 

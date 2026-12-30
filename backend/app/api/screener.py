@@ -422,6 +422,8 @@ def _cached_with_live_quotes(
     if not overlay:
         return cached
 
+    strategies = getattr(request.app.state, "strategy_engine", None)
+    fixed_ids = getattr(strategies, "auction_only_ids", ())
     payload = dict(cached)
     payload["results"] = {
         sid: (
@@ -431,7 +433,7 @@ def _cached_with_live_quotes(
                     result.get("rows") or [], overlay, live_date, result.get("as_of"),
                 ),
             }
-            if isinstance(result, dict) else result
+            if isinstance(result, dict) and sid not in fixed_ids else result
         )
         for sid, result in results.items()
     }
@@ -693,6 +695,30 @@ def _cached_with_realtime(
             import time as _time
             cached["updated_at"] = int(_time.time() * 1000)
 
+    # 历史查询、手工重扫和旧版缓存都可能留下盘中行，只有当天的竞价快照能代表当日选股。
+    strategies = getattr(request.app.state, "strategy_engine", None)
+    fixed_ids = getattr(strategies, "auction_only_ids", frozenset())
+    if scope is not None:
+        fixed_ids = fixed_ids.intersection(scope)
+    today = cn_today()
+    if fixed_ids and (as_of is None or as_of == today):
+        results = dict(cached.get("results") or {})
+        for sid in fixed_ids:
+            snapshot = strategies.auction_results.get(sid, today)
+            if snapshot is not None:
+                results[sid] = snapshot
+            elif cached.get("as_of") == str(today) or (results.get(sid) or {}).get("as_of") == str(today):
+                results[sid] = {
+                    "as_of": str(today), "total": 0, "rows": [],
+                    "warnings": ["今日尚无竞价快照，开盘后不补选"],
+                }
+        cached = {**cached, "results": results}
+        if cached.get("as_of") is None and any(sid in results for sid in fixed_ids):
+            cached["as_of"] = str(today)
+        if cached.get("as_of") == str(today):
+            for field in ("today_ever_rows", "today_ever_matched"):
+                if isinstance(cached.get(field), dict):
+                    cached[field] = {k: v for k, v in cached[field].items() if k not in fixed_ids}
     return cached
 
 

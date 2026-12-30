@@ -166,7 +166,7 @@ def test_sync_instruments_interrupted_keeps_existing_table(tmp_path: Path, crash
     old = _instruments(["浦发银行", "平安银行"])
     _seed(old, target)
     rows = _full_market_instruments()
-    monkeypatch.setattr(instrument_sync, "_fetch_instruments_via_provider", lambda: rows)
+    monkeypatch.setattr(instrument_sync, "_fetch_provider_snapshot", lambda _path: rows)
 
     crash.armed = True
     with pytest.raises(OSError, match="simulated kill"):

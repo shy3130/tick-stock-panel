@@ -3,18 +3,35 @@
  * /api/settings/ai/sponsor-models 返回每个模型的 discountRate
  * (1 = 原价, 0.3 = 3 折, 0.6 = 6 折)。这里按模型族聚合出真实折扣区间：
  * DeepSeek 各档模型折扣不同时显示 "3-6折"，相同时显示 "6折"。
- * 首次获取目录前，助手和预设共用一份已核对的参考定价，不主动联网。
+ * 首次获取目录前，RunningHub 预设使用已核对的参考定价，不主动联网。
  *
  * 60s TTL + 单飞：只在用户主动查询后缓存，不重复打上游。
  */
 import { useSyncExternalStore } from 'react'
 import { api, type SponsorModelItem } from '@/lib/api'
 
-export const MODELFLARE_PROMO_URL = 'https://modelflare.dev/sign-up?partner=CFYSN0AM2APC'
+export const OPENDESIGN_GO_URL = 'https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a'
+
+// https://router.open-design.ai/zh/go/#pricing 同一份 Go 额度，分别按两款 Eco 模型折算。
+export const OPENDESIGN_GO_PROMO = {
+  monthly: '月付首月 $8',
+  monthlyRenewal: '次月起 $10/月',
+  usageNote: '按单一模型折算，额度不叠加',
+  models: [
+    { name: 'DeepSeek V4.1 Flash Eco', value: '$220', multiple: '27.5 倍' },
+    { name: 'Kimi K3.2 Flash Eco', value: '$140', multiple: '17.5 倍' },
+  ],
+  // https://router.open-design.ai/zh/models/happywan-lite/ 480p 固定 5 秒，按 $0.002/秒计费。
+  video: {
+    headline: '视频生成低至 $0.01/条',
+    spec: 'HappyWan Lite · 5 秒 · 480p',
+    features: '支持文生视频和图生视频。',
+    alternatives: '另有 Magi-2、HappyWan 可选。',
+  },
+} as const
 
 const RUNNINGHUB_BASE = 'https://www.runninghub.ai/zh-cn/call-api'
 const REFERRAL = '?source=github&inviteCode=edt5wh7c'
-export const RUNNINGHUB_API_URL = RUNNINGHUB_BASE + REFERRAL
 export const RUNNINGHUB_MODELS_URL = `${RUNNINGHUB_BASE}/llm/models${REFERRAL}`
 export const RUNNINGHUB_MEDIA_URL = `${RUNNINGHUB_BASE}/search-api/standard-model${REFERRAL}`
 

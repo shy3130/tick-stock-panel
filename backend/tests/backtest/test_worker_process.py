@@ -1059,3 +1059,56 @@ def test_backtest_repository_defers_duckdb_until_sql(tmp_path, monkeypatch):
         assert opens == [store.data_dir]
     finally:
         store.close()
+
+
+def test_position_policy_stream_uses_budget_and_records_parameters(tmp_path, monkeypatch):
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import backtest
+    from app.backtest import position_policies
+    from app.services import heavy_job_limiter
+
+    monkeypatch.setattr(backtest.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(heavy_job_limiter, "_memory_admission_ok", lambda: True)
+    monkeypatch.setattr(backtest, "_running_jobs", {})
+    _write_worker_strategy(tmp_path)
+    _write_market_data(tmp_path, date(2025, 7, 7), days=4)
+    template = position_policies.TEMPLATE_FIXED_BUDGET
+    meta = {**template["meta"], "id": "up_budget"}
+    assert position_policies.save_policy(tmp_path, meta, template["code"])["ok"]
+    app = FastAPI()
+    app.include_router(backtest.router)
+    query = {
+        "strategy_id": "worker_always_entry", "symbols": "600000.SH",
+        "start": "2025-07-08", "end": "2025-07-10", "max_positions": 1,
+        "initial_capital": 120000, "fees_pct": 0, "slippage_bps": 0,
+        "overrides": '{"basic_filter":{"enabled":false}}',
+        "position_sizing": "policy", "position_policy": "up_budget", "request_id": "budget-test",
+    }
+    with TestClient(app) as client:
+        for extra, pct in [({}, 50), ({"position_policy_params": '{"budget_pct":40}'}, 40)]:
+            response = client.get("/api/backtest/strategy/stream", params={**query, **extra})
+            last = response.text.strip().split("\n\n")[-1]
+            assert last.startswith("event: done"), last
+            body = json.loads(last.split("data: ", 1)[1])
+            trade = body["trades"][0]
+            assert trade["entry_date"] == "2025-07-09" and trade["entry_price"] == 12
+            assert trade["entry_value"] == 120000 * pct / 100
+            assert body["strategy_info"]["position_policy_label"] == meta["label"]
+            assert body["stats"]["execution"]["position_policy_calls"] > 0
+            assert body["evidence"]["position_policy_execution"] == {
+                "calls": body["stats"]["execution"]["position_policy_calls"], "fallback": 0,
+            }
+            for config in [body["config"], body["evidence"]["config"]]:
+                assert config["position_policy"] == "up_budget"
+                assert config["position_policy_params"] == {"budget_pct": pct}
+        # 删除定义后，原连接可取回已完成的结果，新提交需要重新选择。
+        assert position_policies.delete_policy(tmp_path, "up_budget")
+        url = "/api/backtest/strategy/stream"
+        reconnect = client.get(url, params={**query, **extra})
+        assert reconnect.text.strip().endswith(last)
+        rerun = client.get(url, params={**query, **extra, "request_id": "new-budget-test"})
+        assert rerun.status_code == 400

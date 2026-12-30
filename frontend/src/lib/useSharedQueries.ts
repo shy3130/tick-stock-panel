@@ -53,11 +53,12 @@ export function useDailyIntegrity(opts?: { poll?: boolean }) {
 }
 
 /** 用户偏好 — Layout / Data / Intraday 共用 */
-export function usePreferences() {
+export function usePreferences(opts?: { refetchOnMount?: boolean | 'always' }) {
   return useQuery({
     queryKey: QK.preferences,
     queryFn: api.preferences,
     staleTime: 30_000,
+    refetchOnMount: opts?.refetchOnMount ?? true,
   })
 }
 

@@ -34,10 +34,10 @@ export function TiveloLicenseNotice() {
       </div>
       <p className="mt-2 text-xs leading-relaxed text-secondary">
         <strong className="font-semibold text-warning">Tivelo 和 Tivelo Pro 均不提供商业授权。</strong>
-        个人可免费用于学习、研究、回测和本人账户的交易决策。使用本人资金投资获利不影响个人自用许可。
+        使用仅限个人学习和研究。
       </p>
       <p className="mt-2 text-xs leading-relaxed text-secondary">
-        Tivelo Pro 为闭源扩展，仅限个人自用，需申请本机使用凭证。不得对外分发、共享凭证或代客理财。
+        Tivelo Pro 为闭源扩展，需申请本机使用凭证。不得对外分发、共享凭证或代客理财。
       </p>
       <p className="mt-2 text-xs leading-relaxed text-secondary">
         以下组件的 Tivelo 自有实现采用 PolyForm Noncommercial License 1.0.0，保留该许可允许的其他用途。

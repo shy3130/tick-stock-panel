@@ -5,6 +5,7 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import ExitStack
 from datetime import UTC, datetime
 
 import psutil
@@ -296,6 +297,22 @@ class EngineJobManager:
         return True
 
     def _loop(self):
+        with ExitStack() as lifetime:
+            lifetime.callback(self._owner.release)
+            # SQLite removes WAL/SHM on the last close. Keep one idle connection
+            # per index until both loops stop, without sharing it or pinning a read.
+            for store in (self.store, self.schedules):
+                if store is None:
+                    continue
+                try:
+                    db = lifetime.enter_context(store.connection())
+                    db.execute("PRAGMA schema_version").fetchone()
+                except (JobError, OSError, sqlite3.Error):
+                    # Polls still use independent, short-lived transactions.
+                    logger.warning("engine index keepalive unavailable: %s", store.database.name)
+            self._run_loops()
+
+    def _run_loops(self):
         trigger_thread = threading.Thread(
             target=self._trigger_loop, name="engine-triggers", daemon=True
         )
@@ -316,7 +333,6 @@ class EngineJobManager:
             self._stop.set()
             self._schedule_wake.set()
             trigger_thread.join()
-            self._owner.release()
 
     def _trigger_loop(self):
         while not self._stop.is_set():
