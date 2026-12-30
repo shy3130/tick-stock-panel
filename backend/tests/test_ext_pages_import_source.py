@@ -4,6 +4,7 @@ CI 无 frontend/node_modules → find_esbuild 为 None → 整组跳过 (源码�
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -107,3 +108,19 @@ def test_from_project_compiles_real_namespace(tmp_path):
     bundle = (tmp_path / "data" / "ext_pages" / "concept_analysis" / "bundle.js").read_bytes()
     assert b"concept-analysis" in bundle
     assert len(bundle) < 5 * 1024 * 1024
+
+
+def test_find_esbuild_picks_runnable_binary(monkeypatch, tmp_path):
+    """Windows 上 node_modules/.bin/esbuild 是无扩展名的 sh 壳, 直接执行会
+    OSError WinError 193; 平台包 (@esbuild/<platform>/esbuild.exe) 才是二进制。"""
+    fe = tmp_path / "frontend"
+    (fe / "node_modules" / "@esbuild" / "win32-x64").mkdir(parents=True)
+    (fe / "node_modules" / "@esbuild" / "win32-x64" / "esbuild.exe").write_text("x")
+    (fe / "node_modules" / ".bin").mkdir(parents=True)
+    (fe / "node_modules" / ".bin" / "esbuild").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(ext_source_import, "frontend_root", lambda: fe)
+
+    found = ext_source_import.find_esbuild()
+    assert found is not None
+    if os.name == "nt":
+        assert found.suffix.lower() == ".exe", f"挑到了 sh 壳: {found}"
