@@ -1,9 +1,16 @@
 import { useLayoutEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import { ChevronRight, Folder, FolderOpen } from 'lucide-react'
+import { ChartCandlestick, ChevronRight, FlaskConical, Folder, FolderOpen, Radio, type LucideIcon } from 'lucide-react'
+import { DEFAULT_NAV_GROUPS, type NavGroup } from '@/lib/navLayout'
 
-export function NavFolder({ label, active, expanded, rail, popupOpen, onToggle, onPopupChange, children, indicators }: {
-  label: string; active: boolean; expanded: boolean; rail: boolean; popupOpen: boolean
+const groupIcons: Record<string, LucideIcon> = {
+  [DEFAULT_NAV_GROUPS.market.id]: ChartCandlestick,
+  [DEFAULT_NAV_GROUPS.research.id]: FlaskConical,
+  [DEFAULT_NAV_GROUPS.trading.id]: Radio,
+}
+
+export function NavFolder({ group, active, expanded, rail, popupOpen, onToggle, onPopupChange, children, indicators }: {
+  group: NavGroup; active: boolean; expanded: boolean; rail: boolean; popupOpen: boolean
   onToggle: () => void; onPopupChange: (open: boolean) => void
   children: ReactNode; indicators?: ReactNode
 }) {
@@ -45,7 +52,8 @@ export function NavFolder({ label, active, expanded, rail, popupOpen, onToggle, 
     }
   }, [rail, popupOpen])
   const open = rail ? popupOpen : expanded
-  const Icon = open ? FolderOpen : Folder
+  const { label } = group
+  const Icon = groupIcons[group.id] ?? (open ? FolderOpen : Folder)
   return (
     <div>
       <button

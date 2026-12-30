@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Layout } from './Layout'
 import { api, type Preferences } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
+import * as sharedQueries from '@/lib/useSharedQueries'
 import { storage } from '@/lib/storage'
 import type { ColumnConfig } from '@/lib/stock-info-fields'
 import { toast } from '@/components/Toast'
@@ -18,6 +19,7 @@ const layoutMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('@/lib/api', () => ({ api: {
+  preferences: vi.fn(),
   dataSources: vi.fn(async () => ({
     builtin: [], custom: [], plugins: [{ name: 'fuyao', display_name: 'fuyao' }],
   })),
@@ -202,6 +204,43 @@ it.each(['expanded', 'mobile', 'rail'])('labels extension menus in visible %s na
   const extension = scope.querySelector(`a[href="${analysisPath}"]`)
   expect(extension?.querySelector('.tsp-nav-tag')?.textContent).toBe('EXT')
   expect(host.querySelector('nav a[href="/"] .tsp-nav-tag')).toBeNull()
+})
+
+it('rechecks a fresh but outdated navigation cache when reloading immediately after a save', async () => {
+  const original = await vi.importActual<typeof sharedQueries>('@/lib/useSharedQueries')
+  const preferences = vi.spyOn(sharedQueries, 'usePreferences').mockImplementation(original.usePreferences)
+  try {
+    client.setQueryData(QK.preferences, { nav_layout: null, nav_order: [] })
+    vi.mocked(api.preferences).mockResolvedValue({ nav_layout: groupedLayout } as Preferences)
+    await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><Layout /></QueryClientProvider></MemoryRouter>))
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+    expect(api.preferences).toHaveBeenCalledOnce()
+    expect(host.querySelector('nav button[aria-label="交易工作台"]')).not.toBeNull()
+    expect(host.querySelector('nav button[aria-label="行情"]')).not.toBeNull()
+    expect(host.querySelector('nav button[aria-label="研究"]')).not.toBeNull()
+  } finally {
+    preferences.mockRestore()
+  }
+})
+
+it('opens the default group for a deep link and keeps other groups collapsed', async () => {
+  await act(async () => root.render(<MemoryRouter initialEntries={['/factors?tab=mining']}><QueryClientProvider client={client}>
+    <Layout />
+  </QueryClientProvider></MemoryRouter>))
+  expect(host.querySelector('nav button[aria-label="研究"]')?.getAttribute('aria-expanded')).toBe('true')
+  expect(host.querySelector('nav a[href="/factors"]')?.getAttribute('aria-current')).toBe('page')
+  expect(host.querySelector('nav button[aria-label="行情"]')?.getAttribute('aria-expanded')).toBe('false')
+  expect(host.querySelector('nav a[href="/indices"]')).toBeNull()
+})
+
+it('distinguishes default folders in icon mode and opens the matching links', async () => {
+  localStorage.setItem('tf-nav-state', 'rail')
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><Layout /></QueryClientProvider></MemoryRouter>))
+  const market = host.querySelector<HTMLButtonElement>('nav button[aria-label="行情"]')!
+  const research = host.querySelector<HTMLButtonElement>('nav button[aria-label="研究"]')!
+  expect(market.querySelector('svg')!.innerHTML).not.toBe(research.querySelector('svg')!.innerHTML)
+  await act(async () => market.click())
+  expect(document.querySelector('[aria-label="行情子菜单"] a[href="/indices"]')).not.toBeNull()
 })
 
 it('opens folder links in a portal in rail mode and closes with Escape', async () => {

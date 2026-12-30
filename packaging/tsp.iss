@@ -81,6 +81,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
+[InstallDelete]
+; Python 依赖的元数据目录带版本号，单纯覆盖文件会让引擎读到旧版本。
+; 只在已有 TSP 安装中刷新程序自带的元数据，保留 data 和其他目录。
+Type: filesandordirs; Name: "{app}\_internal\*.dist-info"; Check: IsTspUpgrade
+
 [Files]
 ; 把 PyInstaller 产出的整个文件夹搬进安装目录
 ; Source 路径相对于 .iss 文件所在目录
@@ -114,6 +119,12 @@ Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#MyAppExeName}"; Flags: runh
 ; 生成的 data\ 目录。是否清理 data\ 由下方 [Code] 的卸载询问逻辑决定。
 
 [Code]
+function IsTspUpgrade(): Boolean;
+begin
+  Result := FileExists(ExpandConstant('{app}\{#MyAppExeName}')) and
+            FileExists(ExpandConstant('{app}\_internal\app\upgrade_manifest.json'));
+end;
+
 // ── 辅助函数: 判断目录是否为空 ─────────────────────────────────
 // Inno Setup 内置无 IsDirEmpty, 用 FindFirst/FindNext 自行实现。
 // 用于卸载后清理空的 {app} 壳目录。

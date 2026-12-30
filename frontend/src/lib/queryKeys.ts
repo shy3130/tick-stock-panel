@@ -129,6 +129,7 @@ export const QK = {
   resourceCatalog:      ['resource-catalog'] as const,
   /** 用户自定义仓位策略 (设置→定义 与 回测设置共用) */
   positionPolicies:     ['backtest-position-policies'] as const,
+  positionPolicyTemplates: ['position-policy-templates'] as const,
   miningRuns:           ['backtest-mining-runs'] as const,
   miningAvailability:   (assetType: string, profile: string, start: string, end: string) =>
                           ['backtest-mining-availability', assetType, profile, start, end] as const,

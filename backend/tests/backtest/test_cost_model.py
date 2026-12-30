@@ -11,8 +11,13 @@ from __future__ import annotations
 from datetime import date, timedelta
 
 import polars as pl
+import pytest
+from tivelo_backtest.legacy.simulator import SimulationOptions
+from tivelo_backtest.research.matrix import build_market_matrix
 
 from app.backtest.engine import BacktestEngine, MatcherConfig
+from app.backtest.execution_costs import CostOptions, simulate
+from app.backtest.position_sizing import PositionSizingResult
 
 # ---------------------------------------------------------------
 # 复用 portfolio 测试的最小面板/掩码构造
@@ -48,6 +53,125 @@ def _mask(panel: pl.DataFrame, marks: set[tuple[str, int]]) -> pl.Series:
         day = (row["date"] - base).days
         values.append((row["symbol"], day) in marks)
     return pl.Series(values, dtype=pl.Boolean)
+
+
+def _run(model, *, full=False, price=10., overrides=None, ticks=1, marks=None, limit=False, **kw):
+    marks = marks or {("A", 0)}
+    panel = _panel(sorted({s for s, _ in marks}), days=3, price=price, overrides=overrides)
+    market = build_market_matrix(panel, _mask(panel, marks), _mask(panel, set()))
+    cfg = dict(initial_capital=2050., max_positions=1, max_hold_days=1,
+               fees_pct=0, slippage_bps=5, entry_fill="open_t", exit_fill="open_t+1")
+    return simulate(
+        BacktestEngine(None), market, MatcherConfig(**(cfg | kw)),
+        CostOptions(slippage_model=model, slippage_ticks=ticks), candidates=len(marks) if full else None,
+        progress_cb=None, cancel_event=None, options=SimulationOptions(), limit_buy=limit,
+    )
+
+
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize(("asset", "tick"), [("etf", .001), ("stock", .01)])
+@pytest.mark.parametrize("model", ["bps", "rounded", "ticks"])
+def test_execution_costs_split_both_legs(full, asset, tick, model):
+    tax = .0005 if asset == "stock" else 0
+    run = _run(model, full=full, asset_type=asset, price=1., commission_pct=.0002, stamp_tax_pct=tax)
+    trade, = run.trades
+    costs = run.stats["execution_costs"]
+    assert trade.entry_price == (1. if model == "bps" else 1 + tick)
+    assert trade.exit_price == (1. if model == "bps" else 1 - tick)
+    assert costs["slippage"] == pytest.approx(trade.shares * 2 * (.0005 if model == "bps" else tick), abs=.01)
+    assert costs["commission"] == pytest.approx(trade.shares * .0004, abs=.01)
+    assert costs["stamp_tax"] == pytest.approx(tax * trade.shares * trade.exit_price, abs=.01)
+    assert costs["gross_pnl"] == pytest.approx(0, abs=.011)
+    assert costs["net_pnl"] == trade.pnl_amount
+    assert costs["overnight_pnl"] == 0
+    if not full:
+        assert costs["net_pnl"] == pytest.approx(run.stats["final_equity"] - 2050)
+    else:
+        assert trade.shares == 100 and costs["scope"] == "candidates"
+        assert run.stats["total_return"] == pytest.approx(trade.pnl_pct, abs=.0002)
+
+
+def test_slippage_changes_lots_before_buy_and_uses_only_known_history():
+    seen = []
+
+    def policy(ctx):
+        seen.append((ctx.portfolio.cash, ctx.recent_returns, ctx.closed_trades))
+        return PositionSizingResult([1.])
+
+    result = _run("ticks", initial_capital=2000., position_sizing="policy", position_policy_compute=policy,
+                  marks={("A", 0), ("B", 1)}, overrides={("A", 1): {"open": 12.}})
+    assert [t.shares for t in result.trades] == [100, 200]
+    assert seen[0] == (2000, {}, ())
+    assert seen[1][0] == 2198 and len(seen[1][2]) == 1
+    assert result.equity_curve[0]["cash"] == 999
+    assert result.stats["execution_costs"]["overnight_pnl"] == 200
+    assert result.stats["execution_costs"]["intraday_pnl"] == 0
+
+
+@pytest.mark.parametrize("full", [True, False])
+def test_risk_exit_uses_reference_trigger_and_charges_once(full):
+    result = _run("ticks", full=full, stop_loss_pct=.05, max_hold_days=2,
+                  overrides={("A", 1): {"low": 9.}})
+    t, = result.trades
+    assert t.exit_reason == "stop_loss"
+    assert (t.entry_price, t.exit_price) == (10.01, 9.49)
+    assert t.pnl_amount == pytest.approx(-.52 * t.shares)
+    assert result.stats["execution_costs"]["slippage"] == pytest.approx(.02 * t.shares)
+
+
+@pytest.mark.parametrize("model", ["bps", "ticks"])
+def test_unclosed_is_marked_without_exit_charges(model):
+    result = _run(model, overrides={("A", i): {"volume": 0} for i in (1, 2)},
+                  stamp_tax_pct=.0005, commission_pct=.0002)
+    assert result.equity_curve[-1]["positions"] == 1
+    costs = result.stats["execution_costs"]
+    assert costs["slippage"] == (1 if model == "bps" else 2)
+    assert costs["stamp_tax"] == 0 and costs["commission"] == .4
+    assert costs["gross_pnl"] == 0
+
+
+def test_tick_validation_and_limits():
+    for invalid in [-1, .5, True, 10001]:
+        with pytest.raises(ValueError):
+            CostOptions(slippage_model="ticks", slippage_ticks=invalid)
+    assert _run("ticks", limit=True).trades[0].entry_price == 10
+    with pytest.raises(ValueError, match="滑点超过卖出价"):
+        _run("ticks", ticks=1000, initial_capital=5000.)
+    assert _run("ticks", ticks=0).equity_curve == _run("bps", slippage_bps=0).equity_curve
+
+
+@pytest.mark.parametrize("model", ["ticks", "rounded"])
+def test_tick_locked_exit_keeps_cash_and_defers_reinvestment(model):
+    result = _run(model, marks={("A", 0), ("B", 1)},
+                  overrides={("A", 1): {"signal_limit_down": True}})
+    trade, = result.trades
+    assert trade.symbol == "A" and trade.duration == 2 and trade.blocked_exit_days == 1
+    assert result.equity_curve[1]["cash"] == result.equity_curve[0]["cash"]
+    assert result.stats["execution"]["sell_limit_down"] == 1
+    assert result.stats["execution"]["buy_no_slot"] == 1
+
+
+def test_tick_intraday_stop_cannot_fund_morning_entry():
+    result = _run("ticks", max_hold_days=2, stop_loss_pct=.05,
+                  marks={("A", 0), ("B", 1)}, overrides={("A", 1): {"low": 9.}})
+    trade, = result.trades
+    assert trade.symbol == "A" and trade.exit_reason == "stop_loss"
+    assert result.stats["execution"]["buy_no_slot"] == 1
+
+
+@pytest.mark.parametrize("full", [False, True])
+@pytest.mark.parametrize("exit_fill", ["open_t+1", "close_t"])
+def test_same_monetary_cost_matches_native_equity(full, exit_fill):
+    # 股价恒为 10 元时，每股一档恰好等于 10 基点。用同样的多批交易交叉验证两套记账。
+    settings = dict(full=full, exit_fill=exit_fill, initial_capital=100_000., max_positions=2,
+                    marks={("A", 0), ("B", 0), ("C", 1), ("D", 1)}, slippage_bps=10)
+    native = _run("bps", **settings)
+    fixed = _run("ticks", **settings)
+    assert fixed.equity_curve == native.equity_curve
+    assert fixed.drawdown_curve == native.drawdown_curve
+    assert [(t.symbol, t.shares, t.pnl_amount) for t in fixed.trades] == [
+        (t.symbol, t.shares, t.pnl_amount) for t in native.trades
+    ]
 
 
 # ---------------------------------------------------------------
