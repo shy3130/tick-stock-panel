@@ -1429,6 +1429,17 @@ def _resolve_full_minute_provider(
     return (provider, False, None)
 
 
+def _provider_request_count(provider: object, default: int = 1) -> int:
+    """读取数据源自报的实际 HTTP 请求数 (分批源暴露 last_request_count)。
+
+    单请求插件/代理无该属性或未记录时按 1 计, 兼容既有契约。
+    """
+    value = getattr(provider, "last_request_count", None)
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return default
+
+
 def fetch_intraday_custom_batch(
     provider: object,
     provider_name: str,
@@ -1447,7 +1458,7 @@ def fetch_intraday_custom_batch(
         method = getattr(provider, "get_intraday_batch", None)
         if callable(method):
             df = method(symbols)
-            requests = 1
+            requests = _provider_request_count(provider)
         else:
             counted = {"requests": 0}
 
@@ -1540,7 +1551,7 @@ def fetch_intraday_custom_latest(
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute datetime 契约校验失败 (%s): %s", provider_name, e)
         return (pl.DataFrame(), 0)
-    return (df, 1)
+    return (df, _provider_request_count(provider))
 
 
 def fetch_minute_single(

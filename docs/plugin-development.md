@@ -293,6 +293,9 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 > - `get_intraday_latest(symbols=None, count=3) -> pl.DataFrame` — **可选**,
 >   稳态增量轮专用:尽量单请求返回全市场每只标的最新 `count` 根。未实现时
 >   服务自动降级为仅修复轮,节奏下限抬到 60s(全天批量打不住 6s 节奏)。
+> - 单次调用内部多次分批请求的源可在 provider 上维护 `last_request_count`
+>   属性(本次调用实际发出的请求数),服务状态 `last_requests` 按它上报;未提供
+>   时按 1 次计。
 > - **价格基准契约**:两个方法都必须返回**原始价(不复权)**。本地分钟库以 raw
 >   基准落盘 (`.raw_basis` 标记),读取侧统一做前复权投影;返回已复权价格会与
 >   本地存储混基准,产生静默的错误价格。服务状态面板的 `minute_basis_raw`

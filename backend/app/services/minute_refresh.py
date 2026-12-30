@@ -126,6 +126,8 @@ class MinuteRefreshService:
         # 覆盖不足需下一轮回到全量修复 / 连续覆盖失败计数 (全量成功后清零)。
         self._force_full = False
         self._coverage_failures = 0
+        # 本轮增量补拉后仍未补齐的活跃缺口 (写入 status.last_error 便于排障)
+        self._last_gap_error: str | None = None
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -432,6 +434,24 @@ class MinuteRefreshService:
             return "full"
         return "increment"
 
+    def _restore_active_from_today(self) -> None:
+        """重启后从当日分区与待落盘数据恢复活跃股票及各自最新时间。
+
+        活跃股票 (出现过当日分钟数据的股票) 决定覆盖滞后与缺报校验; 重启后内存
+        状态清空, 必须先从当日落盘/待落盘数据恢复, 否则活跃但本轮缺报的股票既
+        不被判滞后也不触发定向补拉, 静默停更 (评审 2026-12-30)。当日从未成交的
+        停牌股不在当日数据里, 不会被恢复成活跃股, 不会让每轮都退回全量。
+        """
+        day = cn_today()
+        if self._active_day == day and self._active_symbols:
+            return
+        latest = self._today_symbol_latest() or {}
+        if self._active_day != day:
+            # 新交易日的确认范围需由本轮全量修复重新确认
+            self._confirmed_symbols = None
+        self._active_day = day
+        self._active_symbols = dict(latest)
+
     def _restore_confirmed_scope(self) -> None:
         """重启后内存里的确认范围丢失: 从仓库维表 (instruments) 重新确认标的池。
 
@@ -533,6 +553,19 @@ class MinuteRefreshService:
                         pl.concat([df, extra_today], how="diagonal_relaxed")
                         if not df.is_empty() else extra_today
                     )
+        # 补拉后仍缺的活跃股票: 报告具体缺口 (status.last_error), 下一轮全量修复兜底
+        if active_missing:
+            returned_after = (
+                {str(symbol) for symbol in df["symbol"].drop_nulls().unique().to_list()}
+                if not df.is_empty() and "symbol" in df.columns else set()
+            )
+            still_active = sorted(active_missing - returned_after)
+            if still_active:
+                preview = ",".join(still_active[:5])
+                self._last_gap_error = (
+                    f"increment coverage gap: {len(still_active)} active symbols missing"
+                    f" ({preview}{'...' if len(still_active) > 5 else ''})"
+                )
         # 无论补拉是否成功都安排下一轮全量修复: 上游把 count 当整批总行数时,
         # 增量轮每轮都得补拉, 直接回到全量修复更稳, 避免长期停在增量。
         self._force_full = True
@@ -552,7 +585,10 @@ class MinuteRefreshService:
         with self._round_lock:
             if stop.is_set():
                 return
-            # 盘中重启: 内存确认范围为空, 先用仓库维表恢复, 避免增量轮传 symbols=None
+            self._last_gap_error = None
+            # 盘中重启: 内存确认范围为空, 先用仓库维表恢复, 避免增量轮传 symbols=None;
+            # 活跃股票与各自最新时间从当日落盘/待落盘数据恢复, 缺报股票才能被判出
+            self._restore_active_from_today()
             self._restore_confirmed_scope()
             mode = self._select_mode()
             if mode == "increment" and custom is not None and not self._custom_supports_increment(custom):
@@ -687,7 +723,7 @@ class MinuteRefreshService:
         self._state.last_round_ms = (time.perf_counter() - t0) * 1000
         self._state.last_rows = written
         self._state.last_mode = mode
-        self._state.last_error = None
+        self._state.last_error = self._last_gap_error
         logger.info(
             "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
             "处理 %d 行 / %.0fms，落盘 %d 行，总计 %.0fms",

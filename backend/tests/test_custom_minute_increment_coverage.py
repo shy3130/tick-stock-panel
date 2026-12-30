@@ -83,7 +83,7 @@ def _instrument_rows(symbols: list[str]) -> list[dict]:
     ]
 
 
-def _config() -> CustomSourceConfig:
+def _config(*, batch: int = 100) -> CustomSourceConfig:
     return CustomSourceConfig(
         name="tdxapi",
         display_name="自建行情",
@@ -91,7 +91,7 @@ def _config() -> CustomSourceConfig:
             "full_minute": DatasetConfig(
                 url="https://quote.example/api/minute",
                 response_path="data",
-                batch=100,
+                batch=batch,
                 rpm=60000,
                 field_map=dict(MINUTE_FIELD_MAP),
             ),
@@ -105,8 +105,15 @@ def _config() -> CustomSourceConfig:
 
 
 def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
-             count_mode: str) -> httpx.MockTransport:
-    """模拟 HTTP: count_mode = "per_symbol" | "batch_total" | "reject400"。"""
+             count_mode: str, omit_in_increment: set[str] | None = None,
+             suspended: set[str] | None = None) -> httpx.MockTransport:
+    """模拟 HTTP: count_mode = "per_symbol" | "batch_total" | "reject400"。
+
+    omit_in_increment: 带 count 的增量请求不返回这些股票 (模拟上游漏报);
+    suspended: 当日从未成交的停牌股, 全量/增量都不返回。
+    """
+    omit = omit_in_increment or set()
+    halted = suspended or set()
 
     def handle(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
@@ -115,6 +122,7 @@ def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
             return httpx.Response(200, json={"data": list(instruments_rows)})
         params = dict(request.url.params)
         requested = [s for s in str(params.get("symbols", "")).split(",") if s]
+        requested = [s for s in requested if s not in halted]
         count_raw = params.get("count")
         if count_mode == "reject400" and count_raw is not None:
             calls["count_rejected"] = calls.get("count_rejected", 0) + 1
@@ -132,6 +140,8 @@ def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
         else:
             rows = []
             for symbol in requested:
+                if symbol in omit:
+                    continue
                 rows.extend(_bars([symbol], clock.now, limit=count))
         # 记录增量轮实际返回的标的集合, 供用例断言 (如 batch_total 只回了 600000.SH)
         calls.setdefault("increment_returned", set()).update(str(row["symbol"]) for row in rows)
@@ -141,7 +151,8 @@ def _handler(clock: _Clock, calls: dict, *, instruments_rows: list[dict],
 
 
 def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTransport,
-             panel_dir=None):
+             panel_dir=None, *, symbols: list[str] | None = None,
+             batch: int = 100):
     """组装真实 provider/repo/preferences 的 MinuteRefreshService。
 
     ``panel_dir`` 复用同一数据目录时模拟「盘中重启」: 保留当日分区与仓库名单,
@@ -159,13 +170,13 @@ def _service(tmp_path, monkeypatch, clock: _Clock, transport: httpx.MockTranspor
     monkeypatch.setattr(minute_refresh, "cn_today", lambda: clock.now.date())
     monkeypatch.setattr(provider_module, "cn_now", lambda: clock.now)
 
-    provider = GenericHTTPProvider(_config())
+    provider = GenericHTTPProvider(_config(batch=batch))
     provider._client = httpx.Client(transport=transport)
     monkeypatch.setattr(
         kline_sync, "_resolve_full_minute_provider", lambda name: (provider, False, None),
     )
     panel_dir = panel_dir if panel_dir is not None else tmp_path / "panel"
-    repo = _Repo(panel_dir, list(TRADE_SYMBOLS))
+    repo = _Repo(panel_dir, list(symbols if symbols is not None else TRADE_SYMBOLS))
     svc = MinuteRefreshService(repo)
     svc._test_clock = clock  # 测试注入: 由用例推进时钟
     return svc, provider, panel_dir
@@ -461,3 +472,154 @@ def test_fetch_latest_passes_confirmed_symbols_to_provider():
     df, _requests = result
     assert df.height == 6
     assert seen == [["600000.SH", "000001.SZ"]]
+
+
+# ── #619 第四轮评审 (2026-12-30) ─────────────────────────────────────
+
+
+def _symbol_range(count: int) -> list[str]:
+    return [f"{600000 + i:06d}.SH" for i in range(count)]
+
+
+@pytest.mark.parametrize("count", [2, 20, 100])
+def test_restart_omitted_active_symbol_is_backfilled_each_round(tmp_path, monkeypatch, count):
+    """[P1] 重启后增量漏掉最后一只已活跃股票: 定向补拉, 其余股票与最后一只都推进到 10:06。"""
+    symbols = _symbol_range(count)
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(
+        clock, calls,
+        instruments_rows=_instrument_rows(symbols),
+        count_mode="per_symbol",
+        omit_in_increment={symbols[-1]},
+    )
+    svc, _provider, panel_dir = _service(
+        tmp_path, monkeypatch, clock, transport, symbols=symbols,
+    )
+    svc._run_round(force_flush=True)
+    assert _latest_by_symbol(panel_dir) == {
+        symbol: datetime(2026, 12, 4, 10, 0) for symbol in symbols
+    }
+
+    # 盘中重启: 同一数据目录, 内存状态清空
+    svc2, _provider2, restarted_dir = _service(
+        tmp_path, monkeypatch, clock, transport, panel_dir=panel_dir, symbols=symbols,
+    )
+    assert restarted_dir == panel_dir
+    assert svc2._active_symbols == {}
+    for minute in range(1, 7):
+        clock.set(datetime(2026, 12, 4, 10, minute))
+        svc2._run_round(force_flush=True)
+        latest = _latest_by_symbol(panel_dir)
+        assert latest[symbols[-1]] == datetime(2026, 12, 4, 10, minute)
+        assert latest[symbols[0]] == datetime(2026, 12, 4, 10, minute)
+        assert svc2.status()["last_error"] is None
+        assert svc2._today_coverage_lag_minutes() == 0
+
+    latest = _latest_by_symbol(panel_dir)
+    assert set(latest) == set(symbols)
+    assert all(moment == datetime(2026, 12, 4, 10, 6) for moment in latest.values())
+    # 重启后活跃股票与最新时间从当日分区恢复 (含最初被漏报的那只)
+    assert set(svc2._active_symbols) == set(symbols)
+    assert set(svc2._confirmed_symbols or ()) == set(symbols)
+    st = svc2.status()
+    assert st["last_expected_symbols"] == count
+    assert st["last_covered_symbols"] == count
+    # 增量漏报的股票由不带 count 的全量请求定向补回, 不是整轮退回全量
+    assert calls.get("minute_increment", 0) >= 1
+    assert calls.get("minute_full", 0) >= 1
+
+
+def test_suspended_symbol_never_traded_does_not_force_full_rounds(tmp_path, monkeypatch):
+    """停牌对照: 当日从未成交的股票缺失不算活跃缺口, 重启后不每轮退回全量。"""
+    symbols = _symbol_range(20)
+    suspended = "600020.SH"
+    universe = [*symbols, suspended]
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(
+        clock, calls,
+        instruments_rows=_instrument_rows(universe),
+        count_mode="per_symbol",
+        suspended={suspended},
+    )
+    svc, _provider, panel_dir = _service(
+        tmp_path, monkeypatch, clock, transport, symbols=universe,
+    )
+    svc._run_round(force_flush=True)
+    assert set(_latest_by_symbol(panel_dir)) == set(symbols)
+    assert calls.get("minute_full", 0) == 1
+
+    svc2, _provider2, _same_dir = _service(
+        tmp_path, monkeypatch, clock, transport, panel_dir=panel_dir, symbols=universe,
+    )
+    for minute in range(1, 7):
+        clock.set(datetime(2026, 12, 4, 10, minute))
+        svc2._run_round(force_flush=True)
+        st = svc2.status()
+        assert st["last_mode"] == "increment"
+        assert st["last_error"] is None
+        assert svc2._today_coverage_lag_minutes() == 0
+
+    latest = _latest_by_symbol(panel_dir)
+    assert set(latest) == set(symbols)
+    assert all(moment == datetime(2026, 12, 4, 10, 6) for moment in latest.values())
+    assert calls.get("minute_full", 0) == 1  # 重启后 6 轮都是增量, 没有退回全量
+    assert calls.get("minute_increment", 0) == 6
+
+
+def test_status_last_requests_counts_single_batch_and_extra_backfill(tmp_path, monkeypatch):
+    """[P2] 单批增量上报 1 次请求; 漏报股票的额外定向补拉计入请求数。"""
+    symbols = _symbol_range(20)
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    transport = _handler(
+        clock, calls,
+        instruments_rows=_instrument_rows(symbols),
+        count_mode="per_symbol",
+        omit_in_increment={symbols[-1]},
+    )
+    svc, _provider, _panel_dir = _service(
+        tmp_path, monkeypatch, clock, transport, symbols=symbols,
+    )
+    svc._run_round(force_flush=True)
+    assert svc.status()["last_requests"] == 1  # 20 只 < batch 100 单批
+
+    clock.set(datetime(2026, 12, 4, 10, 1))
+    svc._run_round(force_flush=True)
+    assert calls["minute_increment"] == 1
+    # 1 次增量请求 + 1 次定向补拉
+    assert svc.status()["last_requests"] == 2
+    assert svc.status()["last_mode"] == "increment"
+
+
+def test_status_last_requests_counts_multi_batch_and_extra_backfill(tmp_path, monkeypatch):
+    """[P2] 205 只 batch=100: 增量 3 次请求, 再叠加漏报股票的定向补拉计数。"""
+    symbols = _symbol_range(205)
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    calls: dict = {}
+    omitted = set(symbols[-3:])
+    transport = _handler(
+        clock, calls,
+        instruments_rows=_instrument_rows(symbols),
+        count_mode="per_symbol",
+        omit_in_increment=omitted,
+    )
+    svc, _provider, panel_dir = _service(
+        tmp_path, monkeypatch, clock, transport, symbols=symbols, batch=100,
+    )
+    svc._run_round(force_flush=True)
+    assert calls.get("minute_increment", 0) == 0
+    assert calls["minute_full"] == 3  # 205 只 / batch 100 = 3 批
+    assert svc.status()["last_requests"] == 3
+
+    clock.set(datetime(2026, 12, 4, 10, 1))
+    svc._run_round(force_flush=True)
+    assert calls["minute_increment"] == 3
+    # 3 次增量分批请求 + 3 只缺失股票补拉 1 批 = 4
+    assert svc.status()["last_requests"] == 4
+    latest = _latest_by_symbol(panel_dir)
+    assert all(
+        latest[symbol] == datetime(2026, 12, 4, 10, 1) for symbol in omitted
+    )
+

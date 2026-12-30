@@ -188,6 +188,8 @@ class GenericHTTPProvider(CheckedDailyClient):
         self._count_param_ignored = False
         # count 被认为是整批总行数时的告警去重标记 (仅日志, 不关闭增量)
         self._count_semantics_warned = False
+        # 最近一次分钟类请求实际分批发出的 HTTP 请求数 (供服务层 last_requests 上报)
+        self.last_request_count = 0
 
     def _universe_symbols(self) -> list[str]:
         """全市场股票池(symbol 列表), 带 TTL 缓存; 取不到时沿用上一份缓存。
@@ -676,10 +678,12 @@ class GenericHTTPProvider(CheckedDailyClient):
         if extra_params:
             override.update(extra_params)
         chunks = chunked(symbols, cfg.batch)
+        self.last_request_count = 0
         for i, chunk in enumerate(chunks):
             self._minute_pacer.wait(ds_name, cfg.rpm,
                                     (lambda cur=i: on_chunk_done(cur, len(chunks))) if on_chunk_done else None)
             try:
+                self.last_request_count += 1
                 rows = self._request_rows(
                     cfg, symbols=chunk, start_time=start_time, end_time=end_time,
                     override_params=override or None, override_body=override or None,
