@@ -328,7 +328,7 @@ git fetch origin && git reset --hard origin/main
 
 TSP 工作台采用 [MIT 许可](./LICENSE)。分发副本或实质部分须保留原版权声明和许可文本。贡献请遵循 [CONTRIBUTING.md](./CONTRIBUTING.md) 的 DCO 和贡献再许可条款。
 
-**Tivelo 不提供商业授权。** 个人可免费自用，包括学习、研究、回测和使用本人资金在本人账户中辅助交易决策。个人投资获利不影响这项许可。个人自用许可不涵盖代客理财、企业经营或对外收费服务。
+**Tivelo 不提供商业授权。** 使用仅限个人学习和研究。
 
 - **Tivelo** 自有实现采用 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)。许可原文允许的其他用途和已授予的 MIT 权利继续有效。具体范围见各组件的 LICENSE、LICENSE-MIT 和 [NOTICE](./packages/tivelo-data/NOTICE)。
 
