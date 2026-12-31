@@ -116,17 +116,18 @@ def test_feishu_single_attempt_returns_without_backoff_and_logs_the_real_count(m
         )
     assert ok is False
     assert sleeps == []
-    assert "已重试 1 次" in caplog.text
+    assert "共尝试 1 次" in caplog.text
 
 
 def test_feishu_production_retries_keep_backoff(monkeypatch, caplog):
-    # 生产路径 (默认 3 次) 的退避与日志不变: 1s、2s 两次退避, 日志写 3 次。
+    # 生产路径退避 1s/5s/30s (初次 + 3 次重试 = 4 次尝试), 最终失败日志含主机与错误摘要。
+    # 背景: 2026-12-16 15:41 复盘卡因 DNS 瞬时解析失败丢失, 旧 1s/2s 窗口不够宽。
     sleeps: list[float] = []
     calls = {"n": 0}
 
     def unreachable(*_args, **_kwargs):
         calls["n"] += 1
-        raise ConnectionError("unreachable")
+        raise ConnectionError("[Errno -2] Name or service not known")
 
     monkeypatch.setattr(webhook_adapter.time, "sleep", lambda seconds: sleeps.append(seconds))
     monkeypatch.setattr("httpx.post", unreachable)
@@ -135,6 +136,33 @@ def test_feishu_production_retries_keep_backoff(monkeypatch, caplog):
             "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "标题", "正文"
         )
     assert ok is False
-    assert calls["n"] == 3
-    assert sleeps == [1, 2]
-    assert "已重试 3 次" in caplog.text
+    assert calls["n"] == 4
+    assert sleeps == [1.0, 5.0, 30.0]
+    assert "共尝试 4 次" in caplog.text
+    assert "open.feishu.cn" in caplog.text
+    assert "Name or service not known" in caplog.text
+
+
+def test_feishu_transient_failure_recovers_on_retry(monkeypatch):
+    # 前 1 次瞬时失败 (DNS 抖动), 第 2 次成功 → 瞬时抖动期内的告警靠重试成功送达。
+    attempts = {"n": 0}
+
+    class _Resp:
+        status_code = 200
+
+        def json(self):
+            return {"code": 0}
+
+    def flaky(*_args, **_kwargs):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ConnectionError("[Errno -2] Name or service not known")
+        return _Resp()
+
+    monkeypatch.setattr(webhook_adapter.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr("httpx.post", flaky)
+    ok = webhook_adapter.send_feishu(
+        "https://open.feishu.cn/open-apis/bot/v2/hook/abc", "标题", "正文"
+    )
+    assert ok is True
+    assert attempts["n"] == 2
