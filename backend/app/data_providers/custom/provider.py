@@ -65,6 +65,29 @@ _RATE_LIMIT_MAX_WAIT_S = 60.0
 _RATE_LIMIT_DEFAULT_WAIT_S = 2.0
 _RATE_LIMIT_MIN_WAIT_S = 0.2
 _RATE_LIMIT_MAX_SINGLE_WAIT_S = 30.0
+# 上游拒绝 count 参数的状态码 (400 参数非法 / 422 无法处理): 401/403/429 与参数无关
+_COUNT_PARAM_REJECTED_STATUSES = frozenset({400, 422})
+
+
+def _http_status_of(exc: BaseException) -> int | None:
+    """沿 __cause__/__context__ 链找 HTTP 状态码。
+
+    底层 ``_request_rows`` 会把 httpx 异常脱敏重抛(保留 response), 而
+    ``_iter_minute_dataset`` 再包一层 ``ProviderRequestError from exc``;
+    沿 cause 链取 status_code 才能可靠区分 400(参数非法) 与 429/5xx。
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        response = getattr(current, "response", None)
+        status = getattr(response, "status_code", None)
+        if isinstance(status, int):
+            return status
+        current = current.__cause__ or current.__context__
+    return None
+
+
 # 实时五档沿轮询周期刷新: 整轮(含所有分批)共享一个短等待预算, 避免每批重新累计
 # 长退避把实时轮次拖到分钟级; 盘后日K/除权等批量任务仍用 _RATE_LIMIT_MAX_WAIT_S。
 _DEPTH_ROUND_RATE_LIMIT_WAIT_S = 6.0
@@ -155,6 +178,55 @@ class GenericHTTPProvider(CheckedDailyClient):
 
     def __init__(self, config: CustomSourceConfig) -> None:
         super().__init__(config, lambda name: _token_from_env(name))
+        # 全市场股票池缓存: get_intraday_latest 缺省标的用。
+        # TSP 的 fetch_intraday_custom_latest 现在会带服务确认的 symbols, 但老调用方
+        # 仍可能只传 count → 源须自查股票池; /api/instruments 全量约 5600 行,
+        # 增量轮 3-6s 一次不能每轮重拉 → 10 分钟 TTL。
+        self._universe_cache: tuple[float, list[str]] | None = None
+        self._universe_ttl_s = 600.0
+        # 上游忽略 count 参数时置位, 让能力判定降级为修复轮
+        self._count_param_ignored = False
+        # count 被认为是整批总行数时的告警去重标记 (仅日志, 不关闭增量)
+        self._count_semantics_warned = False
+        # 最近一次分钟类请求实际分批发出的 HTTP 请求数 (供服务层 last_requests 上报)
+        self.last_request_count = 0
+
+    def _universe_symbols(self) -> list[str]:
+        """全市场股票池(symbol 列表), 带 TTL 缓存; 取不到时沿用上一份缓存。
+
+        新枚举结果缺失已缓存代码时(部分响应/临时故障), 不覆盖旧缓存而是与旧
+        缓存合并并告警 —— 用更小的列表覆盖会让增量轮永久漏掉那些股票。
+        """
+        now = time.monotonic()
+        cached = self._universe_cache
+        if cached is not None and now - cached[0] < self._universe_ttl_s:
+            return cached[1]
+        try:
+            rows = self.get_instruments("stock") or []
+        except Exception as e:  # noqa: BLE001 — 枚举失败退回旧缓存, 不打断增量轮
+            logger.warning("custom %s: 全市场股票池枚举失败: %s", self.name, e)
+            return cached[1] if cached else []
+        symbols = [str(r.get("symbol") or "").strip() for r in rows]
+        symbols = [s for s in symbols if s]
+        previous = cached[1] if cached and cached[1] else []
+        if not symbols:
+            if previous:
+                logger.warning(
+                    "custom %s: 全市场股票池枚举为空, 沿用上一份缓存 (%d 只)",
+                    self.name, len(previous),
+                )
+                self._universe_cache = (now, previous)
+            return previous
+        if previous:
+            missing = [s for s in previous if s not in set(symbols)]
+            if missing:
+                logger.warning(
+                    "custom %s: 股票池枚举不完整 (新 %d 只 / 旧 %d 只, 缺失 %d 只), "
+                    "保留旧缓存并合并", self.name, len(symbols), len(previous), len(missing),
+                )
+                symbols = list(dict.fromkeys([*previous, *symbols]))
+        self._universe_cache = (now, symbols)
+        return symbols
 
 
     def validate(self) -> list[str]:
@@ -466,8 +538,8 @@ class GenericHTTPProvider(CheckedDailyClient):
         """全量分钟修复轮: 按当日窗口批量拉取 full_minute 数据集 (chunked + rpm 限速)。
 
         与 get_minute 同形 (字段映射/归一一致), 区别仅在数据集名与窗口由调用方
-        传当日值。稳态增量 (get_intraday_latest) YAML 声明式源不提供 — 服务自动
-        降级为仅修复轮模式并放慢节奏。
+        传当日值。稳态增量见 get_intraday_latest — 同走 full_minute 数据集,
+        行情服务器无频率限制时全量拉取代增量轮 (2026-12-03 实测 880 req/s 零失败)。
         """
         # 当日窗口按北京时间墙钟 (naive, 与分钟K契约及 kline_sync.fetch_intraday_custom_batch
         # 回退路径同口径): datetime.now() 取服务器本地时区, UTC 主机上窗口整体早 8 小时
@@ -476,6 +548,102 @@ class GenericHTTPProvider(CheckedDailyClient):
         return self._fetch_minute_dataset(
             "full_minute", symbols, start, end, asset_type, "1m", None,
         )
+
+    def supports_intraday_latest(self) -> bool:
+        """能否提供稳态增量轮 (每只最新 count 根)。
+
+        只有声明了 instruments 数据集、能自查全市场股票池的源才算支持:
+        仅配 full_minute 的旧源没有标的枚举能力, 增量轮只会取回 0 行却按 6s
+        节奏空转, 必须继续走原来的全天修复轮。
+        上游忽略 count 时也会降级 (避免每轮重复拉全天数据)。
+        """
+        if self._count_param_ignored:
+            return False
+        return "instruments" in self.config.datasets
+
+    def get_intraday_latest(
+        self,
+        symbols: list[str] | None = None,
+        count: int = 3,
+    ) -> pl.DataFrame:
+        """全量分钟稳态增量轮: 走 full_minute 当日窗口全量拉取, 每只取最新 count 根。
+
+        照 tdxquant 的 get_intraday_latest 契约实现, 但数据源是**全量分钟**而不是
+        快照: tdxsharp /api/minute 支持一次多只(symbol 逗号串)、且行情服务器无频率
+        限制, 全市场一轮 = ceil(标的数/batch) 个请求, 比逐只增量更省往返。
+
+        与修复轮共用同一数据集与 rpm 池, 差别只在输出裁剪到每只末尾 count 根;
+        MinuteRefreshService 因此不再降级为「仅修复轮」, 可跑 3-10s 稳态节奏。
+        symbols 由服务传入「最近一次全量修复确认的股票范围」, 缺省时用缓存的
+        股票池 (老插件兼容: 不传 symbols 时仍按全市场); 无枚举能力时抛错, 调用方
+        据此降级修复轮。上游 HTTP 400/422 拒绝 count 时置降级标记并返回空帧。
+        """
+        targets = list(symbols) if symbols else []
+        if not targets:
+            # TSP 契约: fetch_intraday_custom_latest 只传 count, symbols 缺省 = 全市场。
+            targets = self._universe_symbols()
+        if not targets:
+            raise LookupError("数据源未声明 instruments 数据集, 无法枚举全市场标的")
+        count = max(1, min(int(count), 30))
+        end = cn_now().replace(tzinfo=None)
+        start = end.replace(hour=0, minute=0, second=0, microsecond=0)
+        # count 透传给上游(tdxsharp /api/minute): 当日窗口仍全天取数并写缓存,
+        # 响应只回末尾 count 根 —— 增量轮单轮传输/落盘 240 行 → count 行。
+        # 上游不支持该参数时会被忽略, 下面的本地 tail 仍保证结果正确, 同时标记
+        # 降级 (否则每轮都在重复拉全天数据)。
+        try:
+            df = self._fetch_minute_dataset(
+                "full_minute", targets, start, end, "stock", "1m", None,
+                extra_params={"count": count},
+            )
+        except ProviderRequestError as exc:
+            # 底层 _iter_minute_dataset 把 httpx 异常包成 ProviderRequestError from exc
+            # (脱敏重抛保留 response/status_code): 沿 cause 链认 HTTP 4xx 参数非法,
+            # 确认上游不支持 count 后永久降级为全天修复轮, 不每两轮再试一次增量。
+            status = _http_status_of(exc)
+            if status in _COUNT_PARAM_REJECTED_STATUSES:
+                if not self._count_param_ignored:
+                    logger.warning(
+                        "custom %s: 上游拒绝 count 参数 (HTTP %s), 增量轮降级为全天修复轮",
+                        self.name, status,
+                    )
+                self._count_param_ignored = True
+                return pl.DataFrame()
+            raise
+        if df.is_empty() or "symbol" not in df.columns or "datetime" not in df.columns:
+            return df
+        raw_rows = df.height
+        expected = count * len(targets)
+        if raw_rows > max(expected * 2, expected + 200):
+            if not self._count_param_ignored:
+                logger.warning(
+                    "custom %s: 上游忽略 count 参数 (返回 %d 行, 期望约 %d), "
+                    "增量轮降级为修复轮以免每轮重复拉全天", self.name, raw_rows, expected,
+                )
+            self._count_param_ignored = True
+        # 每只保留末尾 count 根: 先按 symbol+datetime 升序, 再分组取尾
+        trimmed = (
+            df.sort(["symbol", "datetime"])
+            .group_by("symbol", maintain_order=True)
+            .tail(count)
+        )
+        # 上游若把 count 当「整批总行数」, 一轮只会回少数几只标的的行情: 记 warning
+        # 暴露语义不符 (但不据此永久关闭增量 — 停牌股缺失同属正常, 覆盖不足由服务层
+        # 的确认范围校验补拉/回到全量修复)。
+        covered = {
+            str(symbol) for symbol in trimmed["symbol"].drop_nulls().unique().to_list()
+        }
+        if len(targets) > 1 and len(covered) * 2 <= len(targets):
+            if not self._count_semantics_warned:
+                logger.warning(
+                    "custom %s: 增量返回只覆盖 %d/%d 只标的 (%d 行, count=%d), "
+                    "疑似上游把 count 当作整批总行数; 覆盖不足由服务层补拉或修复",
+                    self.name, len(covered), len(targets), raw_rows, count,
+                )
+                self._count_semantics_warned = True
+        else:
+            self._count_semantics_warned = False
+        return trimmed
 
     def _fetch_minute_dataset(
         self,
@@ -486,15 +654,18 @@ class GenericHTTPProvider(CheckedDailyClient):
         asset_type: AssetType = "stock",
         freq: str = "1m",
         on_chunk_done: Callable[[int, int], None] | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> pl.DataFrame:
         parts = [df for df in self._iter_minute_dataset(
             ds_name, symbols, start_time, end_time, asset_type, freq, on_chunk_done,
+            extra_params=extra_params,
         ) if not df.is_empty()]
         return pl.concat(parts, how="diagonal_relaxed") if parts else pl.DataFrame()
 
     def _iter_minute_dataset(
         self, ds_name: str, symbols: list[str], start_time: datetime | None,
         end_time: datetime | None, asset_type: AssetType, freq: str, on_chunk_done,
+        extra_params: dict[str, Any] | None = None,
     ) -> Iterator[pl.DataFrame]:
         if not symbols:
             return
@@ -504,11 +675,15 @@ class GenericHTTPProvider(CheckedDailyClient):
             override[cfg.asset_type_param] = asset_type
         if cfg.freq_param:
             override[cfg.freq_param] = freq
+        if extra_params:
+            override.update(extra_params)
         chunks = chunked(symbols, cfg.batch)
+        self.last_request_count = 0
         for i, chunk in enumerate(chunks):
             self._minute_pacer.wait(ds_name, cfg.rpm,
                                     (lambda cur=i: on_chunk_done(cur, len(chunks))) if on_chunk_done else None)
             try:
+                self.last_request_count += 1
                 rows = self._request_rows(
                     cfg, symbols=chunk, start_time=start_time, end_time=end_time,
                     override_params=override or None, override_body=override or None,
