@@ -16,6 +16,7 @@ import pytest
 from tivelo_data.http.config import CustomSourceConfig, DatasetConfig
 
 from app.data_providers.custom.provider import GenericHTTPProvider
+from app.market_time import CN_TZ
 from app.services.depth_service import DepthService
 
 
@@ -94,8 +95,8 @@ def _service(tmp_path: Path) -> DepthService:
     return service
 
 
-def _persisted(tmp_path: Path) -> dict[str, dict]:
-    path = tmp_path / "depth5" / f"date={_today()}" / "part.parquet"
+def _persisted(tmp_path: Path, day=None) -> dict[str, dict]:
+    path = tmp_path / "depth5" / f"date={day or _today()}" / "part.parquet"
     df = pl.read_parquet(path)
     return {r["symbol"]: r for r in df.to_dicts()}
 
@@ -227,12 +228,13 @@ def test_string_timestamp_does_not_break_batch():
 # ---------- 全链路: 模拟 HTTP → get_depth_batch → DepthService → parquet ----------
 
 def test_depth_http_to_service_and_parquet_keeps_null_zero_and_fraction(tmp_path):
+    stamp = datetime(2026, 11, 12, 14, 32, 11, tzinfo=CN_TZ)
     payload = [
         {"code": "600000.SH", "asks": [[10.01, None], [10.02, 500]],
-         "bids": [[9.98, 0], [9.97, 300]], "timestamp": 1764820800000,
+         "bids": [[9.98, 0], [9.97, 300]], "timestamp": stamp.timestamp() * 1000,
          "datetime": "2026-11-12 14:32:11"},
         {"code": "000001.SZ", "asks": [[10.01, 100]], "bids": [[9.99, 125.5]],
-         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+         "timestamp": stamp.timestamp() * 1000, "datetime": "2026-11-12 14:32:11"},
     ]
     provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
                           "timestamp": "timestamp", "datetime": "datetime"}, payload)
@@ -242,9 +244,9 @@ def test_depth_http_to_service_and_parquet_keeps_null_zero_and_fraction(tmp_path
     assert depth_data["600000.SH"]["datetime"] == "2026-11-12 14:32:11"
 
     service = _service(tmp_path)
-    service._seal_locked(depth_data, ["600000.SH"], ["000001.SZ"], _cn_today(), persist=True)
+    service._seal_locked(depth_data, ["600000.SH"], ["000001.SZ"], stamp.date(), persist=True)
 
-    persisted = _persisted(tmp_path)
+    persisted = _persisted(tmp_path, stamp.date())
     assert set(persisted) == {"600000.SH", "000001.SZ"}
     assert persisted["600000.SH"]["ask1_vol"] is None   # 缺失量落盘为 null
     assert persisted["600000.SH"]["bid1_vol"] == 0.0    # 真实 0 保持 0
@@ -365,15 +367,16 @@ def test_test_dataset_depth5_still_uses_depth_columns():
 
 def test_missing_whole_level_keeps_placeholder_through_to_parquet(tmp_path):
     """卖一整档缺失 (None / [] / 只有价格) 时卖二不得顶到卖一, 不能误判真封。"""
+    stamp = datetime(2026, 11, 12, 14, 32, 11, tzinfo=CN_TZ)
     payload = [
         {"code": "600000.SH", "asks": [None, [11.1, 0]], "bids": [[10.0, 100]],
-         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+         "timestamp": stamp.timestamp() * 1000, "datetime": "2026-11-12 14:32:11"},
         {"code": "000002.SZ", "asks": [], "bids": [[9.0, 50]],
-         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+         "timestamp": stamp.timestamp() * 1000, "datetime": "2026-11-12 14:32:11"},
         {"code": "000003.SZ", "asks": [[11.0]], "bids": [[9.5, 10]],
-         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+         "timestamp": stamp.timestamp() * 1000, "datetime": "2026-11-12 14:32:11"},
         {"code": "000001.SZ", "asks": [[10.01, 100]], "bids": [[9.99, 200]],
-         "timestamp": 1764820800000, "datetime": "2026-11-12 14:32:11"},
+         "timestamp": stamp.timestamp() * 1000, "datetime": "2026-11-12 14:32:11"},
     ]
     provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids",
                           "timestamp": "timestamp", "datetime": "datetime"}, payload)
@@ -394,11 +397,11 @@ def test_missing_whole_level_keeps_placeholder_through_to_parquet(tmp_path):
         depth_data,
         ["600000.SH", "000002.SZ", "000003.SZ"],
         ["000001.SZ"],
-        _cn_today(),
+        stamp.date(),
         persist=True,
     )
 
-    persisted = _persisted(tmp_path)
+    persisted = _persisted(tmp_path, stamp.date())
     for sym in ("600000.SH", "000002.SZ", "000003.SZ"):
         # 卖一量未知 → 落盘 null, 不能写成 0; 涨停候选不能误判真封 True
         assert persisted[sym]["ask1_vol"] is None
@@ -645,3 +648,16 @@ def test_same_name_timestamp_mapping_counts_as_explicit_selection(monkeypatch):
     legacy_book = legacy.get_depth_batch(["510300.SH"])["510300.SH"]
     assert legacy_book["timestamp"] == 1797818400000.0
     assert legacy_book["datetime"] == "2026-12-18 14:55:00"
+
+
+@pytest.mark.parametrize("bad_time", [{"ts": "bad"}, {"ts": None}, {}])
+def test_missing_or_invalid_mapped_time_cannot_use_the_receipt_clock(tmp_path, bad_time):
+    provider = _provider(
+        {"code": "symbol", "asks": "asks", "bids": "bids", "ts": "timestamp"},
+        [{"code": "600000.SH", "asks": [[10, 0]], "bids": [[9.99, 100]], **bad_time}],
+    )
+    books = provider.get_depth_batch(["600000.SH"])
+    service = _service(tmp_path)
+    service._seal_locked(books, ["600000.SH"], [], _cn_today(), persist=True)
+    assert not service.is_sealed_ready(_cn_today())
+    assert not (tmp_path / "depth5").exists()

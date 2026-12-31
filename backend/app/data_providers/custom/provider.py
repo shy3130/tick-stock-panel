@@ -449,7 +449,8 @@ class GenericHTTPProvider(CheckedDailyClient):
                 result[str(symbol)] = {
                     "asks": asks,
                     "bids": bids,
-                    **{k: row[k] for k in ("timestamp", "datetime") if row.get(k) is not None},
+                    # 时间映射缺失或解析失败时保留空值，不能按无时间字段的旧源处理。
+                    **{k: row.get(k) for k in ("timestamp", "datetime") if k in row or k in cfg.field_map.values()},
                     "ask_volumes": [level[1] for level in asks],
                     "bid_volumes": [level[1] for level in bids],
                 }
