@@ -887,31 +887,33 @@ export interface ParamVisibleIf {
 }
 
 /** 仓位策略定义 (设置 → 定义 → 仓位策略 / 回测设置引用) */
+export type PositionPolicyParam = Omit<StrategyParamDef, 'type'> & { type: StrategyParamDef['type'] | 'date' }
+export type PositionPolicyValues = Record<string, number | boolean | string>
 export interface PositionPolicyMeta {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
 }
 export interface PositionPolicyInfo {
   id: string
   label: string
   description: string
-  params: StrategyParamDef[]
+  params: PositionPolicyParam[]
   source_file: string
 }
 export interface PositionPolicyTemplate {
   key: string
   label: string
   description: string
-  meta: { id: string; label: string; description: string; params: StrategyParamDef[] }
+  meta: PositionPolicyMeta
   code: string
 }
 export interface PositionPolicySavePayload {
   id?: string
   label: string
   description?: string
-  params?: StrategyParamDef[]
+  params?: PositionPolicyParam[]
   code: string
 }
 
@@ -981,7 +983,13 @@ export interface EtfSyncStatus {
 
 export type EtfLimit = { ticks: number } | { price: number } | { signal: true }
 
-export interface EtfOrders {
+export interface SlippageOptions {
+  slippage_model?: 'rounded' | 'bps' | 'ticks'
+  slippage_ticks?: number
+}
+
+export interface EtfOrders extends SlippageOptions {
+  t1_exit_time?: string | null
   buy?: EtfLimit | null
   sell?: EtfLimit | null
   queue?: 'off' | 'estimate' | 'depth'
@@ -2087,6 +2095,8 @@ export interface StrategyBacktestTrade {
   dividend_amount?: number
   quantity_ratio?: number
   exit_fills?: {
+    reference_price?: number
+    slippage?: number
     limit_price?: number | null
     fee?: number
     queue_ahead?: number | null
@@ -2186,11 +2196,35 @@ export interface EtfOpenPosition extends Pick<StrategyBacktestTrade, 'symbol' | 
   queue_remaining: number | null
 }
 
+export interface EtfCosts {
+  gross_pnl: number
+  gross_return: number
+  net_pnl: number
+  commission: number
+  slippage: number
+  effective_slippage_bps: number
+  reference_notional: number
+  overnight_pnl: number | null
+  intraday_pnl: number | null
+  overnight_missing: number
+}
+
+export interface ExecutionCosts extends EtfCosts, SlippageOptions {
+  stamp_tax: number
+  slippage_bps: number
+  scope: 'portfolio' | 'candidates'
+  unattributed_positions: number
+  unattributed_pnl: number
+}
+
 export interface StrategyBacktestResult {
   run_id: string
   config: Record<string, any>
   stats: Record<string, any> & {
     etf_open_positions?: EtfOpenPosition[]
+    etf_costs?: EtfCosts
+    execution_costs?: ExecutionCosts
+    etf_orders?: EtfOrders
     benchmark_symbol?: string
     benchmark_return?: number | null
     excess_return?: number | null
@@ -2218,6 +2252,8 @@ export interface StrategyBacktestResult {
   strategy_info: {
     id: string
     name: string
+    position_policy_label?: string
+    position_policy_param_labels?: Record<string, string>
     description: string
     entry_signals: string[]
     exit_signals: string[]
@@ -2438,6 +2474,7 @@ export interface PluginDataSourceItem {
 /** 数据源路由偏好字段 (每个能力一个, 与后端能力注册表一一对应) */
 export type ProviderField =
   | 'daily_data_provider'
+  | 'instruments_data_provider'
   | 'adj_factor_provider'
   | 'minute_data_provider'
   | 'full_minute_data_provider'
@@ -2542,6 +2579,8 @@ export interface CustomSourceConfig {
   display_name: string
   auth: AuthConfig
   datasets: Record<string, DatasetConfig>
+  /** 配置内容哈希 (GET 回填时下发); 保存时带回, 后端不匹配返回 409 防过期页面覆盖 */
+  rev?: string
 }
 
 export interface WecomBotStatus {
@@ -2695,6 +2734,8 @@ export interface Preferences {
   minute_refresh_enabled: boolean
   minute_refresh_interval: number
   daily_data_provider?: string
+  /** 标的维表生效源; 默认 tickflow, 自定义源声明 instruments 数据集后可独立路由 */
+  instruments_data_provider?: string
   adj_factor_provider?: string
   minute_data_provider?: string
   /** 全量分钟 (盘中全市场分钟落盘) 生效源; 默认 tickflow (需 Expert 档) */
@@ -3355,6 +3396,7 @@ export const api = {
   dataSource: (name: string) => request<CustomSourceConfig>(`/api/settings/data-sources/${encodeURIComponent(name)}`),
   saveDataSource: (config: CustomSourceConfig) =>
     request<DataSourcesResponse>('/api/settings/data-sources', {
+      quiet: true, // 编辑器统一提示本地校验与服务端冲突，避免重复通知
       method: 'POST',
       body: JSON.stringify(config),
     }),
@@ -3609,6 +3651,12 @@ export const api = {
     request<{ system_notify_enabled: boolean }>('/api/settings/preferences/system-notify', {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
+      quiet: true,
+    }),
+  testSystemNotify: () =>
+    request<{ accepted: boolean }>('/api/settings/preferences/system-notify/test', {
+      method: 'POST',
+      quiet: true,
     }),
   /** AI 助手「动作工具免确认」开关 (默认关闭) */
   updateAssistantAutoApprove: (enabled: boolean) =>
@@ -4529,6 +4577,11 @@ export const api = {
   positionPolicyGet: (id: string) => request<{ id: string; meta: PositionPolicyMeta; code: string }>(
     `/api/backtest/position-policies/${id}`,
   ),
+  positionPolicyPreview: (id: string, params: PositionPolicyValues) =>
+    request<{ weights: number[]; budget_scale: number }>(
+      `/api/backtest/position-policies/${encodeURIComponent(id)}/preview`,
+      { method: 'POST', body: JSON.stringify(params), quiet: true },
+    ),
   positionPolicyValidate: (payload: PositionPolicySavePayload) => request<{
     ok: boolean
     issues: string[]

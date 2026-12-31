@@ -31,6 +31,9 @@ def validate_nav_layout(value: dict) -> dict:
         if child and path == "/":
             raise ValueError("看板固定在顶层，不能移入分类")
         pages.add(path)
+        # 只保留主动移回顶层的选择，移入分类后不再适用。
+        if not child and path != "/" and raw.get("keep_top_level") is True:
+            return {"type": "page", "id": path, "keep_top_level": True}
         return {"type": "page", "id": path}
 
     cleaned = []

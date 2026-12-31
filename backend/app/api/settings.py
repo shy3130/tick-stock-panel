@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app import secrets_store
 from app.api.auth import require_management
 from app.data_providers.custom.config import MAX_TIMEOUT
+from app.data_providers.custom.loader import SourceRevisionConflictError, get_editor_config
 from app.services import screener_column_profiles
 from app.services.preferences import STOCK_PREVIEW_DAILY_BARS_MAX
 from app.services.stock_info_bar import StockInfoBarLayout
@@ -557,6 +558,7 @@ class MinuteSyncPrefs(BaseModel):
 
 class DataProvidersIn(BaseModel):
     daily_data_provider: str | None = None
+    instruments_data_provider: str | None = None
     adj_factor_provider: str | None = None
     minute_data_provider: str | None = None
     full_minute_data_provider: str | None = None
@@ -625,6 +627,9 @@ class CustomSourceIn(BaseModel):
     display_name: str = ""
     auth: AuthConfigIn = AuthConfigIn()
     datasets: dict[str, DatasetConfigIn] = {}
+    # 乐观并发: GET 返回的配置内容哈希。带上时后端校验 yaml 未被其他操作改过,
+    # 不匹配返回 409 —— 防止过期页面(旧配置 state)保存时静默覆盖新增的数据集。
+    rev: str | None = None
 
 
 class CustomSourceTestIn(BaseModel):
@@ -656,6 +661,7 @@ def get_preferences() -> dict:
         "minute_refresh_enabled": preferences.get_minute_refresh_enabled(),
         "minute_refresh_interval": preferences.get_minute_refresh_interval(),
         "daily_data_provider": preferences.get_daily_data_provider(),
+        "instruments_data_provider": preferences.get_instruments_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
@@ -761,6 +767,7 @@ def get_capability_matrix() -> dict:
         {
             "realtime_data_provider": preferences.get_realtime_data_provider(),
             "daily_data_provider": preferences.get_daily_data_provider(),
+            "instruments_data_provider": preferences.get_instruments_data_provider(),
             "minute_data_provider": preferences.get_minute_data_provider(),
             "full_minute_data_provider": preferences.get_full_minute_data_provider(),
             "depth5_data_provider": preferences.get_depth5_data_provider(),
@@ -876,6 +883,7 @@ def uninstall_plugin(name: str) -> dict:
     # 卸载后若该插件正被使用, 回退 tickflow
     for getter, key, default in [
         (preferences.get_daily_data_provider, "daily_data_provider", "tickflow"),
+        (preferences.get_instruments_data_provider, "instruments_data_provider", "tickflow"),
         (preferences.get_minute_data_provider, "minute_data_provider", "tickflow"),
         (preferences.get_realtime_data_provider, "realtime_data_provider", "tickflow"),
         (preferences.get_financial_provider, "financial_data_provider", "tickflow"),
@@ -891,9 +899,11 @@ def uninstall_plugin(name: str) -> dict:
 
 @router.get("/data-sources/{name}")
 def get_data_source(name: str) -> dict:
-    """读取一个自定义数据源的完整配置(用于前端编辑回填)。"""
-    from app.data_providers import custom as custom_sources
-    cfg = custom_sources.get_config_dict(name)
+    """读取一个自定义数据源的完整配置(用于前端编辑回填), 附内容哈希 rev 供保存时校验。"""
+    try:
+        cfg = get_editor_config(name)
+    except SourceRevisionConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"数据源 '{name}' 不存在")
     return cfg
@@ -922,6 +932,8 @@ def save_data_source(req: CustomSourceIn) -> dict:
     try:
         custom_sources.save_config(config["name"], config)
         custom_sources.load_all()
+    except SourceRevisionConflictError as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     return list_data_sources()
@@ -998,6 +1010,7 @@ def update_data_providers(req: DataProvidersIn, request: Request) -> dict:
         request.app.state.capabilities = detect_capabilities()
     return {
         "daily_data_provider": preferences.get_daily_data_provider(),
+        "instruments_data_provider": preferences.get_instruments_data_provider(),
         "adj_factor_provider": preferences.get_adj_factor_provider(),
         "minute_data_provider": preferences.get_minute_data_provider(),
         "full_minute_data_provider": preferences.get_full_minute_data_provider(),
@@ -1642,6 +1655,22 @@ def update_system_notify(req: SystemNotifyPrefsIn) -> dict:
     from app.services import preferences
     saved = preferences.set_system_notify_enabled(req.enabled)
     return {"system_notify_enabled": saved}
+
+
+@router.post("/preferences/system-notify/test", dependencies=_MANAGE)
+def send_system_notification_test() -> dict[str, bool]:
+    """仅向运行面板后端的设备提交固定自检文案，不产生监控或交易事件。"""
+    from app.services import notify_adapter, preferences
+
+    if not preferences.get_system_notify_enabled():
+        raise HTTPException(status_code=409, detail="请先开启系统通知")
+    accepted = notify_adapter.notify(
+        "行情面板 · 系统通知测试",
+        "这是买入、卖出和风险提醒的通道自检。没有交易信号，未下单。",
+    )
+    if not accepted:
+        raise HTTPException(status_code=503, detail="系统通知提交失败，请检查后端设备的通知权限和桌面环境")
+    return {"accepted": True}
 
 
 class FeishuWebhookPrefsIn(BaseModel):

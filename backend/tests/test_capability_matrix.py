@@ -15,6 +15,7 @@ from app.data_providers.capabilities import CAPABILITY_REGISTRY, build_capabilit
 
 DEFAULT_CURRENT = {
     "daily_data_provider": "tickflow",
+    "instruments_data_provider": "tickflow",
     "adj_factor_provider": "tickflow",
     "minute_data_provider": "tickflow",
     "full_minute_data_provider": "tickflow",
@@ -40,7 +41,7 @@ def test_registry_covers_all_routing_fields():
     assert sorted(routable) == sorted(DEFAULT_CURRENT)
     assert len(set(routable)) == len(routable)
     assert {c["id"] for c in CAPABILITY_REGISTRY} == {
-        "realtime", "daily", "minute", "full_minute", "depth5", "adj_factor", "financial",
+        "realtime", "daily", "instruments", "minute", "full_minute", "depth5", "adj_factor", "financial",
     }
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
@@ -56,7 +57,7 @@ def test_matrix_without_third_party_sources(monkeypatch):
     _fake_sources(monkeypatch, [])
     matrix = build_capability_matrix(dict(DEFAULT_CURRENT), tickflow_tier="expert")
     assert matrix["tickflow_tier"] == "expert"
-    assert len(matrix["capabilities"]) == 7
+    assert len(matrix["capabilities"]) == 8
     for cap in matrix["capabilities"]:
         names = [c["name"] for c in cap["candidates"]]
         assert names == ["tickflow"]
@@ -284,6 +285,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     getter_values = {
         "realtime_data_provider": "rt-src",
         "daily_data_provider": "daily-src",
+        "instruments_data_provider": "inst-src",
         "minute_data_provider": "min-src",
         "full_minute_data_provider": "fm-src",
         "depth5_data_provider": "d5-src",
@@ -293,6 +295,7 @@ def test_api_endpoint_injects_all_routing_preferences(monkeypatch):
     getter_names = {
         "realtime_data_provider": "get_realtime_data_provider",
         "daily_data_provider": "get_daily_data_provider",
+        "instruments_data_provider": "get_instruments_data_provider",
         "minute_data_provider": "get_minute_data_provider",
         "full_minute_data_provider": "get_full_minute_data_provider",
         "depth5_data_provider": "get_depth5_data_provider",
@@ -345,3 +348,51 @@ def test_api_endpoint_full_minute_usable_follows_preference(monkeypatch):
     assert fm["effective"] == "eltdx"
     assert fm["usable"] is True
     assert fm["tf_available"] is False
+
+
+def test_data_providers_routing_payload_resets_instruments_route(tmp_path, monkeypatch):
+    """[评审 2026-12-27 P2] 「恢复默认」「一键套用仅日K源」都要把标的维表重置回默认源。
+
+    保存接口按「只更新收到的字段」落盘 (exclude_none), 因此 7 字段的旧负载会保留
+    旧的维表选源 —— 前端 DEFAULT_ROUTING 必须带上 instruments_data_provider。
+    这里用接口回读断言: 8 字段默认负载 → 维表回 tickflow; 7 字段旧负载 → 保留旧值。
+    """
+    from types import SimpleNamespace
+
+    from app.api import settings as settings_api
+    from app.config import settings as app_settings
+    from app.services import preferences
+
+    monkeypatch.setattr(app_settings, "data_dir", tmp_path)
+    monkeypatch.setattr(settings_api, "detect_capabilities", lambda: None)
+    preferences._invalidate_cache()
+    _fake_sources(monkeypatch, [])
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(capabilities=None)))
+
+    # 前置: 维表指向插件/自定义源 (仅维表一项非默认)
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    assert preferences.configured_instruments_data_provider() == "stock_plugin"
+
+    # 1) 恢复默认 / 一键套用仅日K源 → 前端提交 DEFAULT_ROUTING 的 8 个字段
+    result = settings_api.update_data_providers(
+        settings_api.DataProvidersIn(**DEFAULT_CURRENT), request,
+    )
+    assert result["instruments_data_provider"] == "tickflow"
+    assert preferences.configured_instruments_data_provider() == "tickflow"
+
+    # 2) 一键套用只声明 daily 的源 B: 维表不随日K走, 必须回默认源
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    routing = {
+        **{k: "tickflow" for k in DEFAULT_CURRENT},
+        "daily_data_provider": "src_b",
+        "instruments_data_provider": "tickflow",
+    }
+    settings_api.update_data_providers(settings_api.DataProvidersIn(**routing), request)
+    assert preferences.configured_daily_data_provider() == "src_b"
+    assert preferences.configured_instruments_data_provider() == "tickflow"
+
+    # 3) 反例(修复前的 7 字段负载): 缺 instruments_data_provider 时旧维表选源被保留
+    preferences.save({"instruments_data_provider": "stock_plugin"})
+    legacy = {k: v for k, v in DEFAULT_CURRENT.items() if k != "instruments_data_provider"}
+    settings_api.update_data_providers(settings_api.DataProvidersIn(**legacy), request)
+    assert preferences.configured_instruments_data_provider() == "stock_plugin"

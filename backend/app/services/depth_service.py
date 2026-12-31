@@ -25,22 +25,77 @@ import math
 import os
 import threading
 import time
-from datetime import date
+from datetime import date, datetime
 from datetime import time as dt_time
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
 
 from app.data_providers.capability_set import Cap, capability_hint
+from app.data_providers.depth_normalizer import depth_volume
 from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
+    depth_poll,
     resolve_limit,
     sleep_between_batches,
 )
-from app.market_time import cn_now, cn_today
+from app.market_time import CN_TZ, cn_now, cn_today
 
 logger = logging.getLogger(__name__)
+
+
+def _on_trade_date(seconds: float, day: date) -> bool:
+    try:
+        return datetime.fromtimestamp(seconds, CN_TZ).date() == day
+    except (TypeError, ValueError, OverflowError, OSError):
+        return False
+
+
+def _book_time(book: dict, day: date, received: float) -> float | None:
+    """Return epoch seconds only when the source times agree with the candidate day."""
+    if "timestamp" not in book and "datetime" not in book:
+        # Legacy, untimed feeds can only describe the day on which we pulled them.
+        return received if _on_trade_date(received, day) else None
+    stamp = book.get("timestamp")
+    clock = book.get("datetime")
+    try:
+        local_seconds = None
+        if clock is not None:
+            dt = clock if isinstance(clock, datetime) else datetime.fromisoformat(clock)
+            dt = dt.astimezone(CN_TZ) if dt.tzinfo else dt.replace(tzinfo=CN_TZ)
+            if dt.date() != day:
+                return None
+            local_seconds = dt.timestamp()
+        if stamp is None:
+            return local_seconds
+        seconds = float(stamp) / 1000
+        return seconds if _on_trade_date(seconds, day) else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+@lru_cache(maxsize=2)
+def _read_checked_partition(path: Path, day: date, version: tuple[int, ...]) -> dict[str, dict]:
+    """Reuse one read for both directions and readiness, invalidating on file replacement."""
+    cache = {}
+    for row in pl.read_parquet(path, glob=False).to_dicts():
+        sym = row.get("symbol")
+        fetched = row.get("fetched_at")
+        if not sym or not _on_trade_date(fetched, day):
+            continue
+        ask1 = depth_volume(row.get("ask1_vol"))
+        bid1 = depth_volume(row.get("bid1_vol"))
+        cache[sym] = {
+            "sealed_up": row.get("sealed_up") if ask1 is not None else None,
+            "sealed_down": row.get("sealed_down") if bid1 is not None else None,
+            "ask1_vol": ask1,
+            "bid1_vol": bid1,
+            "status": row.get("status"),
+            "fetched_ts": fetched,
+        }
+    return cache
 
 
 # 套餐 → (轮询间隔下限s, 上限s)
@@ -129,36 +184,30 @@ class DepthService:
         except Exception as e:  # noqa: BLE001
             logger.warning("depth sealed 启动补跑失败: %s", e)
 
+    def _persisted_cache(self, d: date) -> dict[str, dict]:
+        from app.repository.writer_mixin import partition_fingerprint
+
+        if not self._repo:
+            return {}
+        path = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
+        try:
+            version = partition_fingerprint(path)
+            return _read_checked_partition(path, d, version) if version is not None else {}
+        except (OSError, pl.exceptions.PolarsError) as e:
+            logger.warning("depth5 parquet 读取失败: %s", e)
+            return {}
+
     def _restore_from_parquet(self, d: date) -> None:
         """从 parquet 恢复内存缓存(服务重启后)。"""
-        if not self._repo:
+        cache = self._persisted_cache(d)
+        if not cache:
             return
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return
-        try:
-            df = pl.read_parquet(out, glob=False)
-            cache: dict[str, dict] = {}
-            for row in df.to_dicts():
-                sym = row.get("symbol")
-                if not sym:
-                    continue
-                cache[sym] = {
-                    "sealed_up": row.get("sealed_up"),
-                    "sealed_down": row.get("sealed_down"),
-                    "ask1_vol": row.get("ask1_vol"),
-                    "bid1_vol": row.get("bid1_vol"),
-                    "status": row.get("status"),
-                    "fetched_ts": row.get("fetched_at"),
-                }
-            with self._lock:
-                self._sealed_cache = cache
-                self._sealed_ready = True
-                self._sealed_date = d
-                self._persisted_date = d
-            logger.info("depth sealed: 从 parquet 恢复 %d 只 (日期=%s)", len(cache), d)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("depth sealed 从 parquet 恢复失败: %s", e)
+        with self._lock:
+            self._sealed_cache = cache
+            self._sealed_ready = True
+            self._sealed_date = d
+            self._persisted_date = d
+        logger.info("depth sealed: 从 parquet 恢复 %d 只 (日期=%s)", len(cache), d)
 
     def start_polling(self) -> None:
         """启动盘中轮询线程(连板梯队监控开启 + 实时行情开启 + 有能力)。
@@ -207,9 +256,9 @@ class DepthService:
         if not self._has_capability():
             return {"ok": False, "count": 0, "msg": capability_hint(Cap.DEPTH5_BATCH)}
         try:
-            self._fetch_and_seal(persist=True)  # 落盘, 刷新页面不丢
-            with self._lock:
-                count = len(self._sealed_cache)
+            count = self._fetch_and_seal(persist=True)
+            if not count:
+                return {"ok": False, "count": 0, "msg": "没有与目标交易日匹配的可用盘口"}
             return {"ok": True, "count": count, "msg": f"已修正 {count} 只"}
         except Exception as e:  # noqa: BLE001
             logger.warning("depth run_once 失败: %s", e)
@@ -219,7 +268,7 @@ class DepthService:
     # 核心拉取
     # ================================================================
 
-    def _fetch_and_seal(self, persist: bool = False) -> None:
+    def _fetch_and_seal(self, persist: bool = False) -> int:
         """拉一次 depth.batch, 算 sealed, 更新内存缓存(可选落盘)。
 
         persist=True: 盘后定版, 写 depth5 parquet
@@ -231,10 +280,10 @@ class DepthService:
         """
         prepared = self._fetch_depth_snapshot()
         if prepared is None:
-            return
+            return 0
         depth_data, syms_up, syms_down, enriched_date = prepared
         with self._fetch_lock:
-            self._seal_locked(depth_data, syms_up, syms_down, enriched_date, persist)
+            return self._seal_locked(depth_data, syms_up, syms_down, enriched_date, persist)
 
     def _fetch_depth_snapshot(self):
         """锁外阶段: 读 enriched 涨跌停名单 + 批量拉取 depth (网络调用不进锁)。"""
@@ -243,7 +292,7 @@ class DepthService:
 
         # 只读 enriched 内存缓存(线程安全, 避免和 quote_service 写盘竞态)
         enriched, enriched_date = self._repo.get_enriched_latest()
-        if enriched.is_empty():
+        if enriched.is_empty() or enriched_date is None:
             return None
 
         # 筛涨跌停名单(用 fill_null 防止列缺失)
@@ -270,7 +319,7 @@ class DepthService:
             return None
         return depth_data, syms_up, syms_down, enriched_date
 
-    def _seal_locked(self, depth_data, syms_up, syms_down, enriched_date, persist) -> None:
+    def _seal_locked(self, depth_data, syms_up, syms_down, enriched_date, persist) -> int:
         """_fetch_and_seal 的计算/缓存/落盘阶段, 须在持有 _fetch_lock 时调用。"""
         up_set = set(syms_up)
         down_set = set(syms_down)
@@ -279,13 +328,13 @@ class DepthService:
 
         new_cache: dict[str, dict] = {}
         for sym, d in depth_data.items():
+            fetched = _book_time(d, enriched_date, now_wall)
+            if fetched is None:
+                continue
             ask_vols = d.get("ask_volumes") or []
             bid_vols = d.get("bid_volumes") or []
-            ask1 = ask_vols[0] if ask_vols else None
-            bid1 = bid_vols[0] if bid_vols else None
-            # depth 返回的 timestamp(毫秒 epoch), 回退到当前 wall-clock
-            depth_ts = d.get("timestamp")
-            fetched = (depth_ts / 1000.0) if isinstance(depth_ts, (int, float)) and depth_ts else now_wall
+            ask1 = depth_volume(ask_vols[0]) if ask_vols else None
+            bid1 = depth_volume(bid_vols[0]) if bid_vols else None
             entry = {
                 # 涨停真封: 涨停价上卖一(主动卖压)为 0
                 "sealed_up": (ask1 == 0) if sym in up_set and ask1 is not None else None,
@@ -297,6 +346,11 @@ class DepthService:
                 "fetched_ts": fetched,
             }
             new_cache[sym] = entry
+
+        if not new_cache:
+            # A stale response must not replace a valid snapshot or advance its age.
+            logger.warning("depth sealed: 无匹配 %s 的有效盘口，保留已有快照", enriched_date)
+            return 0
 
         with self._lock:
             self._sealed_cache = new_cache
@@ -314,7 +368,9 @@ class DepthService:
 
         if persist and enriched_date:
             self._persist(enriched_date)
+        return len(new_cache)
 
+    @depth_poll()
     def _call_depth_batch(self, symbols: list[str]) -> dict:
         """按独立五档路由取数; 所有 provider 共用分片限速且失败不跨源回退。"""
         from app.services import preferences
@@ -392,8 +448,10 @@ class DepthService:
                 "symbol": sym,
                 "sealed_up": e.get("sealed_up"),
                 "sealed_down": e.get("sealed_down"),
-                "ask1_vol": e.get("ask1_vol"),
-                "bid1_vol": e.get("bid1_vol"),
+                # 缺失量保持 null (与真实 0 区分), 小数挂单量按原值保留:
+                # int(x or 0) 会把「没取到」写成 0、把 125.5 截成 125。
+                "ask1_vol": depth_volume(e.get("ask1_vol")),
+                "bid1_vol": depth_volume(e.get("bid1_vol")),
                 "status": e.get("status"),
                 "fetched_at": e.get("fetched_ts"),
             })
@@ -404,8 +462,10 @@ class DepthService:
             "symbol": pl.Utf8,
             "sealed_up": pl.Boolean,
             "sealed_down": pl.Boolean,
-            "ask1_vol": pl.Int64,
-            "bid1_vol": pl.Int64,
+            # 量为 double(JSON 365.0), Int64 strict 收 Float 值必失败
+            # (2026-12-02 实测: 涨停挂单价格量混入/量值小数, Int64/Float64 冲突)
+            "ask1_vol": pl.Float64,
+            "bid1_vol": pl.Float64,
             "status": pl.Utf8,
             "fetched_at": pl.Float64,
         })
@@ -420,11 +480,8 @@ class DepthService:
         logger.info("depth sealed 落盘: %d 行 → %s", df.height, out)
 
     def _persisted_for_date(self, d: date) -> bool:
-        """检查某日 depth5 文件是否已存在。"""
-        if not self._repo:
-            return False
-        out = self._repo.store.data_dir / "depth5" / f"date={d.isoformat()}" / "part.parquet"
-        return out.exists()
+        """仅含跨日行情的旧分区不能视为已定版。"""
+        return bool(self._persisted_cache(d))
 
     # ================================================================
     # 查询(供 limit_ladder API 用)
@@ -435,68 +492,35 @@ class DepthService:
 
         优先内存缓存(盘中), 回退 parquet(历史/盘后)。
         sealed: bool | None (None=待确认或降级)
-        vol: 封单量(int) | None
+        vol: 封单量(手) | None
         ready: sealed 数据是否就绪(False→降级标识)
         age: 距上次拉取秒数(盘后定版为 None)
         """
-        # 内存缓存(sealed 数据对应的交易日 = target_date 时才用)
-        if self._sealed_date and target_date == self._sealed_date and self._sealed_ready and self._sealed_cache:
-            return self._read_from_memory(is_down)
-        # parquet(历史或盘后定版)
-        return self._read_from_parquet(target_date, is_down)
-
-    def _read_from_memory(self, is_down: bool) -> dict:
-        sealed_key = "sealed_down" if is_down else "sealed_up"
-        # 封单量: 涨停=买一量(涨停价买单堆积), 跌停=卖一量(跌停价卖单堆积)
-        vol_key = "ask1_vol" if is_down else "bid1_vol"
-        now = time.perf_counter()
+        # 在同一把锁下读取日期和数据，避免换日时取到另一交易日的缓存。
         with self._lock:
-            cache = dict(self._sealed_cache)
+            cached = self._sealed_ready and self._sealed_date == target_date
+            cache = self._sealed_cache if cached else None
             fetched_ts = self._sealed_fetched_ts
-        age = (now - fetched_ts) if fetched_ts else 0.0
-        result = {}
-        for sym, e in cache.items():
-            result[sym] = {
-                "sealed": e.get(sealed_key),
-                "vol": e.get(vol_key),
-                "ready": True,
-                "age": age,
-            }
-        return result
+        if cache:
+            age = time.perf_counter() - fetched_ts if fetched_ts else 0.0
+        else:
+            cache = self._persisted_cache(target_date)
+            age = None
 
-    def _read_from_parquet(self, target_date: date, is_down: bool) -> dict:
-        if not self._repo:
-            return {}
-        out = self._repo.store.data_dir / "depth5" / f"date={target_date.isoformat()}" / "part.parquet"
-        if not out.exists():
-            return {}
-        try:
-            df = pl.read_parquet(out, glob=False)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("depth5 parquet 读取失败: %s", e)
-            return {}
         sealed_key = "sealed_down" if is_down else "sealed_up"
-        # 封单量: 涨停=买一量, 跌停=卖一量
+        # 封单量: 涨停=买一量，跌停=卖一量。
         vol_key = "ask1_vol" if is_down else "bid1_vol"
-        result = {}
-        for row in df.to_dicts():
-            sym = row.get("symbol")
-            if not sym:
-                continue
-            result[sym] = {
-                "sealed": row.get(sealed_key),
-                "vol": row.get(vol_key),
-                "ready": True,
-                "age": None,  # 盘后定版, 无 age
-            }
-        return result
+        return {
+            sym: {"sealed": entry.get(sealed_key), "vol": entry.get(vol_key), "ready": True, "age": age}
+            for sym, entry in cache.items()
+        }
 
     def is_sealed_ready(self, target_date: date) -> bool:
         """sealed 数据是否就绪(供前端降级判定)。"""
         # 内存缓存对应的数据日 == 查询日 → 看内存就绪状态
         if self._sealed_date and target_date == self._sealed_date:
             return self._sealed_ready
-        # 其他日期: 有 parquet 就 ready
+        # 其他日期也需要至少一条当日盘口。
         return self._persisted_for_date(target_date)
 
     def get_sealed_age(self, target_date: date) -> float | None:

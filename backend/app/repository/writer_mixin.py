@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -13,6 +15,123 @@ from app.repository.storage import enriched_dirname, replace_with_retry
 logger = logging.getLogger(__name__)
 
 
+# 分红因子 3 列: enriched 存储列的一部分 (schema 18 列), 值由 dividend_factors
+# 盘后按变化回填，实时写入保留已补的值并按最新价格更新股息率。
+DIVIDEND_FACTOR_COLS = ("dividend_yield", "dividend_count", "payout_ratio")
+
+# 同数据目录共享写锁: 仓库实时/管道写入与分红因子回填共用同一把锁, 读-改-写
+# 的分区指纹校验与发布在锁内完成。
+_PARTITION_WRITE_LOCKS_GUARD = threading.Lock()
+_PARTITION_WRITE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def partition_write_lock(data_dir: Path | str) -> threading.Lock:
+    key = str(Path(data_dir).resolve())
+    with _PARTITION_WRITE_LOCKS_GUARD:
+        return _PARTITION_WRITE_LOCKS.setdefault(key, threading.Lock())
+
+
+def partition_fingerprint(path: Path | int) -> tuple[int, ...] | None:
+    """分区文件版本指纹 (设备/ino/mtime_ns/size); 不存在返回 None。"""
+    try:
+        st = os.fstat(path) if isinstance(path, int) else path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _dividend_price_expr(df: pl.DataFrame, alias: str) -> pl.Expr | None:
+    """分红因子口径的价格列: 优先不复权 raw_close, 其次 close (均为正才有效)。"""
+    parts: list[pl.Expr] = []
+    for col in ("raw_close", "close"):
+        if col in df.columns:
+            parts.append(
+                pl.when(pl.col(col).cast(pl.Float64, strict=False) > 0)
+                .then(pl.col(col).cast(pl.Float64))
+            )
+    if not parts:
+        return None
+    return pl.coalesce(parts).alias(alias)
+
+
+def _carry_forward_dividend_cols(
+    incoming: pl.DataFrame, existing: pl.DataFrame, stock_dir: Path | None = None,
+) -> pl.DataFrame:
+    """Reprice carried yields from unrounded cash per share, never from a rounded percentage."""
+    if incoming.is_empty() or existing.is_empty():
+        return incoming
+    if "symbol" not in incoming.columns or "symbol" not in existing.columns:
+        return incoming
+    for c in DIVIDEND_FACTOR_COLS:
+        if c in existing.columns and c not in incoming.columns:
+            incoming = incoming.with_columns(pl.lit(None, dtype=existing.schema[c]).alias(c))
+    have = [c for c in DIVIDEND_FACTOR_COLS if c in incoming.columns and c in existing.columns]
+    if not have:
+        return incoming
+    keys = ["symbol", "date"] if "date" in incoming.columns and "date" in existing.columns else ["symbol"]
+    if not all(k in existing.columns for k in keys):
+        keys = ["symbol"]
+    old_price_expr = _dividend_price_expr(existing, "_div_old_price")
+    base = (
+        existing.with_columns(old_price_expr)
+        if old_price_expr is not None
+        else existing.with_columns(pl.lit(None, dtype=pl.Float64).alias("_div_old_price"))
+    )
+    right = base.select([*keys, "_div_old_price", *have]).unique(
+        subset=keys, keep="last"
+    ).rename({c: f"{c}__old" for c in have})
+    new_price_expr = _dividend_price_expr(incoming, "_div_new_price")
+    incoming = (
+        incoming.with_columns(new_price_expr)
+        if new_price_expr is not None
+        else incoming.with_columns(pl.lit(None, dtype=pl.Float64).alias("_div_new_price"))
+    )
+    if (
+        stock_dir is not None and "date" in keys and "dividend_yield" in have
+        and existing["dividend_yield"].null_count() < existing.height
+    ):
+        from app.services.dividend_factors import live_cash_per_share
+
+        day = date.fromisoformat(str(incoming["date"][0])[:10])
+        cash = live_cash_per_share(stock_dir, day)
+        if not cash.is_empty():
+            right = right.join(cash.select("symbol", "_psd_ltm"), on="symbol", how="left")
+    incoming = incoming.join(right, on=keys, how="left")
+    for c in have:
+        cur = pl.col(c)
+        old = pl.col(f"{c}__old")
+        if c == "dividend_yield":
+            price = pl.col("_div_new_price")
+            cash = pl.col("_psd_ltm") if "_psd_ltm" in incoming.columns else pl.lit(None, dtype=pl.Float64)
+            expr = (
+                pl.when(cur.is_not_null()).then(cur)
+                .when((price > 0) & cash.is_not_null()).then((cash / price * 100).round(2))
+                .when(price == pl.col("_div_old_price")).then(old)
+                .otherwise(None).alias(c)
+            )
+        else:
+            expr = pl.coalesce([cur, old]).alias(c)
+        incoming = incoming.with_columns(expr).drop(f"{c}__old")
+    return incoming.drop(["_div_old_price", "_div_new_price", "_psd_ltm"], strict=False)
+
+
+def _attach_dividend_cols(target: pl.DataFrame, source: pl.DataFrame) -> pl.DataFrame:
+    """把已落盘分区的分红因子 3 列按 symbol/date 同步到内存帧, 保持内存磁盘一致。"""
+    if target.is_empty() or source.is_empty():
+        return target
+    keys = ["symbol", "date"] if "date" in target.columns and "date" in source.columns else ["symbol"]
+    if not all(k in target.columns and k in source.columns for k in keys):
+        keys = ["symbol"]
+        if "symbol" not in target.columns or "symbol" not in source.columns:
+            return target
+    have = [c for c in DIVIDEND_FACTOR_COLS if c in source.columns]
+    if not have:
+        return target
+    lookup = source.select([*keys, *have]).unique(subset=keys, keep="last")
+    target = target.drop([c for c in have if c in target.columns])
+    return target.join(lookup, on=keys, how="left")
+
+
 class WriterMixin:
     def append_daily(self, df: pl.DataFrame) -> None:
         """按日分区写入日K数据 (merge-upsert)。"""
@@ -21,12 +140,11 @@ class WriterMixin:
         self._write_daily_partition(df, "kline_daily")
 
     def append_enriched(self, df: pl.DataFrame) -> None:
-        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 14 列存储列。"""
+        """按日分区写入 enriched 数据 (merge-upsert)。磁盘仅写入 18 列存储列。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_daily_enriched")
 
     def append_index_daily(self, df: pl.DataFrame) -> None:
@@ -39,9 +157,8 @@ class WriterMixin:
         """按日分区写入指数 enriched 数据。磁盘仅写入通用基础行情窄表。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_index_enriched")
 
     def append_etf_daily(self, df: pl.DataFrame) -> None:
@@ -54,9 +171,8 @@ class WriterMixin:
         """按日分区写入 ETF enriched 数据。磁盘仅写入基础行情窄表。"""
         if df.is_empty():
             return
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols)
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df)
         self._write_daily_partition(df_storage, "kline_etf_enriched")
 
     def append_daily_asset(self, asset_type: str, df: pl.DataFrame) -> None:
@@ -148,12 +264,8 @@ class WriterMixin:
     @staticmethod
     def _partition_fingerprint(path: Path | int) -> tuple[int, ...] | None:
         """修补按路径检查，合并读取时按已打开的文件描述符检查。"""
-        try:
-            st = os.fstat(path) if isinstance(path, int) else path.stat()
-        except FileNotFoundError:
-            return None
         # 文件身份可区分大小和修改时间均相同的原子替换。
-        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        return partition_fingerprint(path)
 
     def _read_partition_snapshot(self, path: Path) -> tuple[pl.DataFrame, tuple[int, ...] | None]:
         """从同一个已打开的日分区读取版本和内容。文件缺失才视为空分区。"""
@@ -174,7 +286,8 @@ class WriterMixin:
         publication: EnrichedPublication | None,
         *,
         retries: int = 3,
-    ) -> None:
+        merge: bool = True,
+    ) -> pl.DataFrame:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
         指纹校验 + 原子替换 + commit。
 
@@ -186,7 +299,11 @@ class WriterMixin:
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
                 return incoming.sort(["symbol", "date"])
-            return pl.concat([existing, incoming], how="diagonal_relaxed").unique(
+            stock_dir = self.store.data_dir if publication and publication.asset_type == "stock" else None
+            inc = _carry_forward_dividend_cols(incoming, existing, stock_dir)
+            if not merge:
+                return inc
+            return pl.concat([existing, inc], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             ).sort(["symbol", "date"])
 
@@ -197,11 +314,13 @@ class WriterMixin:
                 if self._partition_fingerprint(out) != base_fp:
                     continue  # 基底被并发写入者改过, 出锁重读重算
                 self._write_partition_locked(out, merged, existing, publication)
-            return
+            return merged
         # 乐观重试耗尽 (罕见: 高频并发写同一分区): 退回锁内全量模式保证正确性
         with self._write_lock:
             existing, _ = self._read_partition_snapshot(out)
-            self._write_partition_locked(out, _merge(existing), existing, publication)
+            merged = _merge(existing)
+            self._write_partition_locked(out, merged, existing, publication)
+            return merged
 
     def _write_partition_locked(
         self,
@@ -280,15 +399,21 @@ class WriterMixin:
             return
 
         cache_df = self._with_instrument_metadata(asset_type, df)
+        written = None
+        if persist:
+            written = self.persist_live_enriched_asset(asset_type, df, merge=True)
+        if written is not None and not written.is_empty():
+            cache_df = _attach_dividend_cols(cache_df, written)
+        elif existing_cache is not None and not existing_cache.is_empty():
+            cache_df = _carry_forward_dividend_cols(
+                cache_df, existing_cache, self.store.data_dir if asset_type == "stock" else None,
+            )
         merged_cache = cache_df
         if existing_cache is not None and not existing_cache.is_empty():
             merged_cache = pl.concat([existing_cache, cache_df], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             )
         merged_cache = merged_cache.sort(["symbol"])
-
-        if persist:
-            self.persist_live_enriched_asset(asset_type, df, merge=True)
         self._set_live_enriched_cache(asset_type, dt, merged_cache)
 
     def flush_live_daily(self, df: pl.DataFrame) -> None:
@@ -321,18 +446,34 @@ class WriterMixin:
     def flush_live_enriched(self, df: pl.DataFrame) -> None:
         """覆写当天 kline_daily_enriched 分区 (实时 enriched 落盘, 非merge)。
 
-        内存缓存保留完整指标列供各服务使用，磁盘仅写入 14 列存储列。
+        内存缓存保留完整指标列供各服务使用，磁盘仅写入 18 列存储列。
         """
         self.flush_live_enriched_asset("stock", df)
 
     def flush_live_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, persist: bool = True) -> None:
-        """覆写当天指定资产 enriched 分区 (实时 enriched 落盘, 非merge)。"""
+        """覆写当天指定资产 enriched 分区 (实时 enriched 落盘, 非merge)。
+
+        内存缓存与磁盘落盘保持一致的分红因子列 (落盘时已按新价格重算/置空)。
+        """
         if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
             return
+        dt = df["date"][0]
         cache_df = self._with_instrument_metadata(asset_type, df).sort(["symbol"])
-        if persist:
-            self.persist_live_enriched_asset(asset_type, df, merge=False)
-        self._set_live_enriched_cache(asset_type, df["date"][0], cache_df)
+        written = self.persist_live_enriched_asset(asset_type, df, merge=False) if persist else None
+        if written is not None and not written.is_empty():
+            cache_df = _attach_dividend_cols(cache_df, written)
+        else:
+            existing_cache = (
+                self._enriched_cache if asset_type == "stock" and self._enriched_cache_date == dt
+                else self._etf_enriched_cache if asset_type == "etf" and self._etf_enriched_cache_date == dt
+                else self._index_enriched_cache if asset_type == "index" and self._index_enriched_cache_date == dt
+                else None
+            )
+            if existing_cache is not None and not existing_cache.is_empty():
+                cache_df = _carry_forward_dividend_cols(
+                    cache_df, existing_cache, self.store.data_dir if asset_type == "stock" else None,
+                )
+        self._set_live_enriched_cache(asset_type, dt, cache_df)
 
     def _set_live_enriched_cache(self, asset_type: str, dt, df: pl.DataFrame) -> None:
         if asset_type == "stock":
@@ -345,14 +486,18 @@ class WriterMixin:
             self._index_enriched_cache = df
             self._index_enriched_cache_date = dt
 
-    def persist_live_enriched_asset(self, asset_type: str, df: pl.DataFrame, *, merge: bool) -> None:
-        """发布盘中快照到磁盘，内存可能已有更新的行情，不能回写缓存。"""
-        if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
-            return
+    def persist_live_enriched_asset(
+        self, asset_type: str, df: pl.DataFrame, *, merge: bool,
+    ) -> pl.DataFrame | None:
+        """发布盘中快照到磁盘，内存可能已有更新的行情，不能回写缓存。
 
-        from app.indicators.pipeline import ENRICHED_STORAGE_COLS
-        storage_cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-        df_storage = df.select(storage_cols).sort(["symbol"])
+        返回实际落盘的标准存储帧 (含重算后的分红因子列), 供调用方同步内存。
+        """
+        if df.is_empty() or "date" not in df.columns or asset_type not in {"stock", "etf", "index"}:
+            return None
+
+        from app.indicators.pipeline import _select_storage_cols
+        df_storage = _select_storage_cols(df).sort(["symbol"])
         base = self.store.data_dir / enriched_dirname(asset_type)
         dt = df["date"][0]
         ds = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
@@ -363,11 +508,5 @@ class WriterMixin:
             if asset_type in {"stock", "etf"}
             else None
         )
-        if merge:
-            self._optimistic_upsert_partition(out, df_storage, publication)
-            return
-        # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
-        # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
-        existing, _ = self._read_partition_snapshot(out)
-        with self._write_lock:
-            self._write_partition_locked(out, df_storage, existing, publication)
+        # 覆写也会读取旧的分红指标，同样需要在发布前复核分区版本。
+        return self._optimistic_upsert_partition(out, df_storage, publication, merge=merge)

@@ -14,12 +14,13 @@ AIStrategyGenerator._validate_safety, 白名单追加本契约模块) 拦截已�
 from __future__ import annotations
 
 import ast
-import json
 import logging
+import math
+import pprint
 import re
 import secrets
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -58,7 +59,8 @@ def render_policy_file(meta: dict, compute_src: str) -> str:
         '"""\n'
         "from app.backtest.position_sizing import PositionSizingResult\n"
         "\n"
-        f"META = {json.dumps(meta, ensure_ascii=False, indent=2)}\n"
+        # META 是 Python 字面量，开关和空值也须能通过 literal_eval。
+        f"META = {pprint.pformat(meta, sort_dicts=False)}\n"
         "\n"
     )
     return header + compute_src.rstrip() + "\n"
@@ -132,12 +134,59 @@ def _normalize_meta(meta: dict, *, require_id: bool = True) -> dict:
         raise ValueError("label 不能为空")
     if len(normalized["params"]) > MAX_PARAMS:
         raise ValueError(f"参数最多 {MAX_PARAMS} 个")
+    seen = set()
     for p in normalized["params"]:
-        if not isinstance(p, dict) or not isinstance(p.get("id"), str) or not p["id"]:
+        if not isinstance(p, dict) or not isinstance(p.get("id"), str) or not p["id"].strip():
             raise ValueError("每个参数需要非空 id")
+        if p["id"] in seen:
+            raise ValueError(f"参数标识重复：{p['id']}")
+        seen.add(p["id"])
         if p.get("type", "float") not in ("float", "int", "bool", "select", "date", "string"):
             raise ValueError(f"参数 {p['id']} 类型非法: {p.get('type')!r}")
     return normalized
+
+
+def policy_params(policy: PolicyDefinition, overrides: dict | None) -> dict:
+    """校验、试算和撮合共用一份参数。旧表单保存的数值默认值可能是字符串。"""
+    if overrides is not None and not isinstance(overrides, dict):
+        raise ValueError("仓位策略参数必须是对象")
+    values = dict(overrides or {})
+    if any(type(v) not in (str, int, float, bool) or (type(v) is float and not math.isfinite(v))
+           for v in values.values()):
+        raise ValueError("仓位策略参数只能是有限数值、文本或开关")
+    for param in policy.params:
+        key = param["id"]
+        label = param.get("label") or key
+        kind = param.get("type", "float")
+        value = values.get(key, param.get("default"))
+        if kind in ("int", "float"):
+            try:
+                number = float(value)
+                low = float(param["min"]) if param.get("min") is not None else -math.inf
+                high = float(param["max"]) if param.get("max") is not None else math.inf
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"{label} 需要有效的数值") from exc
+            if isinstance(value, bool) or not math.isfinite(number):
+                raise ValueError(f"{label} 需要有限数值")
+            if kind == "int" and not number.is_integer():
+                raise ValueError(f"{label} 必须是整数")
+            if not low <= number <= high:
+                raise ValueError(f"{label} 超出仓位策略设定的范围")
+            value = int(number) if kind == "int" else number
+        elif kind == "bool" and not isinstance(value, bool):
+            if str(value).lower() not in ("true", "false", "0", "1"):
+                raise ValueError(f"{label} 需要开关值")
+            value = str(value).lower() in ("true", "1")
+        elif kind == "select" and param.get("options"):
+            options = [o.get("value", o.get("label")) if isinstance(o, dict) else o for o in param["options"]]
+            if value not in options:
+                raise ValueError(f"请重新选择{label}")
+        values[key] = value
+    return values
+
+
+def preview_policy(policy: PolicyDefinition, params: dict) -> dict:
+    return smoke_compute(lambda ctx: policy.compute(replace(ctx, params=dict(params))))
 
 
 def _structural_issues(code: str) -> list[str]:
@@ -174,10 +223,13 @@ def validate_policy_code(code: str) -> dict:
         if isinstance(loaded, Exception):
             issues.append(f"加载失败: {loaded}")
         else:
-            smoke = smoke_compute(loaded.compute)
-            if not smoke["ok"]:
-                issues.extend(smoke["issues"])
-                smoke = None
+            try:
+                smoke = preview_policy(loaded, policy_params(loaded, None))
+                if not smoke["ok"]:
+                    issues.extend(smoke["issues"])
+                    smoke = None
+            except ValueError as exc:
+                issues.append(str(exc))
     return {"ok": not issues, "issues": issues, "smoke": smoke}
 
 
@@ -286,6 +338,15 @@ def get_policy(data_dir: Path, policy_id: str) -> PolicyDefinition | None:
     return snap.policies.get(str(policy_id))
 
 
+def resolve_policy(data_dir: Path, policy_id: str | None, overrides: dict | None) -> tuple[PolicyDefinition, dict]:
+    if not policy_id:
+        raise ValueError("请选择自定义仓位策略")
+    policy = get_policy(data_dir, policy_id)
+    if policy is None:
+        raise ValueError(f"仓位策略不存在或不可用：{policy_id}")
+    return policy, policy_params(policy, overrides)
+
+
 def invalidate_cache() -> None:
     with _LOCK:
         _CACHE.clear()
@@ -381,7 +442,7 @@ TEMPLATE_DRAWDOWN = {
         "description": "按组合回撤缩放总预算",
         "params": [
             {"id": "max_drawdown", "label": "最大容忍回撤(%)", "type": "float", "default": 20.0, "min": 5.0, "max": 50.0, "step": 1.0},
-            {"id": "floor_scale", "label": "最低预算比例", "type": "float", "default": 0.3, "min": 0.0, "max": 1.0, "step": 0.05},
+            {"id": "floor_scale", "label": "最低预算比例", "type": "float", "default": 0.3, "min": 0.01, "max": 1.0, "step": 0.01},
         ],
     },
     "code": (
@@ -396,4 +457,23 @@ TEMPLATE_DRAWDOWN = {
     ),
 }
 
-TEMPLATES = (TEMPLATE_BLANK, TEMPLATE_VOL_TARGET, TEMPLATE_DRAWDOWN)
+TEMPLATE_FIXED_BUDGET = {
+    "key": "fixed_budget",
+    "label": "固定预算比例",
+    "description": "只使用本批可买预算的一部分，按等权分配给候选。",
+    "meta": {
+        "id": "",
+        "label": "固定预算比例",
+        "description": "按比例缩减本批买入预算，再等权分配。",
+        "params": [
+            {"id": "budget_pct", "label": "使用预算(%)", "type": "float", "default": 50, "min": 0.01, "max": 100, "step": 0.01},
+        ],
+    },
+    "code": (
+        "def compute(ctx):\n"
+        "    scale = ctx.params['budget_pct'] / 100\n"
+        "    return PositionSizingResult(weights=[1.0] * len(ctx.selected), budget_scale=scale)\n"
+    ),
+}
+
+TEMPLATES = (TEMPLATE_BLANK, TEMPLATE_VOL_TARGET, TEMPLATE_DRAWDOWN, TEMPLATE_FIXED_BUDGET)

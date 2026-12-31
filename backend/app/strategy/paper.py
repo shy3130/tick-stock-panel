@@ -55,6 +55,9 @@ logger = logging.getLogger(__name__)
 PAPER_LOCK = threading.RLock()
 # 只跳过同日重复行情推送的全账户扫描。下单、撮合和收盘仍按当前明细重新核对。
 _ETF_OPEN_CHECKED: dict[tuple[Path, str], str] = {}
+# 轮询只读取待成交的 ETF 即时单，不等待账户台账重放，也不按轮扫描历史订单。
+_ETF_QUOTE_LOCK = threading.Lock()
+_ETF_QUOTE_ORDERS: dict[Path, dict[tuple[str, str], str]] = {}
 
 # 费用默认值 — 与回测 engine.py 一致
 DEFAULT_COMMISSION_PCT = 0.00025   # 双边佣金 万2.5
@@ -309,6 +312,10 @@ def delete_account(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID, *, forc
         root = accounts_base(data_dir) / validate_account_id(account_id)
         if root.exists():
             shutil.rmtree(root)
+        with _ETF_QUOTE_LOCK:
+            pending_etfs = _ETF_QUOTE_ORDERS.get(accounts_base(data_dir), {})
+            for key in [key for key in pending_etfs if key[0] == account_id]:
+                del pending_etfs[key]
         return {"holdings": holdings, "pending_orders": pending}, None
 
 
@@ -367,6 +374,41 @@ def qty_from_amount(amount: float, ref_price: float) -> int:
 
 
 # ── 订单 ────────────────────────────────────────────────
+def _track_etf_order(base: Path, account_id: str, order_id: str, order: dict) -> None:
+    key = account_id, order_id
+    symbol = order.get("symbol")
+    with _ETF_QUOTE_LOCK:
+        if (order.get("status") == "pending" and order.get("order_type") == "market"
+                and order.get("asset_type") == "etf" and isinstance(symbol, str)):
+            _ETF_QUOTE_ORDERS.setdefault(base, {})[key] = symbol
+        else:
+            _ETF_QUOTE_ORDERS.get(base, {}).pop(key, None)
+
+
+def restore_etf_quote_orders(data_dir: Path) -> None:
+    """启动和恢复备份时从订单恢复订阅。逐笔与写入互斥，遍历目录时不持锁。"""
+    base = accounts_base(data_dir)
+    for account in base.glob("*/account.json"):
+        account_id = account.parent.name
+        if not _ACCOUNT_ID_RE.fullmatch(account_id):
+            continue
+        for path in (account.parent / "orders").glob("order_*.json"):
+            with PAPER_LOCK:
+                try:
+                    order = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, RecursionError) as exc:
+                    logger.warning("模拟盘即时单订阅恢复失败 %s: %s", path.name, exc)
+                    continue
+                if isinstance(order, dict):
+                    _track_etf_order(base, account_id, path.stem, order)
+
+
+def pending_etf_symbols(data_dir: Path) -> set[str]:
+    """同一代码在所有账户的最后一张即时单结束后才停止订阅。"""
+    with _ETF_QUOTE_LOCK:
+        return set(_ETF_QUOTE_ORDERS.get(accounts_base(data_dir), {}).values())
+
+
 def load_orders(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[dict]:
     with PAPER_LOCK:
         get_account(data_dir, account_id)
@@ -380,8 +422,10 @@ def load_orders(data_dir: Path, account_id: str = DEFAULT_ACCOUNT_ID) -> list[di
 
 
 def save_order(data_dir: Path, order: dict, account_id: str = DEFAULT_ACCOUNT_ID) -> None:
-    p = _orders_dir(data_dir, account_id) / f"{order['id']}.json"
-    atomic_write_text(p, json.dumps(order, ensure_ascii=False, indent=2))
+    with PAPER_LOCK:
+        p = _orders_dir(data_dir, account_id) / f"{order['id']}.json"
+        atomic_write_text(p, json.dumps(order, ensure_ascii=False, indent=2))
+        _track_etf_order(accounts_base(data_dir), account_id, order["id"], order)
 
 
 def get_order(data_dir: Path, order_id: str, account_id: str = DEFAULT_ACCOUNT_ID) -> dict | None:

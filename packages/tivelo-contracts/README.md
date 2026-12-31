@@ -7,10 +7,9 @@ It is not a backtest implementation or a license to access professional features
 ## License
 
 Tivelo-owned implementation is licensed under [PolyForm Noncommercial 1.0.0](LICENSE).
-Tivelo does not offer commercial licenses. Individuals may use the software
-free of charge for their own research, backtesting and trading decisions with
-their own funds, even if their investments earn a return. See the additional
-personal-use permission in [NOTICE](NOTICE). Data providers' terms still apply.
+Tivelo does not offer commercial licenses. Free use under the additional
+permission in [NOTICE](NOTICE) is limited to personal study and research.
+Data providers' terms still apply.
 
 Material previously provided under [MIT](LICENSE-MIT) retains its original
 copyright and permission notices. See [NOTICE](NOTICE).

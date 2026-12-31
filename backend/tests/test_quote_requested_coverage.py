@@ -109,6 +109,28 @@ def test_etf_omission_neither_overwrites_old_etf_nor_blocks_stock_final(market):
     assert set(stored(repo, "stock")) == {OTHER}
 
 
+def test_etf_reply_keeps_the_asset_from_its_request_when_demand_changes(market):
+    service, provider, repo = market
+    # A catalog-classified ETF can look like a stock after the order or catalog changes.
+    demand = Mock(side_effect=[
+        {"stock": set(), "etf": {WRONG}, "index": set()},
+        {"stock": set(), "etf": set(), "index": set()},
+    ])
+    service._wanted_quotes = demand
+    provider.get_realtime_symbols.return_value = [row(WRONG)]
+
+    assert service._fetch_quotes()
+    demand.assert_called_once_with()
+    provider.get_realtime_symbols.assert_called_once_with([WRONG], asset_type="etf")
+    assert stored(repo, "etf") == {WRONG: (10.0, STAMP)}
+    assert service._symbol_count == 0 and service._fetch_time == 0
+    assert "stock" not in service._quote_stamps
+
+    assert not service._fetch_quotes()
+    assert demand.call_count == 2
+    provider.get_realtime_symbols.assert_called_once()
+
+
 def test_tickflow_batch_ignores_unrequested_rows_and_preserves_partial_stock(market, monkeypatch):
     service, _, repo = market
     save(repo, "stock", [row(STOCK, 300_000, last_price=9.0)])

@@ -15,6 +15,16 @@ import pytest
 from app.services import instrument_sync as isync
 
 
+@pytest.fixture(autouse=True)
+def _relax_coverage_gate(monkeypatch):
+    """这些用例只关心字段补全, 用少量行构造; 完整性门禁在 test_instrument_sync_coverage 覆盖。
+
+    只下调全市场唯一代码下限: 样本 (600000.SH / 000001.SZ / 301999.SZ / 920001.BJ)
+    本身已覆盖三市与深市 00/30 两段, 结构校验照常生效。
+    """
+    monkeypatch.setattr(isync, "_MIN_VALID_ROWS", 0)
+
+
 def _write_existing(data_dir: Path) -> None:
     out = data_dir / "instruments"
     out.mkdir(parents=True, exist_ok=True)
@@ -46,7 +56,8 @@ def _provider_rows() -> list[dict]:
 
 
 def _provide(monkeypatch, rows):
-    monkeypatch.setattr(isync, "_custom_instrument_fetcher", lambda: lambda: rows)
+    """把维表候选源固定成给定行(插件/声明式源路径, 不请求 TickFlow)。"""
+    monkeypatch.setattr(isync, "_fetch_provider_snapshot", lambda _path: rows)
 
 
 def test_share_fields_restored_from_existing_table(tmp_path, monkeypatch) -> None:
@@ -147,11 +158,12 @@ def test_only_paid_metadata_can_supply_todays_price_limits(tmp_path, monkeypatch
 
     from app.tickflow import client
 
-    item = {"symbol": "002172.SZ", "name": "澳洋健康", "ext": {
+    item = {"symbol": "002172.SZ", "name": "澳洋健康", "limit_date": isync.cn_today().isoformat(),
+            "ext": {
         "limit_up": 6.50, "limit_down": 5.32, "float_shares": 765140730.0,
     }}
     markets = {"SH": [{"symbol": "600000.SH"}], "SZ": [item, {"symbol": "300750.SZ"}], "BJ": [{"symbol": "920001.BJ"}]}
-    monkeypatch.setattr(isync, "_custom_instrument_fetcher", lambda: None)
+    monkeypatch.setattr(isync, "_fetch_provider_snapshot", lambda _path: None)
     monkeypatch.setattr(isync, "get_client", lambda: SimpleNamespace(
         exchanges=SimpleNamespace(get_instruments=lambda ex, **kwargs: markets[ex]),
     ))

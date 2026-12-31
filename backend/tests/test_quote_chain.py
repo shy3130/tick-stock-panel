@@ -1,6 +1,6 @@
 """Provider -> per-asset merge -> cache -> list/detail/latest, with no reader fetches."""
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -10,14 +10,84 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import intraday, kline
+from app.api import paper as paper_api
 from app.api import watchlist as watchlist_api
 from app.enriched_generation import get_enriched_generation
 from app.market_time import CN_TZ
 from app.services import preferences, quote_service, watchlist
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
+from app.strategy import paper
 from app.strategy.custom_signals import seed_if_empty
 from app.tickflow.capabilities import CapabilitySet
 from app.tickflow.repository import DataStore, KlineRepository
+
+
+@pytest.mark.parametrize(("in_catalog", "cancel_during_fetch"), [(True, False), (False, False), (False, True)])
+def test_paper_etf_market_order_requests_fresh_quote_without_watchlist(
+    tmp_path, monkeypatch, in_catalog, cancel_during_fetch,
+):
+    symbol = "512010.SH"
+    now = datetime(2026, 12, 18, 10, tzinfo=CN_TZ)
+    monkeypatch.setattr("app.config.settings.data_dir", tmp_path)
+    monkeypatch.setattr(preferences, "load", lambda: {})
+    monkeypatch.setattr(quote_service, "_persist_last_fetch", lambda *_: None)
+    for module in (quote_service, paper):
+        monkeypatch.setattr(module, "cn_now", lambda: now)
+        monkeypatch.setattr(module, "cn_today", now.date)
+
+    repo = KlineRepository(DataStore(tmp_path))
+    if in_catalog:
+        repo.save_etf_instruments(pl.DataFrame({"symbol": [symbol], "name": ["医药ETF"]}))
+    app = FastAPI()
+    app.include_router(paper_api.router)
+    service = quote_service.QuoteService()
+    app.state.repo, app.state.quote_service = repo, service
+    service.set_repo(repo)
+    service.set_app_state(app.state)
+    monkeypatch.setattr(service, "_maybe_send_paper_webhook", lambda *_: None)
+    monkeypatch.setattr(service, "_maybe_send_system_notifications", lambda *_: None)
+
+    def fetch(*, symbols):
+        if symbol not in symbols:
+            return []
+        assert symbols.count(symbol) == 1
+        if cancel_during_fetch and stamp == now:
+            client.delete(f"/api/paper/orders/{order['id']}").raise_for_status()
+        return [dict(symbol=symbol, last_price=1.02, prev_close=1., open=1., high=1.02,
+                     low=1., volume=1000., amount=1020., timestamp=int(stamp.timestamp() * 1000))]
+
+    quotes = SimpleNamespace(get_by_universes=Mock(return_value=[]), get=Mock(side_effect=fetch))
+    monkeypatch.setattr("app.tickflow.client.get_paid_realtime_client", lambda: SimpleNamespace(quotes=quotes))
+    with TestClient(app) as client:
+        client.post("/api/paper/account", json={"initial_cash": 100000, "slippage_bps": 0}).raise_for_status()
+        response = client.post("/api/paper/orders", json={
+            "symbol": symbol, "side": "buy", "qty": 100, "order_type": "market",
+        })
+        order = response.json()["order"]
+        assert order["asset_type"] == "etf" and order["status"] == "pending"
+        quotes.get.assert_not_called()
+        stamp = now - timedelta(seconds=1)
+        snapshot = service._fetch_full_market_quotes()
+        assert symbol in quotes.get.call_args.kwargs["symbols"]
+        assert snapshot[0].is_empty() and snapshot[2]["symbol"].to_list() == [symbol]
+        service._evaluate_monitors(*snapshot)
+        assert client.get("/api/paper/trades").json()["fills"] == []
+
+        now = stamp = now + timedelta(seconds=5)
+        assert service._fetch_quotes()
+        saved = client.get("/api/paper/orders").json()["orders"][0]
+        assert saved["order_type"] == "market"
+        if cancel_during_fetch:
+            assert saved["status"] == "cancelled" and saved["fill_price"] is None
+            assert client.get("/api/paper/trades").json()["fills"] == []
+        else:
+            assert (saved["status"], saved["fill_price"]) == ("filled", 1.02)
+        assert service._etf_symbol_count == 1 and service._symbol_count == 0
+        service._fetch_quotes()
+        assert symbol not in quotes.get.call_args.kwargs["symbols"]
+        assert all("CN_ETF" not in call.kwargs["universes"] for call in quotes.get_by_universes.call_args_list)
+        assert not watchlist.list_symbols()
+        assert not preferences.get_realtime_pull_etf()
 
 
 def test_three_assets_share_publication_and_readers_preserve_other_symbols(tmp_path, monkeypatch):

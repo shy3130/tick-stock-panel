@@ -187,7 +187,7 @@ class MyProvider:
         """全市场实时快照 → list[dict]。失败软返回 [], 不抛异常(不阻断轮询线程)。"""
 
     def get_realtime_symbols(self, symbols: list[str], *, asset_type="stock") -> list[dict] | None:
-        """(可选)补拉全市场快照未覆盖的自选/详情股票或 ETF，字段同 realtime。
+        """(可选)补拉全市场快照未覆盖的自选和详情页标的、模拟盘待成交即时单的 ETF，字段同 realtime。
         未实现时不补拉；失败返回 None，成功无数据返回 []，不得内部静默跨源。"""
 
     def get_realtime_indices(self, symbols: list[str]) -> list[dict] | None:
@@ -208,8 +208,12 @@ class MyProvider:
     def get_instruments(self, asset_type="stock") -> list[dict]:
         """（可选）按 TickFlow Instrument 格式返回完整股票名单。
         单次响应须覆盖 .SH、.SZ、.BJ 三市，深市须含 00 和 30 两段。
-        symbol 使用六位数字和市场后缀，每只股票一行。请求失败或名单不完整时，
-        主程序会重试整份名单两次，仍失败则保留原文件并提示，不切换数据源。"""
+        symbol 使用六位数字和市场后缀，每只股票一行。请求超时、空响应或名单
+        不完整均视为本次尝试失败：显式将本插件指定为维表源时，主程序重试整份
+        名单两次，仍失败则保留原文件并提示，不切换其他数据源；自动选择维表源
+        （未单独设置维表偏好，跟随日K源）时继续尝试下一个候选源，全部候选落空
+        才回退 TickFlow，TickFlow 同样重试后失败保留原表。旧插件未声明
+        instruments 数据集但实际实现了本方法时，跟随日K源也会被采用。"""
 
     def test_dataset(self, dataset: str, symbols=None) -> dict:
         """(强烈建议)设置页"试拉"按钮。
@@ -289,6 +293,9 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 > - `get_intraday_latest(symbols=None, count=3) -> pl.DataFrame` — **可选**,
 >   稳态增量轮专用:尽量单请求返回全市场每只标的最新 `count` 根。未实现时
 >   服务自动降级为仅修复轮,节奏下限抬到 60s(全天批量打不住 6s 节奏)。
+> - 单次调用内部多次分批请求的源可在 provider 上维护 `last_request_count`
+>   属性(本次调用实际发出的请求数),服务状态 `last_requests` 按它上报;未提供
+>   时按 1 次计。
 > - **价格基准契约**:两个方法都必须返回**原始价(不复权)**。本地分钟库以 raw
 >   基准落盘 (`.raw_basis` 标记),读取侧统一做前复权投影;返回已复权价格会与
 >   本地存储混基准,产生静默的错误价格。服务状态面板的 `minute_basis_raw`
@@ -319,9 +326,10 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 
 ### get_realtime 行字段
 
-自选和当前详情的行情需求由同一个 `QuoteService` 合并去重，页面不自行启动行情轮询。
-TickFlow 全市场快照未覆盖的自选/详情标的按码补拉（包括未开启全量 ETF 拉取时的少量 ETF）；
-指数通过既有 `get_realtime_indices` 补充。自定义源未提供某个标的时保留有效旧数据并显示日期/过期状态，
+`QuoteService` 合并自选、详情页和模拟盘待成交的 ETF 即时单，按代码去重。页面不自行启动行情轮询。
+TickFlow 按代码补拉全市场快照未覆盖的标的，无需开启全量 ETF 拉取。自定义源可通过
+`get_realtime_symbols` 补拉股票和 ETF，通过 `get_realtime_indices` 补拉指数。
+模拟盘仅使用下单后的有效实时报价撮合即时单。自定义源未提供某个标的时，页面保留有效旧数据并显示日期和过期状态，
 不把历史日K当实时快照，不为补齐行情静默切换数据源。显式选择的实时源未加载或未声明 `realtime` 时同样不回退。
 
 详情使用 `PUT /api/intraday/subscriptions/{client_id}` 登记 `{ "symbols": ["000985.SH"] }`，

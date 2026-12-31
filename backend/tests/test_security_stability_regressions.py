@@ -144,7 +144,7 @@ def test_depth_boot_check_does_not_overwrite_previous_day_on_weekend_or_premarke
         "ask1_vol": [0],
         "bid1_vol": [50000],
         "status": ["sealed_up"],
-        "fetched_at": [1700000000.0],
+        "fetched_at": [datetime(2026, 11, 27, 15, tzinfo=CN_TZ).timestamp()],
     }).write_parquet(fri_part)
 
     svc = depth_mod.DepthService()
