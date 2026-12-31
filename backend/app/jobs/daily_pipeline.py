@@ -512,6 +512,8 @@ def run_now(
         emit("compute_enriched", 65 + int(23 * cur / tot),
              f"计算指标 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
 
+    # 分红因子回填范围: None=全部分区; 集合=只处理这些交易日分区; 空集=无输入变化跳过
+    dividend_backfill_dates: set[str] | None = None
     if not enriched_exists or backward_extension:
         # 首次 或 往前扩展 → 全量
         emit("compute_enriched", 65, "全量计算 enriched…")
@@ -523,6 +525,9 @@ def run_now(
         logger.info("compute_enriched: full rebuild done, %d days", new_enriched_days)
     elif forward_incremental:
         # 往后新增日期: 增量补新区块 + 受影响个股全日期重算
+        # 无除权事件变化时, 历史分区的 PIT 分红窗口不随新交易日变化, 只需补新日期分区
+        if not affected_symbols:
+            dividend_backfill_dates = set(new_dates)
         symbols_to_recompute = list(set(affected_symbols)) if affected_symbols else []
         emit("compute_enriched", 65,
              f"增量计算 enriched (新日期 + {len(symbols_to_recompute)} 只个股重算)…"
@@ -545,9 +550,38 @@ def run_now(
         emit("compute_enriched", 88, f"enriched 完成,{len(affected_symbols)} 只个股")
     else:
         written_enriched = 0
+        # 无新增行情且无除权事件变化: 分红输入与分区都未变, 跳过全历史扫描
+        dividend_backfill_dates = set()
         logger.info("compute_enriched: skip (no new daily, no adj_factor changes)")
+    # Step 2.0.5: 分红因子补列 (2026-12-02) — 股息率/股利支付率/分红次数
+    # (2026-12-11 起 3 列并入 enriched 标准 schema; 每日按受影响范围回填替代只补
+    # 最新分区, 顺带自愈 enriched 修复/重算路径抹掉的分红值)
+    # 顺序要求 (评审 2026-12-22 P1): 必须先补列落盘, 再刷新视图 / 换 generation /
+    # 失效缓存 —— 反过来视图与版本会停在补列前的状态, 补列的因子对已缓存读端不可见。
+    dividend_updated = 0
+    if dividend_backfill_dates is None or dividend_backfill_dates:
+        try:
+            from app.services.dividend_factors import backfill_dividend_factors
+            _r = backfill_dividend_factors(
+                repo.store.data_dir,
+                dates=dividend_backfill_dates,
+            )
+            dividend_updated = _r["updated"]
+            logger.info("dividend factors: %d/%d 分区补列, %d 跳过, %d 未变化",
+                        _r["updated"], _r["partitions"], _r["skipped"], _r.get("unchanged", 0))
+        except Exception as e:  # noqa: BLE001
+            logger.warning("dividend factors 补列失败(不影响主流程): %s", e)
+    else:
+        logger.info("dividend factors: skip (no new daily, no adj_factor changes)")
+
     _refresh_single_view(repo, "kline_enriched")
     _invalidate("enriched")
+    if dividend_updated:
+        # 补列改了最新分区内容: 除按代缓存随 generation 失效外, 再显式清一次
+        # 运行时快照 (get_enriched_latest 对非空缓存不校验 generation)
+        invalidate_asset = getattr(repo, "invalidate_enriched_asset", None)
+        if callable(invalidate_asset):
+            invalidate_asset("stock")
 
     # Step 2.1: 数据充足性可见化 (#303) — 空库首跑/仅当日实时覆写 1 天的库,
     # 均线/动量/量比等指标暖机不足, 管道各 stage 都"成功"但策略会静默全 0。
