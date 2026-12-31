@@ -164,6 +164,10 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
         assets = {asset for asset, _ in handled}
         handled_days = {asset: {date.fromisoformat(day) for a, day in handled if a == asset}
                         for asset in assets}
+        # 健康度表里可能根本没有对应条目 (覆盖度/瘦分区修补时自检本来是 clean, 没有待办条目):
+        # 那时 entries 为空, 指标重算会被整段跳过, 后面 min() 还会抛空序列错。
+        entry_days = {asset: sorted({date.fromisoformat(e["day"]) for e in entries
+                                     if e["asset_type"] == asset}) for asset in assets}
         scopes = {}
         for entry in entries:
             if entry["asset_type"] not in assets or not entry.get("needs_enriched", True):
@@ -186,9 +190,20 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             daily_health.mark_enriched_ready(root, asset, start=start, symbols=selected,
                                              days=handled_days[asset])
 
-        _refresh_repair_dependents(repo, entries, assets, emit)
-        for asset in assets:
-            day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
+        for asset in sorted(assets):
+            if entry_days[asset]:
+                continue            # 有健康度条目 → 上面的分组重算已经覆盖
+            start = min(handled_days[asset])
+            emit("compute_enriched", 60, f"重算{daily_health.ASSET_LABELS[asset]} {start} 起的受影响指标")
+            recompute_daily_symbols(repo, asset, start=start, symbols=None,
+                                    on_batch_done=lambda cur, total: emit("compute_enriched", 60 + int(30 * cur / total),
+                                        f"受影响股票指标 {cur}/{total}", stage_pct=int(100 * cur / total)))
+            daily_health.mark_enriched_ready(root, asset, start=start, symbols=None,
+                                             days=handled_days[asset])
+
+        _refresh_repair_dependents(repo, entries, assets, emit, handled_days)
+        for asset in sorted(assets):
+            day = min(entry_days[asset] or sorted(handled_days[asset]))
             daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
         return {
             "repaired_partitions": len(targets),
@@ -199,7 +214,8 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit) -> None:
+def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit,
+                               handled_days: dict | None = None) -> None:
     from app.services import strategy_cache
     from app.services.screener import ScreenerService
 
@@ -214,7 +230,11 @@ def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit
         repo.invalidate_enriched_asset("etf")
         ScreenerService.clear_history_cache()
     if "stock" in assets:
-        _refresh_market_statistics(repo, min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"), emit)
+        days = [date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"]
+        if not days and handled_days:
+            days = sorted(handled_days.get("stock") or ())
+        if days:
+            _refresh_market_statistics(repo, min(days), emit)
 
 
 def _refresh_market_statistics(repo, start: date, emit) -> None:
