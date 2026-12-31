@@ -661,3 +661,63 @@ def test_missing_or_invalid_mapped_time_cannot_use_the_receipt_clock(tmp_path, b
     service._seal_locked(books, ["600000.SH"], [], _cn_today(), persist=True)
     assert not service.is_sealed_ready(_cn_today())
     assert not (tmp_path / "depth5").exists()
+
+
+def test_depth5_negative_volume_keeps_its_level_and_other_side(tmp_path):
+    payload = [{
+        "code": "600000.SH", "asks": [[10.0, "-1"], [10.01, 0]], "bids": [[9.99, 2.5], [9.98, -3]],
+    }, {
+        "code": "000001.SZ", "asks": [[11, 0]], "bids": [[10.99, -1]],
+    }]
+    provider = _provider({"code": "symbol", "asks": "asks", "bids": "bids"}, payload)
+    books = provider.get_depth_batch(["600000.SH", "000001.SZ"])
+    assert books["600000.SH"]["asks"] == [[10.0, None], [10.01, 0.0]]
+    assert books["600000.SH"]["ask_volumes"] == [None, 0.0]
+    assert books["600000.SH"]["bid_volumes"] == [2.5, None]
+    assert books["000001.SZ"]["bid_volumes"] == [None]
+    assert provider.test_dataset("depth5")["preview"][0]["asks"] == [[10.0, None], [10.01, 0.0]]
+
+    service = _service(tmp_path)
+    service._seal_locked(books, list(books), [], _cn_today(), persist=True)
+    rows = _persisted(tmp_path)
+    assert rows["600000.SH"]["sealed_up"] is None
+    assert rows["600000.SH"]["ask1_vol"] is None
+    assert rows["000001.SZ"]["sealed_up"] is True
+    assert rows["000001.SZ"]["bid1_vol"] is None
+
+
+@pytest.mark.parametrize("bad", [-1, "-1.5", float("nan"), float("inf"), False, "bad"])
+def test_plugin_invalid_volume_cannot_confirm_or_reject_a_seal(tmp_path, bad):
+    service = _service(tmp_path)
+    books = {
+        "UP": {"ask_volumes": [bad, 0], "bid_volumes": ["12.5"]},
+        "DOWN": {"ask_volumes": [0], "bid_volumes": [bad, 0]},
+    }
+    day = _cn_today()
+    service._seal_locked(books, ["UP"], ["DOWN"], day, persist=True)
+    for reader in (service, _service(tmp_path)):
+        up = reader.get_sealed_map(day, False)["UP"]
+        down = reader.get_sealed_map(day, True)["DOWN"]
+        assert up["sealed"] is None and up["vol"] == 12.5
+        assert down["sealed"] is None and down["vol"] == 0.0
+    rows = _persisted(tmp_path)
+    assert rows["UP"]["ask1_vol"] is rows["DOWN"]["bid1_vol"] is None
+
+
+def test_old_negative_volume_is_unknown_in_history_and_after_restart(tmp_path):
+    day = _cn_today()
+    path = tmp_path / "depth5" / f"date={day}" / "part.parquet"
+    path.parent.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["UP", "DOWN"], "sealed_up": [False, None], "sealed_down": [None, True],
+        "ask1_vol": [-1.0, -2.0], "bid1_vol": [12.5, 0.0],
+        "fetched_at": [datetime.now(CN_TZ).timestamp()] * 2,
+    }).write_parquet(path)
+    service = _service(tmp_path)
+    for restore in (False, True):
+        if restore:
+            service._restore_from_parquet(day)
+        up = service.get_sealed_map(day, False)["UP"]
+        down = service.get_sealed_map(day, True)["DOWN"]
+        assert up["sealed"] is None and up["vol"] == 12.5
+        assert down["sealed"] is True and down["vol"] is None

@@ -33,6 +33,7 @@ from pathlib import Path
 import polars as pl
 
 from app.data_providers.capability_set import Cap, capability_hint
+from app.data_providers.depth_normalizer import depth_volume
 from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
@@ -75,16 +76,6 @@ def _book_time(book: dict, day: date, received: float) -> float | None:
         return None
 
 
-def _optional_volume(value: object) -> float | None:
-    """挂单量: 缺失返回 None, 数值原样保留 (含小数), 不把缺失写成 0。"""
-    if value is None or value == "":
-        return None
-    try:
-        return float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-
-
 @lru_cache(maxsize=2)
 def _read_checked_partition(path: Path, day: date, version: tuple[int, ...]) -> dict[str, dict]:
     """Reuse one read for both directions and readiness, invalidating on file replacement."""
@@ -94,11 +85,13 @@ def _read_checked_partition(path: Path, day: date, version: tuple[int, ...]) -> 
         fetched = row.get("fetched_at")
         if not sym or not _on_trade_date(fetched, day):
             continue
+        ask1 = depth_volume(row.get("ask1_vol"))
+        bid1 = depth_volume(row.get("bid1_vol"))
         cache[sym] = {
-            "sealed_up": row.get("sealed_up"),
-            "sealed_down": row.get("sealed_down"),
-            "ask1_vol": row.get("ask1_vol"),
-            "bid1_vol": row.get("bid1_vol"),
+            "sealed_up": row.get("sealed_up") if ask1 is not None else None,
+            "sealed_down": row.get("sealed_down") if bid1 is not None else None,
+            "ask1_vol": ask1,
+            "bid1_vol": bid1,
             "status": row.get("status"),
             "fetched_ts": fetched,
         }
@@ -340,8 +333,8 @@ class DepthService:
                 continue
             ask_vols = d.get("ask_volumes") or []
             bid_vols = d.get("bid_volumes") or []
-            ask1 = ask_vols[0] if ask_vols else None
-            bid1 = bid_vols[0] if bid_vols else None
+            ask1 = depth_volume(ask_vols[0]) if ask_vols else None
+            bid1 = depth_volume(bid_vols[0]) if bid_vols else None
             entry = {
                 # 涨停真封: 涨停价上卖一(主动卖压)为 0
                 "sealed_up": (ask1 == 0) if sym in up_set and ask1 is not None else None,
@@ -457,8 +450,8 @@ class DepthService:
                 "sealed_down": e.get("sealed_down"),
                 # 缺失量保持 null (与真实 0 区分), 小数挂单量按原值保留:
                 # int(x or 0) 会把「没取到」写成 0、把 125.5 截成 125。
-                "ask1_vol": _optional_volume(e.get("ask1_vol")),
-                "bid1_vol": _optional_volume(e.get("bid1_vol")),
+                "ask1_vol": depth_volume(e.get("ask1_vol")),
+                "bid1_vol": depth_volume(e.get("bid1_vol")),
                 "status": e.get("status"),
                 "fetched_at": e.get("fetched_ts"),
             })

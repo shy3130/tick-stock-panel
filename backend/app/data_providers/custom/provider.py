@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -22,6 +21,7 @@ from app.data_providers.custom.mapper import (
     apply_transforms,
     map_rows,
 )
+from app.data_providers.depth_normalizer import depth_number, depth_volume
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
 from app.data_providers.rate_limits import chunked, depth_retry_budget, sleep_between_batches
 from app.market_time import cn_now
@@ -989,39 +989,18 @@ def _depth_column(key: str, rows: list[dict]) -> list[Any]:
     if key == "datetime":
         return [_depth_datetime(r.get("datetime")) for r in rows]
     if key == "timestamp":
-        return [_depth_number(r.get("timestamp")) for r in rows]
+        return [depth_number(r.get("timestamp")) for r in rows]
     if key in ("asks", "bids"):
         return [_normalize_depth_levels(r.get(key)) for r in rows]
-    return [_depth_numbers(r.get(key)) for r in rows]
+    parse = depth_volume if key in ("ask_volumes", "bid_volumes") else depth_number
+    return [_depth_numbers(r.get(key), parse) for r in rows]
 
 
-def _depth_number(value: Any) -> float | None:
-    """挂单价格/量: 缺失或非法返回 None, 数值原样保留 (含小数)。
-
-    缺失量不得写成 0, 真实 0 保持 0.0; 空串、NaN/inf、非数值一律按未知处理。
-    """
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        number = float(value)
-    else:
-        text = str(value).strip()
-        if not text:
-            return None
-        try:
-            number = float(text)
-        except ValueError:
-            return None
-    return number if math.isfinite(number) else None
-
-
-def _depth_numbers(value: Any) -> list[float | None] | None:
+def _depth_numbers(value: Any, parse: Callable[[Any], float | None]) -> list[float | None] | None:
     """并列数值列 (ask_prices/ask_volumes): 缺失保持 None, 不塞 0 不截断。"""
-    if value is None or isinstance(value, (str, bytes)):
-        return None
     if not isinstance(value, (list, tuple)):
         return None
-    return [_depth_number(item) for item in value]
+    return [parse(item) for item in value]
 
 
 def _depth_symbol(value: Any) -> str | None:
@@ -1057,8 +1036,8 @@ def _normalize_depth_levels(value: Any) -> list[list[float | None]]:
             # 整档缺失 (如 null): 保留占位, 不能让后续档位往前挤
             levels.append([None, None])
             continue
-        price = _depth_number(item[0]) if len(item) > 0 else None
-        volume = _depth_number(item[1]) if len(item) > 1 else None
+        price = depth_number(item[0]) if len(item) > 0 else None
+        volume = depth_volume(item[1]) if len(item) > 1 else None
         levels.append([price, volume])
     return levels
 
