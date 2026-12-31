@@ -320,12 +320,19 @@ _DATASET_CAP_MAP: tuple[tuple[str, Cap], ...] = (
     ("full_minute", Cap.INTRADAY_UNIVERSE),
 )
 
+# 竞价能力只由当前可用的第三方源提供，与能力矩阵同口径。
+_AUCTION_CAPS = {
+    "auction_process": Cap.AUCTION_PROCESS,
+    "auction_match": Cap.AUCTION_MATCH,
+}
+
 
 def _augment_custom_sources(capset: CapabilitySet) -> None:
     """根据用户配置的数据源, 补充对应能力 (不覆盖 TickFlow 已有的)。"""
     try:
-        from app.services import preferences
         from app.data_providers import custom as custom_sources
+        from app.data_providers.capabilities import resolve_capability_sources
+        from app.services import preferences
 
         daily_provider = preferences.get_daily_data_provider()
         adj_provider = preferences.get_adj_factor_provider()
@@ -345,6 +352,10 @@ def _augment_custom_sources(capset: CapabilitySet) -> None:
                     "custom source '%s' provides dataset '%s': granted %s",
                     provider, dataset, cap.value,
                 )
+        for route in resolve_capability_sources():
+            cap = _AUCTION_CAPS.get(route["id"])
+            if cap is not None and route["usable"]:
+                capset.grant(cap)
     except Exception as e:  # noqa: BLE001
         logger.debug("custom source augment skipped: %s", e)
 

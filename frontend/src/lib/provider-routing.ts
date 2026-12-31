@@ -12,6 +12,8 @@ export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   depth5_data_provider: 'tickflow',
   realtime_data_provider: 'tickflow',
   financial_data_provider: 'tickflow',
+  auction_process_data_provider: 'tickflow',
+  auction_match_data_provider: 'tickflow',
 }
 
 /**

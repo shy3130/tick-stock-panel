@@ -651,6 +651,19 @@ def get_financial_provider() -> str:
     return _validated_provider(provider, "financial_data_provider")
 
 
+def get_auction_process_provider() -> str:
+    """竞价过程数据集的生效源。TickFlow 不提供竞价, 未路由插件时回退 tickflow
+    (API 层据此返回 503 明示无源, 不静默空数据)。"""
+    provider = str(load().get("auction_process_data_provider", "tickflow") or "tickflow").lower()
+    return _validated_provider(provider, "auction_process_data_provider")
+
+
+def get_auction_match_provider() -> str:
+    """竞价撮合终态数据集的生效源 (语义同 get_auction_process_provider)。"""
+    provider = str(load().get("auction_match_data_provider", "tickflow") or "tickflow").lower()
+    return _validated_provider(provider, "auction_match_data_provider")
+
+
 def explicit_instruments_data_provider() -> str:
     """用户是否单独指定了维表数据源; 未指定返回空串(沿用日K源)。"""
     raw = load().get("instruments_data_provider")

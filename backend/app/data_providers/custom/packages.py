@@ -33,6 +33,7 @@ DATASETS = {
     "daily", "adj_factor", "minute", "full_minute", "realtime", "depth5", "financial",
     # instruments: 个股维表 (与声明式源白名单/能力注册表保持一致)
     "instruments",
+    "auction_process", "auction_match",
 }
 # Once per process: never activate a staged update during a settings reload.
 _started: set[str] = set()
@@ -212,7 +213,8 @@ def build_provider(doc: dict):
     try:
         if provider.name != doc["name"] or set(provider.config.datasets) != set(doc["datasets"]):
             raise ValueError("Provider 名称/能力声明与清单不一致")
-        required = {"daily": "get_daily", "adj_factor": "get_adj_factors", "minute": "get_minute", "realtime": "get_realtime", "depth5": "get_depth_batch", "financial": "get_financials", "instruments": "get_instruments"}
+        required = {"daily": "get_daily", "adj_factor": "get_adj_factors", "minute": "get_minute", "realtime": "get_realtime", "depth5": "get_depth_batch", "financial": "get_financials", "instruments": "get_instruments",
+                    "auction_process": "get_auction_process", "auction_match": "get_auction_match"}
         for dataset in doc["datasets"]:
             methods = ("get_intraday_batch", "get_minute") if dataset == "full_minute" else (required[dataset],)
             if not any(callable(getattr(provider, method, None)) for method in methods):
