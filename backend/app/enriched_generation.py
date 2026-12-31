@@ -292,6 +292,15 @@ def enriched_publication_incomplete(
     )
 
 
+@contextmanager
+def enriched_partition_guard(data_dir: Path, asset_type: str) -> Iterator[None]:
+    """Serialize a conditional partition replacement with active publishers."""
+    with _exclusive_generation_lock(data_dir, asset_type):
+        if enriched_publication_incomplete(data_dir, asset_type):
+            raise EnrichedGenerationUnavailableError("another enriched publication is active")
+        yield
+
+
 def bump_enriched_generation(data_dir: Path, asset_type: str = "stock") -> str:
     path = _marker_path(data_dir, asset_type)
     with _exclusive_generation_lock(data_dir, asset_type):

@@ -32,6 +32,9 @@ def _sample(release, day):
     return {
         "daily": {**bar, "date": day},
         "adj_factor": dict(symbol=SYMBOL, trade_date=day, ex_factor=1 + release / 8),
+        "instruments": dict(
+            symbol=SYMBOL, name="示例股票", exchange="SH", region="CN", type="stock",
+        ),
         "realtime": {**quote, "last_price": price, "prev_close": price - 1},
         "minute": minute,
         "full_minute": minute,
@@ -130,6 +133,7 @@ def _verify(client, release, day):
         provider.get_adj_factors([SYMBOL], start, end)["ex_factor"].item()
         == samples["adj_factor"]["ex_factor"]
     )
+    assert provider.get_instruments("stock") == [samples["instruments"]]
     assert provider.get_minute([SYMBOL], start, end)["close"].item() == samples["minute"]["close"]
     assert provider.get_intraday_batch([SYMBOL])["close"].item() == samples["full_minute"]["close"]
     assert provider.get_realtime()[0]["last_price"] == samples["realtime"]["last_price"]

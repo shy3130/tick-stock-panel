@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="180" height="40" viewBox="0 0 180 40" role="img" aria-label="x6.ai">
+  <style>
+    text { fill: #16181d; }
+    @media (prefers-color-scheme: dark) { text { fill: #f0f3f6; } }
+  </style>
+  <!-- Original site icon from https://x6.ai/_next/image?url=%2Fx6-logo.png&w=64&q=75 -->
+  <image x="31" y="2" width="36" height="36" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAMAAACdt4HsAAAARVBMVEUCE/p2fvsXJPrk5vv4+PsABvpMaXH8+/v///wGFfuTmfvKzftcZPtBSvqvtPsDE/wpM/oCE/wEEvwCFPsDE/sEE/wDFf/FscbWAAAAFnRSTlP+/v7+/v4A/v79/v7+/v66/oc3dOMxiU320gAAAAlwSFlzAAALEwAACxMBAJqcGAAAAtdJREFUeJzNV9u26yoI9YIRGnNt6/9/6h6IJnafmrTNedg8rJWiTBEnKKoTWZfpQaRORCYQPaZlzYYq/X1OFGNUH0uMkaZ1B7hTpPPla0+IKNK9ACzxK+sNJC4CcI8/mAvCnQHWX5YvEGunuin+DhCnTq2kfgdQtKrldwfYhUVd2EHag3p8wZ83AI/fAyAIdBFgy4//R2iX9/rtqwHgdnmv374aDuhNBlcvEjZt/grv7Z1GjywerXG1uijlC2FouOBuCCI47vYDeFZ5a0IefvXvRUYEzwJ4k0nkZpt1w5CHQtOenCmzt2nUJw1gkDFA3V5fJX9F0M480YlPgFqQ2LWmuWKEsLnQUwqg2I+CVAWniXCrwuACZjCV1An1VMY9DDOImaXkCWBvPqC+kbBxGCRsHmbZGNqBlDuDICfr7oLDDD5pwNpe7xxrIoTaHFBvh5uIavU5gt5dALxlKuTf4PF2GgZXjiKdW45q4nP6f8IFln1RMINQIbmfQ3HAZhFyQyKA9wgmMwBGrUcJBp+rOhYqZMgAgP3MhWQuzD52gfYYCAAz0HEpcyUjxiMAqk4he4C5BPDeTilNW0pCAaj2bCxHB605sJ8Lb5BjlwD6bVhIhXCQFCYfIYK26DNAnk1qhjMPXOENahf+G4OSlnR2AMBVkafnUzCO70E3pBBsJbNdkUDWcDcsPBiUcxQKkxqFmVINF66lkqhoLEz0/Tj2ws86qM2qXJYwUsxyLoh3+2grh6CiKsfhNRt9i8j0EsBdPSJXga0eIDTtdb66/qrdTltO5OQBIvbNAAa5OpFr7yuC0T3IDWvHoFp5ROUW13IA1YhyaubRMBh3UJVd+/lAZfDwSUTvHzgvo+pfFLpq/rj61J2uPraXq8/99WrD0V1tebrnlS1w08VtH11p+7rUeH4Nwb1rbjxL6/s5RkqLqvX9ovnOi6Tm+1l171335Pb/Ywce0yLmXfcHiSosecY++ZAAAAAASUVORK5CYII="/>
+  <text x="76" y="31" font-family="Inter, 'Helvetica Neue', Arial, sans-serif" font-size="32" font-weight="700" letter-spacing="-.8">x6.ai</text>
+</svg>

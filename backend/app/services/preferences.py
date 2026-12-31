@@ -651,6 +651,26 @@ def get_financial_provider() -> str:
     return _validated_provider(provider, "financial_data_provider")
 
 
+def explicit_instruments_data_provider() -> str:
+    """用户是否单独指定了维表数据源; 未指定返回空串(沿用日K源)。"""
+    raw = load().get("instruments_data_provider")
+    return str(raw).lower() if raw else ""
+
+
+def configured_instruments_data_provider() -> str:
+    """标的维表数据源。
+
+    显式设置优先; 未设置时沿用旧行为「跟随日K源」—— 存量部署里日K走自定义源
+    时维表也跟着走, 升级后不会突然退回 TickFlow。日K为 TickFlow 而另有维表源时,
+    在设置页把本项单独指过去即可 (两个偏好互相独立)。
+    """
+    return explicit_instruments_data_provider() or configured_daily_data_provider()
+
+
+def get_instruments_data_provider() -> str:
+    return _validated_provider(configured_instruments_data_provider(), "instruments_data_provider")
+
+
 # ===== 盘后管道拉取内容开关 (A股 / ETF / 指数 独立控制) =====
 
 def get_pipeline_pull_a_share() -> bool:

@@ -51,10 +51,12 @@ def requests_by_market(monkeypatch):
         return [{"symbol": symbol, "name": "新名称"} for symbol in SYMBOLS[ex]]
 
     client = SimpleNamespace(exchanges=SimpleNamespace(get_instruments=fetch))
-    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: "tickflow")
     monkeypatch.setattr(instrument_sync, "get_client", lambda: client)
     monkeypatch.setattr(instrument_sync.tf_client, "current_mode", lambda: "none")
     monkeypatch.setattr(instrument_sync, "sleep", Mock())
+    # 迷你市场样本(三市共 4 只): 只下调「全市场唯一代码下限」, 主线结构校验照常生效。
+    monkeypatch.setattr(instrument_sync, "_MIN_VALID_ROWS", 0)
     return replies, calls
 
 
@@ -155,7 +157,7 @@ def test_free_sdk_does_not_multiply_retries(tmp_path, monkeypatch):
     client = instrument_sync.tf_client
     monkeypatch.setattr(client, "_single_attempt_client", None)
     monkeypatch.setattr(client.secrets_store, "get_tickflow_key", lambda: None)
-    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "tickflow")
+    monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: "tickflow")
     monkeypatch.setattr(instrument_sync, "sleep", Mock())
     send = Mock(return_value=httpx.Response(503, json={}))
     monkeypatch.setattr(httpx.Client, "request", send)
@@ -165,39 +167,58 @@ def test_free_sdk_does_not_multiply_retries(tmp_path, monkeypatch):
     assert send.call_count == 9  # 三市各三次，含首次
 
 
+def _patch_custom_instrument_source(monkeypatch, name: str, provider) -> None:
+    """把维表候选源固定成单个自定义源: 声明了 instruments 且可用。"""
+    monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: name)
+    monkeypatch.setattr(preferences, "explicit_instruments_data_provider", lambda: name)
+    monkeypatch.setattr(custom, "is_custom_provider", lambda requested: requested == name)
+    monkeypatch.setattr(custom, "list_plugins", lambda: [
+        {"name": name, "datasets": ["instruments"], "available": True},
+    ])
+    monkeypatch.setattr(custom, "list_sources", lambda: [])
+    monkeypatch.setattr(custom, "get_provider", lambda requested: provider)
+
+
 def test_custom_source_without_instrument_api_uses_tickflow(tmp_path, monkeypatch, requests_by_market):
     _, calls = requests_by_market
-    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "customsrc")
+    monkeypatch.setattr(preferences, "get_instruments_data_provider", lambda: "customsrc")
+    monkeypatch.setattr(preferences, "explicit_instruments_data_provider", lambda: "customsrc")
     monkeypatch.setattr(custom, "is_custom_provider", lambda name: True)
     monkeypatch.setattr(custom, "get_provider", lambda name: object())
+    # 候选源列表只收「声明了 instruments 数据集」的源; 该源未声明 → 直接回退 TickFlow
+    monkeypatch.setattr(custom, "list_plugins", lambda: [])
+    monkeypatch.setattr(custom, "list_sources", lambda: [])
 
     assert instrument_sync.sync_instruments(tmp_path) == len(ALL_SYMBOLS)
     assert calls == {"SH": 1, "SZ": 1, "BJ": 1}
 
 
 @pytest.mark.parametrize("recovers", [True, False])
-def test_custom_source_retries_whole_snapshot_without_switching_sources(
+def test_custom_source_retries_whole_snapshot_without_mixing_rounds(
     tmp_path, monkeypatch, requests_by_market, recovers,
 ):
+    """自定义源: 快照不完整就整份重试(不拼凑不同轮次的行), 恢复则写完, 否则抛错。"""
     _, calls = requests_by_market
     target = _seed(tmp_path)
     before = target.read_bytes()
     rows = [{"symbol": symbol} for symbol in ALL_SYMBOLS]
+    incomplete = rows[:2]  # 只有沪市 + 深市 00 段: 缺 30 段与北交所 → 整份作废
     provider = Mock()
-    provider.get_instruments.side_effect = [TimeoutError(), rows[:2], rows if recovers else rows[1:]]
-    monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "customsrc")
-    monkeypatch.setattr(custom, "is_custom_provider", lambda name: True)
-    monkeypatch.setattr(custom, "get_provider", lambda name: provider)
+    provider.get_instruments.side_effect = (
+        [incomplete, rows] if recovers else [incomplete, incomplete, incomplete]
+    )
+    _patch_custom_instrument_source(monkeypatch, "customsrc", provider)
 
     if recovers:
         assert instrument_sync.sync_instruments(tmp_path) == len(ALL_SYMBOLS)
         assert pl.read_parquet(target)["symbol"].to_list() == ALL_SYMBOLS
     else:
-        with pytest.raises(instrument_sync.InstrumentSyncError, match="SH"):
+        with pytest.raises(instrument_sync.InstrumentSyncError, match="重试") as failure:
             instrument_sync.sync_instruments(tmp_path)
+        assert failure.value.can_reuse is True
         assert target.read_bytes() == before
-    assert provider.get_instruments.call_count == 3
-    assert not calls
+    assert provider.get_instruments.call_count == (2 if recovers else 3)
+    assert not calls  # 自定义源可用时绝不请求 TickFlow
 
 
 def test_premarket_job_reports_failure_without_refreshing_caches(

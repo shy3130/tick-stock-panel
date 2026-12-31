@@ -36,11 +36,13 @@ from typing import TYPE_CHECKING
 
 import polars as pl
 
+from app.etf_rules import is_etf_symbol
 from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, FeishuCardContext
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.strategy import auction, paper
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
 
@@ -529,6 +531,8 @@ class QuoteService:
         self._repo = repo
         self._etf_history_cache = None
         self._index_history_cache = None
+        if getattr(repo, "store", None):
+            paper.restore_etf_quote_orders(repo.store.data_dir)
 
     def set_app_state(self, app_state) -> None:
         """注入 FastAPI app.state, 用于获取 strategy_monitor 等单例。"""
@@ -744,11 +748,17 @@ class QuoteService:
         result: dict[str, set[str]] = {"stock": set(), "etf": set(), "index": set()}
         if not self._repo or not getattr(self._repo, "store", None):
             return result
-        wanted = self._quote_demand.symbols(self._repo.store.data_dir)
+        data_dir = self._repo.store.data_dir
+        wanted = self._quote_demand.symbols(data_dir)
         indices = self._repo.get_index_symbol_set()
         etf = self._repo.get_etf_instruments()
         etfs = set(etf["symbol"].to_list()) if not etf.is_empty() and "symbol" in etf.columns else set()
-        for symbol in wanted:
+        # 沿用下单 API 的代码识别规则，覆盖标的表尚未同步的新 ETF。
+        result["etf"] = {
+            s for s in paper.pending_etf_symbols(data_dir)
+            if s in etfs or (s not in indices and is_etf_symbol(s))
+        }
+        for symbol in wanted - result["etf"]:
             asset = "etf" if symbol in etfs else "index" if symbol in indices else "stock"
             result[asset].add(symbol)
         return result
@@ -883,8 +893,9 @@ class QuoteService:
                 return False
             from app.services import preferences
 
-            demand = tuple((a, tuple(sorted(s))) for a, s in self._wanted_quotes().items())
-            key = (final, final_boundary_ms, preferences.data_source_stamp(), demand)
+            demand = self._wanted_quotes()
+            demand_key = tuple((asset, tuple(sorted(symbols))) for asset, symbols in demand.items())
+            key = (final, final_boundary_ms, preferences.data_source_stamp(), demand_key)
             completed = getattr(self, "_last_quote_completed", 0.)
             if (getattr(self, "_last_quote_key", None) == key
                     and time.perf_counter() - completed < min(2., self._interval)):
@@ -893,7 +904,7 @@ class QuoteService:
             if final:
                 self._last_final_confirmed = None
                 logger.info("最终行情同步开始")
-            snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms)
+            snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms, demand=demand)
             if self._thread is None and not self._running:
                 self._flush_pending_to_disk(force=True)
             updated = self._fetched_at > before
@@ -908,7 +919,7 @@ class QuoteService:
         return updated
 
     def _fetch_full_market_quotes(
-        self, final_boundary_ms: int | None = None
+        self, final_boundary_ms: int | None = None, *, demand: dict[str, set[str]] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """拉取全市场行情 → 写 daily + 计算 enriched + 更新缓存。
 
@@ -922,7 +933,8 @@ class QuoteService:
             # 切换源后累计量可能有延迟或口径差异，首轮只建立基线。
             self._prev_stock_volume = None
             self._prev_volume_provider = provider_name
-        demand = self._wanted_quotes()
+        if demand is None:
+            demand = self._wanted_quotes()
         if provider_name != "tickflow":
             from app.data_providers import custom as custom_sources
             if custom_sources.provider_has_dataset(provider_name, "realtime"):
@@ -982,6 +994,7 @@ class QuoteService:
                     now_ts=now_ts,
                     replace_index_cache=replace_index_cache,
                     final_boundary_ms=final_boundary_ms,
+                    **({"requested_etfs": demand["etf"]} if demand["etf"] else {}),
                     **({"partial_assets": partial_assets} if partial_assets else {}),
                 )
             logger.warning("所选实时数据源不可用或未声明 realtime，保留已有行情")
@@ -1026,8 +1039,7 @@ class QuoteService:
                 except Exception as exc:  # noqa: BLE001 -- preserve targeted demand on universe failure
                     logger.warning("全市场行情获取失败，本轮尝试已订阅标的: %s", exc)
                 logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
-            # Demand supplements the existing universes; a watchlist/detail must not
-            # require enabling a full-market ETF pull, nor issue duplicate stock pulls.
+            # 自选、详情页和模拟盘共用按码补拉，只请求全市场快照缺少的标的。
             from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
             base_indices = core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols
             _core_syms = sorted(base_indices | demand["index"])
@@ -1116,6 +1128,7 @@ class QuoteService:
             return None
         return self._process_full_market_records(
             records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms,
+            **({"requested_etfs": demand["etf"]} if demand["etf"] else {}),
             **({"partial_assets": partial_assets} if partial_assets else {}),
             **({"replace_index_cache": False} if not replace_index_cache else {}),
         )
@@ -1129,6 +1142,7 @@ class QuoteService:
         replace_index_cache: bool = True,
         final_boundary_ms: int | None = None,
         partial_assets: set[str] | None = None,
+        requested_etfs: set[str] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """把全市场 records 更新到内存，定时发布日 K 和 enriched。
 
@@ -1148,6 +1162,10 @@ class QuoteService:
             etf_inst = self._repo.get_etf_instruments()
             if not etf_inst.is_empty() and "symbol" in etf_inst.columns:
                 all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
+
+        # 请求发出后可能撤单，仍按本轮请求的资产类型分流报价，避免混入股票缓存。
+        if requested_etfs:
+            all_etf_symbols.update(requested_etfs)
 
         if not records:
             logger.warning("行情数据为空")
@@ -1506,16 +1524,7 @@ class QuoteService:
         与 _is_continuous_trading 的区别: 那段窗口专供价格类告警, 竞价指示价不是
         成交价不能用来触发价格告警; 而竞价策略读的是 9:25 定型盘 (撮合结果), 口径正确。
         """
-        from app.services import preferences
-
-        enabled, start, end = preferences.get_auction_strategy_window()
-        if not enabled:
-            return False
-        now = cn_now()
-        if now.weekday() >= 5:
-            return False
-        clock = now.strftime("%H:%M:%S")
-        return start <= clock < end
+        return auction.in_window(cn_now())
 
     @staticmethod
     def _save_enabled(enabled: bool) -> None:
@@ -1644,6 +1653,14 @@ class QuoteService:
                     # 模拟盘钩子, 不进告警流 (留痕/SSE/系统通知/webhook/扩展格式化)。
                     from app.strategy.paper_watch import is_paper_watch_event
 
+                    # 同轮其他规则也可能耗时，送往留痕、前端、模拟盘和通知通道前再守一次边界。
+                    if rule_events and auction_only and not auction.is_open():
+                        strategies = getattr(self._app_state, "strategy_engine", None)
+                        closed_ids = getattr(strategies, "auction_only_ids", ())
+                        rule_events = [
+                            ev for ev in rule_events
+                            if ev.get("asset_type", "stock") != "stock" or ev.get("strategy_id") not in closed_ids
+                        ]
                     paper_watch_events = [ev for ev in rule_events if is_paper_watch_event(ev)]
                     rule_events = [ev for ev in rule_events if not is_paper_watch_event(ev)]
                     if rule_events:
@@ -1712,7 +1729,6 @@ class QuoteService:
             etf_ready = etf_snapshot is not None and not etf_snapshot.is_empty()
             if self._app_state is not None and (stock_ready or etf_ready or paper_watch_events):
                 try:
-                    from app.strategy import paper as paper_trading
                     from app.strategy import paper_auto
                     data_dir = self._app_state.repo.store.data_dir
                     snapshot = dict(zip(
@@ -1737,9 +1753,9 @@ class QuoteService:
                         if "prev_close" in fresh.columns:
                             refs = dict(zip(fresh["symbol"], fresh["prev_close"], strict=True))
                     paper_events: list[dict] = []
-                    for acc_id in paper_trading.list_account_ids(data_dir):
+                    for acc_id in paper.list_account_ids(data_dir):
                         if in_continuous and snapshot:
-                            paper_events.extend(paper_trading.evaluate_intraday(
+                            paper_events.extend(paper.evaluate_intraday(
                                 data_dir, snapshot, account_id=acc_id, reference_prices=refs, quote_times=stamps,
                                 stock_bars=daily_df if stock_ready else None,
                             ))
