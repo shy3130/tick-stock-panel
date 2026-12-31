@@ -126,5 +126,6 @@ TASK*.txt
 TASK*.md
 CODEX_*
 local_datasource/_chk*.py
+scripts/_chk*.py
 runtime/logs/_prof_*.py
 runtime/logs/_time_*.py
