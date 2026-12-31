@@ -10,12 +10,17 @@ import { useWatchlistDailyBatch } from '@/lib/useWatchlistDailyBatch'
 import { Watchlist } from './Watchlist'
 
 vi.mock('@/extensions/ExtensionSlot', () => ({ ExtensionSlot: () => null }))
-const config = vi.hoisted(() => ({ days: 12 }))
+const config = vi.hoisted(() => ({ days: 12, industry: false }))
 vi.mock('@/lib/watchlist-columns', async importOriginal => {
   const mod = await importOriginal<typeof import('@/lib/watchlist-columns')>()
-  return { ...mod, loadColumnConfig: async () => mod.BUILTIN_COLUMNS
+  return { ...mod, loadColumnConfig: async () => [...mod.BUILTIN_COLUMNS
     .filter(c => ['builtin:symbol', 'builtin:candle', 'builtin:intraday'].includes(c.id))
-    .map(c => ({ ...c, visible: true, ...(c.id === 'builtin:candle' && { candleConfig: { days: config.days } }) })) }
+    .map(c => ({ ...c, visible: true, ...(c.id === 'builtin:candle' && { candleConfig: { days: config.days } }) })),
+    ...(config.industry ? ['demo', 'other'].map(id => ({
+      ...mod.createExtColumn(id, '示例', '行业'), visible: true,
+      extDisplay: { displayMode: 'tag', separator: '|' },
+    })) : []),
+  ] }
 })
 vi.mock('@/lib/useSharedQueries', () => ({
   usePreferences: () => ({ data: { minute_intraday_refresh: false } }),
@@ -39,6 +44,7 @@ let client: QueryClient
 
 beforeEach(() => {
   config.days = 12
+  config.industry = false
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
   vi.useFakeTimers()
   document.body.append(host)
@@ -70,6 +76,63 @@ it('keeps the one-day watchlist candle and refreshes its volume when the trading
 async function settle() {
   for (let i = 0; i < 5; i++) await act(async () => { await vi.advanceTimersByTimeAsync(20) })
 }
+
+it('filters the current group by asset or exact industry without changing memberships or fetching again', async () => {
+  config.industry = true
+  const rows = [
+    { symbol: existing, asset_type: 'stock', demo__行业: '银行|金融|银行' },
+    { symbol: added, asset_type: 'stock', demo__行业: '银行服务', other__行业: '银行' },
+    { symbol: '510300.SH', asset_type: 'etf', demo__行业: '银行' },
+    { symbol: '000001.SH', asset_type: 'index' },
+  ].map(r => ({ ...r, close: 10 }))
+  const payload = { rows, as_of: null, elapsed_ms: 0 }
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
+  vi.spyOn(api, 'watchlistList').mockResolvedValue({
+    symbols: rows.map(r => ({ symbol: r.symbol, added_at: '', group_ids: r.symbol === added ? ['g'] : [] })),
+  })
+  vi.spyOn(api, 'watchlistGroups').mockResolvedValue({ groups: [{ id: 'g', name: '示例组', color: 'sky' }] })
+  const request = vi.spyOn(api, 'watchlistEnriched').mockResolvedValue(payload)
+  vi.spyOn(api, 'klineDailyBatch').mockResolvedValue({ data: {} })
+  vi.spyOn(api, 'klineMinuteBatch').mockResolvedValue({ data: {} })
+  await act(async () => root.render(<MemoryRouter><QueryClientProvider client={client}><Watchlist /></QueryClientProvider></MemoryRouter>))
+  await settle()
+  request.mockClear()
+  const symbols = () => [...host.querySelectorAll('tbody tr')].map(tr => tr.textContent?.match(/\d{6}\.[A-Z]{2}/)?.[0])
+  const category = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('[aria-label="自选分类"] button')]
+    .find(b => b.textContent?.includes(label))
+  expect(category('股票')?.textContent).toContain('2')
+  const industry = host.querySelector<HTMLSelectElement>('[aria-label="按行业筛选"]')!
+  const banks = [...industry.options].filter(o => o.text.startsWith('银行 '))
+  expect(banks.map(o => o.text)).toEqual(['银行 · 行业 (demo) (1)', '银行 · 行业 (other) (1)'])
+  await act(async () => {
+    industry.value = banks[0].value
+    industry.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(symbols()).toEqual([existing])
+  const key = QK.watchlistEnriched('demo.行业,other.行业')
+  await act(async () => {
+    client.setQueryData(key, {
+      ...payload, rows: rows.map(r => ({ ...r, demo__行业: null })),
+    })
+  })
+  await settle()
+  expect(host.textContent).toContain('没有符合条件的标的')
+  await act(async () => client.setQueryData(key, payload))
+  await settle()
+  expect(symbols()).toEqual([existing])
+  await act(async () => category('指数')!.click())
+  expect(symbols()).toEqual(['000001.SH'])
+  await act(async () => category('ETF')!.click())
+  expect(symbols()).toEqual(['510300.SH'])
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="重置全部筛选"]')!.click())
+  expect(symbols()).toHaveLength(4)
+  await act(async () => category('指数')!.click())
+  const group = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(b => b.textContent?.includes('示例组'))
+  await act(async () => group!.click())
+  expect(symbols()).toEqual([added])
+  expect(industry.textContent).not.toContain('金融')
+  expect(request).not.toHaveBeenCalled()
+})
 
 afterEach(async () => {
   await act(async () => root.unmount())
