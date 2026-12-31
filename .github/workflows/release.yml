@@ -18,7 +18,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.5.4'
+        default: 'v0.5.5'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -507,7 +507,7 @@ jobs:
             - 数据存储: Windows 在安装目录的 `data/` 子文件夹 (卸载重装不丢); macOS 在 `~/Library/Application Support/TSP` (替换 App 升级不丢)
             - 内置 Polars 兼容内核, 新老 CPU (无 AVX2) 均可运行
             - 内置 Tivelo 回测引擎，支持策略回测和信号回测
-            - 系统通知: 设置 → 实时监控 → 系统通知
+            - 在「设置 → 系统设置 → 通知与声音」开启或测试系统通知
             - 在「设置 → 关于」中检查更新
 
   # 第三步: 生成 latest.json 更新清单 (客户端「检查更新」的稳定契约)
