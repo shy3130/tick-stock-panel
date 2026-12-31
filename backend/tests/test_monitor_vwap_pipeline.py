@@ -545,3 +545,82 @@ def test_nested_template_within_depth_limit_still_gated():
     # 超上限模板整体不可渲染 → 渲染按条回退, 不上抛
     rendered = MonitorRuleEngine._render_message(deep4, {"a": 1, "b": 2, "c": 3, "d": 4, "vwap_dev": 0.04})
     assert rendered == deep4 or "{" not in rendered
+
+
+# ══ 7. 与主线竞价策略改动共存 (round-6: 同步 32d4624d 后回归) ═══
+
+
+def test_vwap_dev_rule_coexists_with_auction_strategy(tmp_path, monkeypatch):
+    """主线为 _match_strategy 引入 df/auction_runs (竞价策略窗口与每轮缓存);
+    本 PR 的 vwap_dev 条件事件 7 元组与 None 占位与之共存 —— 同一轮里
+    竞价策略 pool_entry 与 vwap_dev 边沿告警互不干扰。"""
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    from app import market_time
+    from app.api import screener
+    from app.services import preferences
+    from app.strategy import monitor as monitor_module
+    from app.strategy.engine import StrategyEngine
+
+    day = datetime(2026, 12, 3, 9, 26, 0, tzinfo=market_time.CN_TZ)
+    monkeypatch.setattr(market_time, "cn_now", lambda: day)
+    monkeypatch.setattr(monitor_module, "cn_today", lambda: day.date())
+    monkeypatch.setattr(screener, "cn_today", lambda: day.date())
+    monkeypatch.setattr(
+        preferences, "get_auction_strategy_window",
+        lambda: (True, "09:25:30", "09:30:00"))
+
+    root = tmp_path / "strategies" / "custom"
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "early.py").write_text(
+        'META = {"id":"early", "auction_only": True, "basic_filter":{"turnover_min": 1}}\n'
+        'LOOKBACK_DAYS = 2\n'
+        'def filter_history(df, params):\n    return df\n',
+        encoding="utf-8",
+    )
+    strategy_engine = StrategyEngine([root])
+    assert not strategy_engine.load_errors()
+
+    auction_rule = {
+        "id": "r_auction", "type": "strategy", "strategy_id": "early",
+        "asset_type": "stock", "scope": "all",
+        "notify_events": ["pool_entry", "pool_exit"],
+    }
+    dev_rule = _rule("r_dev", [VWAP_UP], edge=True)
+
+    engine = MonitorRuleEngine()
+    engine.set_strategy_engine(strategy_engine)
+    engine.set_data_dir(tmp_path)
+    engine.set_rules([auction_rule, dev_rule])
+    history = Mock(return_value=pl.DataFrame({
+        "symbol": [SYMBOL], "date": [day.date() - timedelta(days=1)],
+        "close": [10.0], "turnover_rate": [1.2], "change_pct": [0.0],
+        "amount": [30_000_000.0],
+    }))
+    engine.set_history_loader(history)
+
+    def _auction_frame(dev_value: float | None):
+        # 竞价定型盘帧 (turnover 过滤通过) + vwap_dev 注入列 (模拟 quote_service 注入后)
+        return pl.DataFrame({
+            "symbol": [SYMBOL],
+            "date": [day.date()],
+            "close": [10.0],
+            "raw_close": [10.0],
+            "change_pct": [0.02],
+            "amount": [30_000_000.0],
+            "turnover_rate": [1.2],
+            "vwap_dev": [dev_value],
+        })
+
+    # 首轮: vwap_dev 未达标 (边沿建状态), 竞价策略入选 → pool_entry
+    events = engine.evaluate(_auction_frame(0.01), asset_type="stock")
+    kinds = {(e["rule_id"], e["type"]) for e in events}
+    assert ("r_auction", "pool_entry") in kinds
+    assert all(e["rule_id"] != "r_dev" for e in events)
+
+    # 次轮: vwap_dev 进入阈值 (边沿触发), 竞价策略持续入选不复读
+    events = engine.evaluate(_auction_frame(0.04), asset_type="stock")
+    by_rule = {e["rule_id"]: e for e in events}
+    assert "r_dev" in by_rule and by_rule["r_dev"]["vwap_dev"] == 0.04
+    assert all(e["rule_id"] != "r_auction" for e in events)  # pool 不变不重复
