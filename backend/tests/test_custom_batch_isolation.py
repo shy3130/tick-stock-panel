@@ -92,7 +92,7 @@ def test_get_daily_isolates_failed_batch() -> None:
         return [{"_rows": list(symbols)}]
 
     provider._request_rows = request_rows
-    provider._mapped_frame = lambda cfg, rows: _canonical_frame(
+    provider._mapped_frame = lambda cfg, rows, **kwargs: _canonical_frame(
         rows[0]["_rows"], "2026-09-01"
     )
 
@@ -117,7 +117,7 @@ def test_get_daily_progress_callback_fires_for_failed_batch() -> None:
 
     progress: list[tuple[int, int]] = []
     provider._request_rows = request_rows
-    provider._mapped_frame = lambda cfg, rows: _canonical_frame(
+    provider._mapped_frame = lambda cfg, rows, **kwargs: _canonical_frame(
         rows[0]["_rows"], "2026-09-01"
     )
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable, Iterator
@@ -354,7 +355,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="daily")
             df = normalize_daily(df, source=self.name)
             if not df.is_empty():
                 yield df
@@ -396,7 +397,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 if on_chunk_done:
                     on_chunk_done(i + 1, len(chunks))
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="adj_factor")
             df = normalize_adj_factors(df, source=self.name)
             if not df.is_empty():
                 frames.append(df)
@@ -414,7 +415,7 @@ class GenericHTTPProvider(CheckedDailyClient):
     def get_realtime(self) -> list[dict]:
         cfg = self._dataset("realtime")
         rows = self._request_rows(cfg)
-        df = self._mapped_frame(cfg, rows)
+        df = self._mapped_frame(cfg, rows, dataset="realtime")
         # 单位归一: 显式 pct_unit 声明优先; 未声明时 amplitude/turnover_rate
         # fail-closed 置 None(交下游重算), change_pct 保留截面判定
         df = _normalize_pct_units(
@@ -443,7 +444,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                     i + 1, len(chunks), len(chunk), e,
                 )
                 continue
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="depth5")
             for row in df.to_dicts():
                 symbol = row.get("symbol")
                 if not symbol:
@@ -497,7 +498,7 @@ class GenericHTTPProvider(CheckedDailyClient):
         if not rows:
             return pl.DataFrame()
         df = (
-            self._mapped_frame(cfg, rows)
+            self._mapped_frame(cfg, rows, dataset="instruments")
             if cfg.field_map
             else pl.DataFrame(rows, infer_schema_length=None)
         )
@@ -690,7 +691,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 )
             except Exception as exc:  # history failures must reach the task
                 raise ProviderRequestError(f"自定义源 {self.name} 分钟请求失败: {type(exc).__name__}") from exc
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset=ds_name)
             df = self._normalize_minute(df)
             yield df
             if on_chunk_done:
@@ -722,7 +723,7 @@ class GenericHTTPProvider(CheckedDailyClient):
                 cfg, symbols=chunk,
                 override_params=extra_params, override_body=extra_body,
             )
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset="financial")
             if not df.is_empty():
                 frames.append(df)
         if not frames:
@@ -820,7 +821,7 @@ class GenericHTTPProvider(CheckedDailyClient):
             # 显示 0 列 0 行, 看起来像没拉到数据。这里直接展示原始行。
             df = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
         else:
-            df = self._mapped_frame(cfg, rows)
+            df = self._mapped_frame(cfg, rows, dataset=dataset)
         return {
             "provider": self.name,
             "dataset": dataset,
@@ -830,22 +831,233 @@ class GenericHTTPProvider(CheckedDailyClient):
         }
 
 
-    def _mapped_frame(self, cfg: DatasetConfig, rows: list[dict]) -> pl.DataFrame:
+    def _mapped_frame(
+        self, cfg: DatasetConfig, rows: list[dict], dataset: str | None = None,
+    ) -> pl.DataFrame:
+        """按数据集类型构造映射后的帧。
+
+        depth5 走显式 schema 特化 (tdxapi 嵌套挂单量是 JSON int 形态, 与价格
+        float 同数组混合, 泛型推断的 List/Int64 builder 冲突), 且特化只按调用方
+        显式传入的 ``dataset == "depth5"`` 判定 —— 不能猜原始行里有没有 ``asks``:
+        realtime 附带盘口时 (评审 2026-12-23 P1) 会被误当五档, 按五档列白名单
+        裁剪后价格/成交量等报价字段全部丢失。
+        """
+        if dataset == "depth5" and rows and isinstance(rows[0], dict):
+            # 字段映射与筛选统一走 _depth_map_rows: 显式映射 (含 code→symbol,
+            # 源用 code 命名时不映射整只股票会被丢弃) 优先于原始同名键, 元数据
+            # 歧义的行直接拒绝, 不按键顺序选值 (评审 2026-12-27 P1)。
+            mapped, rejected = _depth_map_rows(rows, cfg.field_map)
+            if rejected:
+                logger.warning(
+                    "custom %s depth5: %d/%d 条盘口因字段映射无法消歧被拒绝 "
+                    "(多个源字段同时映射到同一目标列: %s)",
+                    self.name, rejected, len(rows), "、".join(_depth_ambiguous_targets(cfg.field_map)),
+                )
+            # 只输出上游实际给了的列 (不凭空补全 null 列): 试拉预览与正式返回的
+            # 列集与响应一致; 未显式选用的同族字段不会混进来。
+            present = [k for k in _DEPTH_COLUMNS if any(k in r for r in mapped)]
+            selected: list[dict] = [{k: r.get(k) for k in present} for r in mapped]
+            # 逐列显式 dtype: timestamp 浮点、datetime 字符串各自成列, 任一列
+            # 类型不合规也不会报废整批 (评审 2026-12-22 P2)。
+            df = pl.DataFrame(
+                {k: _depth_column(k, selected) for k in present},
+                schema={k: _DEPTH_COLUMN_SCHEMA[k] for k in present},
+                strict=False,
+            )
+            # 显式配置的转换照常执行 (评审 2026-12-27 P2): 特化只负责把嵌套盘口
+            # 规整成稳定 dtype, 不能绕开 transforms —— 否则 map(time→datetime) +
+            # parse_datetime 的配置对五档失效, datetime 会原样返回字符串。
+            return apply_transforms(df, cfg.transforms)
         df = map_rows(rows, cfg.field_map)
         return apply_transforms(df, cfg.transforms)
 
 
-def _normalize_depth_levels(value: Any) -> list[list[float]]:
+# depth5 允许输出的列与逐列显式 dtype (顺序即列顺序)。asks/bids 是 [价, 量]
+# 嵌套数组, 缺量时用 None 占位, 因此元素类型固定成 Float64; timestamp 浮点、
+# datetime 字符串各自成列, 不共用一个推断, 避免某一列类型不合规报废整批。
+_DEPTH_COLUMN_SCHEMA: dict[str, pl.DataType] = {
+    "symbol": pl.Utf8,
+    "asks": pl.List(pl.List(pl.Float64)),
+    "bids": pl.List(pl.List(pl.Float64)),
+    "ask_prices": pl.List(pl.Float64),
+    "ask_volumes": pl.List(pl.Float64),
+    "bid_prices": pl.List(pl.Float64),
+    "bid_volumes": pl.List(pl.Float64),
+    "timestamp": pl.Float64,
+    "datetime": pl.Utf8,
+}
+_DEPTH_COLUMNS: tuple[str, ...] = tuple(_DEPTH_COLUMN_SCHEMA)
+
+# 五档列的语义族: 同族列是同一信息的替代表示 (完整档位数组 / 拆开的价格量 /
+# 两种时间表示)。显式映射命中族内任一列时, 该族其余「原始同名键」不再原样
+# 透传 —— 否则未选用的字段会混进结果 (评审 2026-12-27 P2: 时间只映射
+# ts→timestamp 时, 响应里额外的 datetime 会被 etf_books 优先读走)。
+_DEPTH_FAMILY: dict[str, str] = {
+    "symbol": "symbol",
+    "asks": "asks",
+    "ask_prices": "asks",
+    "ask_volumes": "asks",
+    "bids": "bids",
+    "bid_prices": "bids",
+    "bid_volumes": "bids",
+    "timestamp": "time",
+    "datetime": "time",
+}
+
+
+def _depth_explicit_targets(field_map: dict[str, str]) -> dict[str, list[str]]:
+    """field_map 显式选择的 目标列 → 源字段列表。
+
+    同名映射 (src == dst) 也算用户显式选择了该列 (如 ``timestamp→timestamp``):
+    同语义族其余原始键不得再透传, 避免未选用的旧 datetime 被读到; 空映射或只
+    映射代码等旧配置不产生目标列, 保持原样透传兼容 (评审 2026-12-30 P1)。
+    """
+    targets: dict[str, list[str]] = {}
+    for src, dst in field_map.items():
+        targets.setdefault(str(dst), []).append(str(src))
+    return targets
+
+
+def _depth_ambiguous_targets(field_map: dict[str, str]) -> list[str]:
+    """被多个显式源字段指向的目标列 (配置层面即无法消歧)。"""
+    return sorted(
+        dst for dst, sources in _depth_explicit_targets(field_map).items() if len(sources) > 1
+    )
+
+
+def _depth_map_rows(rows: list[dict], field_map: dict[str, str]) -> tuple[list[dict], int]:
+    """五档行的字段映射: 显式映射优先, 原始同名键按键语义族透传。
+
+    规则 (评审 2026-12-27 P1/P2, 2026-12-30 P1):
+    - 显式映射 ``src→dst`` 的值优先; 源字段缺省时才退回原始同名键 ``dst``,
+      且该同名键不得已被显式分配给其它目标列 —— 同一原始值绝不能同时赋给
+      买卖两侧 (如 asks 已显式映射到 bids 时, asks 目标缺 sells 只能保持未知,
+      不能拿原始 asks 兜底)。
+      同一目标列被多个显式源映射时, 只有恰好一个源出现在该行才可采用, 两个都在
+      即无法消歧 → 整条拒绝, 绝不按键顺序选值 (否则同一份盘口换个 JSON 键顺序
+      读写结果就不同, 封板判断随之反转)。
+    - 被显式改名消耗掉的源字段不再按原名保留; 同一语义族已有显式映射 (含同名
+      映射, 如 timestamp→timestamp) 时该族其余原始键不透传 (未选用的字段不能
+      混进结果)。
+    - 没有显式映射的原始五档列 (旧配置如 ``field_map={}`` 或只映射 symbol) 仍
+      按原名透传, 老配置照常工作。
+
+    返回 ``(映射后的行, 被拒绝条数)``。
+    """
+    explicit = _depth_explicit_targets(field_map)
+    consumed = {src for sources in explicit.values() for src in sources}
+    mapped_families = {_DEPTH_FAMILY.get(dst, dst) for dst in explicit}
+    mapped_rows: list[dict] = []
+    rejected = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        values: dict[str, Any] = {}
+        ambiguous = False
+        for dst, sources in explicit.items():
+            available = [src for src in sources if src in row]
+            if len(sources) > 1 and len(available) > 1:
+                ambiguous = True
+                break
+            if available:
+                values[dst] = row[available[0]]
+            elif dst in row and dst not in consumed:
+                values[dst] = row[dst]
+        if ambiguous:
+            rejected += 1
+            continue
+        for key, value in row.items():
+            if key in consumed or key in explicit or key not in _DEPTH_COLUMNS:
+                continue
+            if _DEPTH_FAMILY[key] in mapped_families:
+                continue
+            values[key] = value
+        mapped_rows.append(values)
+    return mapped_rows, rejected
+
+
+def _depth_column(key: str, rows: list[dict]) -> list[Any]:
+    """取 depth5 某一列的值: 每列走各自的规整函数, 保证 dtype 稳定。
+
+    asks/bids 按档位规整 (价/量缺失或非法保留占位 None, 不丢档: 一只股票卖一量
+    为 null 不得把卖二顶到卖一, 也不得让整批一起失败)。
+    """
+    if key == "symbol":
+        return [_depth_symbol(r.get("symbol")) for r in rows]
+    if key == "datetime":
+        return [_depth_datetime(r.get("datetime")) for r in rows]
+    if key == "timestamp":
+        return [_depth_number(r.get("timestamp")) for r in rows]
+    if key in ("asks", "bids"):
+        return [_normalize_depth_levels(r.get(key)) for r in rows]
+    return [_depth_numbers(r.get(key)) for r in rows]
+
+
+def _depth_number(value: Any) -> float | None:
+    """挂单价格/量: 缺失或非法返回 None, 数值原样保留 (含小数)。
+
+    缺失量不得写成 0, 真实 0 保持 0.0; 空串、NaN/inf、非数值一律按未知处理。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    return number if math.isfinite(number) else None
+
+
+def _depth_numbers(value: Any) -> list[float | None] | None:
+    """并列数值列 (ask_prices/ask_volumes): 缺失保持 None, 不塞 0 不截断。"""
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return [_depth_number(item) for item in value]
+
+
+def _depth_symbol(value: Any) -> str | None:
+    """symbol 统一成字符串, 缺失保持 None (None 不能变 "None")。"""
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _depth_datetime(value: Any) -> str | None:
+    """datetime 作为字符串透传 (源给字符串或 epoch 都保留可读形式)。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    return str(value)
+
+
+def _normalize_depth_levels(value: Any) -> list[list[float | None]]:
+    """把 [[价, 量], ...] 按原始位置规整为同序档位, 缺失档位/分量保留占位 None。
+
+    档位顺序与个数严格保持: 卖一整档缺失 (``None`` / ``[]``) 占位 ``[None, None]``,
+    卖二不得顶到卖一; 只有价格 (``[11.0]``) 占位 ``[11.0, None]``; 缺失量不写成 0
+    (真实 0 保持 0.0, 小数 125.5 不截断); 多于 2 个元素只取前两个; 非 list/tuple
+    的 value 仍返回 ``[]``。
+    """
     if not isinstance(value, (list, tuple)):
         return []
-    levels: list[list[float]] = []
+    levels: list[list[float | None]] = []
     for item in value:
-        if not isinstance(item, (list, tuple)) or len(item) < 2:
+        if not isinstance(item, (list, tuple)):
+            # 整档缺失 (如 null): 保留占位, 不能让后续档位往前挤
+            levels.append([None, None])
             continue
-        try:
-            levels.append([float(item[0]), float(item[1])])
-        except (TypeError, ValueError):
-            continue
+        price = _depth_number(item[0]) if len(item) > 0 else None
+        volume = _depth_number(item[1]) if len(item) > 1 else None
+        levels.append([price, volume])
     return levels
 
 

@@ -43,6 +43,16 @@ from app.market_time import cn_now, cn_today
 logger = logging.getLogger(__name__)
 
 
+def _optional_volume(value: object) -> float | None:
+    """挂单量: 缺失返回 None, 数值原样保留 (含小数), 不把缺失写成 0。"""
+    if value is None or value == "":
+        return None
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
 # 套餐 → (轮询间隔下限s, 上限s)
 TIER_INTERVAL_RANGE: dict[str, tuple[float, float]] = {
     "pro": (10.0, 120.0),
@@ -392,8 +402,10 @@ class DepthService:
                 "symbol": sym,
                 "sealed_up": e.get("sealed_up"),
                 "sealed_down": e.get("sealed_down"),
-                "ask1_vol": e.get("ask1_vol"),
-                "bid1_vol": e.get("bid1_vol"),
+                # 缺失量保持 null (与真实 0 区分), 小数挂单量按原值保留:
+                # int(x or 0) 会把「没取到」写成 0、把 125.5 截成 125。
+                "ask1_vol": _optional_volume(e.get("ask1_vol")),
+                "bid1_vol": _optional_volume(e.get("bid1_vol")),
                 "status": e.get("status"),
                 "fetched_at": e.get("fetched_ts"),
             })
@@ -404,8 +416,10 @@ class DepthService:
             "symbol": pl.Utf8,
             "sealed_up": pl.Boolean,
             "sealed_down": pl.Boolean,
-            "ask1_vol": pl.Int64,
-            "bid1_vol": pl.Int64,
+            # 量为 double(JSON 365.0), Int64 strict 收 Float 值必失败
+            # (2026-12-02 实测: 涨停挂单价格量混入/量值小数, Int64/Float64 冲突)
+            "ask1_vol": pl.Float64,
+            "bid1_vol": pl.Float64,
             "status": pl.Utf8,
             "fetched_at": pl.Float64,
         })
