@@ -675,7 +675,13 @@ class GenericHTTPProvider(CheckedDailyClient):
             override[cfg.freq_param] = freq
         if extra_params:
             override.update(extra_params)
-        numeric_fields = [field for field, target in cfg.field_map.items() if target in MINUTE_NUMERIC_COLUMNS]
+        # The mapper keeps a canonical target column when its configured alias is absent.
+        numeric_fields = {
+            name
+            for field, target in cfg.field_map.items()
+            if target in MINUTE_NUMERIC_COLUMNS
+            for name in (field, target)
+        }
         chunks = chunked(symbols, cfg.batch)
         self.last_request_count = 0
         for i, chunk in enumerate(chunks):

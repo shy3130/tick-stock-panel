@@ -57,6 +57,7 @@ from app.tickflow.request_guard import (
 
 logger = logging.getLogger(__name__)
 
+_REQUIRED_MINUTE_COLS = frozenset(CANONICAL_MINUTE_COLS) - {"amount"}
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
 
@@ -1104,8 +1105,7 @@ def _try_custom_minute(
                         raise ValueError("分钟源未返回标准数据帧")
                     df = _normalize_minute(incoming, source=provider_name)
                     if not df.is_empty():
-                        required = set(CANONICAL_MINUTE_COLS) - {"amount"}
-                        if required - set(df.columns):
+                        if not _REQUIRED_MINUTE_COLS.issubset(df.columns):
                             raise ValueError("分钟数据缺少必要字段")
                         if df["symbol"].null_count() or df["datetime"].null_count():
                             raise ValueError("分钟数据标的或时间为空")
@@ -1944,12 +1944,11 @@ def _minute_request_scope(symbols: list[str], start: datetime, end: datetime) ->
 def _valid_live_minutes(
     frame: pl.DataFrame, symbols: list[str], start: datetime, end: datetime,
 ) -> pl.DataFrame:
-    if frame.is_empty() or not {"symbol", "datetime"}.issubset(frame.columns):
+    if frame.is_empty() or not _REQUIRED_MINUTE_COLS.issubset(frame.columns):
         return frame.clear()
     frame = frame.filter(
         _minute_request_scope(symbols, start, end),
-        *(pl.col(col).is_finite() for col in ("open", "high", "low", "close", "volume")
-          if col in frame.columns),
+        *(pl.col(col).is_finite() for col in ("open", "high", "low", "close", "volume")),
     )
     if "amount" in frame.columns:
         amount = pl.col("amount")
@@ -1962,8 +1961,7 @@ def _valid_reload_minutes(
 ) -> pl.DataFrame:
     if frame.is_empty():
         return frame
-    required = set(CANONICAL_MINUTE_COLS) - {"amount"}
-    if required - set(frame.columns):
+    if not _REQUIRED_MINUTE_COLS.issubset(frame.columns):
         raise ProviderRequestError("分钟数据源缺少必要行情字段")
     # 源在单位/复权换算后可能有浮点尾差。只修正极小的越界，不对价格取整。
     tolerance = 1e-10

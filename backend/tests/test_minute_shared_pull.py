@@ -22,8 +22,10 @@ def test_overlapping_symbol_batches_share_pull_and_persistence(tmp_path, monkeyp
             assert release.wait(3)
         else:
             release.set()
-        return pl.DataFrame({"symbol": symbols, "datetime": [datetime(2026, 11, 4, 9, 30)] * len(symbols),
-                             "close": [10.0] * len(symbols)})
+        return pl.DataFrame({
+            "symbol": symbols, "datetime": datetime(2026, 11, 4, 9, 30),
+            "open": 10.0, "high": 10.0, "low": 10.0, "close": 10.0, "volume": 0.0,
+        })
 
     monkeypatch.setattr(service.kline_sync, "sync_minute_batch", fetch)
     monkeypatch.setattr(service.kline_sync, "_write_minute_partition", lambda frame, path: writes.append(frame))

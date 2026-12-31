@@ -5,8 +5,9 @@
 只剩竞价栏。修复后: 回退返回本地已落盘的行 (图冻结在最后落盘时刻), 并以
 truncated 字段标记残缺 symbol, 供前端提示。
 """
-import json
 import datetime as _dt
+import json
+from types import SimpleNamespace
 
 import polars as pl
 import pytest
@@ -62,6 +63,92 @@ def _pin_clock(repo, monkeypatch, local_df_by_symbol: dict[str, pl.DataFrame], p
     monkeypatch.setattr(repo, "get_etf_symbol_set", lambda: set())
     monkeypatch.setattr(repo, "get_minute_batch", fake_get_minute_batch)
     monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", fake_sync)
+
+
+@pytest.mark.parametrize(("asset", "symbol", "table"), [
+    ("stock", "000001.SZ", "kline_minute"),
+    ("etf", "510300.SH", "kline_etf_minute"),
+])
+@pytest.mark.parametrize("missing_field", ["volume", "open", None], ids=["no-volume", "no-open", "alias"])
+def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, asset, symbol, table, missing_field):
+    from app.api import kline
+    from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
+    from app.data_providers.custom.provider import GenericHTTPProvider
+    from app.services import shared_work
+
+    sync = kline.kline_sync
+    cache_clock = 0.0
+    monkeypatch.setattr(shared_work, "time", SimpleNamespace(
+        monotonic=lambda: cache_clock, perf_counter=lambda: cache_clock,
+    ))
+    monkeypatch.setattr(kline, "cn_today", lambda: _BJ_DATE)
+    monkeypatch.setattr(kline, "cn_now", lambda: _BJ_NOW)
+    monkeypatch.setattr(kline.trading_day, "is_trading_day", lambda: True)
+    monkeypatch.setattr(repo, "get_etf_symbol_set", lambda: {"510300.SH"})
+    old = _bars(symbol, _BJ_NOW.replace(hour=9, minute=30), 2)
+    minute_dir = repo.store.data_dir / table
+    sync._write_minute_partition(old, minute_dir)
+    part = minute_dir / f"date={_BJ_DATE}" / "part.parquet"
+
+    def row(minute, close, volume):
+        return dict(symbol=symbol, datetime=f"{_BJ_DATE} 09:{minute}:00",
+                    open=10.0, high=11.0, low=9.0, close=close, volume=volume)
+
+    fields = {field: field for field in _COLS}
+    invalid_volume = 100.0 if missing_field else True
+    payload = [row(31, 10.9, invalid_volume), row(32, 10.0, 0.0)]
+    if missing_field:
+        for record in payload:
+            del record[missing_field]
+    else:
+        fields["vol"] = fields.pop("volume")
+    provider = GenericHTTPProvider(CustomSourceConfig(
+        name="fixture", display_name="Fixture",
+        datasets={"minute": DatasetConfig(url="https://example.invalid", field_map=fields)},
+    ))
+    monkeypatch.setattr(provider, "_request_rows", lambda *args, **kwargs: [record.copy() for record in payload])
+    monkeypatch.setattr(provider._minute_pacer, "wait", lambda *args: None)
+    monkeypatch.setattr(sync, "_selected_minute_provider_name", lambda: "fixture")
+    monkeypatch.setattr(sync, "_resolve_minute_provider", lambda _: (provider, False, None))
+
+    request = _fake_req(repo)
+    events = []
+    request.app.state.quote_service = SimpleNamespace(notify_data_updated=events.append)
+    body = {"symbols": [symbol], "date": str(_BJ_DATE)}
+    try:
+        single = sync.fetch_minute_single(symbol, _BJ_DATE, asset, capset=request.app.state.capabilities)
+        result = json.loads(kline.get_minute_batch(request, body).body)
+        stored = pl.read_parquet(part).sort("datetime")
+        assert stored.head(2).equals(old)
+        assert result["data"][symbol][1]["close"] == 10.0
+        assert result["data"][symbol][1]["volume"] == 100.0
+        if missing_field:
+            assert single.is_empty()
+            assert stored.height == len(result["data"][symbol]) == 2
+            assert events == []
+        else:
+            assert single.height == 1 and single["volume"][0] == 0.0
+            assert "amount" not in single.columns
+            assert stored.height == len(result["data"][symbol]) == 3
+            assert stored["volume"][-1] == 0.0
+            assert events == ["minute"]
+
+        payload[:] = [row(32, 10.4, 0.0), row(33, 10.5, 100.0)]
+        if not missing_field:
+            for record in payload:
+                record["vol"] = record.pop("volume")
+        # An empty pull has a short cooldown even when the partition has not changed.
+        cache_clock += 3.0
+        result = json.loads(kline.get_minute_batch(request, body).body)
+        stored = pl.read_parquet(part).sort("datetime")
+        assert stored.head(2).equals(old)
+        assert stored["close"].to_list() == [bar["close"] for bar in result["data"][symbol]] == [
+            10.0, 10.0, 10.4, 10.5,
+        ]
+        assert stored["volume"].to_list() == [100.0, 100.0, 0.0, 100.0]
+        assert events == ["minute"] * (1 if missing_field else 2)
+    finally:
+        provider.close()
 
 
 def test_pull_failure_falls_back_to_local_rows(repo, monkeypatch):
