@@ -67,7 +67,7 @@ class KlineRepository(
         self._cursor_lock = threading.Lock()
         # 序列化 parquet 分区的读-改-写: 实时轮询线程、手动 refresh、盘后管道
         # 以及分红因子回填可能并发 merge/flush 同一分区文件, 无锁会互相覆盖丢数据;
-        # 按数据目录共享可重入锁, 使跨组件写入在同一把锁内做指纹校验。
+        # 按数据目录共享写锁, 使跨组件写入在同一把锁内做指纹校验。
         self._write_lock = partition_write_lock(store.data_dir)
         self._pending_stock_minutes: PendingStockMinutes | None = None
         self._minute_reset_version = 0

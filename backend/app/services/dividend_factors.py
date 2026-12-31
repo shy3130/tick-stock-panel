@@ -9,10 +9,12 @@
 避免不同股份口径直接相加高估股息率。
 """
 import datetime
+import json
 import logging
 import os
-import threading
 import time
+import uuid
+from functools import lru_cache
 from pathlib import Path
 
 import polars as pl
@@ -20,6 +22,7 @@ import polars as pl
 from app.enriched_generation import (
     EnrichedGenerationUnavailableError,
     bump_enriched_generation,
+    enriched_partition_guard,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,15 +40,6 @@ FACTOR_COLS = ("dividend_yield", "dividend_count", "payout_ratio")
 
 class _PartitionChangedError(RuntimeError):
     """写入前发现分区基底已被其他写入方修改, 需要重读重算。"""
-
-
-class _WriteExpectation:
-    """当前线程正在写出的分区指纹 (线程局部, 不持有全局写锁)。"""
-
-    base: tuple[Path, tuple[int, ...]] | None = None
-
-
-_WRITE_EXPECTATION = threading.local()
 
 
 def _partition_fingerprint(path: Path) -> tuple[int, ...] | None:
@@ -187,6 +181,35 @@ def dividend_metrics_for_date(events: pl.DataFrame, as_of: datetime.date) -> pl.
         pl.col("_adj_div").sum().alias("_psd_ltm"),
         pl.len().cast(pl.Int64).alias("_div_count"),
     ])
+
+
+@lru_cache(maxsize=2)
+def _live_cash_per_share(path: Path, day: datetime.date, version: tuple[int, ...]) -> pl.DataFrame:
+    """Cache exact cash amounts for active days, invalidating on event-file replacement."""
+    scan = pl.scan_parquet(path, glob=False)
+    schema = scan.collect_schema()
+    if not {"symbol", "trade_date", "dividend"}.issubset(schema):
+        return _empty_metrics()
+    columns = [c for c in ("symbol", "trade_date", "dividend", "bonus", "ex_factor") if c in schema]
+    start = day - datetime.timedelta(days=365)
+    events = (
+        scan.select(columns)
+        .filter(pl.col("trade_date").cast(pl.Date, strict=False).is_between(start, day))
+        .collect()
+    )
+    return dividend_metrics_for_date(events, day)
+
+
+def live_cash_per_share(data_dir: Path, day: datetime.date) -> pl.DataFrame:
+    path = data_dir / "adj_factor" / "all.parquet"
+    version = _partition_fingerprint(path)
+    if version is None:
+        return _empty_metrics()
+    try:
+        return _live_cash_per_share(path, day, version)
+    except (OSError, pl.exceptions.PolarsError) as exc:
+        logger.warning("实时股息率缺少可用的分红明细 (%s)", type(exc).__name__)
+        return _empty_metrics()
 
 
 def load_dividend_metrics(
@@ -460,21 +483,17 @@ def _partition_fingerprint_fd(fd: int) -> tuple[int, ...] | None:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
 
 
-def _write_partition(df: pl.DataFrame, target: Path) -> None:
-    """原子覆盖写单个分区 parquet (列集统一为标准存储列)。
-
-    写前核对分区指纹: 调用方通过线程局部 ``_WRITE_EXPECTATION`` 传入读取时的
-    版本快照, 若期间被实时行情等并发写入改写, 放弃覆盖并抛出
-    ``_PartitionChangedError`` 让调用方重读重算, 避免旧快照覆盖新行情。
-    """
-    expected = getattr(_WRITE_EXPECTATION, "base", None)
-    if expected is not None:
-        expected_path, expected_fp = expected
-        if Path(expected_path) == Path(target) and _partition_fingerprint(target) != expected_fp:
-            raise _PartitionChangedError(f"partition changed during dividend write: {target}")
-    tmp = target.with_name(target.name + ".tmp")
-    _storage_frame(df).write_parquet(tmp)
-    os.replace(tmp, target)
+def _write_partition(df: pl.DataFrame, target: Path, *, data_dir: Path, expected: tuple[int, ...]) -> None:
+    """Stage without locks, then check and replace under the same locks as live and batch writes."""
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        _storage_frame(df).write_parquet(tmp)
+        with _partition_write_lock(data_dir), enriched_partition_guard(data_dir, "stock"):
+            if _partition_fingerprint(target) != expected:
+                raise _PartitionChangedError(f"partition changed during dividend write: {target}")
+            os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _same_partition(existing: pl.DataFrame, incoming: pl.DataFrame) -> bool:
@@ -547,12 +566,7 @@ def _update_partition(
             if _same_partition(existing, new_df):
                 return "unchanged", existing.height
         try:
-            with _partition_write_lock(data_dir):
-                _WRITE_EXPECTATION.base = (path, fp)
-                try:
-                    _write_partition(new_df, path)
-                finally:
-                    _WRITE_EXPECTATION.base = None
+            _write_partition(new_df, path, data_dir=data_dir, expected=fp)
             return "updated", new_df.height
         except _PartitionChangedError:
             continue  # 期间被并发写入改写, 出锁重读并重算
@@ -589,11 +603,61 @@ def apply_dividend_factors(data_dir: Path) -> int:
     return rows
 
 
+def _input_versions(frame: pl.DataFrame, key: str, columns: list[str]) -> dict[str, int]:
+    """Order-independent summaries by effective date; rewriting identical files is a no-op."""
+    if frame.is_empty():
+        return {}
+    selected = frame.select([col for col in columns if col in frame.columns])
+    versions = (
+        selected.with_columns(selected.hash_rows().alias("_row_version"))
+        .group_by(key).agg(pl.col("_row_version").sum())
+    )
+    return {str(day)[:10]: value for day, value in versions.iter_rows() if day is not None}
+
+
+def _daily_changes(
+    parts: list[Path], events: pl.DataFrame, reports: pl.DataFrame, checkpoint: Path,
+) -> tuple[list[Path], dict, bool]:
+    """Track changed event dates, annual reports and live writes independently of ex_factor."""
+    try:
+        previous = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict) or not all(
+            isinstance(previous.get(key), dict) for key in ("events", "reports", "parts")
+        ):
+            previous = {}
+    except (OSError, ValueError):
+        previous = {}
+
+    if not reports.is_empty():
+        reports = reports.filter(pl.col("period_end").cast(pl.Utf8).str.slice(5, 2) == "12")
+    current = {
+        "events": _input_versions(events, "trade_date", ["symbol", "trade_date", "dividend", "bonus", "ex_factor"]),
+        # A correction may change the announcement date itself. Start at the report period;
+        # annual_eps_for_date still applies the actual disclosure cutoff to each partition.
+        "reports": _input_versions(reports, "period_end", ["symbol", "period_end", "announce_date", "basic_eps"]),
+        "parts": {p.parent.name: list(_partition_fingerprint(p) or ()) for p in parts},
+    }
+    changed = [
+        day for key in ("events", "reports")
+        for day in current[key].keys() | previous.get(key, {}).keys()
+        if current[key].get(day) != previous.get(key, {}).get(day)
+    ]
+    first = min(changed, default=None)
+    old_parts = previous.get("parts", {})
+    due = [
+        p for p in parts
+        if old_parts.get(p.parent.name) != current["parts"][p.parent.name]
+        or (first is not None and p.parent.name[5:] >= first)
+    ]
+    return due, current, current != previous
+
+
 def backfill_dividend_factors(
     data_dir: Path,
     on_progress=None,
     *,
     dates: set[str] | list[str] | tuple[str, ...] | None = None,
+    incremental: bool = False,
 ) -> dict:
     """历史分区补齐分红因子 3 列 (每日管道 Step 2.0.5 的全量回填入口)。
 
@@ -616,6 +680,8 @@ def backfill_dividend_factors(
     enriched_dir = data_dir / "kline_daily_enriched"
     parts = sorted(enriched_dir.glob("date=*/part.parquet"))
     if dates is not None:
+        if incremental:
+            raise ValueError("incremental selection cannot be combined with explicit dates")
         wanted = {str(d)[:10] for d in dates}
         parts = [p for p in parts if p.parent.name.removeprefix("date=") in wanted]
     if not parts:
@@ -628,6 +694,10 @@ def backfill_dividend_factors(
             "unchanged": 0, "generation": None,
         }
     reports = load_annual_reports(data_dir)
+    checkpoint = enriched_dir / ".dividend-inputs-v1.json"
+    save_checkpoint = False
+    if incremental:
+        parts, versions, save_checkpoint = _daily_changes(parts, events, reports, checkpoint)
     updated = skipped = unchanged = 0
     generation: str | None = None
     try:
@@ -639,6 +709,8 @@ def backfill_dividend_factors(
                 status, _ = _update_partition(p, d, events, reports, data_dir=data_dir)
                 if status == "updated":
                     updated += 1
+                    if incremental:
+                        versions["parts"][p.parent.name] = list(_partition_fingerprint(p) or ())
                 elif status == "unchanged":
                     unchanged += 1
                 else:
@@ -656,6 +728,11 @@ def backfill_dividend_factors(
             raise
         if updated:
             generation = _bump_generation(data_dir)
+        if save_checkpoint and (not updated or generation is not None):
+            from app.services.fs_utils import atomic_write_text
+
+            # Publish only after a complete pass. A failed pass must be retried.
+            atomic_write_text(checkpoint, json.dumps(versions, sort_keys=True))
     finally:
         # 静态全量帧可能很大 (全市场多年除权事件): 回填结束即释放
         del events, reports

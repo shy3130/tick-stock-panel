@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from datetime import date
 from pathlib import Path
 
 import polars as pl
@@ -15,19 +16,19 @@ logger = logging.getLogger(__name__)
 
 
 # 分红因子 3 列: enriched 存储列的一部分 (schema 18 列), 值由 dividend_factors
-# 每日全量回填; 实时写入路径对这些列做 carry-forward, 防止行情覆写抹掉已补的值
+# 盘后按变化回填，实时写入保留已补的值并按最新价格更新股息率。
 DIVIDEND_FACTOR_COLS = ("dividend_yield", "dividend_count", "payout_ratio")
 
 # 同数据目录共享写锁: 仓库实时/管道写入与分红因子回填共用同一把锁, 读-改-写
-# 的分区指纹校验在锁内完成; 锁可重入, 允许同线程内嵌套发布。
+# 的分区指纹校验与发布在锁内完成。
 _PARTITION_WRITE_LOCKS_GUARD = threading.Lock()
-_PARTITION_WRITE_LOCKS: dict[str, threading.RLock] = {}
+_PARTITION_WRITE_LOCKS: dict[str, threading.Lock] = {}
 
 
-def partition_write_lock(data_dir: Path | str) -> threading.RLock:
+def partition_write_lock(data_dir: Path | str) -> threading.Lock:
     key = str(Path(data_dir).resolve())
     with _PARTITION_WRITE_LOCKS_GUARD:
-        return _PARTITION_WRITE_LOCKS.setdefault(key, threading.RLock())
+        return _PARTITION_WRITE_LOCKS.setdefault(key, threading.Lock())
 
 
 def partition_fingerprint(path: Path | int) -> tuple[int, ...] | None:
@@ -53,13 +54,10 @@ def _dividend_price_expr(df: pl.DataFrame, alias: str) -> pl.Expr | None:
     return pl.coalesce(parts).alias(alias)
 
 
-def _carry_forward_dividend_cols(incoming: pl.DataFrame, existing: pl.DataFrame) -> pl.DataFrame:
-    """实时写入的行缺分红因子时, 用 existing 旧值按新价格重算后带值。
-
-    价格未变时保持原值; 原价变化时股息率按 ``旧股息率 × 旧价 / 新价`` 重算
-    (等价于每股分红不变), 价格缺失/无法重算时置空而不是保留过期的旧值;
-    分红次数与支付率由分红事件/EPS 决定, 不随价格变化, 直接沿用旧值。
-    """
+def _carry_forward_dividend_cols(
+    incoming: pl.DataFrame, existing: pl.DataFrame, stock_dir: Path | None = None,
+) -> pl.DataFrame:
+    """Reprice carried yields from unrounded cash per share, never from a rounded percentage."""
     if incoming.is_empty() or existing.is_empty():
         return incoming
     if "symbol" not in incoming.columns or "symbol" not in existing.columns:
@@ -88,27 +86,33 @@ def _carry_forward_dividend_cols(incoming: pl.DataFrame, existing: pl.DataFrame)
         if new_price_expr is not None
         else incoming.with_columns(pl.lit(None, dtype=pl.Float64).alias("_div_new_price"))
     )
+    if (
+        stock_dir is not None and "date" in keys and "dividend_yield" in have
+        and existing["dividend_yield"].null_count() < existing.height
+    ):
+        from app.services.dividend_factors import live_cash_per_share
+
+        day = date.fromisoformat(str(incoming["date"][0])[:10])
+        cash = live_cash_per_share(stock_dir, day)
+        if not cash.is_empty():
+            right = right.join(cash.select("symbol", "_psd_ltm"), on="symbol", how="left")
     incoming = incoming.join(right, on=keys, how="left")
     for c in have:
         cur = pl.col(c)
         old = pl.col(f"{c}__old")
         if c == "dividend_yield":
+            price = pl.col("_div_new_price")
+            cash = pl.col("_psd_ltm") if "_psd_ltm" in incoming.columns else pl.lit(None, dtype=pl.Float64)
             expr = (
-                pl.when(cur.is_not_null())
-                .then(cur)
-                .when(
-                    old.is_not_null()
-                    & (pl.col("_div_old_price") > 0)
-                    & (pl.col("_div_new_price") > 0)
-                )
-                .then((old * pl.col("_div_old_price") / pl.col("_div_new_price")).round(2))
-                .otherwise(pl.lit(None, dtype=pl.Float64))
-                .alias(c)
+                pl.when(cur.is_not_null()).then(cur)
+                .when((price > 0) & cash.is_not_null()).then((cash / price * 100).round(2))
+                .when(price == pl.col("_div_old_price")).then(old)
+                .otherwise(None).alias(c)
             )
         else:
             expr = pl.coalesce([cur, old]).alias(c)
         incoming = incoming.with_columns(expr).drop(f"{c}__old")
-    return incoming.drop(["_div_old_price", "_div_new_price"])
+    return incoming.drop(["_div_old_price", "_div_new_price", "_psd_ltm"], strict=False)
 
 
 def _attach_dividend_cols(target: pl.DataFrame, source: pl.DataFrame) -> pl.DataFrame:
@@ -282,6 +286,7 @@ class WriterMixin:
         publication: EnrichedPublication | None,
         *,
         retries: int = 3,
+        merge: bool = True,
     ) -> pl.DataFrame:
         """单分区 merge-upsert: polars 读/合并/排序在 _write_lock 外, 锁内只做
         指纹校验 + 原子替换 + commit。
@@ -294,7 +299,10 @@ class WriterMixin:
         def _merge(existing: pl.DataFrame) -> pl.DataFrame:
             if existing.is_empty():
                 return incoming.sort(["symbol", "date"])
-            inc = _carry_forward_dividend_cols(incoming, existing)
+            stock_dir = self.store.data_dir if publication and publication.asset_type == "stock" else None
+            inc = _carry_forward_dividend_cols(incoming, existing, stock_dir)
+            if not merge:
+                return inc
             return pl.concat([existing, inc], how="diagonal_relaxed").unique(
                 subset=["symbol", "date"], keep="last"
             ).sort(["symbol", "date"])
@@ -397,7 +405,9 @@ class WriterMixin:
         if written is not None and not written.is_empty():
             cache_df = _attach_dividend_cols(cache_df, written)
         elif existing_cache is not None and not existing_cache.is_empty():
-            cache_df = _carry_forward_dividend_cols(cache_df, existing_cache)
+            cache_df = _carry_forward_dividend_cols(
+                cache_df, existing_cache, self.store.data_dir if asset_type == "stock" else None,
+            )
         merged_cache = cache_df
         if existing_cache is not None and not existing_cache.is_empty():
             merged_cache = pl.concat([existing_cache, cache_df], how="diagonal_relaxed").unique(
@@ -460,7 +470,9 @@ class WriterMixin:
                 else None
             )
             if existing_cache is not None and not existing_cache.is_empty():
-                cache_df = _carry_forward_dividend_cols(cache_df, existing_cache)
+                cache_df = _carry_forward_dividend_cols(
+                    cache_df, existing_cache, self.store.data_dir if asset_type == "stock" else None,
+                )
         self._set_live_enriched_cache(asset_type, dt, cache_df)
 
     def _set_live_enriched_cache(self, asset_type: str, dt, df: pl.DataFrame) -> None:
@@ -496,14 +508,5 @@ class WriterMixin:
             if asset_type in {"stock", "etf"}
             else None
         )
-        if merge:
-            return self._optimistic_upsert_partition(out, df_storage, publication)
-        # 覆写语义: 读旧内容只为跳过无变化的写, 读在锁外 (误判最多造成一次
-        # 冗余覆写, 不影响正确性); 锁内只做替换 + commit。
-        existing, _ = self._read_partition_snapshot(out)
-        # 分红列 carry-forward: 实时重算的行情行不带分红值, 防止覆写抹掉每日管道补的值;
-        # 价格变化时按新价格重算股息率, 无法重算置空 (不保留过期旧值)。
-        df_storage = _carry_forward_dividend_cols(df_storage, existing)
-        with self._write_lock:
-            self._write_partition_locked(out, df_storage, existing, publication)
-        return df_storage
+        # 覆写也会读取旧的分红指标，同样需要在发布前复核分区版本。
+        return self._optimistic_upsert_partition(out, df_storage, publication, merge=merge)

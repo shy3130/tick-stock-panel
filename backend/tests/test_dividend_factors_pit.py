@@ -369,7 +369,8 @@ def test_daily_pipeline_backfills_dividend_before_refresh_and_invalidate(tmp_pat
         lambda repo, name: events.append(f"view:{name}"),
     )
 
-    def fake_backfill(data_dir, on_progress=None, *, dates=None):
+    def fake_backfill(data_dir, on_progress=None, *, dates=None, incremental=False):
+        assert incremental
         events.append("backfill")
         return {"partitions": 1, "updated": 1, "skipped": 0, "generation": "gen-1"}
 
@@ -426,7 +427,7 @@ def test_backfill_preserves_concurrent_live_price_update_and_new_symbol(tmp_path
     original = dv._write_partition
     raced = {"done": False}
 
-    def racing_write(df, target):
+    def racing_write(df, target, **kwargs):
         if not raced["done"]:
             raced["done"] = True
             frame = _quote_frame_from(target, price=12.0, extra_symbol="000001.SZ")
@@ -434,7 +435,7 @@ def test_backfill_preserves_concurrent_live_price_update_and_new_symbol(tmp_path
             written = pl.read_parquet(target)
             assert written.filter(pl.col("symbol") == SYMBOL)["raw_close"][0] == 12.0
             assert "000001.SZ" in written["symbol"].to_list()
-        return original(df, target)
+        return original(df, target, **kwargs)
 
     monkeypatch.setattr(dv, "_write_partition", racing_write)
     result = dv.backfill_dividend_factors(tmp_path)
@@ -613,3 +614,91 @@ def test_backfill_dates_scopes_partition_scope(tmp_path):
     assert _row(tmp_path, "2026-07-01")["dividend_yield"] == 9.0
     pending = tmp_path / "kline_daily_enriched" / "date=2026-03-31" / "part.parquet"
     assert "dividend_yield" not in pl.read_parquet(pending).columns
+
+
+@pytest.mark.parametrize("merge", [True, False])
+def test_live_dividend_yield_does_not_accumulate_rounding_errors(tmp_path, merge):
+    from app.repository import DataStore, KlineRepository
+
+    day = "2026-03-31"
+    part = _backfilled_legacy(tmp_path, day)
+    repo = KlineRepository(DataStore(tmp_path))
+    for cents in range(1001, 1051):
+        repo.persist_live_enriched_asset("stock", _quote_frame_from(part, price=cents / 100), merge=merge)
+    assert _row(tmp_path, day)["dividend_yield"] == 2.86
+    assert dv.backfill_dividend_factors(tmp_path)["updated"] == 0
+
+
+def test_daily_job_detects_live_partitions_and_revised_inputs(tmp_path, monkeypatch):
+    from app.jobs import daily_pipeline
+    from app.repository import DataStore, KlineRepository
+    from app.services import data_integrity, preferences
+    from app.tickflow.capabilities import CapabilitySet
+
+    day = "2026-03-31"
+    _write_inputs(tmp_path)
+    repo = KlineRepository(DataStore(tmp_path))
+    sample = _write_legacy_partition(tmp_path / "input", day)
+    frame = _quote_frame_from(sample, price=10.0)
+    repo.persist_live_enriched_asset("stock", frame, merge=True)
+    repo.flush_live_daily(frame.select("symbol", "date", "open", "high", "low", "close", "volume", "amount"))
+    monkeypatch.setattr(daily_pipeline.settings, "data_dir", tmp_path)
+    monkeypatch.setattr(preferences, "load", lambda: {
+        "pipeline_pull_a_share": False, "pipeline_pull_etf": False,
+        "minute_sync_enabled": False, "pipeline_regime_enabled": False,
+    })
+    monkeypatch.setattr(daily_pipeline.instrument_sync, "sync_instruments", lambda *_: 0)
+    monkeypatch.setattr(daily_pipeline, "_resolve_universe", lambda *_: [SYMBOL])
+    monkeypatch.setattr(repo, "latest_daily_date", lambda: datetime.date.fromisoformat(day))
+    for name in ("_refresh_views", "_refresh_instruments_view", "_invalidate", "_refresh_single_view"):
+        monkeypatch.setattr(daily_pipeline, name, lambda *_: None)
+    monkeypatch.setattr(data_integrity, "scan_recent_integrity", lambda *_, **__: [])
+
+    def run():
+        daily_pipeline.run_now(repo, CapabilitySet())
+        row = _row(tmp_path, day)
+        return tuple(row[c] for c in dv.FACTOR_COLS)
+
+    assert run() == (3.0, 1, 15.0)
+    # Same data, even with newly written input files, should not rescan old partitions.
+    _write_inputs(tmp_path)
+    with monkeypatch.context() as m:
+        m.setattr(dv, "_update_partition", lambda *_a, **_kw: pytest.fail("unchanged input"))
+        assert run() == (3.0, 1, 15.0)
+    reports = tmp_path / "financials/income/part.parquet"
+    pl.read_parquet(reports).with_columns(pl.lit(1.0).alias("basic_eps")).write_parquet(reports)
+    assert run() == (3.0, 1, 30.0)
+    _write_adj_factors(tmp_path, [("2025-09-01", 0.0, 1.0), ("2026-06-15", 0.6, 1.0)])
+    assert run() == (None, 0, None)
+
+
+def test_backfill_rechecks_after_temporary_file_is_written(tmp_path, monkeypatch):
+    from app.enriched_generation import EnrichedPublication
+    from app.indicators.pipeline import _select_storage_cols
+
+    day = "2026-03-31"
+    _write_inputs(tmp_path)
+    target = _write_legacy_partition(tmp_path, day)
+    original = pl.DataFrame.write_parquet
+    committed = False
+
+    def interleave(frame, file, *args, **kwargs):
+        nonlocal committed
+        result = original(frame, file, *args, **kwargs)
+        if not committed and isinstance(file, Path) and file.parent == target.parent:
+            committed = True
+            newer = _quote_frame_from(target, price=12.0, extra_symbol="600001.SH")
+            publication = EnrichedPublication(tmp_path, "stock", recover=True)
+            publication.write_parquet(_select_storage_cols(newer), target)
+            publication.commit()
+            assert pl.read_parquet(target)["raw_close"].to_list() == [12.0, 12.0]
+        return result
+
+    monkeypatch.setattr(pl.DataFrame, "write_parquet", interleave)
+    assert dv.backfill_dividend_factors(tmp_path)["updated"] == 1
+    assert committed
+    saved = pl.read_parquet(target).sort("symbol")
+    assert saved["symbol"].to_list() == [SYMBOL, "600001.SH"]
+    assert saved["raw_close"].to_list() == [12.0, 12.0]
+    assert saved["dividend_yield"][0] == 2.5
+    assert not list(target.parent.glob("*.tmp"))
