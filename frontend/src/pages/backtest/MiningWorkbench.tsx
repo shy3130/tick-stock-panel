@@ -69,12 +69,12 @@ const REGIME_FIRST_MISSING_RE = /缺少前一交易日环境\s*(\d{4}-\d{2}-\d{2
 function stripMiningRequestExtras(request: MiningRun['request']): MiningRequestV1 {
   const {
     factor_names, strategy_ids, symbols, asset_type, start, end, budget_profile,
-    commission_pct, stamp_tax_pct, slippage_bps, correlation_threshold,
+    forward_horizon, commission_pct, stamp_tax_pct, slippage_bps, correlation_threshold,
     max_combination_factors, beam_width, max_finalists, force,
   } = request
   return {
     factor_names, strategy_ids, symbols, asset_type, start, end, budget_profile,
-    commission_pct, stamp_tax_pct, slippage_bps, correlation_threshold,
+    forward_horizon, commission_pct, stamp_tax_pct, slippage_bps, correlation_threshold,
     max_combination_factors, beam_width, max_finalists, force,
   }
 }
@@ -84,6 +84,7 @@ interface MiningDraft {
   start: string
   end: string
   profile: MiningBudgetProfile
+  forwardHorizon: 1 | 3 | 5
   factorNames: string[]
   strategyIds: string[]
   commissionBps: string
@@ -107,6 +108,7 @@ const DEFAULT_DRAFT: MiningDraft = {
   start: yearsAgo(4),
   end: TODAY,
   profile: 'exploratory',
+  forwardHorizon: 5,
   factorNames: [],
   strategyIds: [],
   commissionBps: '2',
@@ -188,6 +190,7 @@ function RequestSummaryLine({ result }: { result: MiningResult }) {
   const items: [string, string][] = [
     ['资产', request.asset_type === 'etf' ? 'ETF' : '股票'],
     ['档位', PROFILE_LABELS[request.budget_profile as MiningBudgetProfile] || request.budget_profile],
+    ['y 前瞻', `${request.forward_horizon ?? 5} 日`],
     ['区间', `${request.start || '—'} → ${request.end || '—'}`],
     ['因子', String(request.factor_count)],
     ['对照策略', String(request.strategy_count)],
@@ -580,6 +583,7 @@ export function MiningWorkbench() {
       start: draft.start || null,
       end: draft.end || null,
       budget_profile: draft.profile,
+      forward_horizon: draft.forwardHorizon,
       commission_pct: commissionBps! / 10000,
       stamp_tax_pct: stampTaxBps! / 10000,
       slippage_bps: slippageBps!,
@@ -693,6 +697,8 @@ export function MiningWorkbench() {
               <label><span className={LABEL}>置信档</span><select className={INPUT} value={draft.profile} onChange={event => updateDraft('profile', event.target.value as MiningBudgetProfile)}><option value="exploratory">探索 · 219 日</option><option value="balanced">均衡 · 786 日</option><option value="strict">严格 · 1164 日</option></select></label>
               <label><span className={LABEL}>开始</span><input type="date" className={INPUT} value={draft.start} onChange={event => updateDraft('start', event.target.value)} /></label>
               <label><span className={LABEL}>结束</span><input type="date" className={INPUT} value={draft.end} onChange={event => updateDraft('end', event.target.value)} /></label>
+              <label><span className={LABEL}>y 前瞻</span><select className={INPUT} value={draft.forwardHorizon} onChange={event => updateDraft('forwardHorizon', Number(event.target.value) as 1 | 3 | 5)}><option value={1}>1 日</option><option value={3}>3 日</option><option value={5}>5 日</option></select></label>
+              <div className="col-span-2 text-[9px] leading-4 text-muted">y = 未来 h 个交易日收盘收益，同时作为候选回测持有期。</div>
             </div>
             {!validDateRange ? (
               <div className="mt-1.5 text-[9px] leading-4 text-danger">开始日期不能晚于结束日期。</div>

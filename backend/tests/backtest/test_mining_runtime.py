@@ -12,6 +12,7 @@ from app.backtest.mining import (
     generate_nested_folds,
 )
 from app.backtest.mining_runtime import (
+    MatcherCandidateEvaluator,
     TrainingMetricProvider,
     _decode_runtime_request,
     _load_compact_factor_panel,
@@ -616,3 +617,124 @@ def test_refine_skips_when_budget_remaining_insufficient():
     # balanced 剩余额度 96-90=6 < 64 变体×3 折+2 → 跳过
     rows, summary = _run_refine(original, _RefineEvaluator({}, {}), trials_used=90)
     assert rows == [] and summary is None
+
+
+def _write_runtime_dates(tmp_path, count: int = 230) -> list[date]:
+    first = date(2023, 1, 2)
+    dates = [first + timedelta(days=offset) for offset in range(count)]
+    for value in dates:
+        partition = tmp_path / "kline_daily_enriched" / f"date={value.isoformat()}"
+        partition.mkdir(parents=True)
+        (partition / "part.parquet").touch()
+    return dates
+
+
+def _runtime_payload(dates: list[date], horizon: int | None = None) -> dict:
+    request = {
+        "factor_names": ["turnover_rate"],
+        "strategy_ids": [],
+        "asset_type": "stock",
+        "budget_profile": "exploratory",
+        "start": dates[0].isoformat(),
+        "end": dates[-1].isoformat(),
+    }
+    if horizon is not None:
+        request["forward_horizon"] = horizon
+    return {"run_id": "runtime-horizon", "request": request}
+
+
+@pytest.mark.parametrize("horizon", [1, 3, 5])
+def test_decode_runtime_request_keeps_forward_horizon(tmp_path, horizon: int) -> None:
+    dates = _write_runtime_dates(tmp_path)
+
+    request = _decode_runtime_request(
+        _runtime_payload(dates, horizon),
+        tmp_path,
+        SimpleNamespace(),
+    )
+
+    assert request.forward_horizon == horizon
+    assert request.mining_request.validation.purge_bars >= horizon
+
+
+def test_decode_runtime_request_defaults_forward_horizon_to_five(tmp_path) -> None:
+    dates = _write_runtime_dates(tmp_path)
+
+    request = _decode_runtime_request(_runtime_payload(dates), tmp_path, SimpleNamespace())
+
+    assert request.forward_horizon == 5
+
+
+def test_decode_runtime_request_rejects_unsupported_forward_horizon(tmp_path) -> None:
+    dates = _write_runtime_dates(tmp_path)
+
+    with pytest.raises(ValueError, match="forward_horizon"):
+        _decode_runtime_request(_runtime_payload(dates, 2), tmp_path, SimpleNamespace())
+
+
+def test_decode_runtime_request_rejects_purge_shorter_than_forward_horizon(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    dates = _write_runtime_dates(tmp_path)
+    monkeypatch.setattr(
+        "app.backtest.mining_runtime.validation_config_for_profile",
+        lambda _profile: NestedValidationConfig(purge_bars=1),
+    )
+
+    with pytest.raises(ValueError, match="purge"):
+        _decode_runtime_request(_runtime_payload(dates, 3), tmp_path, SimpleNamespace())
+
+
+@pytest.mark.parametrize("horizon", [1, 3, 5])
+def test_single_forward_label_targets_spec_horizon(horizon: int) -> None:
+    dates = [date(2024, 1, 2) + timedelta(days=offset) for offset in range(8)]
+    panel = pl.DataFrame({
+        "symbol": ["000001.SZ"] * len(dates),
+        "date": dates,
+        "close": [10.0 + index for index in range(len(dates))],
+        "turnover_rate": [1.0] * len(dates),
+    })
+
+    result = attach_single_forward_return(
+        panel,
+        start=dates[0],
+        end=dates[-1],
+        horizon=horizon,
+        trading_dates=dates,
+        factor_names=["turnover_rate"],
+    )
+
+    row = result.filter(pl.col("date") == dates[0]).row(0, named=True)
+    assert row["_target_date"] == dates[horizon]
+    assert row["_next_return"] == pytest.approx((10.0 + horizon) / 10.0 - 1.0)
+
+
+def test_candidate_backtest_config_uses_forward_horizon_as_holding_days(tmp_path) -> None:
+    request = SimpleNamespace(
+        symbols=None,
+        commission_pct=0.0002,
+        stamp_tax_pct=0.0005,
+        slippage_bps=5.0,
+        asset_type="stock",
+        forward_horizon=3,
+    )
+    evaluator = SimpleNamespace(
+        request=request,
+        strategy_engine=SimpleNamespace(),
+        data_dir=tmp_path,
+    )
+
+    config = MatcherCandidateEvaluator._backtest_config(
+        evaluator,
+        {
+            "kind": "factor_rank",
+            "scoring": {"turnover_rate": 1.0},
+            "directions": {"turnover_rate": "high"},
+        },
+        date(2024, 1, 2),
+        date(2024, 2, 1),
+        "overall",
+    )
+
+    assert config.holding_days == 3

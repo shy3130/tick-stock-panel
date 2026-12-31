@@ -56,6 +56,7 @@ class MiningStartRequest(BaseModel):
     start: date | None = None
     end: date | None = None
     budget_profile: Literal["exploratory", "balanced", "strict"] = "balanced"
+    forward_horizon: Literal[1, 3, 5] = 5
     commission_pct: float = Field(0.0002, ge=0.0, le=0.05, allow_inf_nan=False)
     stamp_tax_pct: float = Field(0.0005, ge=0.0, le=0.05, allow_inf_nan=False)
     slippage_bps: float = Field(5.0, ge=0.0, le=1000.0, allow_inf_nan=False)
@@ -128,6 +129,7 @@ class MiningAutoStartRequest(BaseModel):
     start: date | None = None
     end: date | None = None
     budget_profile: Literal["exploratory", "balanced", "strict"] = "balanced"
+    forward_horizon: Literal[1, 3, 5] = 5
     commission_pct: float = Field(0.0002, ge=0.0, le=0.05, allow_inf_nan=False)
     stamp_tax_pct: float = Field(0.0005, ge=0.0, le=0.05, allow_inf_nan=False)
     slippage_bps: float = Field(5.0, ge=0.0, le=1000.0, allow_inf_nan=False)
@@ -384,6 +386,7 @@ def start_auto_run(payload: MiningAutoStartRequest, request: Request) -> dict[st
         "start": payload.start.isoformat() if payload.start else None,
         "end": payload.end.isoformat() if payload.end else None,
         "budget_profile": payload.budget_profile,
+        "forward_horizon": payload.forward_horizon,
         "commission_pct": payload.commission_pct,
         "stamp_tax_pct": payload.stamp_tax_pct,
         "slippage_bps": payload.slippage_bps,
@@ -651,6 +654,7 @@ def _request_summary(manifest: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "asset_type": request.get("asset_type") or "stock",
         "budget_profile": request.get("budget_profile") or "balanced",
+        "forward_horizon": request.get("forward_horizon") or 5,
         "start": request.get("start"),
         "end": request.get("end"),
         "factor_count": len(factor_names) if isinstance(factor_names, list) else 0,
@@ -672,6 +676,8 @@ def _summary_projection(summary: Mapping[str, Any]) -> dict[str, Any]:
         "skipped_fold_count": int(summary.get("skipped_fold_count") or 0),
         "confidence": summary.get("confidence") or "low",
         "budget_exhausted": bool(summary.get("budget_exhausted", False)),
+        "forward_horizon": _optional_int(summary.get("forward_horizon")),
+        "forward_label": summary.get("forward_label"),
         "elapsed_ms": _finite(summary.get("elapsed_ms")),
         "peak_rss_bytes": _optional_int(worker.get("peak_rss_bytes")),
     }

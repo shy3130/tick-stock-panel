@@ -1845,6 +1845,7 @@ export interface MiningRequestV1 {
   start?: string | null
   end?: string | null
   budget_profile?: MiningBudgetProfile
+  forward_horizon?: 1 | 3 | 5
   commission_pct?: number
   stamp_tax_pct?: number
   slippage_bps?: number
@@ -1902,6 +1903,7 @@ export interface MiningAutoStartPayload {
   start?: string | null
   end?: string | null
   budget_profile?: MiningBudgetProfile
+  forward_horizon?: 1 | 3 | 5
   correlation_threshold?: number
   force?: boolean
 }
@@ -1921,6 +1923,8 @@ export interface MiningResultSummary {
   skipped_fold_count: number
   confidence: 'low' | 'standard' | 'high'
   budget_exhausted?: boolean
+  forward_horizon?: number | null
+  forward_label?: string | null
   elapsed_ms?: number
   peak_rss_bytes?: number
 }
@@ -2007,6 +2011,7 @@ export interface MiningTelemetry {
 export interface MiningRequestSummary {
   asset_type: string
   budget_profile: string
+  forward_horizon?: number | null
   start: string | null
   end: string | null
   factor_count: number
