@@ -208,8 +208,12 @@ class MyProvider:
     def get_instruments(self, asset_type="stock") -> list[dict]:
         """（可选）按 TickFlow Instrument 格式返回完整股票名单。
         单次响应须覆盖 .SH、.SZ、.BJ 三市，深市须含 00 和 30 两段。
-        symbol 使用六位数字和市场后缀，每只股票一行。请求失败或名单不完整时，
-        主程序会重试整份名单两次，仍失败则保留原文件并提示，不切换数据源。"""
+        symbol 使用六位数字和市场后缀，每只股票一行。请求超时、空响应或名单
+        不完整均视为本次尝试失败：显式将本插件指定为维表源时，主程序重试整份
+        名单两次，仍失败则保留原文件并提示，不切换其他数据源；自动选择维表源
+        （未单独设置维表偏好，跟随日K源）时继续尝试下一个候选源，全部候选落空
+        才回退 TickFlow，TickFlow 同样重试后失败保留原表。旧插件未声明
+        instruments 数据集但实际实现了本方法时，跟随日K源也会被采用。"""
 
     def test_dataset(self, dataset: str, symbols=None) -> dict:
         """(强烈建议)设置页"试拉"按钮。

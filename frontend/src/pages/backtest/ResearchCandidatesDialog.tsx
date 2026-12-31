@@ -120,6 +120,26 @@ export function ResearchCandidatesDialog({ onClose, onLoadStrategy }: {
       && strategy.timeframes.includes('1d')
     ))
   }
+  // 挖掘候选的 config.strategy_id 是预计算占位 id, 只有发布成功后才真正存在于策略库
+  const knownStrategyIds = useMemo(
+    () => new Set((strategies.data?.strategies ?? []).map(strategy => strategy.id)),
+    [strategies.data],
+  )
+  const candidateStrategyId = (item: ResearchCandidate): string | null => {
+    const published = item.published_strategy_id
+    if (typeof published === 'string' && published) return published
+    const configured = item.config?.strategy_id
+    return typeof configured === 'string' && configured ? configured : null
+  }
+  const loadBlockedReason = (item: ResearchCandidate): string | null => {
+    if (item.kind !== 'strategy') return '仅策略候选可载入复测'
+    const strategyId = candidateStrategyId(item)
+    if (!strategyId) return '候选未记录策略 id'
+    if (strategies.isLoading || strategies.isError) return null
+    if (knownStrategyIds.has(strategyId)) return null
+    return '策略未发布'
+  }
+  const LOAD_BLOCKED_HINT = '该候选的挖掘策略尚未发布到策略库（未达发布门槛或未执行发布），config.strategy_id 只是预计算占位，无法直接复测'
   const startLink = (item: ResearchCandidate) => {
     const options = compatibleStrategies(item)
     const ic = typeof item.metrics.ic_mean === 'number' ? item.metrics.ic_mean : null
@@ -192,6 +212,7 @@ export function ResearchCandidatesDialog({ onClose, onLoadStrategy }: {
           const options = compatibleStrategies(item)
           const factorSupported = supportedFactors.has(item.source_id)
           const canLink = item.kind === 'factor' && item.status === 'validated' && factorSupported
+          const loadBlocked = loadBlockedReason(item)
           const ic = typeof item.metrics.ic_mean === 'number' ? item.metrics.ic_mean : null
           return (
           <div key={item.id} className="border-b border-border/70 last:border-b-0">
@@ -212,6 +233,9 @@ export function ResearchCandidatesDialog({ onClose, onLoadStrategy }: {
                   {item.kind === 'factor' && !factorSupported && !factorColumns.isLoading && (
                     <span className="text-danger">当前因子目录不支持</span>
                   )}
+                  {item.kind === 'strategy' && loadBlocked && (
+                    <span className="text-danger" title={LOAD_BLOCKED_HINT}>{loadBlocked} · 无法载入复测</span>
+                  )}
                 </div>
               </div>
               <select
@@ -230,8 +254,9 @@ export function ResearchCandidatesDialog({ onClose, onLoadStrategy }: {
                   <button
                     type="button"
                     onClick={() => onLoadStrategy(item)}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-btn px-2 text-[11px] text-accent transition-colors hover:bg-accent/10"
-                    title="把此候选保存的回测配置 (策略/区间/参数/费率/仓位/环境过滤) 回填到回测表单, 可直接复测"
+                    disabled={!!loadBlocked}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-btn px-2 text-[11px] text-accent transition-colors hover:bg-accent/10 disabled:cursor-not-allowed disabled:text-muted disabled:opacity-50"
+                    title={loadBlocked ? LOAD_BLOCKED_HINT : '把此候选保存的回测配置 (策略/区间/参数/费率/仓位/环境过滤) 回填到回测表单, 可直接复测'}
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     载入复测
