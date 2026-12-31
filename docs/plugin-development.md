@@ -187,7 +187,7 @@ class MyProvider:
         """全市场实时快照 → list[dict]。失败软返回 [], 不抛异常(不阻断轮询线程)。"""
 
     def get_realtime_symbols(self, symbols: list[str], *, asset_type="stock") -> list[dict] | None:
-        """(可选)补拉全市场快照未覆盖的自选/详情股票或 ETF，字段同 realtime。
+        """(可选)补拉全市场快照未覆盖的自选和详情页标的、模拟盘待成交即时单的 ETF，字段同 realtime。
         未实现时不补拉；失败返回 None，成功无数据返回 []，不得内部静默跨源。"""
 
     def get_realtime_indices(self, symbols: list[str]) -> list[dict] | None:
@@ -319,9 +319,10 @@ YAML 源的 `batch/rpm/timeout` 继续有效，由源自身执行；无须迁移
 
 ### get_realtime 行字段
 
-自选和当前详情的行情需求由同一个 `QuoteService` 合并去重，页面不自行启动行情轮询。
-TickFlow 全市场快照未覆盖的自选/详情标的按码补拉（包括未开启全量 ETF 拉取时的少量 ETF）；
-指数通过既有 `get_realtime_indices` 补充。自定义源未提供某个标的时保留有效旧数据并显示日期/过期状态，
+`QuoteService` 合并自选、详情页和模拟盘待成交的 ETF 即时单，按代码去重。页面不自行启动行情轮询。
+TickFlow 按代码补拉全市场快照未覆盖的标的，无需开启全量 ETF 拉取。自定义源可通过
+`get_realtime_symbols` 补拉股票和 ETF，通过 `get_realtime_indices` 补拉指数。
+模拟盘仅使用下单后的有效实时报价撮合即时单。自定义源未提供某个标的时，页面保留有效旧数据并显示日期和过期状态，
 不把历史日K当实时快照，不为补齐行情静默切换数据源。显式选择的实时源未加载或未声明 `realtime` 时同样不回退。
 
 详情使用 `PUT /api/intraday/subscriptions/{client_id}` 登记 `{ "symbols": ["000985.SH"] }`，

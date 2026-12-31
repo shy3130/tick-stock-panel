@@ -811,7 +811,7 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
         _pp.invalidate_cache()
 
     if paper_entries:
-        from app.strategy.paper import PAPER_LOCK
+        from app.strategy.paper import PAPER_LOCK, restore_etf_quote_orders
 
         with PAPER_LOCK:
             paper_result = _result("paper")
@@ -826,6 +826,8 @@ def apply_archive(data: bytes, *, allow_overwrite: bool = False, categories: Ite
                     paper_result["failed"].append({"file": entry.name, "error": str(exc)})
                     continue
                 paper_result["imported"] += 1
+        if paper_result["imported"]:
+            restore_etf_quote_orders(_data_dir())
 
     for entry, payload in plain_entries:
         try:

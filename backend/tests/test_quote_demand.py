@@ -1,11 +1,15 @@
+import shutil
+from datetime import date
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import polars as pl
 import pytest
 
-from app.services import preferences, quote_service, watchlist
+from app.services import config_backup, preferences, quote_service, watchlist
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.strategy import paper
+from app.tickflow.repository import DataStore, KlineRepository
 
 
 @pytest.fixture
@@ -74,6 +78,114 @@ def test_watchlist_indices_and_etfs_join_shared_poll_without_repulling_stock(mar
     assert "600519.SH" not in explicit
     assert "510300.SH" not in explicit
     assert captured[0][1]["partial_assets"] == {"etf"}
+
+
+def test_paper_demand_follows_last_pending_instant_order_across_accounts(market, tmp_path):
+    service, quotes, _ = market
+    symbol = "510300.SH"
+    paper.create_account(tmp_path, 100_000)
+    paper.create_account(tmp_path, 100_000, account_id="second")
+    for order_type in ("next_open", "close"):
+        assert paper.create_order(tmp_path, symbol, "buy", qty=100, order_type=order_type)[0]
+    assert paper.create_order(tmp_path, "600000.SH", "buy", qty=100)[0]
+    assert not paper.create_order(tmp_path, symbol, "buy", qty=1)[0]
+    assert service._wanted_quotes()["etf"] == {"159558.SZ"}
+    assert "600000.SH" not in service._wanted_quotes()["stock"]
+
+    first, _ = paper.create_order(tmp_path, symbol, "buy", qty=100)
+    second, _ = paper.create_order(tmp_path, symbol, "buy", qty=100, source="auto:demo")
+    assert paper.create_order(tmp_path, symbol, "buy", qty=100, account_id="second")[0]
+    service._fetch_full_market_quotes()
+    assert quotes.get.call_args.kwargs["symbols"].count(symbol) == 1
+    assert paper.cancel_order(tmp_path, first["id"])[0]
+    assert paper.delete_account(tmp_path, "second", force=True)[0]
+    assert symbol in service._wanted_quotes()["etf"]
+    service.subscribe_quotes("detail", [symbol])
+    assert paper.cancel_order(tmp_path, second["id"])[0]
+    assert symbol in service._wanted_quotes()["etf"]
+    service.unsubscribe_quotes("detail")
+    assert service._wanted_quotes()["etf"] == {"159558.SZ"}
+
+
+def test_paper_etf_sell_subscribes_again_and_failed_cancel_keeps_demand(market, tmp_path, monkeypatch):
+    service, _, _ = market
+    symbol = "518880.SH"
+    monkeypatch.setattr(paper, "cn_today", lambda: date(2026, 12, 18))
+    paper.create_account(tmp_path, 100_000)
+    assert paper.create_order(tmp_path, symbol, "buy", qty=100)[0]
+    assert paper.evaluate_intraday(tmp_path, {symbol: 1.02}, reference_prices={symbol: 1.})
+    assert symbol not in service._wanted_quotes()["etf"]
+    sell, _ = paper.create_order(tmp_path, symbol, "sell", qty=100)
+    assert sell and symbol in service._wanted_quotes()["etf"]
+    with monkeypatch.context() as patch:
+        patch.setattr(paper, "atomic_write_text", Mock(side_effect=OSError("write failed")))
+        with pytest.raises(OSError, match="write failed"):
+            paper.cancel_order(tmp_path, sell["id"])
+    assert symbol in service._wanted_quotes()["etf"]
+    assert paper.evaluate_intraday(tmp_path, {symbol: 1.03}, reference_prices={symbol: 1.})
+    assert symbol not in service._wanted_quotes()["etf"]
+
+
+@pytest.mark.parametrize("queue", [True, False])
+def test_paper_etf_stops_polling_on_price_limit(market, tmp_path, queue):
+    service, _, _ = market
+    symbol = "510300.SH"
+    paper.create_account(tmp_path, 100_000, queue_limit_orders=queue)
+    order, _ = paper.create_order(tmp_path, symbol, "buy", qty=100)
+    assert symbol in service._wanted_quotes()["etf"]
+    assert not paper.evaluate_intraday(tmp_path, {symbol: 1.1}, reference_prices={symbol: 1.})
+    saved = paper.get_order(tmp_path, order["id"])
+    assert (saved["order_type"], saved["status"]) == (
+        ("next_open", "pending") if queue else ("market", "expired")
+    )
+    assert symbol not in service._wanted_quotes()["etf"]
+
+
+def test_paper_subscription_recovers_after_restart_and_backup_restore(market, tmp_path, monkeypatch):
+    service, _, _ = market
+    monkeypatch.setattr("app.config.settings.data_dir", tmp_path)
+    symbol = "510300.SH"
+    paper.create_account(tmp_path, 100_000)
+    order, _ = paper.create_order(tmp_path, symbol, "buy", qty=100)
+    data, _ = config_backup.build_backup(categories={"paper"})
+    assert paper.cancel_order(tmp_path, order["id"])[0]
+    assert symbol not in service._wanted_quotes()["etf"]
+    config_backup.apply_archive(data, allow_overwrite=True, categories={"paper"})
+    assert symbol in service._wanted_quotes()["etf"]
+
+    # A second data directory with existing orders must work from disk alone.
+    other = tmp_path / "restart"
+    monkeypatch.setattr("app.config.settings.data_dir", other)
+    shutil.copytree(tmp_path / "paper", other / "paper")
+    restarted = quote_service.QuoteService()
+    restarted.set_repo(KlineRepository(DataStore(other)))
+    assert symbol in restarted._wanted_quotes()["etf"]
+    assert paper.cancel_order(other, order["id"])[0]
+    assert symbol not in restarted._wanted_quotes()["etf"]
+    assert symbol in service._wanted_quotes()["etf"]
+
+
+def test_paper_etf_custom_source_follows_order_asset_and_only_requests_missing(market, tmp_path, monkeypatch):
+    service, quotes, captured = market
+    symbol = "512010.SH"  # not yet in the instrument catalog
+    paper.create_account(tmp_path, 100_000)
+    assert paper.create_order(tmp_path, symbol, "buy", qty=100)[0]
+    provider = SimpleNamespace(
+        get_realtime=Mock(return_value=[{"symbol": "600519.SH"}, {"symbol": "159558.SZ"}]),
+        get_realtime_symbols=Mock(side_effect=RuntimeError("ETF unavailable")),
+    )
+    monkeypatch.setattr(preferences, "get_realtime_data_provider", lambda: "custom")
+    monkeypatch.setattr("app.data_providers.custom.provider_has_dataset", lambda *a: True)
+    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda *a: provider)
+    service._fetch_full_market_quotes()
+    provider.get_realtime_symbols.assert_called_once_with([symbol], asset_type="etf")
+    assert captured[0][0] == provider.get_realtime.return_value
+    assert symbol in service._wanted_quotes()["etf"]
+    provider.get_realtime.return_value = [*provider.get_realtime.return_value, {"symbol": symbol}]
+    service._fetch_full_market_quotes()
+    assert provider.get_realtime_symbols.call_count == 1
+    quotes.get.assert_not_called()
+    quotes.get_by_universes.assert_not_called()
 
 
 def test_windows_share_union_and_closing_one_does_not_release_another(market):
