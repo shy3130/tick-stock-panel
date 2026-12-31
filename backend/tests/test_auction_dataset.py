@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api import auction as auction_api
+from app.data_providers.base import ProviderRequestError
 from app.data_providers.capability_set import Cap, CapabilitySet
 from app.data_providers.custom.packages import DATASETS, validate_manifest
 from app.tickflow.policy import _augment_custom_sources
@@ -125,7 +126,7 @@ def _mock_provider(rows, error=None):
     provider = SimpleNamespace()
     provider.get_auction_process = MagicMock(
         side_effect=error) if error else MagicMock(return_value=rows)
-    provider.get_auction_match = MagicMock(return_value=rows)
+    provider.get_auction_match = MagicMock(side_effect=error, return_value=rows)
     return provider
 
 
@@ -176,28 +177,26 @@ def test_api_match_with_provider(monkeypatch):
     provider.get_auction_match.assert_called_once_with(["600519.SH", "000001.SZ"], None)
 
 
-def test_api_provider_error_502(monkeypatch):
-    from app.data_providers.base import ProviderRequestError
-
-    _set_providers(monkeypatch, process="eltdx_rpc")
-    _set_datasets(monkeypatch, {"auction_process"})
-    provider = _mock_provider([], error=ProviderRequestError("gateway down"))
+@pytest.mark.parametrize(("endpoint", "symbol_param"), [("process", "symbol"), ("match", "symbols")])
+@pytest.mark.parametrize("error_type", [ProviderRequestError, RuntimeError])
+def test_api_provider_error_502_is_safe(monkeypatch, caplog, endpoint, symbol_param, error_type):
+    _set_providers(monkeypatch, process="eltdx_rpc", match="eltdx_rpc")
+    dataset = f"auction_{endpoint}"
+    _set_datasets(monkeypatch, {dataset})
+    upstream_detail = (
+        "https://example.invalid/sample?api_key=SYNTHETIC_QUERY "
+        "Authorization: Bearer SYNTHETIC_HEADER"
+    )
+    provider = _mock_provider([], error=error_type(upstream_detail))
     monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
 
-    resp = _client().get("/api/auction/process", params={"symbol": "600519.SH"})
-    assert resp.status_code == 502
-    assert "gateway down" in resp.json()["detail"]
-
-
-def test_api_unexpected_provider_error_502(monkeypatch):
-    _set_providers(monkeypatch, process="eltdx_rpc")
-    _set_datasets(monkeypatch, {"auction_process"})
-    provider = _mock_provider([], error=RuntimeError("private plugin diagnostics"))
-    monkeypatch.setattr("app.data_providers.custom.get_provider", lambda name: provider)
-
-    response = _client().get("/api/auction/process", params={"symbol": "600519.SH"})
+    response = _client().get(f"/api/auction/{endpoint}", params={symbol_param: "600519.SH"})
     assert response.status_code == 502
-    assert "private plugin diagnostics" not in response.text
+    assert response.json() == {"detail": "竞价数据源请求失败"}
+    assert f"竞价数据集 {dataset} 请求失败" in caplog.text
+    assert "SYNTHETIC_QUERY" not in caplog.text
+    assert "SYNTHETIC_HEADER" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 @pytest.mark.parametrize("bad_date", ["20261210", "2026-02-30", "2026-W09-1"])

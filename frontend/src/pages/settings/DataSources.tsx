@@ -131,6 +131,7 @@ function patchMatrix(
       cap.current_display = displayOfName({ capabilities: caps }, value)
       cap.effective = value
       cap.effective_display = cap.current_display
+      cap.usable = cap.candidates.some(candidate => candidate.name === value)
     }
   }
   return { ...matrix, capabilities: caps }
@@ -523,12 +524,13 @@ export function PluginKeyConfig({ plugin }: { plugin: PluginDataSourceItem }) {
   )
 }
 
-/** 能力芯片: 三态 — 服务中(高亮+勾) / 已适配(灰) / 档位锁定(锁, 仅 TickFlow)。
+/** 能力芯片: 三态 — 服务中(高亮+勾) / 已适配(灰) / 当前不可用(锁)。
  *  paid (插件 billing="points"): 每个芯片尾标注「积分」角标 — 该能力按积分计费。 */
-function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
+function CapabilityChips({ caps, servingSet, isTickFlow, available = true, paid = false }: {
   caps: CapabilityRoute[]
   servingSet: Set<string>
   isTickFlow: boolean
+  available?: boolean
   paid?: boolean
 }) {
   if (caps.length === 0) return <span className="text-[10px] text-muted/40">未声明能力</span>
@@ -536,7 +538,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
     <div className="flex flex-wrap gap-1">
       {caps.map(cap => {
         const servingNow = servingSet.has(cap.id)
-        const locked = isTickFlow && !cap.tf_available
+        const locked = !available || (isTickFlow && !cap.tf_available)
         const cls = servingNow
           ? 'bg-accent/15 text-accent'
           : locked
@@ -556,7 +558,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
             {servingNow
               ? <Check className="h-2.5 w-2.5" />
               : locked ? <Lock className="h-2.5 w-2.5" /> : null}
-            {DATASET_LABEL[cap.id] || cap.id}
+            {DATASET_LABEL[cap.id] || cap.label}
             {paid && (
               <span className="ml-0.5 rounded bg-warning/15 px-1 py-px text-[9px] font-medium leading-none text-warning">积分</span>
             )}
@@ -593,25 +595,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
   const selectedCustom = customList.find(s => s.name === selected)
 
-  // ===== 各能力当前的有效提供方 (除权 same_as_daily = 跟随日K) =====
-  // 用于能力芯片"服务中"态与详情卡标识: 路由切换在上方能力路由区, 这里只读展示
-  const dailyPref = prefs.data?.daily_data_provider || 'tickflow'
-  const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
-  const effProvider: Record<string, string> = {
-    daily: dailyPref,
-    instruments: prefs.data?.instruments_data_provider || 'tickflow',
-    adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
-    minute: prefs.data?.minute_data_provider || 'tickflow',
-    full_minute: prefs.data?.full_minute_data_provider || 'tickflow',
-    realtime: prefs.data?.realtime_data_provider || 'tickflow',
-    depth5: prefs.data?.depth5_data_provider || 'tickflow',
-    financial: prefs.data?.financial_data_provider || 'tickflow',
-  }
-  const servingDatasets = (name: string) =>
-    Object.entries(effProvider).filter(([, v]) => v === name).map(([k]) => k)
-  const servingSetOf = (name: string) => new Set(servingDatasets(name))
-
   const matrixCaps = matrix.data?.capabilities ?? []
+  const servingSetOf = (name: string) =>
+    new Set(matrixCaps.filter(cap => cap.effective === name && cap.usable).map(cap => cap.id))
 
   // 数据源集合/插件可用性/档位变化都会改变能力候选集 → 统一连带失效
   const invalidateSources = () => {
@@ -747,12 +733,6 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
           {allItems.map(item => {
             const servingSet = servingSetOf(item.name)
             const isTf = item.name === 'tickflow'
-            if (isTf) {
-              // 名义路由到 tickflow 但当前档位提供不了的能力 → 按锁定态展示, 不算服务中
-              for (const c of matrixCaps) {
-                if (!c.tf_available) servingSet.delete(c.id)
-              }
-            }
             const servingCount = servingSet.size
             const isSelected = selected === item.name
             const plugin = pluginMap.get(item.name)
@@ -801,7 +781,8 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 
                 {/* 能力芯片: 服务中 / 已适配 / 档位锁定 / 积分计费角标 */}
                 <div className="mt-2">
-                  <CapabilityChips caps={chipCaps} servingSet={servingSet} isTickFlow={isTf} paid={plugin?.billing === 'points'} />
+                  <CapabilityChips caps={chipCaps} servingSet={servingSet} isTickFlow={isTf}
+                    available={plugin?.available} paid={plugin?.billing === 'points'} />
                 </div>
 
                 {/* 底部: 状态提示 + 操作 */}
@@ -911,7 +892,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
           transition={{ duration: 0.15 }}
         >
           {selected === 'tickflow' ? (
-            <TickFlowDetail active={servingDatasets('tickflow').length > 0} matrix={matrix.data} />
+            <TickFlowDetail active={servingSetOf('tickflow').size > 0} matrix={matrix.data} />
           ) : selected === '__new__' || customNames.has(selected) ? (
             selected === '__new__' ? (
               <DataSourceEditor
@@ -945,7 +926,6 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
           ) : pluginList.find(x => x.name === selected) ? (
             <PluginDetail
               plugin={pluginList.find(x => x.name === selected)!}
-              isActive={servingDatasets(selected).length > 0}
               matrixCaps={matrixCaps}
               servingSet={servingSetOf(selected)}
               refresh={invalidateSources}
@@ -989,10 +969,9 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
 }
 
 /** 插件详情: 介绍 + 适配能力 + Key 配置合并为单一卡片 */
-function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
+function PluginDetail({ plugin, matrixCaps, servingSet, refresh }: {
   refresh: () => void
   plugin: PluginDataSourceItem
-  isActive: boolean
   matrixCaps: CapabilityRoute[]
   servingSet: Set<string>
 }) {
@@ -1009,7 +988,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
             <h3 className="text-[16px] leading-6 font-semibold text-foreground">{plugin.display_name}</h3>
             <span className="text-[10px] text-muted/50 uppercase tracking-wider">插件 · {plugin.runtime}</span>
             <span className="rounded bg-warning/15 px-1 py-0.5 text-[9px] font-medium leading-none text-warning">第三方</span>
-            {isActive && (
+            {servingSet.size > 0 && (
               <span className="inline-flex items-center gap-1 text-[10px] text-accent bg-accent/10 px-2 py-1 rounded">
                 <Check className="h-2.5 w-2.5" /> 服务中
               </span>
@@ -1021,6 +1000,7 @@ function PluginDetail({ plugin, isActive, matrixCaps, servingSet, refresh }: {
               caps={matrixCaps.filter(c => declared.has(c.id))}
               servingSet={servingSet}
               isTickFlow={false}
+              available={plugin.available}
               paid={plugin.billing === 'points'}
             />
           </div>

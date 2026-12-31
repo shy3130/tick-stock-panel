@@ -49,18 +49,15 @@ def _parse_date(date: str | None) -> str | None:
 
 def _call(dataset: str, method: str, *args: Any) -> tuple[str, list[dict]]:
     from app.data_providers import custom as custom_sources
-    from app.data_providers.base import ProviderRequestError
 
     provider_name = _resolve_provider(dataset)
     try:
         provider = custom_sources.get_provider(provider_name)
         rows = getattr(provider, method)(*args)
-    except ProviderRequestError as exc:
-        raise HTTPException(
-            status_code=502, detail=f"竞价数据源 {provider_name} 请求失败: {exc}") from exc
-    except Exception as exc:
-        logger.warning("竞价数据源 %s 调用 %s 失败 (%s)", provider_name, method, type(exc).__name__)
-        raise HTTPException(status_code=502, detail=f"竞价数据源 {provider_name} 请求失败") from exc
+    except Exception:  # noqa: BLE001 — 第三方插件的任意异常均由接口转换为安全响应。
+        # Provider 错误可能包含请求地址、鉴权参数或响应正文。
+        logger.warning("竞价数据集 %s 请求失败", dataset)
+        raise HTTPException(status_code=502, detail="竞价数据源请求失败") from None
     if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
         raise HTTPException(
             status_code=502, detail=f"竞价数据源 {provider_name} 应返回字典列表")
