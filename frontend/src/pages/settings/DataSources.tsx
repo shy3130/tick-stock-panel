@@ -50,6 +50,7 @@ import { TickFlowKeySection, TierHelpPopover, useInvalidateTierRelated } from '.
 const DATASET_LABEL: Record<string, string> = {
   realtime: '实时',
   daily: '日K',
+  instruments: '个股维表',
   minute: '分钟',
   adj_factor: '除权',
   depth5: '五档',
@@ -61,6 +62,7 @@ const DATASET_LABEL: Record<string, string> = {
 const CAP_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   realtime: Radio,
   daily: CandlestickIcon,
+  instruments: ListChecks,
   minute: Timer,
   full_minute: Zap,
   adj_factor: Scale,
@@ -543,7 +545,7 @@ function CapabilityChips({ caps, servingSet, isTickFlow, paid = false }: {
         const title = servingNow
           ? `正在提供「${cap.label}」${paid ? ' · 积分计费' : ''}`
           : locked
-            ? `TickFlow 需 ${tierReqText(cap.tf_tier)} · 当前档位未解锁`
+            ? `当前无法提供「${cap.label}」`
             : `已适配「${cap.label}」${paid ? ' · 积分计费' : ''}`
         return (
           <span
@@ -597,6 +599,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
   const adjPref = prefs.data?.adj_factor_provider || 'same_as_daily'
   const effProvider: Record<string, string> = {
     daily: dailyPref,
+    instruments: prefs.data?.instruments_data_provider || 'tickflow',
     adj_factor: adjPref === 'same_as_daily' ? dailyPref : adjPref,
     minute: prefs.data?.minute_data_provider || 'tickflow',
     full_minute: prefs.data?.full_minute_data_provider || 'tickflow',
@@ -781,7 +784,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                       : 'border-border/60 bg-elevated/20 hover:bg-elevated/40 cursor-pointer'
                 }`}
               >
-                {/* 名称行: 服务点 + 名称 + 档位/第三方标识 */}
+                {/* 名称行: 服务点 + 名称 + 第三方标识 */}
                 <div className="flex items-center gap-2">
                   <span
                     className={`h-1.5 w-1.5 rounded-full shrink-0 ${
@@ -791,9 +794,6 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   <span className={`text-sm truncate flex-1 ${servingCount > 0 ? 'font-medium text-foreground' : 'text-secondary'}`}>
                     {item.display_name}
                   </span>
-                  {isTf && matrix.data?.tickflow_tier && (
-                    <TierTag label={matrix.data.tickflow_tier} />
-                  )}
                   {!customNames.has(item.name) && (
                     <span className="shrink-0 rounded bg-warning/15 px-1 py-0.5 text-[9px] font-medium leading-none text-warning">第三方</span>
                   )}
@@ -894,7 +894,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
         )}
 
         <div className="mt-3 flex items-center gap-3 text-[10px] text-muted/50 flex-wrap">
-          <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=需更高档位</span>
+          <span>芯片: 高亮=服务中 · 灰=已适配 · <Lock className="inline h-2.5 w-2.5" />=当前不可用</span>
           <span className="text-muted/30">·</span>
           <span>单击卡片查看介绍与配置, 点「套用」让该源接管其适配的全部能力</span>
         </div>

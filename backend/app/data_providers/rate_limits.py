@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -26,6 +28,24 @@ SAFETY_RPM_FACTOR = 0.8
 # Phase 1 / Stage A: 不要并发启动多个 probe 或大批量 sync; 跨进程仍靠错峰, 非账户级限频。
 _slot_lock = threading.Lock()
 _next_slot: dict[int, float] = {}
+
+
+# A single poll can invoke the same HTTP source for several outer batches.
+DEPTH_RETRY_WAIT_S = 6.0
+_depth_budget: ContextVar[dict | None] = ContextVar("depth_budget", default=None)
+
+
+def depth_retry_budget() -> dict:
+    return _depth_budget.get() or {"max_wait": DEPTH_RETRY_WAIT_S, "waited": 0.0}
+
+
+@contextmanager
+def depth_poll():
+    token = _depth_budget.set(depth_retry_budget())
+    try:
+        yield
+    finally:
+        _depth_budget.reset(token)
 
 
 def apply_safety_rpm(rpm: int | None, *, factor: float = SAFETY_RPM_FACTOR) -> int | None:

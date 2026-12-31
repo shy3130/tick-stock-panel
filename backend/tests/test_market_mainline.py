@@ -16,7 +16,11 @@ def _write_enriched(root, rows: list[dict]) -> None:
     for d, day_rows in by_date.items():
         part = enriched / f"date={d.isoformat()}" / "part.parquet"
         part.parent.mkdir(parents=True, exist_ok=True)
-        pl.DataFrame(day_rows).write_parquet(part)
+        df = pl.DataFrame(day_rows)
+        # enriched 存储 schema 的连板列是 UInt32, 扫描端绑 schema 读 (scan_enriched_parquet)
+        if "consecutive_limit_ups" in df.columns:
+            df = df.with_columns(pl.col("consecutive_limit_ups").cast(pl.UInt32))
+        df.write_parquet(part)
 
 
 def _fake_repo(tmp_path):
@@ -226,3 +230,43 @@ class TestExcludeST:
         assert x_d1_keep["limit_up_count"] == 4
         assert x_d1_keep["ge2_count"] == 2      # S1=2板, S4=2板
         assert x_d1_keep["leader_symbol"] == "S1.SH"
+
+
+def test_compute_mainline_range_tolerates_mixed_dividend_schema(tmp_path, monkeypatch):
+    """分红因子并入 enriched schema 后, 旧 15 列分区与新 18 列分区混放仍能出主线。
+
+    旧分区(无分红因子 3 列)与已补列分区同目录时, 全目录扫描不能报 schema 冲突,
+    也不能因按首个文件推 schema 而丢掉连带板列。
+    """
+    d1, d2 = date(2024, 1, 2), date(2024, 1, 3)
+    enriched = tmp_path / "kline_daily_enriched"
+
+    def _write(day: date, spec, *, with_dividend: bool) -> None:
+        df = pl.DataFrame(_mk_rows(day, spec)).with_columns(
+            pl.col("consecutive_limit_ups").cast(pl.UInt32)
+        )
+        if with_dividend:
+            df = df.with_columns([
+                pl.lit(3.0).alias("dividend_yield"),
+                pl.lit(1).cast(pl.Int64).alias("dividend_count"),
+                pl.lit(None, dtype=pl.Float64).alias("payout_ratio"),
+            ])
+        part = enriched / f"date={day.isoformat()}" / "part.parquet"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        df.write_parquet(part)
+
+    _write(d1, [("S1.SH", 2, 5e8), ("S2.SH", 1, 1e8), ("S3.SH", 1, 2e8)], with_dividend=False)
+    _write(d2, [("S1.SH", 3, 6e8), ("S2.SH", 2, 2e8), ("S3.SH", 1, 1e8)], with_dividend=True)
+    _patch_map(monkeypatch, {"S1.SH": ["X"], "S2.SH": ["X"], "S3.SH": ["X"]})
+
+    out = market_mainline.compute_mainline_range(
+        _fake_repo(tmp_path), tmp_path, d1, d2, kind="concept",
+        filter_cfg={"min_members": 1, "max_members": 5000, "blacklist": []},
+        exclude_st=False,
+    )
+
+    x_d1 = out.filter((pl.col("date") == d1) & (pl.col("member") == "X")).to_dicts()[0]
+    x_d2 = out.filter((pl.col("date") == d2) & (pl.col("member") == "X")).to_dicts()[0]
+    assert x_d1["limit_up_count"] == 3 and x_d1["max_boards"] == 2
+    assert x_d2["limit_up_count"] == 3 and x_d2["max_boards"] == 3
+    assert x_d2["leader_symbol"] == "S1.SH"

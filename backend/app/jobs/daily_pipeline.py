@@ -546,8 +546,32 @@ def run_now(
     else:
         written_enriched = 0
         logger.info("compute_enriched: skip (no new daily, no adj_factor changes)")
+    # Step 2.0.5: 分红因子补列 (2026-12-02) — 股息率/股利支付率/分红次数
+    # (2026-12-11 起 3 列并入 enriched 标准 schema; 每日按受影响范围回填替代只补
+    # 最新分区, 顺带自愈 enriched 修复/重算路径抹掉的分红值)
+    # 顺序要求 (评审 2026-12-22 P1): 必须先补列落盘, 再刷新视图 / 换 generation /
+    # 失效缓存 —— 反过来视图与版本会停在补列前的状态, 补列的因子对已缓存读端不可见。
+    # 盘中已写出的当日分区、分红明细修订和年报更正不一定触发日 K 或复权重算。
+    try:
+        from app.services.dividend_factors import backfill_dividend_factors
+
+        result = backfill_dividend_factors(repo.store.data_dir, incremental=True)
+        invalidate_dividends = result["updated"] > 0
+        logger.info("dividend factors: %d/%d 分区补列, %d 跳过, %d 未变化",
+                    result["updated"], result["partitions"], result["skipped"], result.get("unchanged", 0))
+    except Exception as e:  # noqa: BLE001
+        # 回填中断前可能已有分区被改写，显式失效内存快照，下一轮重试。
+        logger.warning("dividend factors 补列失败(不影响主流程): %s", e)
+        invalidate_dividends = True
+
     _refresh_single_view(repo, "kline_enriched")
     _invalidate("enriched")
+    if invalidate_dividends:
+        # 补列改了最新分区内容: 除按代缓存随 generation 失效外, 再显式清一次
+        # 运行时快照 (get_enriched_latest 对非空缓存不校验 generation)
+        invalidate_asset = getattr(repo, "invalidate_enriched_asset", None)
+        if callable(invalidate_asset):
+            invalidate_asset("stock")
 
     # Step 2.1: 数据充足性可见化 (#303) — 空库首跑/仅当日实时覆写 1 天的库,
     # 均线/动量/量比等指标暖机不足, 管道各 stage 都"成功"但策略会静默全 0。

@@ -3,6 +3,9 @@ import type { CapabilityRoute, ProviderField } from '@/lib/api'
 /** 全部可路由偏好字段的默认生效源。 */
 export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   daily_data_provider: 'tickflow',
+  // 标的维表: 与日K 解耦的独立路由 (未选过时后端沿用日K源), 恢复默认/套用必须一并重置,
+  // 否则旧维表源会被保存接口按「只更新收到的字段」原样保留。
+  instruments_data_provider: 'tickflow',
   adj_factor_provider: 'tickflow',
   minute_data_provider: 'tickflow',
   full_minute_data_provider: 'tickflow',

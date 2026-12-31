@@ -1,11 +1,12 @@
 """enriched 表计算流水线(§7.5 / §7.7 Step 2)。
 
 存储层 (enriched parquet):
-  仅存储基础行情窄表 (14 列), 指标和信号由各服务即时计算。
+  仅存储基础行情窄表 (18 列, 含分红因子 3 列), 指标和信号由各服务即时计算。
 
   存储列: symbol, date, OHLCV(前复权), volume, amount,
           raw_close, raw_high, raw_low, turnover_rate,
-          consecutive_limit_ups, consecutive_limit_downs
+          consecutive_limit_ups, consecutive_limit_downs,
+          dividend_yield, dividend_count, payout_ratio
 
 设计:
   - 100% Polars 表达式(SQL 窗口无法表达递归 EMA)
@@ -111,7 +112,9 @@ def invalidate_custom_signals() -> None:
     _custom_prev_fields_cache = None
 
 
-# enriched parquet 仅存储的列 (14 列)
+# enriched parquet 仅存储的列 (18 列)
+# 分红因子 3 列 (2026-12-11 并入标准 schema): 值由 dividend_factors 低频补齐
+# (每日管道全量回填 + 实时写入路径 carry-forward), compute 阶段恒为 null
 ENRICHED_STORAGE_COLS = [
     "symbol", "date",
     "open", "high", "low", "close",          # 前复权
@@ -121,6 +124,9 @@ ENRICHED_STORAGE_COLS = [
     "consecutive_limit_ups",                   # 递推状态, 需从历史 cum_sum
     "consecutive_limit_downs",
     "quote_ts",                                # 行情时间戳(ms): 盘后校验/量比折算/跨天完整性
+    "dividend_yield",                          # 近 12 个月股息率 (%)
+    "dividend_count",                          # 近 12 个月分红事件次数
+    "payout_ratio",                            # 股利支付率 (%)
 ]
 
 # 长任务等待实时发布让出的上限。实时行情每轮持有发布几毫秒到几百毫秒,
@@ -149,6 +155,9 @@ ENRICHED_COLUMNS: dict[str, dict[str, str]] = {
     "turnover_rate":           "换手率",
     "consecutive_limit_ups":   "连板数",
     "consecutive_limit_downs": "连跌数",
+    "dividend_yield":          "股息率 (近12个月每股分红/不复权收盘×100, %)",
+    "dividend_count":          "近12个月分红事件次数",
+    "payout_ratio":            "股利支付率 (近12个月每股分红/最近年报EPS×100, %)",
     # ── 基础指标 ─────────────────────────────────────────
     "prev_close":              "前收盘价",
     "change_pct":              "日涨跌幅(小数, 如 0.05 = 5%)",
@@ -1095,9 +1104,21 @@ def compute_enriched(
 
 
 def _select_storage_cols(df: pl.DataFrame) -> pl.DataFrame:
-    """写入 parquet 前裁剪到存储列 (14 列)。"""
+    """写入 parquet 前裁剪到存储列 (18 列); 分红因子列缺失时以 null 补齐,
+    保证 enriched 分区 schema 与写入方无关地统一。"""
     cols = [c for c in ENRICHED_STORAGE_COLS if c in df.columns]
-    return df.select(cols)
+    out = df.select(cols)
+    null_fills = {
+        "dividend_yield": pl.Float64,
+        "dividend_count": pl.Int64,
+        "payout_ratio": pl.Float64,
+    }
+    missing = [c for c, dtype in null_fills.items() if c not in out.columns]
+    if missing:
+        out = out.with_columns(
+            [pl.lit(None, dtype=null_fills[c]).alias(c) for c in missing]
+        )
+    return out
 
 
 # ================================================================
@@ -1638,7 +1659,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                        publication: EnrichedPublication) -> int:
     """运行盘后管道:读 kline_daily + adj_factor → 前复权 + 计算存储列 → 写 enriched。
 
-    enriched 表仅存储 14 列基础行情窄表 (OHLCV + raw_close/high/low + turnover_rate + 连板数)。
+    enriched 表仅存储 18 列基础行情窄表 (OHLCV + raw_close/high/low + turnover_rate + 连板数 + 分红因子)。
 
     模式:
       - 全量 (symbols=None, new_dates_only=False):
@@ -2096,6 +2117,7 @@ def compute_enriched_today(
         pl.col("high").alias("raw_high"),
         pl.col("low").alias("raw_low"),
     ])
+    af = pl.lit(1.0)
     if "_adj_factor" in df.columns:
         af = pl.col("_adj_factor").fill_null(1.0)
         df = df.with_columns([
@@ -2112,28 +2134,32 @@ def compute_enriched_today(
     df = df.with_columns(pl.lit(False).alias("ex_rights"))
 
     # ---- 基础涨跌 ----
-    # prev_close: 有则直接用 (来自 API quote_extra, raw), 需要乘 adj_factor 对齐复权价
-    if "prev_close" not in df.columns:
-        prev_close = pl.col("close_right") if "close_right" in df.columns else pl.col("close")
-        df = df.with_columns(prev_close.alias("prev_close"))
-    else:
-        # 行情源的当日参考价在任何复权转换前保存，涨跌停判定使用原价。
-        df = df.with_columns(pl.col("prev_close").alias("_prev_close_raw"))
-        if "_adj_factor" in df.columns:
-            df = df.with_columns((pl.col("prev_close") * pl.col("_adj_factor").fill_null(1.0)).alias("prev_close"))
+    # 同一批快照可能仅部分股票有参考价。历史收盘价已复权，只用于补算指标，
+    # 不能代替行情源的原始参考价来推断当日涨跌停。
+    def positive_price(column: str) -> pl.Expr:
+        if column not in df.columns:
+            return pl.lit(None, dtype=pl.Float64)
+        price = pl.col(column).cast(pl.Float64, strict=False)
+        return pl.when(price.is_finite() & (price > 0)).then(price)
 
-    # change_pct / change_amount / amplitude: 有则直接用, 无则计算
-    if "change_pct" not in df.columns:
-        df = df.with_columns((pl.col("close") / pl.col("prev_close") - 1).alias("change_pct"))
-    if "change_amount" not in df.columns:
-        df = df.with_columns((pl.col("close") - pl.col("prev_close")).alias("change_amount"))
-    if "amplitude" not in df.columns:
-        df = df.with_columns(
-            pl.when(pl.col("prev_close") > 0)
-              .then((pl.col("high") - pl.col("low")) / pl.col("prev_close"))
-              .otherwise(None)
-              .alias("amplitude"),
-        )
+    raw_prev = positive_price("prev_close")
+    df = df.with_columns(
+        raw_prev.alias("_prev_close_raw"),
+        pl.coalesce(raw_prev * af, positive_price("close_right")).alias("prev_close"),
+    )
+    prev = pl.col("prev_close")
+    close = positive_price("close")
+    changes = []
+    for field, computed in (
+        ("change_pct", close / prev - 1),
+        ("change_amount", close - prev),
+        ("amplitude", pl.when(close.is_not_null()).then((pl.col("high") - pl.col("low")) / prev)),
+    ):
+        if field in df.columns:
+            value = pl.col(field).cast(pl.Float64, strict=False)
+            computed = pl.when(value.is_finite()).then(value).otherwise(computed)
+        changes.append(computed.alias(field))
+    df = df.with_columns(changes)
 
     # ---- EMA (递推) ----
     df = df.with_columns([
@@ -2401,14 +2427,14 @@ def _compute_limit_signals_today(df: pl.DataFrame, instruments: pl.DataFrame) ->
     # 换手率: API 有则直接用, 缺失值或无列时从 float_shares 补算; 都不可用时补空列防缺列 (#622)
     if "float_shares" in df.columns and "volume" in df.columns:
         computed = (
-            pl.when(pl.col("float_shares") > 0)
+            pl.when(pl.col("float_shares").is_finite() & (pl.col("float_shares") > 0))
               .then(pl.col("volume") * 10000.0 / pl.col("float_shares"))
               .otherwise(None)
         )
         if "turnover_rate" in df.columns:
+            supplied = pl.col("turnover_rate").cast(pl.Float64, strict=False)
             df = df.with_columns(
-                pl.coalesce(pl.col("turnover_rate").cast(pl.Float64, strict=False), computed)
-                  .alias("turnover_rate")
+                pl.when(supplied.is_finite()).then(supplied).otherwise(computed).alias("turnover_rate")
             )
         else:
             df = df.with_columns(computed.alias("turnover_rate"))

@@ -3,6 +3,12 @@ import { roundPriceToTick } from '@/lib/format'
 
 export type DailySummary = { date: string; open: number | null; high: number; low: number; close: number }
 
+/** 竞价两层量柱都用未匹配量判断买卖方向，零值或缺失时保持中性。 */
+export function auctionVolumeTone(unmatched: number | undefined) {
+  if (!unmatched) return 'flat'
+  return unmatched > 0 ? 'up' : 'down'
+}
+
 /** 仅汇总实际收到的分钟，不将缺失开盘价或成交额伪装为真实值。 */
 export function summarizeMinutes(data: MinuteKlineRow[]): MinuteKlineRow | null {
   if (!data.length) return null

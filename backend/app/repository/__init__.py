@@ -40,7 +40,7 @@ from app.repository.storage import (
     replace_with_retry,
 )
 from app.repository.store import DataStore
-from app.repository.writer_mixin import WriterMixin
+from app.repository.writer_mixin import WriterMixin, partition_write_lock
 
 
 class KlineRepository(
@@ -66,8 +66,9 @@ class KlineRepository(
         # Connection 对象没有契约保证, cursor 各自独立)
         self._cursor_lock = threading.Lock()
         # 序列化 parquet 分区的读-改-写: 实时轮询线程、手动 refresh、盘后管道
-        # 可能并发 merge/flush 同一分区文件, 无锁会互相覆盖丢数据
-        self._write_lock = threading.Lock()
+        # 以及分红因子回填可能并发 merge/flush 同一分区文件, 无锁会互相覆盖丢数据;
+        # 按数据目录共享写锁, 使跨组件写入在同一把锁内做指纹校验。
+        self._write_lock = partition_write_lock(store.data_dir)
         self._pending_stock_minutes: PendingStockMinutes | None = None
         self._minute_reset_version = 0
         # 自选/详情定向补齐的最新行。只供展示回退，不能混入全市场当日策略快照。

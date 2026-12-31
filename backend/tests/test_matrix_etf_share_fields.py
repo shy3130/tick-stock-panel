@@ -287,3 +287,24 @@ def test_basic_filter_for_asset_neutralizes_stock_only_runtime_keys() -> None:
     # 股票口径完全不变
     stock = _basic_filter_for_asset(dict(DEFAULT_BASIC_FILTER), "stock")
     assert stock == DEFAULT_BASIC_FILTER
+
+
+def test_polars_strategy_applies_stock_filters_only_to_stocks(tmp_path):
+    from app.strategy.engine import StrategyDataContext
+
+    (tmp_path / "sample.py").write_text(
+        'import polars as pl\n'
+        'META = {"id": "sample", "asset_types": ["stock", "etf"]}\n'
+        'def filter(df, params): return pl.col("close") > 0\n',
+        encoding="utf-8",
+    )
+    engine = StrategyEngine([tmp_path])
+    day = date(2026, 8, 7)
+    current = pl.DataFrame({
+        "symbol": ["510300.SH", "159001.SZ"], "close": [1.5, 1.5], "amount": [3e7, 1e6],
+    })
+    ctx = StrategyDataContext("etf", "1d", day, current=current)
+    # 价格和股票板块不适用于 ETF，通用成交额下限仍生效。
+    assert [r["symbol"] for r in engine.run("sample", ctx).rows] == ["510300.SH"]
+    stock = current.head(1).with_columns(symbol=pl.lit("600000.SH"))
+    assert engine.run("sample", StrategyDataContext("stock", "1d", day, current=stock)).rows == []

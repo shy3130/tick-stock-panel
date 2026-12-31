@@ -613,7 +613,7 @@ export function SettingsMonitoringPanel({ highlight }: { highlight?: string } = 
           <ToggleRow
             label="全量分钟落盘"
             desc={
-              !hasFullMinuteCap ? '需要全量分钟能力 (TickFlow Expert 或声明该能力的自定义源)'
+              !hasFullMinuteCap ? '需要数据源支持全量分钟，请在「设置 → 数据源」中配置'
               : rs?.repair_only ? `服务运行中 · ${rs?.provider ?? '自定义源'} 无廉价增量端点, 按 ≥60s 全天批量节奏`
               : rs?.running ? (rs?.in_trading_hours ? '服务运行中' : '运行中 · 非连续竞价时段暂停')
               : '已关闭'

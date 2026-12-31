@@ -649,7 +649,7 @@ function OrderForm({ acc, holdings = [], onDone }: { acc: string; holdings?: Pap
               <button
                 key={t}
                 onClick={() => setOrderType(t)}
-                title={t === 'market' ? '盘中按最新快照价成交。ETF 需开启实时行情，无快照时按收盘价结算。' : undefined}
+                title={t === 'market' ? '盘中按下单后的有效报价撮合。开启实时行情后，ETF 即时单会自动订阅报价，无需加入自选。无有效报价时按盘后规则结算。' : undefined}
                 className={cn(
                   'flex-1 rounded-btn border py-1 text-[11px] transition-colors',
                   orderType === t ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border text-muted hover:text-secondary',

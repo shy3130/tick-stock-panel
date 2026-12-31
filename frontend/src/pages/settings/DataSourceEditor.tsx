@@ -9,11 +9,12 @@ import { toast } from '@/components/Toast'
 const INPUT_CLS =
   'w-full h-9 px-2.5 rounded-lg bg-base border-0 ring-1 ring-border/40 text-xs text-foreground placeholder:text-muted/30 focus:outline-none focus:ring-2 focus:ring-accent/40 transition-shadow'
 
-const DATASETS = ['daily', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute', 'financial'] as const
+const DATASETS = ['daily', 'instruments', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute', 'financial'] as const
 type DatasetKey = typeof DATASETS[number]
 
 const DATASET_LABEL: Record<DatasetKey, string> = {
   daily: '日K',
+  instruments: '个股维表',
   adj_factor: '除权因子',
   realtime: '实时行情',
   minute: '分钟K',
@@ -53,6 +54,9 @@ const FINANCIAL_ALL_FIELDS = [
 
 const TARGET_FIELDS: Record<DatasetKey, string[]> = {
   daily: ['symbol', 'date', 'open', 'high', 'low', 'close', 'volume', 'amount'],
+  // instruments 行结构原样透传 (源行本身是 symbol/name/... + ext 形态),
+  // field_map 可选; 仅当源用不同命名时才需要映射到以下标准列
+  instruments: ['symbol', 'name', 'code', 'exchange', 'region', 'type'],
   adj_factor: ['symbol', 'trade_date', 'ex_factor'],
   realtime: ['symbol', 'name', 'last_price', 'prev_close', 'open', 'high', 'low', 'volume', 'amount', 'change_pct', 'change_amount', 'amplitude', 'turnover_rate', 'timestamp', 'session'],
   minute: ['symbol', 'datetime', 'open', 'high', 'low', 'close', 'volume', 'amount'],
@@ -63,19 +67,31 @@ const TARGET_FIELDS: Record<DatasetKey, string[]> = {
 }
 
 // 财务的映射下拉选项 = 五表 canonical 全列 (预填只给骨架, 下拉覆盖全部)
+// 维表/除权同样保留基础预填, 下拉补齐后端 _flatten_instruments / ADJ_DETAIL_COLS 支持的字段
 const TARGET_OPTIONS: Record<DatasetKey, string[]> = {
   ...Object.fromEntries(
-    (['daily', 'adj_factor', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
+    (['daily', 'realtime', 'minute', 'depth5', 'full_minute'] as DatasetKey[]).map(
       k => [k, TARGET_FIELDS[k]],
     ),
   ),
-  adj_factor: [...TARGET_FIELDS.adj_factor, 'event_status'],
+  instruments: [
+    ...TARGET_FIELDS.instruments,
+    'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down', 'limit_date',
+  ],
+  adj_factor: [
+    ...TARGET_FIELDS.adj_factor,
+    'event_status', 'dividend', 'bonus', 'allot', 'allot_price', 'prev_close',
+  ],
   financial: [...FINANCIAL_ALL_FIELDS],
 } as Record<DatasetKey, string[]>
 
 // 内部字段的中文说明 (下拉选项展示用)
 const FIELD_LABELS: Record<string, string> = {
   symbol: '股票代码 (如 000001.SZ / 600000.SH)',
+  code: '交易所原始代码 (如 600000)',
+  exchange: '交易所 (SH/SZ/BJ)',
+  region: '市场区域 (如 CN)',
+  type: '标的类型 (stock/etf/index)',
   date: '交易日期 (YYYY-MM-DD)',
   datetime: '时间戳 (YYYY-MM-DD HH:MM:SS)',
   open: '开盘价',
@@ -87,9 +103,18 @@ const FIELD_LABELS: Record<string, string> = {
   trade_date: '除权日期 (YYYY-MM-DD)',
   ex_factor: '复权因子',
   event_status: '除权事件状态（event / no_events）',
+  dividend: '每股现金分红 (元)',
+  bonus: '每股送转比例',
+  allot: '每股配股比例',
+  allot_price: '配股价 (元)',
+  listing_date: '上市日期 (YYYY-MM-DD)',
+  tick_size: '最小价差 (元)',
+  limit_date: '涨跌停价生效日 (YYYY-MM-DD)',
+  limit_up: '涨停价 (元)',
+  limit_down: '跌停价 (元)',
   name: '股票名称',
   last_price: '最新价',
-  prev_close: '昨收价',
+  prev_close: '昨收价 / 除权前收盘价 (元)',
   change_pct: '涨跌幅 (小数 0.0366=3.66%)',
   change_amount: '涨跌额',
   amplitude: '振幅 (小数)',
@@ -461,8 +486,8 @@ function DatasetDetail({
   const [testSymbols, setTestSymbols] = useState('000001.SZ,600000.SH')
   const [showParams, setShowParams] = useState(false)
   // realtime 为全市场快照不注入任何参数; depth5/financial 逐批注入代码参数但无起止时间
-  const showSymbolsParam = datasetKey !== 'realtime'
-  const showTimeParams = datasetKey !== 'realtime' && datasetKey !== 'depth5' && datasetKey !== 'financial'
+  const showSymbolsParam = datasetKey !== 'realtime' && datasetKey !== 'instruments'
+  const showTimeParams = datasetKey !== 'realtime' && datasetKey !== 'depth5' && datasetKey !== 'financial' && datasetKey !== 'instruments'
   const test = useMutation({
     mutationFn: () => api.testDataSource(
       providerName,
@@ -686,6 +711,11 @@ function DatasetDetail({
                           实时行情为全市场快照接口，不逐标的拉取，无需配置请求参数名。
                         </div>
                       )}
+                      {datasetKey === 'instruments' && (
+                        <div className="col-span-full text-[10px] text-muted/50">
+                          个股维表为全表接口，一次返回全市场标的，无需配置请求参数名。
+                        </div>
+                      )}
                     </div>
                   </motion.div>
                 )}
@@ -705,13 +735,16 @@ function DatasetDetail({
                 </a>
               </div>
               <div className="text-[10px] text-muted/50 mb-1.5">
-                外部字段 → 内部字段 · 不知道怎么填? 点上方链接用 AI 整理
+                {datasetKey === 'instruments'
+                  ? '不设置映射时保留原始字段。映射涨跌停价时，请同时把上游交易日期映射到 limit_date，只有当日限价会写入。'
+                  : '外部字段 → 内部字段 · 不知道怎么填? 点上方链接用 AI 整理'}
               </div>
               <FieldMapEditor
                 key={datasetKey}
                 fieldMap={cfg.field_map}
                 targets={TARGET_FIELDS[datasetKey]}
                 options={TARGET_OPTIONS[datasetKey]}
+                autoPrefill={datasetKey !== 'instruments'}
                 onChange={onFieldMap}
               />
             </div>
@@ -775,12 +808,15 @@ function FieldMapEditor({
   fieldMap,
   targets,
   options,
+  autoPrefill = true,
   onChange,
 }: {
   fieldMap: Record<string, string>
   targets: string[]
   // 下拉可选列; 缺省 = targets。财务预填仅骨架三列, 下拉给五表全列。
   options?: string[]
+  // fieldMap 为空时是否预填全部内部字段的空行; 透传型数据集(instruments)无需映射, 关掉避免误导
+  autoPrefill?: boolean
   onChange: (fm: Record<string, string>) => void
 }) {
   const choices = options ?? targets
@@ -798,7 +834,7 @@ function FieldMapEditor({
       ]
     }
     // fieldMap 为空时自动预填该数据集的所有内部字段 (外部字段名留空待填)
-    return targets.map((target, i) => ({ src: '', target, id: i + 1 }))
+    return autoPrefill ? targets.map((target, i) => ({ src: '', target, id: i + 1 })) : []
   })
   const nextId = useRef(targets.length + 1)
 

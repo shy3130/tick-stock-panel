@@ -47,6 +47,21 @@ def test_code_prefix_match():
     assert "600519.SH" in [r["symbol"] for r in rows]
 
 
+def test_prefix_prefers_shenzhen_and_duplicate_asset_types_do_not_repeat_rows():
+    symbols = [f"60023{i}.SH" for i in range(10)] + ["002300.SZ", "002301.SZ"]
+    repo = _FakeRepo({"stock": pl.DataFrame({"symbol": symbols})})
+    results = search_instruments(_request(repo), q="0023", limit=3, asset_types="stock,stock,etf")["results"]
+    assert [r["symbol"] for r in results] == ["002300.SZ", "002301.SZ", "600230.SH"]
+
+
+def test_pinyin_with_null_code_can_mix_with_contains_hits():
+    repo = _FakeRepo({"stock": pl.DataFrame({
+        "symbol": ["000001.SZ", "600000.SH"], "code": [None, "600000"], "name": ["平安银行", "XPAYH"],
+    })})
+    results = search_instruments(_request(repo), q="payh", limit=20, asset_types="stock")["results"]
+    assert [r["symbol"] for r in results] == ["000001.SZ", "600000.SH"]
+
+
 def test_symbol_contains_match():
     rows = _search("6005")
     assert "600519.SH" in [r["symbol"] for r in rows]

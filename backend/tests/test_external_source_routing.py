@@ -26,12 +26,12 @@ def create():
 """
 
 
-def _sample(release, day):
+def _sample(release, day, *, instruments):
     price = {1: 10, 2: 12}[release]
     quote = dict(symbol=SYMBOL, open=price, high=price, low=price, volume=15)
     bar = {**quote, "close": price, "amount": price * 1500}
     minute = {**bar, "datetime": f"{day} 09:35:00"}
-    return {
+    samples = {
         "daily": {**bar, "date": day},
         "adj_factor": dict(symbol=SYMBOL, trade_date=day, ex_factor=1 + release / 8),
         "realtime": {**quote, "last_price": price, "prev_close": price - 1},
@@ -44,6 +44,11 @@ def _sample(release, day):
             bids=[[price - level / 100, level * 20] for level in range(1, 6)],
         ),
     }
+    if instruments:
+        samples["instruments"] = dict(
+            symbol=SYMBOL, name="示例股票", exchange="SH", region="CN", type="stock",
+        )
+    return samples
 
 
 def _auction_samples(release):
@@ -55,8 +60,8 @@ def _auction_samples(release):
     }
 
 
-def _package(release, endpoint, day, *, auction, invalid=False):
-    samples = _sample(1, day)
+def _package(release, endpoint, day, *, auction, instruments, invalid=False):
+    samples = _sample(1, day, instruments=instruments)
     manifest = dict(
         name=NAME,
         version=f"{release}.0.0",
@@ -120,15 +125,19 @@ def _install(client, package):
     )
 
 
-def _verify(client, release, day, auction, *, auction_selected=False):
+def _verify(client, release, day, auction, *, instruments, auction_selected=False):
     from app.data_providers.capabilities import resolve_capability_sources
     from app.data_providers.custom import loader
 
-    samples = _sample(release, day)
+    samples = _sample(release, day, instruments=instruments)
     matrix = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
     capabilities = {row["id"]: row for row in matrix}
-    assert capabilities.keys() == samples.keys() | set(AUCTION_DATASETS)
+    assert capabilities.keys() == samples.keys() | {"instruments", *AUCTION_DATASETS}
     assert all(capabilities[ds]["usable"] and capabilities[ds]["effective"] == NAME for ds in samples)
+    if not instruments:
+        cap = capabilities["instruments"]
+        assert cap["effective"] == NAME and not cap["usable"]  # 未指定维表源时仍沿用日K源
+        assert all(candidate["name"] != NAME for candidate in cap["candidates"])
     routes = resolve_capability_sources()
     routed = [*samples, *AUCTION_DATASETS] if auction else samples
     assert {row["id"]: row["source"] for row in routes if row["usable"]} == dict.fromkeys(
@@ -168,6 +177,8 @@ def _verify(client, release, day, auction, *, auction_selected=False):
         provider.get_adj_factors([SYMBOL], start, end)["ex_factor"].item()
         == samples["adj_factor"]["ex_factor"]
     )
+    if instruments:
+        assert provider.get_instruments("stock") == [samples["instruments"]]
     assert provider.get_minute([SYMBOL], start, end)["close"].item() == samples["minute"]["close"]
     assert provider.get_intraday_batch([SYMBOL])["close"].item() == samples["full_minute"]["close"]
     assert provider.get_realtime()[0]["last_price"] == samples["realtime"]["last_price"]
@@ -175,7 +186,7 @@ def _verify(client, release, day, auction, *, auction_selected=False):
     assert provider.get_financials("metrics", [SYMBOL])["eps"].item() == samples["financial"]["eps"]
 
 
-def _session(stage, endpoint, day, auction_releases):
+def _session(stage, endpoint, day, auction_releases, instruments):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -193,10 +204,14 @@ def _session(stage, endpoint, day, auction_releases):
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 40000)) as client:
         route_url = "/api/settings/preferences/data-providers"
         if stage == "install":
-            _install(client, _package(1, endpoint, day, auction=auction_v1))
+            _install(client, _package(1, endpoint, day, auction=auction_v1, instruments=instruments))
             caps = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
-            choices = {c["field"]: NAME for c in caps if auction_v1 or c["id"] not in AUCTION_DATASETS}
-            effective = {**{c["field"]: c["default"] for c in caps}, **choices}
+            declared = set(_sample(1, day, instruments=instruments))
+            if auction_v1:
+                declared.update(AUCTION_DATASETS)
+            choices = {c["field"]: NAME for c in caps if c["id"] in declared}
+            effective = {**{c["field"]: c["default"] for c in caps}, **choices,
+                         "instruments_data_provider": NAME}
             assert _json(client.put(route_url, json=choices)) == effective
             separate = {**effective, "financial_data_provider": "tickflow"}
             assert (
@@ -204,35 +219,40 @@ def _session(stage, endpoint, day, auction_releases):
                 == separate
             )
             assert _json(client.put(route_url, json={"financial_data_provider": NAME})) == effective
-            _verify(client, 1, day, auction_v1)
-            _install(client, _package(2, endpoint, day, auction=auction_v2))
+            _verify(client, 1, day, auction_v1, instruments=instruments)
+            _install(client, _package(2, endpoint, day, auction=auction_v2, instruments=instruments))
             assert packages.read_state(NAME)["pending"] == "2.0.0"
-            _verify(client, 1, day, auction_v1)
+            _verify(client, 1, day, auction_v1, instruments=instruments)
         elif stage == "upgrade":
             if auction_v2 and not auction_v1:
                 caps = _json(client.get("/api/settings/capability-matrix"))["capabilities"]
                 auction_routes = {c["field"]: NAME for c in caps if c["id"] in AUCTION_DATASETS}
                 _json(client.put(route_url, json=auction_routes))
-            _verify(client, 2, day, auction_v2)
+            _verify(client, 2, day, auction_v2, instruments=instruments)
             _json(
                 client.post(
                     f"/api/custom/source-packages/{NAME}/manage", json={"action": "rollback"}
                 )
             )
-            _verify(client, 2, day, auction_v2)
+            _verify(client, 2, day, auction_v2, instruments=instruments)
         elif stage == "rollback":
-            _verify(client, 1, day, auction_v1, auction_selected=auction_v2)
-            _install(client, _package(3, endpoint, day, auction=auction_v1, invalid=True))
+            _verify(client, 1, day, auction_v1, instruments=instruments, auction_selected=auction_v2)
+            _install(client, _package(3, endpoint, day, auction=auction_v1,
+                                      instruments=instruments, invalid=True))
         else:
             assert stage == "failed_upgrade" and packages.read_state(NAME)["error"]
-            _verify(client, 1, day, auction_v1, auction_selected=auction_v2)
+            _verify(client, 1, day, auction_v1, instruments=instruments, auction_selected=auction_v2)
 
 
 @pytest.mark.parametrize(
-    "auction_releases", [(False, False), (True, True), (False, True)],
-    ids=["legacy-seven", "auction-nine", "seven-to-nine"],
+    ("auction_releases", "instruments"),
+    [((False, False), False), ((True, True), False), ((False, True), False),
+     ((False, False), True)],
+    ids=["legacy-seven", "auction-nine", "seven-to-nine", "instruments-eight"],
 )
-def test_all_declared_routes_survive_cold_upgrades_and_rollback(tmp_path, monkeypatch, auction_releases):
+def test_all_declared_routes_survive_cold_upgrades_and_rollback(
+    tmp_path, monkeypatch, auction_releases, instruments,
+):
     from zoneinfo import ZoneInfo
 
     day = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -241,7 +261,8 @@ def test_all_declared_routes_survive_cold_upgrades_and_rollback(tmp_path, monkey
     class Source(BaseHTTPRequestHandler):
         def do_GET(self):
             _, version, dataset = urlsplit(self.path).path.split("/")
-            response = json.dumps({"rows": [_sample(int(version), day)[dataset]]}).encode()
+            samples = _sample(int(version), day, instruments=instruments)
+            response = json.dumps({"rows": [samples[dataset]]}).encode()
             calls[version, dataset] += 1
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -263,10 +284,13 @@ def test_all_declared_routes_survive_cold_upgrades_and_rollback(tmp_path, monkey
                 with ProcessPoolExecutor(
                     1, mp_context=multiprocessing.get_context("spawn")
                 ) as pool:
-                    pool.submit(_session, stage, endpoint, day, auction_releases).result(timeout=60)
+                    pool.submit(_session, stage, endpoint, day, auction_releases, instruments).result(timeout=60)
         finally:
             source.shutdown()
             worker.join()
-    # The seven original datasets each make one settings probe and one provider request
+    # The HTTP datasets each make one settings probe and one provider request
     # per check: four checks against release 1, two against release 2.
-    assert calls == {(v, ds): n for v, n in (("1", 8), ("2", 4)) for ds in _sample(1, day)}
+    assert calls == {
+        (v, ds): n for v, n in (("1", 8), ("2", 4))
+        for ds in _sample(1, day, instruments=instruments)
+    }
