@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -94,18 +95,28 @@ def custom_root() -> Path:
 def find_esbuild() -> Path | None:
     """按常见包管理器布局发现 esbuild 二进制; 找不到再退回 PATH。
 
-    pnpm 布局下 esbuild 是 vite 的传递依赖, 不出现在 .bin —— 必须扫
-    .pnpm/@esbuild+<ver>/node_modules/@esbuild/<platform>/bin/esbuild。
+    Windows 上 npm 装的是 `node_modules/@esbuild/win32-x64/esbuild.exe` (平台包
+    没有 bin/ 子目录), 而 `node_modules/.bin/esbuild` 是无扩展名的 sh 壳 ——
+    直接当可执行文件跑会 OSError WinError 193。pnpm 布局下 esbuild 是 vite 的
+    传递依赖, 不出现在 .bin —— 必须扫
+    .pnpm/@esbuild+<ver>/node_modules/@esbuild/<platform>/...。
     """
     root = frontend_root()
-    candidates: list[Path] = [root / "node_modules" / ".bin" / "esbuild"]
-    candidates.extend(sorted((root / "node_modules" / ".pnpm").glob(
-        "@esbuild+*/node_modules/@esbuild/*/bin/esbuild")))
-    candidates.extend(sorted((root / "node_modules" / "@esbuild").glob(
-        "*/bin/esbuild")))
+    nm = root / "node_modules"
+    candidates: list[Path] = [
+        *sorted((nm / ".pnpm").glob("@esbuild+*/node_modules/@esbuild/*/esbuild.exe")),
+        *sorted((nm / "@esbuild").glob("*/esbuild.exe")),
+        nm / ".bin" / "esbuild.exe",
+        nm / ".bin" / "esbuild",
+        *sorted((nm / ".pnpm").glob("@esbuild+*/node_modules/@esbuild/*/bin/esbuild")),
+        *sorted((nm / "@esbuild").glob("*/bin/esbuild")),
+    ]
     for c in candidates:
-        if c.is_file():
-            return c
+        if not c.is_file():
+            continue
+        if os.name == "nt" and c.suffix.lower() != ".exe":
+            continue        # sh 壳 (.bin/esbuild) 不能被 CreateProcess 执行
+        return c
     from shutil import which
     exe = which("esbuild")
     return Path(exe) if exe else None
