@@ -220,17 +220,38 @@ def sync_daily_tdx_gaps(conn, cfg, _unused, limit: int | None) -> int:
     if newest is None:
         log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0, "kline_daily 为空，先跑 --full")
         return 0
+    api = src.tdx_connect(cfg)
+    # 水位不能只取库内 max(trade_date)：vipdoc 一落后（mock 数据停在 T-1）全库整体停在
+    # 当天之前，「HAVING max(trade_date) < newest」没有一只落后 → 当天数据永远补不进来
+    # （2026-12-31 实测：库内最新 12-30，8239 只全都「已最新」，12-31 只写了 37 只）。
+    # 以协议侧基准票的最新 bar 日期为权威水位，与库内水位取大者。
+    probe = newest
+    try:
+        p_sym = cfg.get("daily", {}).get("probe_symbol", "600519.SH")
+        p_bars = src.tdx_bars(cfg, p_sym, "day", 5, api=api)
+        p_dates = [int(b["date"]) for b in p_bars
+                   if str(b["date"]).isdigit() and valid_ymd(int(b["date"]))]
+        if p_dates:
+            probe = max(p_dates)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("协议水位探测失败（回落库内水位 %s）: %s", newest, e)
+    if probe and str(probe).isdigit():
+        probe = dt.date(int(str(probe)[:4]), int(str(probe)[4:6]), int(str(probe)[6:8]))
+    else:
+        probe = newest
+    newest = max(newest, probe)
     # 只补「落后不超过 window 天」的标的：更久的通常是停牌/退市，留给 --full 处理
     sql = ("SELECT symbol, max(trade_date) FROM kline_daily GROUP BY symbol "
            "HAVING max(trade_date) < ? AND max(trade_date) >= ? - INTERVAL %d DAY ORDER BY 2" % window)
     lag = conn.execute(sql, [newest, newest]).fetchall()   # [(symbol, 该标的最后一条日线日期)]
     if not lag:
-        log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0, "所有标的已到库内最新交易日")
+        api.disconnect()
+        log_sync(conn, "daily", "tdx_down", "skipped", 0, time.time() - t0,
+                 f"所有标的已到最新交易日 {newest}")
         return 0
     if limit:
         lag = lag[: int(limit)]                 # 落后标的太多时按上限截断，剩下的下次再补
     floor = {sym: int(str(last).replace("-", "")) for sym, last in lag}
-    api = src.tdx_connect(cfg)
     rows, done, bad = [], 0, 0
     try:
         for sym, _last in lag:
@@ -663,6 +684,13 @@ def sync_wind(conn, cfg, symbols: list[str] | None = None) -> dict:
     out: dict[str, object] = {}
     entry = cfg.get("optional_sources", {}).get("wind", {})
     t0 = time.time()
+    if not entry.get("enabled", True):
+        # 万得项目 2026-11-13 已终止、wind-data 目录随之删除：显式禁用时只记一条，
+        # 不再每天刷 5 条「runtime 无会话文件」的 skipped（配置残影清不掉才导致的白跑）。
+        log_sync(conn, "wind", "wind", "skipped", 0, 0.0,
+                 "已禁用（optional_sources.wind.enabled=false，万得项目已终止）")
+        out["session"] = "disabled"
+        return out
     # 0102001 资金流：账号权益死锁，按约定不再请求，只留表位 + 一条 skipped 说明
     out["wind_moneyflow"] = _log_extra(conn, "wind_moneyflow", "wind", "skipped", 0.0,
                                        "0102001 账号权益死锁，不再请求；表留位")

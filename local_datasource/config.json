@@ -58,7 +58,7 @@
       "concept_url": "http://basic.10jqka.com.cn/concept/v2/open/api/pc_concept/subordinate/v1/total_list"
     },
     "wind": {
-      "enabled": true,
+      "enabled": false,
       "timeout_sec": 25,
       "base_url": "https://wmstock.wind.com.cn",
       "user_agent": "okhttp/4.9.3",
