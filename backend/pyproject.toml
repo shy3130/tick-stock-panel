@@ -35,6 +35,7 @@ dependencies = [
     "apscheduler>=3.10",
     # Config
     "pyyaml>=6.0",
+    "requests>=2.31",           # data-hub 进程内直调 (services/data_hub_local.py) 需要
     "packaging>=24.0",          # 外部插件版本与依赖兼容范围
     "python-dotenv>=1.0",
     # AI(可选,但默认装上)
