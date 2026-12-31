@@ -623,3 +623,71 @@ def test_status_last_requests_counts_multi_batch_and_extra_backfill(tmp_path, mo
         latest[symbol] == datetime(2026, 12, 4, 10, 1) for symbol in omitted
     )
 
+
+@pytest.mark.parametrize("return_old_bars", [False, True])
+def test_unresolved_active_stock_disables_local_only_until_recovery(tmp_path, monkeypatch, return_old_bars):
+    import threading
+
+    symbols = _symbol_range(20)
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    svc, _, panel = _service(tmp_path, monkeypatch, clock, _handler(
+        clock, {}, instruments_rows=_instrument_rows(symbols), count_mode="per_symbol",
+    ), symbols=symbols)
+    svc._run_round(force_flush=True)
+    stale = symbols[-1]
+    full_requests = []
+
+    def handler(request):
+        requested = request.url.params["symbols"].split(",")
+        count = int(request.url.params.get("count", 0)) or None
+        if not count:
+            full_requests.append(requested)
+        rows = _bars([s for s in requested if s != stale], clock.now, count)
+        if stale in requested:
+            if clock.now.minute >= 7:
+                rows += _bars([stale], clock.now, count)
+            elif return_old_bars:
+                rows += _bars([stale], datetime(2026, 12, 4, 10), count)
+        return httpx.Response(200, json={"data": rows})
+
+    svc, _, _ = _service(tmp_path, monkeypatch, clock, httpx.MockTransport(handler),
+                         panel_dir=panel, symbols=symbols)
+    svc._thread = threading.current_thread()
+    for minute in range(1, 7):
+        clock.set(datetime(2026, 12, 4, 10, minute))
+        svc._run_round(force_flush=True)
+    assert _latest_by_symbol(panel)[stale] == datetime(2026, 12, 4, 10)
+    assert stale in (svc.status()["last_error"] or "")
+    assert svc.status()["last_covered_symbols"] == 19
+    assert not svc.is_healthy()
+    assert [stale] in full_requests
+    assert sum(len(request) == 20 for request in full_requests) <= 1
+
+    clock.set(datetime(2026, 12, 4, 10, 7))
+    svc._run_round(force_flush=True)
+    assert _latest_by_symbol(panel)[stale] == datetime(2026, 12, 4, 10, 7)
+    part = panel / "kline_minute" / f"date={DAY.isoformat()}" / "part.parquet"
+    recovered = pl.read_parquet(part).filter(pl.col("symbol") == stale)
+    assert datetime(2026, 12, 4, 10, 1) in recovered["datetime"].to_list()
+    assert svc.status()["last_error"] is None
+    assert svc.is_healthy()
+
+
+def test_failed_increment_reports_attempted_batches(tmp_path, monkeypatch):
+    symbols = _symbol_range(205)
+    clock = _Clock(datetime(2026, 12, 4, 10, 0))
+    requests = []
+
+    def handler(request):
+        requested = request.url.params["symbols"].split(",")
+        if "count" in request.url.params:
+            requests.append(requested)
+            if len(requests) == 2:
+                return httpx.Response(503)
+        return httpx.Response(200, json={"data": _bars(requested, clock.now)})
+
+    svc, _, _ = _service(tmp_path, monkeypatch, clock, httpx.MockTransport(handler), symbols=symbols)
+    svc._run_round(force_flush=True)
+    clock.set(datetime(2026, 12, 4, 10, 1))
+    svc._run_round(force_flush=True)
+    assert svc.status()["last_requests"] == len(requests) == 2

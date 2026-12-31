@@ -46,7 +46,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -92,7 +92,7 @@ class _RefreshState:
     last_round_ms: float | None = None      # 单轮耗时
     last_rows: int = 0                      # 上轮写入行数 (合并后)
     last_symbols: int = 0                   # 上轮覆盖标的数
-    last_requests: int = 0                  # 上轮请求数 (增量恒 1, 修复=分块数+重试)
+    last_requests: int = 0                  # 上轮实际请求数，含补拉
     last_mode: str | None = None            # 上轮模式: "increment" / "full"
     last_error: str | None = None
     last_expected_symbols: int = 0           # 上轮增量轮确认范围标的数
@@ -126,8 +126,8 @@ class MinuteRefreshService:
         # 覆盖不足需下一轮回到全量修复 / 连续覆盖失败计数 (全量成功后清零)。
         self._force_full = False
         self._coverage_failures = 0
-        # 本轮增量补拉后仍未补齐的活跃缺口 (写入 status.last_error 便于排障)
-        self._last_gap_error: str | None = None
+        # Unresolved custom-source symbols are retried with a full-day request.
+        self._coverage_gaps: set[str] = set()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -136,6 +136,10 @@ class MinuteRefreshService:
     def set_repo(self, repo) -> None:
         self._repo = repo
         self._disk_minute_coverage = None
+        self._active_symbols = {}
+        self._active_day = None
+        self._confirmed_symbols = None
+        self._coverage_gaps = set()
 
     def set_app_state(self, app_state: Any) -> None:
         self._app_state = app_state
@@ -394,26 +398,41 @@ class MinuteRefreshService:
             return (now - mx).total_seconds() / 60
         return None
 
-    def _record_active(self, df: pl.DataFrame, day: date) -> None:
-        """更新活跃股票的最新分钟时间 (仅供覆盖滞后判断, 不写盘)。"""
+    @staticmethod
+    def _fresh_after() -> datetime:
+        now = cn_now().replace(tzinfo=None, second=0, microsecond=0)
+        # Three trading minutes can straddle the midday break.
+        cutoff = now - timedelta(minutes=_REPAIR_LAG_MINUTES)
+        if now.hour == 13 and cutoff.hour == 12:
+            cutoff -= timedelta(minutes=90)
+        return cutoff
+
+    def _record_active(self, df: pl.DataFrame, day: date) -> set[str]:
+        """Track each active symbol and return those with a recent bar in this response."""
+        fresh: set[str] = set()
+        cutoff = self._fresh_after()
         if self._active_day != day:
             self._active_day = day
             self._active_symbols = {}
             # 新交易日的确认范围需由本轮全量修复重新确认
             self._confirmed_symbols = None
+            self._coverage_gaps = set()
         if df.is_empty() or "symbol" not in df.columns or "datetime" not in df.columns:
-            return
+            return fresh
         today_rows = df.filter(pl.col("datetime").dt.date() == day)
         if today_rows.is_empty():
-            return
+            return fresh
         aggregated = today_rows.group_by("symbol").agg(pl.col("datetime").max())
         for symbol, moment in aggregated.iter_rows():
             if symbol is None or moment is None:
                 continue
             key = str(symbol)
+            if moment >= cutoff:
+                fresh.add(key)
             prev = self._active_symbols.get(key)
             if prev is None or moment > prev:
                 self._active_symbols[key] = moment
+        return fresh
 
     def _select_mode(self) -> str:
         """选轮次模式: 稳态增量 (universe 单请求) vs 全天修复 (burst 脉冲)。
@@ -430,8 +449,17 @@ class MinuteRefreshService:
         if not self._confirmed_symbols:
             return "full"
         lag = self._today_coverage_lag_minutes()
-        if lag is None or lag > _REPAIR_LAG_MINUTES:
+        if lag is None:
             return "full"
+        if lag > _REPAIR_LAG_MINUTES:
+            # A known small gap can be repaired alongside the increment. If the
+            # whole service paused, the other stocks need their missing interval too.
+            covered = 1 - len(self._coverage_gaps) / len(self._confirmed_symbols)
+            if not self._coverage_gaps or covered < _INCREMENT_MIN_COVERAGE:
+                return "full"
+            cutoff = self._fresh_after()
+            if any(t < cutoff for sym, t in self._active_symbols.items() if sym not in self._coverage_gaps):
+                return "full"
         return "increment"
 
     def _restore_active_from_today(self) -> None:
@@ -449,6 +477,7 @@ class MinuteRefreshService:
         if self._active_day != day:
             # 新交易日的确认范围需由本轮全量修复重新确认
             self._confirmed_symbols = None
+            self._coverage_gaps = set()
         self._active_day = day
         self._active_symbols = dict(latest)
 
@@ -501,17 +530,14 @@ class MinuteRefreshService:
         day: date,
         minute_dir: Path,
     ) -> tuple[pl.DataFrame, int]:
-        """增量轮覆盖不足时: 立刻补拉缺失股票, 并让下一轮回到全量修复。
-
-        判覆盖不足: 确认范围里的活跃股票缺席 (原本在更新这轮没回来 → 停更),
-        或缺失比例超过阈值 (确认范围 2 只缺 1 只这类)。正常停牌股 (非活跃、比例
-        小) 不触发, 也不会永久关闭增量。
-        补拉走 fetch_intraday_custom_batch 合并缺失股票; 补拉也失败时仅标记
-        ``_force_full`` 让下一轮全量修复, 不无限停在增量。
-        """
+        """少量活跃股缺报时定向补拉，覆盖率低或无法定向补拉时再安排全量修复。"""
         from app.services import kline_sync
 
-        missing, active_missing, ratio = self._increment_coverage_gap(df)
+        if custom is not None and self._active_symbols and "datetime" in df.columns:
+            current = df.filter(pl.col("datetime") >= self._fresh_after())
+        else:
+            current = df
+        missing, active_missing, ratio = self._increment_coverage_gap(current)
         if not self._confirmed_symbols:
             # 没有确认范围 (盘中重启后内存范围丢失, 或维表为空无法恢复): 覆盖率
             # 记 0.0, 明确报告覆盖不足并让下一轮回到全量修复重新确认标的池。
@@ -526,19 +552,24 @@ class MinuteRefreshService:
                 returned,
             )
             return df, 0
-        if not missing and ratio >= _INCREMENT_MIN_COVERAGE:
-            return df, 0
+        # Resumed quotes only cover the incremental window. Fetch the earlier gap too.
+        if custom is not None:
+            active_missing |= self._coverage_gaps
         insufficient = bool(active_missing) or ratio < _INCREMENT_MIN_COVERAGE
         if not insufficient:
             return df, 0
         self._coverage_failures += 1
         logger.warning(
             "全量分钟[增量] 覆盖不足: 确认范围 %d 只, 本轮覆盖 %d 只 (缺失 %d, 活跃缺失 %d), "
-            "补拉缺失股票并在下一轮回到全量修复",
+            "定向补拉缺失股票",
             self._state.last_expected_symbols, self._state.last_covered_symbols,
             len(missing), len(active_missing),
         )
         requests = 0
+        if ratio >= _INCREMENT_MIN_COVERAGE:
+            missing = active_missing
+        else:
+            missing |= active_missing
         if custom is not None and missing:
             extra_df, extra_requests = kline_sync.fetch_intraday_custom_batch(
                 custom, provider_name, sorted(missing),
@@ -553,22 +584,7 @@ class MinuteRefreshService:
                         pl.concat([df, extra_today], how="diagonal_relaxed")
                         if not df.is_empty() else extra_today
                     )
-        # 补拉后仍缺的活跃股票: 报告具体缺口 (status.last_error), 下一轮全量修复兜底
-        if active_missing:
-            returned_after = (
-                {str(symbol) for symbol in df["symbol"].drop_nulls().unique().to_list()}
-                if not df.is_empty() and "symbol" in df.columns else set()
-            )
-            still_active = sorted(active_missing - returned_after)
-            if still_active:
-                preview = ",".join(still_active[:5])
-                self._last_gap_error = (
-                    f"increment coverage gap: {len(still_active)} active symbols missing"
-                    f" ({preview}{'...' if len(still_active) > 5 else ''})"
-                )
-        # 无论补拉是否成功都安排下一轮全量修复: 上游把 count 当整批总行数时,
-        # 增量轮每轮都得补拉, 直接回到全量修复更稳, 避免长期停在增量。
-        self._force_full = True
+        self._force_full = custom is None or ratio < _INCREMENT_MIN_COVERAGE
         return df, requests
 
     def _run_round(self, *, force_flush: bool = False, stop: threading.Event | None = None) -> None:
@@ -585,7 +601,6 @@ class MinuteRefreshService:
         with self._round_lock:
             if stop.is_set():
                 return
-            self._last_gap_error = None
             # 盘中重启: 内存确认范围为空, 先用仓库维表恢复, 避免增量轮传 symbols=None;
             # 活跃股票与各自最新时间从当日落盘/待落盘数据恢复, 缺报股票才能被判出
             self._restore_active_from_today()
@@ -684,15 +699,20 @@ class MinuteRefreshService:
             write_ms = (time.perf_counter() - write_started) * 1000
             # 活跃股票每轮更新 (先于确认范围写入, 新交易日会先清空上一日状态);
             # 全量修复轮成功: 记录确认范围并清空覆盖失败状态。
-            self._record_active(df, today_day)
+            fresh = self._record_active(observed, today_day)
             if mode == "full" and full_symbols:
                 self._confirmed_symbols = full_symbols
                 self._force_full = False
                 self._coverage_failures = 0
                 self._state.last_expected_symbols = len(full_symbols)
-                self._state.last_covered_symbols = (
-                    df["symbol"].n_unique() if not df.is_empty() and "symbol" in df.columns else 0
-                )
+                self._state.last_covered_symbols = len(fresh)
+            if custom is not None and self._confirmed_symbols:
+                expected = set(self._confirmed_symbols)
+                self._state.last_covered_symbols = len(expected & fresh)
+                self._coverage_gaps = expected.intersection(self._active_symbols) - fresh
+            else:
+                self._coverage_gaps = set()
+            gaps = self._coverage_gaps
 
         # 扩展在锁外接收只读快照，须自行异步处理。修复轮只传本轮取数
         # 开始时已结束的这一分钟，避免保留全天大表或传入未收线的报价。
@@ -723,7 +743,10 @@ class MinuteRefreshService:
         self._state.last_round_ms = (time.perf_counter() - t0) * 1000
         self._state.last_rows = written
         self._state.last_mode = mode
-        self._state.last_error = self._last_gap_error
+        self._state.last_error = (
+            f"{mode} coverage gap: {len(gaps)} active symbols missing or stale "
+            f"({','.join(sorted(gaps)[:5])})" if gaps else None
+        )
         logger.info(
             "全量分钟[%s] 第 %d 轮: 取数 %.0fms (%d 请求, %d 标的), "
             "处理 %d 行 / %.0fms，落盘 %d 行，总计 %.0fms",
@@ -824,7 +847,7 @@ class MinuteRefreshService:
     def is_healthy(self) -> bool:
         """读侧 freshness 判定: 本地 kline_minute 分区是否正被服务持续写入。
 
-        条件: 偏好开启 + 轮询线程存活 + 最近一轮距现在 ≤ max(2*间隔, 30s)。
+        条件: 偏好开启、无活跃股票缺口、轮询线程存活，最近一轮距现在 ≤ max(2*间隔, 30s)。
         健康时消费方 (自选分时等) 可信任本地分区、跳过批量补拉;
         连续失败轮不更新 last_round_at → 自动超时判不健康, 无需单独盯 last_error。
         """
@@ -833,7 +856,7 @@ class MinuteRefreshService:
                 return False
         except Exception:  # noqa: BLE001 — 偏好文件异常按不健康处理
             return False
-        if self._thread is None or not self._thread.is_alive():
+        if self._coverage_gaps or self._thread is None or not self._thread.is_alive():
             return False
         last = self._state.last_round_at
         if last is None:

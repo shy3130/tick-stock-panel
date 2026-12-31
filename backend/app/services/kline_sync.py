@@ -1474,12 +1474,12 @@ def fetch_intraday_custom_batch(
             requests = counted["requests"]
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute batch via %s failed: %s", provider_name, e)
-        return (pl.DataFrame(), 0)
+        return (pl.DataFrame(), _provider_request_count(provider, default=0))
     try:
         df = _enforce_minute_beijing_wallclock(df, source=provider_name)
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute datetime 契约校验失败 (%s): %s", provider_name, e)
-        return (pl.DataFrame(), 0)
+        return (pl.DataFrame(), requests)
     return (df, max(requests, 1))
 
 
@@ -1545,12 +1545,12 @@ def fetch_intraday_custom_latest(
             df = method(count=count)
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute latest via %s failed: %s", provider_name, e)
-        return (pl.DataFrame(), 0)
+        return (pl.DataFrame(), _provider_request_count(provider, default=0))
     try:
         df = _enforce_minute_beijing_wallclock(df, source=provider_name)
     except Exception as e:  # noqa: BLE001
         logger.warning("custom full_minute datetime 契约校验失败 (%s): %s", provider_name, e)
-        return (pl.DataFrame(), 0)
+        return (pl.DataFrame(), _provider_request_count(provider, default=0))
     return (df, _provider_request_count(provider))
 
 
