@@ -107,7 +107,7 @@ test('adds extended instrument and adj_factor mappings, saves, reopens and tests
     const instSelect = targetSelect('total_shares')
     expect([...instSelect.options].map(o => o.value)).toEqual(expect.arrayContaining([
       'symbol', 'name', 'code', 'exchange', 'region', 'type',
-      'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down',
+      'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down', 'limit_date',
     ]))
     await act(async () => setSelectValue(instSelect, 'total_shares'))
     let srcInputs = [...node.querySelectorAll<HTMLInputElement>('input[placeholder="外部字段名"]')]
@@ -118,6 +118,13 @@ test('adds extended instrument and adj_factor mappings, saves, reopens and tests
     await act(async () => setSelectValue(selectsAfterAdd[selectsAfterAdd.length - 1], 'float_shares'))
     srcInputs = [...node.querySelectorAll<HTMLInputElement>('input[placeholder="外部字段名"]')]
     await act(async () => setInputValue(srcInputs[srcInputs.length - 1], 'fshare'))
+
+    await act(async () => buttons().find(b => b.textContent?.includes('添加映射'))!.click())
+    const dateSelect = [...node.querySelectorAll<HTMLSelectElement>('select')]
+      .filter(s => [...s.options].some(o => o.value === 'limit_date')).at(-1)!
+    await act(async () => setSelectValue(dateSelect, 'limit_date'))
+    const dateInput = dateSelect.parentElement!.querySelector<HTMLInputElement>('input[placeholder="外部字段名"]')!
+    await act(async () => setInputValue(dateInput, 'as_of'))
 
     // 除权因子: 下拉补齐 dividend / bonus 等明细(自动预填三行, 新行在最后)
     await act(async () => buttons().find(b => b.textContent?.startsWith('除权因子'))!.click())
@@ -137,7 +144,7 @@ test('adds extended instrument and adj_factor mappings, saves, reopens and tests
 
     await act(async () => buttons().find(b => b.textContent === '保存')!.click())
     await vi.waitFor(() => expect(onSaved).toHaveBeenCalledOnce())
-    expect(saved!.datasets.instruments.field_map).toEqual({ tshare: 'total_shares', fshare: 'float_shares' })
+    expect(saved!.datasets.instruments.field_map).toEqual({ tshare: 'total_shares', fshare: 'float_shares', as_of: 'limit_date' })
     expect(saved!.datasets.adj_factor.field_map).toEqual({ div: 'dividend' })
 
     // 重开: 重新挂载并从后端拉配置, 已保存映射仍显示且可试拉
@@ -153,7 +160,7 @@ test('adds extended instrument and adj_factor mappings, saves, reopens and tests
       .find(b => b.textContent?.startsWith('个股维表'))!.click())
     await vi.waitFor(() => {
       const inputs = [...node.querySelectorAll<HTMLInputElement>('input[placeholder="外部字段名"]')]
-      expect(inputs.map(i => i.value)).toEqual(expect.arrayContaining(['tshare', 'fshare']))
+      expect(inputs.map(i => i.value)).toEqual(expect.arrayContaining(['tshare', 'fshare', 'as_of']))
     })
     await act(async () => [...node.querySelectorAll('button')]
       .find(b => b.textContent?.startsWith('除权因子'))!.click())

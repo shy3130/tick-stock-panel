@@ -42,7 +42,7 @@ def _mapped_provider() -> GenericHTTPProvider:
             "instruments": {
                 "url": "http://example.test/instruments",
                 "response_path": "data",
-                "field_map": INSTRUMENTS_FIELD_MAP,
+                "field_map": dict(INSTRUMENTS_FIELD_MAP),
             },
             "adj_factor": {
                 "url": "http://example.test/adj_factor",
@@ -116,7 +116,10 @@ def test_formal_sync_persists_mapped_share_fields(tmp_path, monkeypatch):
     from app.services import preferences
 
     provider = _mapped_provider()
+    provider._dataset("instruments").field_map["as_of"] = "limit_date"
     raw_rows = _raw_instrument_rows()
+    raw_rows[0]["as_of"] = isync.cn_today().isoformat()
+    raw_rows[1]["as_of"] = "2000-01-03"
     monkeypatch.setattr(provider, "_request_rows", lambda cfg, symbols=None, **kwargs: raw_rows)
     monkeypatch.setattr(settings, "data_dir", tmp_path / "data")
     preferences._invalidate_cache()
@@ -143,3 +146,53 @@ def test_formal_sync_persists_mapped_share_fields(tmp_path, monkeypatch):
     assert row["total_shares"] == 2_900_000_000
     assert row["float_shares"] == 2_500_000_000
     assert row["tick_size"] == pytest.approx(0.01)
+    assert (row["limit_up"], row["limit_down"]) == (11.0, 9.0)
+    stale = df.filter(pl.col("symbol") == "600001.SH").row(0, named=True)
+    assert stale["limit_up"] is stale["limit_down"] is None
+
+
+def test_legacy_limit_mapping_keeps_the_unmapped_trading_date(monkeypatch):
+    provider = _mapped_provider()
+    row = {**_raw_instrument_rows()[0], "trade_date": "2026-01-20"}
+    monkeypatch.setattr(provider, "_request_rows", lambda *args, **kwargs: [row])
+    assert provider.get_instruments()[0]["trade_date"] == "2026-01-20"
+    assert provider.test_dataset("instruments", None)["preview"][0]["trade_date"] == "2026-01-20"
+
+
+def test_editor_revision_matches_reopened_file(tmp_path, monkeypatch):
+    from app.api import settings as api
+    from app.config import settings
+    from app.data_providers import custom
+    from app.data_providers.custom import loader
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    monkeypatch.setattr(loader, "_PROVIDERS", {})
+    monkeypatch.setattr(loader, "_LOAD_ERRORS", [])
+    monkeypatch.setattr(custom, "load_all", lambda: loader.load_all(include_plugins=False))
+    source = {"name": "myfeed", "datasets": {"instruments": {"url": "https://example.test/list"}}}
+    path = loader.save_config("myfeed", source)
+    custom.load_all()
+    initial = api.get_data_source("myfeed")
+    source["datasets"]["depth5"] = {
+        "url": "https://example.test/book",
+        "field_map": {"symbol": "symbol", "asks": "asks", "bids": "bids"},
+    }
+    loader.save_config("myfeed", source)
+    with pytest.raises(api.HTTPException) as error:
+        api.save_data_source(api.CustomSourceIn(**initial))
+    assert error.value.status_code == 409
+
+    fresh = api.get_data_source("myfeed")
+    assert fresh["rev"] != initial["rev"]
+    assert "depth5" in fresh["datasets"]
+    fresh["display_name"] = "Renamed"
+    api.save_data_source(api.CustomSourceIn(**fresh))
+    assert "depth5" in loader.load_config(path).datasets
+    latest = api.get_data_source("myfeed")
+    loader.delete_config("myfeed")
+    with pytest.raises(api.HTTPException) as error:
+        api.save_data_source(api.CustomSourceIn(**latest))
+    assert error.value.status_code == 409
+    assert not path.exists()
+    for provider in loader._PROVIDERS.values():
+        provider.close()

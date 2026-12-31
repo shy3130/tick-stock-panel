@@ -23,7 +23,7 @@ from app.data_providers.custom.mapper import (
     map_rows,
 )
 from app.data_providers.normalizer import normalize_adj_factors, normalize_daily
-from app.data_providers.rate_limits import chunked, sleep_between_batches
+from app.data_providers.rate_limits import chunked, depth_retry_budget, sleep_between_batches
 from app.market_time import cn_now
 
 logger = logging.getLogger(__name__)
@@ -87,11 +87,6 @@ def _http_status_of(exc: BaseException) -> int | None:
             return status
         current = current.__cause__ or current.__context__
     return None
-
-
-# 实时五档沿轮询周期刷新: 整轮(含所有分批)共享一个短等待预算, 避免每批重新累计
-# 长退避把实时轮次拖到分钟级; 盘后日K/除权等批量任务仍用 _RATE_LIMIT_MAX_WAIT_S。
-_DEPTH_ROUND_RATE_LIMIT_WAIT_S = 6.0
 
 
 def _new_rate_limit_budget(max_wait_s: float = _RATE_LIMIT_MAX_WAIT_S) -> dict:
@@ -433,7 +428,7 @@ class GenericHTTPProvider(CheckedDailyClient):
         result: dict[str, dict] = {}
         chunks = chunked(symbols, cfg.batch)
         # 整轮所有分批共享一个短 429 等待预算, 避免每批各等 60s 拖垮实时轮询。
-        budget = _new_rate_limit_budget(_DEPTH_ROUND_RATE_LIMIT_WAIT_S)
+        budget = depth_retry_budget()
         for i, chunk in enumerate(chunks):
             sleep_between_batches(i, cfg.rpm)
             try:
@@ -868,7 +863,13 @@ class GenericHTTPProvider(CheckedDailyClient):
             # 规整成稳定 dtype, 不能绕开 transforms —— 否则 map(time→datetime) +
             # parse_datetime 的配置对五档失效, datetime 会原样返回字符串。
             return apply_transforms(df, cfg.transforms)
-        df = map_rows(rows, cfg.field_map)
+        fields = cfg.field_map
+        if dataset == "instruments" and {"limit_up", "limit_down"}.intersection(fields.values()):
+            # 旧版编辑器不能选择限价日期。保留未被改名的标准日期，显式日期映射优先。
+            dates = ("limit_date", "trade_date", "date")
+            if not set(dates).intersection(fields.values()):
+                fields = {**fields, **{key: key for key in dates if key not in fields}}
+        df = map_rows(rows, fields)
         return apply_transforms(df, cfg.transforms)
 
 

@@ -12,6 +12,7 @@ from app.data_providers.custom.provider import (
     GenericHTTPProvider,
     _rate_limit_wait,
 )
+from app.data_providers.rate_limits import DEPTH_RETRY_WAIT_S
 
 
 def _httpx_429(*, retry_after=None, header: str | None = None) -> httpx.HTTPStatusError:
@@ -167,8 +168,8 @@ def test_depth_round_continuous_429_shares_round_wait_cap(monkeypatch) -> None:
     monkeypatch.setattr(provider, "_request_rows", request_rows)
     assert provider.get_depth_batch(["600000.SH", "000001.SZ"]) == {}
     # 首批按整轮预算(6s)等待后重试一次, 第二批预算已耗尽直接失败
-    assert sleeps == [provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S]
-    assert sum(sleeps) <= provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S
+    assert sleeps == [DEPTH_RETRY_WAIT_S]
+    assert sum(sleeps) <= DEPTH_RETRY_WAIT_S
     assert calls == 3
 
 
@@ -193,5 +194,30 @@ def test_depth_round_429_recovers_within_round_budget(monkeypatch) -> None:
     books = provider.get_depth_batch(["600000.SH", "000001.SZ"])
     assert set(books) == {"600000.SH", "000001.SZ"}
     assert books["600000.SH"]["ask_volumes"] == [100.0]
-    assert sleeps == [provider_mod._DEPTH_ROUND_RATE_LIMIT_WAIT_S]
+    assert sleeps == [DEPTH_RETRY_WAIT_S]
     assert calls == 3
+
+
+def test_depth_service_shares_wait_budget_across_outer_batches(monkeypatch):
+    from app.data_providers import custom
+    from app.data_providers.capability_set import CapabilitySet
+    from app.services import depth_service, preferences
+
+    service = depth_service.DepthService()
+    provider = _depth_provider()
+    monkeypatch.setattr(service, "_get_capset", lambda: CapabilitySet())
+    monkeypatch.setattr(preferences, "get_depth5_data_provider", lambda: "test_depth")
+    monkeypatch.setattr(custom, "provider_has_dataset", lambda *_: True)
+    monkeypatch.setattr(custom, "get_provider", lambda _: provider)
+    waits = []
+    monkeypatch.setattr(provider_mod.time, "sleep", waits.append)
+    monkeypatch.setattr(depth_service, "sleep_between_batches", lambda *a, **kw: None)
+
+    def limited(*args, **kwargs):
+        raise _httpx_429(header="30")
+
+    monkeypatch.setattr(provider, "_request_rows", limited)
+    for _ in range(2):
+        waits.clear()
+        service._call_depth_batch([f"{600000 + i}.SH" for i in range(201)])
+        assert waits == [DEPTH_RETRY_WAIT_S]

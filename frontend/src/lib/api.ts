@@ -3396,6 +3396,7 @@ export const api = {
   dataSource: (name: string) => request<CustomSourceConfig>(`/api/settings/data-sources/${encodeURIComponent(name)}`),
   saveDataSource: (config: CustomSourceConfig) =>
     request<DataSourcesResponse>('/api/settings/data-sources', {
+      quiet: true, // 编辑器统一提示本地校验与服务端冲突，避免重复通知
       method: 'POST',
       body: JSON.stringify(config),
     }),

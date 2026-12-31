@@ -76,7 +76,7 @@ const TARGET_OPTIONS: Record<DatasetKey, string[]> = {
   ),
   instruments: [
     ...TARGET_FIELDS.instruments,
-    'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down',
+    'listing_date', 'total_shares', 'float_shares', 'tick_size', 'limit_up', 'limit_down', 'limit_date',
   ],
   adj_factor: [
     ...TARGET_FIELDS.adj_factor,
@@ -109,6 +109,7 @@ const FIELD_LABELS: Record<string, string> = {
   allot_price: '配股价 (元)',
   listing_date: '上市日期 (YYYY-MM-DD)',
   tick_size: '最小价差 (元)',
+  limit_date: '涨跌停价生效日 (YYYY-MM-DD)',
   limit_up: '涨停价 (元)',
   limit_down: '跌停价 (元)',
   name: '股票名称',
@@ -735,7 +736,7 @@ function DatasetDetail({
               </div>
               <div className="text-[10px] text-muted/50 mb-1.5">
                 {datasetKey === 'instruments'
-                  ? '个股维表行结构原样透传 (symbol/name/code/exchange/region/type + ext 子字典), 无需映射; 仅当上游字段命名不同时才需要在此对齐标准列'
+                  ? '不设置映射时保留原始字段。映射涨跌停价时，请同时把上游交易日期映射到 limit_date，只有当日限价会写入。'
                   : '外部字段 → 内部字段 · 不知道怎么填? 点上方链接用 AI 整理'}
               </div>
               <FieldMapEditor

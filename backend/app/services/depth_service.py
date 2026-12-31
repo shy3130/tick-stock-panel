@@ -35,6 +35,7 @@ from app.data_providers.capability_set import Cap, capability_hint
 from app.data_providers.rate_limits import (
     apply_safety_rpm,
     chunked,
+    depth_poll,
     resolve_limit,
     sleep_between_batches,
 )
@@ -325,6 +326,7 @@ class DepthService:
         if persist and enriched_date:
             self._persist(enriched_date)
 
+    @depth_poll()
     def _call_depth_batch(self, symbols: list[str]) -> dict:
         """按独立五档路由取数; 所有 provider 共用分片限速且失败不跨源回退。"""
         from app.services import preferences
