@@ -74,6 +74,10 @@ type BoardType = typeof BOARDS[number]
 // 板块筛选选项 = 股票板块 + ETF（ETF 无 symbol 板块语义，按 asset_type 匹配）
 const ETF_BOARD = 'ETF'
 const BOARD_OPTIONS = [...BOARDS, ETF_BOARD]
+const ASSET_OPTIONS = [
+  ['all', '全部'], ['stock', '股票'], ['etf', 'ETF'], ['index', '指数'],
+] as const
+type AssetFilter = typeof ASSET_OPTIONS[number][0]
 
 function getBoardType(symbol: string): BoardType | null {
   if (/^(300|301)/.test(symbol)) return '创业板'
@@ -99,6 +103,11 @@ function turnoverColor(rate: number | null | undefined): string {
 // 表头/单元格渲染已共享化：纯数据列由 @/components/stock-table/primitives 的
 // renderBuiltinDataCell 处理；symbol/signals/candle/ext 等需上下文的列由下方
 // 表格 renderCell 回调处理。表格骨架使用 StockDataTable。
+
+function splitExtTags(value: string, col: ColumnConfig) {
+  const separator = col.extDisplay?.separator?.trim() || /[、,，;；\-]/
+  return value.split(separator).map(s => s.trim()).filter(Boolean)
+}
 
 /** 渲染扩展数据列的值（含分隔/标签/展开配置） */
 function renderExtValue(
@@ -136,10 +145,7 @@ function renderExtValue(
   }
 
   // 标签模式（默认）
-  const separator = cfg?.separator?.trim() || null
-  const tags = separator
-    ? str.split(separator).map(s => s.trim()).filter(Boolean)
-    : str.split(/[、,，;；\-]/).map(s => s.trim()).filter(Boolean)
+  const tags = splitExtTags(str, col)
 
   if (tags.length === 0) return <span className="text-muted">—</span>
 
@@ -1180,6 +1186,44 @@ export function Watchlist() {
 
   // ===== 筛选 =====
   const [filterOpen, setFilterOpen] = useState(false)
+  const [assetFilter, setAssetFilter] = useState<AssetFilter>('all')
+  const [industryFilter, setIndustryFilter] = useState('')
+  const industryCols = useMemo(() => visibleColumns.filter(({ source }) => source.type === 'ext' &&
+    dimensionKindForSourceField(source.configId + '.' + source.fieldName) === 'industry'), [visibleColumns])
+  // 行情暂缺时保留选择，切换分组、隐藏行业列或改变标签解析方式时清除旧条件。
+  const industryScope = JSON.stringify(industryCols.map(c => [c.id, c.extDisplay?.displayMode, c.extDisplay?.separator]))
+  useEffect(() => { setAssetFilter('all') }, [selectedGroup])
+  useEffect(() => { setIndustryFilter('') }, [selectedGroup, industryScope])
+
+  // 按分组原始行计数。行业只读已显示的扩展列，同名行业按来源隔离，每个标的只计一次。
+  const { counts, industries } = useMemo(() => {
+    const counts = { all: rowsInSelectedGroup.length, stock: 0, etf: 0, index: 0 }
+    const industries = new Map<string, { label: string; symbols: Set<string> }>()
+    for (const row of rowsInSelectedGroup) {
+      const type: string = row.asset_type
+      if (type === 'stock' || type === 'etf' || type === 'index') counts[type]++
+      if (type !== 'stock') continue
+      for (const col of industryCols) {
+        const value = getSortValue(row, col)
+        if (typeof value !== 'string' || !value.trim()) continue
+        const tags = col.extDisplay?.displayMode === 'text' ? [value.trim()] : splitExtTags(value, col)
+        for (const tag of tags) {
+          const key = JSON.stringify([col.id, tag])
+          let option = industries.get(key)
+          if (!option) {
+            const label = industryCols.length > 1 && col.source.type === 'ext'
+              ? tag + ' · ' + col.label + ' (' + col.source.configId + ')' : tag
+            option = { label, symbols: new Set() }
+            industries.set(key, option)
+          }
+          option.symbols.add(row.symbol)
+        }
+      }
+    }
+    return { counts, industries }
+  }, [rowsInSelectedGroup, industryCols])
+  const hasCategory = assetFilter !== 'all' || !!industryFilter
+  const mixedAssets = [counts.stock, counts.etf, counts.index].filter(n => n > 0).length > 1
   const [filters, setFilters] = useState<Record<string, { min?: string; max?: string; text?: string }>>({})
 
   // 板块筛选（持久化）
@@ -1227,6 +1271,8 @@ export function Watchlist() {
   }, [])
 
   const resetAllFilters = useCallback(() => {
+    setAssetFilter('all')
+    setIndustryFilter('')
     setFilters({})
     persistBoardFilter(new Set(BOARD_OPTIONS))
     setExcludeST(false)
@@ -1254,8 +1300,13 @@ export function Watchlist() {
 
   // 筛选 + 排序
   const filteredRows = useMemo(() => {
-    // 板块筛选（全选时跳过）
     let result = rowsInSelectedGroup
+    if (assetFilter !== 'all') result = result.filter(r => r.asset_type === assetFilter)
+    if (industryFilter) {
+      const members = industries.get(industryFilter)?.symbols
+      result = result.filter(r => members?.has(r.symbol))
+    }
+    // 板块筛选（全选时跳过）
     if (boardFilter.size > 0 && boardFilter.size < BOARD_OPTIONS.length) {
       result = result.filter(r => {
         if (r.asset_type === 'etf') return boardFilter.has(ETF_BOARD)
@@ -1289,9 +1340,10 @@ export function Watchlist() {
       })
     }
     return result
-  }, [rowsInSelectedGroup, filters, columns, boardFilter, excludeST])
+  }, [rowsInSelectedGroup, assetFilter, industryFilter, industries, filters, columns, boardFilter, excludeST])
 
   const activeFilterCount = Object.values(filters).filter(v => v.min || v.max || v.text).length
+    + Number(assetFilter !== 'all') + Number(!!industryFilter)
   const hasBoardFilter = boardFilter.size > 0 && boardFilter.size < BOARD_OPTIONS.length
   const hasActiveFilters = activeFilterCount > 0 || hasBoardFilter || excludeST
 
@@ -1451,6 +1503,7 @@ export function Watchlist() {
     <div className="flex flex-col h-full">
       <PageHeader
         title="自选"
+        className="flex-wrap gap-y-2"
         titleExtra={
           <span className="inline-flex items-center gap-1.5">
             {/* 计数胶囊: 显示数/总数, mono 字体突出数字 */}
@@ -1487,7 +1540,7 @@ export function Watchlist() {
           </span>
         }
         right={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {/* 筛选 / 重置 / 搜索 */}
             <button
               onClick={() => setFilterOpen(v => !v)}
@@ -1635,6 +1688,37 @@ export function Watchlist() {
         onReorder={orderedIds => reorderGroup.mutateAsync(orderedIds).then(() => undefined)}
       />
 
+      {!groupCardsOpen && !watchlistContentLoading && !list.isError && !enriched.isError &&
+        rowsInSelectedGroup.length > 0 && (mixedAssets || industries.size > 0 || hasCategory) && (
+        <div role="group" aria-label="自选分类" className="flex shrink-0 flex-wrap items-center gap-1 border-b border-border px-5 py-1.5 text-xs">
+          <span className="mr-1 text-muted">资产</span>
+          {ASSET_OPTIONS.map(([key, label]) => {
+            const active = key === assetFilter
+            if (!counts[key] && !active) return null
+            return (
+              <button key={key} type="button" aria-pressed={active}
+                onClick={() => { setAssetFilter(key); setIndustryFilter('') }}
+                className={cn('inline-flex items-center gap-1.5 rounded-btn px-2 py-1',
+                  active ? 'bg-accent/15 text-accent' : 'text-secondary hover:bg-elevated')}>
+                {label}<span className="font-mono text-[11px] tabular-nums">{counts[key]}</span>
+              </button>
+            )
+          })}
+          {(industries.size > 0 || industryFilter) && (
+            <select aria-label="按行业筛选" value={industryFilter}
+              disabled={assetFilter === 'etf' || assetFilter === 'index'}
+              onChange={e => setIndustryFilter(e.target.value)}
+              className="ml-1 max-w-48 rounded-btn border border-border bg-surface px-2 py-1 text-secondary disabled:opacity-50">
+              <option value="">全部行业</option>
+              {industryFilter && !industries.has(industryFilter) && <option value={industryFilter}>当前行业 (0)</option>}
+              {[...industries].map(([key, option]) => (
+                <option key={key} value={key}>{option.label} ({option.symbols.size})</option>
+              ))}
+            </select>
+          )}
+        </div>
+      )}
+
       {/* 筛选栏 */}
       {filterOpen && (
         <div className="px-5 py-2 border-b border-border bg-surface/50 max-h-[184px] overflow-y-auto">
@@ -1757,6 +1841,8 @@ export function Watchlist() {
               config={groupStatsConfig}
               onConfigChange={updateGroupStatsConfig}
             />
+          ) : hasCategory && sortedRows.length === 0 ? (
+            <EmptyState icon={Filter} title="没有符合条件的标的" hint="请切换分类或重置全部筛选。" />
           ) : viewMode === 'table' ? (
             <StockDataTable
               columns={visibleColumns}
