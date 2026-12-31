@@ -1126,11 +1126,7 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
   useEffect(() => {
     if (!loadCandidate) return
     const cfg = (loadCandidate.config ?? {}) as Record<string, any>
-    // 挖掘候选的 config.strategy_id 是预计算占位; 只有发布后才存在真实策略, 优先用回填的 id
-    const publishedId = typeof loadCandidate.published_strategy_id === 'string'
-      ? loadCandidate.published_strategy_id : ''
-    const targetStrategyId = publishedId || (cfg.strategy_id ? String(cfg.strategy_id) : '')
-    if (targetStrategyId) setSelectedStrategy(targetStrategyId)
+    if (cfg.strategy_id) setSelectedStrategy(String(cfg.strategy_id))
     if (cfg.asset_type === 'stock' || cfg.asset_type === 'etf') setAssetType(cfg.asset_type)
     setPriceBasis(readPriceBasis(cfg.price_basis))
     if ('symbols' in cfg) {
@@ -1168,8 +1164,8 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed, snapshotInput 
     }
     setEntryFilters(filters)
     setCandidateFilterVersion(typeof cfg.filter_data_version === 'string' ? cfg.filter_data_version : null)
-    candidateParameters.current = targetStrategyId && targetStrategyId !== selectedStrategy
-      ? targetStrategyId : null
+    candidateParameters.current = cfg.strategy_id !== selectedStrategy && typeof cfg.strategy_id === 'string'
+      ? cfg.strategy_id : null
     const rf = cfg.regime_filter
     if (rf && typeof rf === 'object' && !Array.isArray(rf)) {
       setRegimeStates(Array.isArray(rf.states) ? rf.states.map(String) : [])
