@@ -3,7 +3,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import {
   Save, Loader2, Check, Wifi, Eye, EyeOff, Shield,
   Shuffle, ExternalLink, Trash2, FileCog, RefreshCw,
-  ChevronDown, Sparkles, Copy, SlidersHorizontal,
+  ChevronDown, Sparkles, SlidersHorizontal,
 } from 'lucide-react'
 import { useSettings } from '@/lib/useSharedQueries'
 import { api, type SettingsState, type SponsorModelItem } from '@/lib/api'
@@ -11,18 +11,16 @@ import { QK } from '@/lib/queryKeys'
 import { AnchorWrap } from '@/lib/useCardFlash'
 import { copyText } from '@/lib/clipboard'
 import {
-  bandDiscountLabel, fmtFold, loadSponsorModelItems, MODELFLARE_PROMO_URL,
+  bandDiscountLabel, fmtFold, loadSponsorModelItems, OPENDESIGN_GO_PROMO, OPENDESIGN_GO_URL,
   RUNNINGHUB_MEDIA_URL, RUNNINGHUB_MODELS_URL, RUNNINGHUB_PROMO, useDeepSeekFlashOffer,
 } from '@/lib/sponsor-discount'
 import codexLogo from './ai-logos/codex.svg'
 import deepseekLogo from './ai-logos/deepseek.svg'
 import glmLogo from './ai-logos/glm.png'
-import modelflareLogo from './ai-logos/modelflare.png'
 import modelgoLogo from './ai-logos/modelgo.svg'
 import openDesignLogo from './ai-logos/opendesign.svg'
 import qwenLogo from './ai-logos/qwen.svg'
 import runningHubLogo from './ai-logos/runninghub.png'
-import x6Logo from './ai-logos/x6.png'
 
 // 上下文长度 → 紧凑显示: 1050000→"1M", 262144→"256K"
 const fmtContext = (n?: number | null) => {
@@ -94,7 +92,7 @@ type AiPreset = {
   websiteLabel: string
   description: ReactNode
   custom?: boolean
-  sponsorBadge?: '优惠' | '合作伙伴'
+  sponsorBadge?: '优惠' | '套餐'
   modelCatalog?: 'runninghub'
 }
 
@@ -132,32 +130,35 @@ function RunningHubIntro() {
   )
 }
 
-function ModelflareCoupon({ code }: { code: string }) {
-  const [copied, setCopied] = useState<boolean | null>(null)
-  useEffect(() => {
-    if (copied === null) return
-    const timer = window.setTimeout(() => setCopied(null), 1800)
-    return () => window.clearTimeout(timer)
-  }, [copied])
-
+function OpenDesignGoIntro() {
+  const offer = OPENDESIGN_GO_PROMO
+  const { video } = offer
+  const highlight = 'whitespace-nowrap font-semibold text-amber-700 dark:text-amber-400'
   return (
-    <span className="mt-2 inline-flex max-w-full flex-wrap items-center gap-x-2 gap-y-1">
-      <span className="font-medium text-foreground/80">优惠码</span>
-      <button
-        type="button"
-        onClick={async () => setCopied(await copyText(code))}
-        title="点击复制优惠码"
-        className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 transition-colors hover:border-amber-500/45 hover:bg-amber-500/15"
-      >
-        <code className="min-w-0 select-all break-all font-mono text-[11px] text-amber-600 dark:text-amber-400">{code}</code>
-        {copied
-          ? <Check className="h-3 w-3 shrink-0 text-bear" />
-          : <Copy className="h-3 w-3 shrink-0 text-amber-600/70 dark:text-amber-400/70" />}
-      </button>
-      <span aria-live="polite" className="text-[11px] text-muted">
-        {copied === null ? '使用条件以服务商页面为准' : copied ? '已复制' : '复制失败，请手动复制'}
+    <>
+      <span className="mb-1.5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+        <span><strong className={highlight}>{offer.monthly}</strong>，{offer.monthlyRenewal}</span>
+        <span>{offer.usageNote}</span>
       </span>
-    </span>
+      <span className="mb-1.5 grid gap-x-4 gap-y-1 sm:grid-cols-[max-content_1fr]">
+        {offer.models.map(model => (
+          <span key={model.name} className="block sm:contents">
+            <span className="inline-block font-medium text-foreground">{model.name}</span>{' '}
+            <span>
+              <span className="inline-block">月用量最高折合 <strong className={highlight}>{model.value}</strong>，</span>
+              <span className="inline-block">相当于首月费用的 <strong className={highlight}>{model.multiple}</strong>。</span>
+            </span>
+          </span>
+        ))}
+      </span>
+      <span className="inline-block">全队共享额度，支持 Codex、Claude Code。</span>
+      <span className="mt-1.5 flex flex-wrap items-baseline gap-y-1">
+        <strong className={highlight}>{video.headline}</strong>
+        <span className="whitespace-nowrap">（{video.spec}）</span>
+        <span>{video.features}</span>
+        <span>{video.alternatives}</span>
+      </span>
+    </>
   )
 }
 
@@ -200,50 +201,20 @@ const PRESETS: AiPreset[] = [
     description: <RunningHubIntro />,
   },
   {
-    label: 'Modelflare',
-    logo: modelflareLogo,
-    url: 'https://modelflare.dev/v1',
-    model: 'gpt-5.6-sol',
-    protocol: 'chat_completions',
-    website: MODELFLARE_PROMO_URL,
-    websiteLabel: 'modelflare.dev · 赞助',
-    sponsorBadge: '优惠',
-    description: (
-      <>
-        本项目赞助商 · OpenAI 兼容接口，支持 GPT、Claude、Gemini、Grok 等模型。请在支持目标模型的分组下创建 API Key。
-        <span className="mt-1 block">
-          充值条件、可用分组、缓存计价与优惠码有效期以服务商说明为准。
-        </span>
-        <ModelflareCoupon code="f1cc942c2f674f568106bb244f0f1ac0" />
-      </>
-    ),
-  },
-  {
-    label: 'x6.ai',
-    logo: x6Logo,
-    url: 'https://api.x6.ai/v1',
-    model: 'openai/gpt-6.2-sol-discount',
-    protocol: 'chat_completions',
-    website: 'https://console.x6.ai/register?code=tuSkEebA',
-    websiteLabel: '推广链接 · 查看注册优惠及条件',
-    sponsorBadge: '优惠',
-    description: '合作伙伴 · 一个 API Key 通过 OpenAI 兼容接口接入 Claude、GPT、Gemini、Grok 等模型。请填写 x6.ai API Key，并按 Key 的可用范围选择模型。',
-  },
-  { label: 'DeepSeek', logo: deepseekLogo, url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', description: 'DeepSeek 官方 OpenAI 兼容接口。' },
-  { label: '通义千问', logo: qwenLogo, url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。' },
-  { label: '智谱 GLM', logo: glmLogo, url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。' },
-  {
     label: 'OpenDesign Go',
     logo: openDesignLogo,
     logoClassName: 'dark:invert',
     url: 'https://amr-link.open-design.ai/v1',
     model: 'deepseek-v4.1-flash',
     protocol: 'chat_completions',
-    website: 'https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_034&ref=61341905f15d4d15b32e225810ddfc7a',
-    websiteLabel: '前往 OpenDesign Go 注册',
-    sponsorBadge: '合作伙伴',
-    description: 'OpenDesign Go 支持 DeepSeek 等模型，兼容 OpenAI Chat Completions。填写工作区 API Key 即可测试连接。',
+    website: OPENDESIGN_GO_URL,
+    websiteLabel: '查看 OpenDesign Go 套餐',
+    sponsorBadge: '套餐',
+    description: <OpenDesignGoIntro />,
   },
+  { label: 'DeepSeek', logo: deepseekLogo, url: 'https://api.deepseek.com', model: 'deepseek-v4-pro', website: 'https://www.deepseek.com/', websiteLabel: 'deepseek.com', description: 'DeepSeek 官方 OpenAI 兼容接口。' },
+  { label: '通义千问', logo: qwenLogo, url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-3.6plus', website: 'https://tongyi.aliyun.com/', websiteLabel: 'tongyi.aliyun.com', description: '阿里云 DashScope 兼容模式接口。' },
+  { label: '智谱 GLM', logo: glmLogo, url: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-5.2', website: 'https://open.bigmodel.cn/', websiteLabel: 'open.bigmodel.cn', description: '智谱 AI 官方 OpenAI 兼容接口。' },
   { label: 'Codex CLI', logo: codexLogo, provider: CODEX_PROVIDER, url: '', model: DEFAULT_CODEX_MODEL, codexCommand: CODEX_COMMAND, website: 'https://developers.openai.com/codex/noninteractive', websiteLabel: 'codex exec', description: '调用本机 Codex CLI 的 codex exec, 适合已登录 ChatGPT/Codex 的本地环境。' },
 ]
 

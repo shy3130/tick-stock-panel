@@ -82,6 +82,20 @@ it('市场环境以官方扩展注册并使用原有路径', async () => {
   expect(registry.getFrontendExtensionRoutes().map(route => route.path)).toEqual(['/regime'])
 })
 
+it('旧排序升级后，项目自带的 13 个 EXT 菜单全部归入默认分类', async () => {
+  const registry = await import('./registry')
+  await registry.loadFrontendExtensions(import.meta.glob<FrontendExtensionModule>('../custom/*/extension.tsx'))
+  registry.finalizeFrontendExtensions(new Set(['/']))
+  const { getNavigationEntries } = await import('@/lib/navigation')
+  const { resolveNavLayout, navPageIds } = await import('@/lib/navLayout')
+  const entries = getNavigationEntries()
+  const official = entries.filter(x => x.extensionId?.startsWith('official.')).map(x => x.id)
+  expect(official).toHaveLength(13)
+  const layout = resolveNavLayout(null, entries, ['/', '/signals', '/data', '/review', '/watchlist'])
+  const grouped = layout.items.filter(x => x.type === 'group').flatMap(navPageIds)
+  expect(grouped.sort()).toEqual([...official, '/indices', '/factors'].sort())
+})
+
 it('个股详情标签标题为空或 ID 冲突时只拒绝对应扩展', async () => {
   const registry = await import('./registry')
   const tab = { name: 'stock-preview.tabs' as const, id: 'research', label: '研究', component: () => null }

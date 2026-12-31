@@ -28,6 +28,7 @@ import {
   Star,
   Trash2,
   TrendingUp,
+  Video,
   X,
 } from 'lucide-react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -35,7 +36,7 @@ import { cn } from '@/lib/cn'
 import { api } from '@/lib/api'
 import { QK } from '@/lib/queryKeys'
 import { getPageScale } from '@/lib/pageZoom'
-import { RUNNINGHUB_API_URL, RUNNINGHUB_PROMO, useDeepSeekFlashOffer } from '@/lib/sponsor-discount'
+import { OPENDESIGN_GO_PROMO, OPENDESIGN_GO_URL } from '@/lib/sponsor-discount'
 import { usePreferences } from '@/lib/useSharedQueries'
 import {
   fetchAssistantStatus,
@@ -249,11 +250,43 @@ function DrawerPanel({
   )
 }
 
-const PROMO_HIGHLIGHT = 'font-medium text-amber-600 dark:text-amber-400'
+const PROMO_HIGHLIGHT = 'whitespace-nowrap font-semibold text-amber-700 dark:text-amber-400'
+
+function AssistantPromoMessage({ duplicate = false }: { duplicate?: boolean }) {
+  const { monthly, models, video } = OPENDESIGN_GO_PROMO
+  return (
+    <span
+      aria-hidden={duplicate}
+      className="flex flex-auto flex-wrap items-center justify-center gap-x-4 gap-y-0.5 motion-safe:px-3"
+    >
+      <span className="flex flex-wrap items-center justify-center gap-x-1.5">
+        <strong className={PROMO_HIGHLIGHT}>OpenDesign Go · {monthly}</strong>
+        <span>月用量最高折合</span>
+        <span className="flex flex-wrap justify-center">
+          {models.map((model, i) => (
+            <span key={model.name} className="whitespace-nowrap">
+              {i > 0 && '或 '}
+              <strong className={PROMO_HIGHLIGHT}>{model.value}</strong>（{model.name}）
+            </span>
+          ))}
+        </span>
+      </span>
+      <span className="flex flex-wrap items-center justify-center">
+        <strong className={cn(PROMO_HIGHLIGHT, 'inline-flex items-center gap-1')}>
+          <Video aria-hidden="true" className="h-3.5 w-3.5" />
+          {video.headline}
+        </strong>
+        <span className="whitespace-nowrap">（{video.spec}）</span>
+        <strong className={cn(PROMO_HIGHLIGHT, 'ml-1')}>查看套餐 ↗</strong>
+      </span>
+    </span>
+  )
+}
 
 /** 只滚动链接文案，礼物图标和关闭按钮固定。 */
 function AssistantPromoBanner() {
-  const offer = useDeepSeekFlashOffer()
+  const offer = OPENDESIGN_GO_PROMO
+  const { video } = offer
   const [dismissed, setDismissed] = useState(() => {
     try {
       const ts = Number(localStorage.getItem(PROMO_DISMISS_KEY))
@@ -261,31 +294,24 @@ function AssistantPromoBanner() {
     } catch { return false }
   })
   if (dismissed) return null
+  const usage = offer.models.map(model => `${model.value}（${model.name}）`).join('或 ')
   const snooze = () => {
     setDismissed(true)
     try { localStorage.setItem(PROMO_DISMISS_KEY, String(Date.now())) } catch { /* 存储不可用时仅本次关闭 */ }
   }
   return (
-    <div className="assistant-promo flex min-w-0 flex-1 items-center gap-1.5 rounded-btn border border-amber-400/30 bg-amber-400/15 py-1 pl-2 pr-1 dark:border-amber-400/25 dark:bg-amber-400/10">
+    <div className="assistant-promo flex min-w-0 flex-1 items-center gap-1 rounded-btn border border-amber-400/30 bg-amber-400/15 py-1 pl-1.5 pr-1 dark:border-amber-400/25 dark:bg-amber-400/10">
       <Gift role="img" aria-label="推广" className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
       <a
-        href={RUNNINGHUB_API_URL}
+        href={OPENDESIGN_GO_URL}
         target="_blank"
         rel="noopener noreferrer sponsored"
-        title="前往 RunningHub 查看对话、生图和视频模型。Seedance 报价适用于 720p 在线工具，价格和优惠时段以官网为准。"
-        className="min-w-0 flex-1 overflow-clip text-[11px] text-secondary transition-colors hover:text-foreground focus-visible:-outline-offset-2"
+        title={`OpenDesign Go · ${offer.monthly}，${offer.monthlyRenewal}。月用量最高折合 ${usage}。${offer.usageNote}。\n${video.headline}（${video.spec}）。${video.features}${video.alternatives}`}
+        className="min-w-0 flex-1 overflow-clip text-[11px] leading-4 text-secondary transition-colors hover:text-foreground focus-visible:-outline-offset-2"
       >
         <span className="assistant-promo-track flex motion-safe:w-max motion-safe:min-w-[200%] motion-safe:whitespace-nowrap">
-          {[0, 1].map(index => (
-            <span key={index} aria-hidden={index > 0} className="flex-auto text-center motion-safe:px-3 motion-reduce:text-balance">
-              <strong className={PROMO_HIGHLIGHT}>RunningHub</strong>
-              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.videoTool}低至 <strong className={PROMO_HIGHLIGHT}>{RUNNINGHUB_PROMO.videoPrice}</strong></span>
-              {offer && <> · <strong className={`${PROMO_HIGHLIGHT} inline-block`}>{offer}</strong></>}
-              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.image}</span>
-              {' · '}<span className="inline-block">{RUNNINGHUB_PROMO.catalog}</span>{' · '}
-              <strong className={`${PROMO_HIGHLIGHT} whitespace-nowrap`}>官网体验 ↗</strong>
-            </span>
-          ))}
+          <AssistantPromoMessage />
+          <AssistantPromoMessage duplicate />
         </span>
       </a>
       <button

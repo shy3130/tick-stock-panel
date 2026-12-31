@@ -76,7 +76,7 @@ it('stores a signed engine candidate and shows its pending status without reques
   await pick('engine.zip')
   expect(node.textContent).toContain('已验证的发行签名')
   expect(node.textContent).toContain('运行时需要本机使用凭证')
-  expect(node.textContent).not.toContain('仅限个人自用')
+  expect(node.textContent).not.toContain('仅限个人学习和研究')
   expect(node.querySelector('input[type="checkbox"]')).toBeNull()
   await click(button('保存候选包'))
   expect(mocks.stageEngine).toHaveBeenCalledWith(expect.any(File), 'fixture-digest', 'review-revision')
@@ -199,7 +199,7 @@ it('shows the personal-use terms and imports a device credential for Tivelo Pro'
   expect(mocks.identity).not.toHaveBeenCalled()
   await click(button('生成本机安装身份'))
   await vi.waitFor(() => expect(node.querySelector<HTMLInputElement>('input[readonly]')?.value).toBe(identity.public_key))
-  expect(node.textContent).toContain('仅限个人自用')
+  expect(node.textContent).toContain('仅限个人学习和研究')
   expect(node.textContent).toContain('不提供商业授权')
   const input = node.querySelector<HTMLInputElement>('[aria-label="使用授权"] input[type="file"]')!
   expect(input.hidden).toBe(false)

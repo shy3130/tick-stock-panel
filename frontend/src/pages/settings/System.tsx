@@ -28,6 +28,7 @@ import {
 import { loadStockExternalTemplate, saveStockExternalTemplate } from '@/lib/stock-external-link'
 import { ZOOM_MIN, ZOOM_MAX, ZOOM_STEP, getPageZoom, setPageZoom } from '@/lib/pageZoom'
 import { DataDirCard } from './DataDirCard'
+import { SystemNotifications } from './SystemNotifications'
 
 // 回测 worker RSS 内存上限 (GiB) 界面范围; 与后端 BacktestWorkerRssLimitIn 校验一致
 const BACKTEST_RSS_LIMIT_GIB_MIN = 0
@@ -291,8 +292,10 @@ export function SettingsSystemPanel() {
       <section className="rounded-card border border-border bg-surface p-5 mt-6">
         <div className="flex items-center gap-2 mb-4">
           <Bell className="h-4 w-4 text-accent" />
-          <h3 className="text-sm font-medium text-foreground">通知弹窗</h3>
+          <h3 className="text-sm font-medium text-foreground">通知与声音</h3>
         </div>
+
+        <SystemNotifications />
 
         <ToggleRow
           label="开启监控通知弹窗"
