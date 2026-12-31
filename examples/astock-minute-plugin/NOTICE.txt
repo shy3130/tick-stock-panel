@@ -1,0 +1,13 @@
+a-stock-data minute provider for Tick Stock Panel
+
+Upstream project: https://github.com/simonlin1212/a-stock-data
+Upstream version: V3.11.2
+Pinned commit: e48df42f8ca9fdd1096016f12d1e2db3e1caf2c1
+Upstream copyright: Copyright 2026 Simon Lin
+Upstream license: Apache License 2.0 (see LICENSE.txt)
+
+This package contains modifications of the upstream ths_kline implementation in
+SKILL.md section 1.9. Changes include an httpx transport, TSP canonical symbols,
+Polars provider frames, share-to-lot conversion, a 1-minute-only raw-price API,
+and depth validation for wholly empty minute responses. The upstream project is
+not affiliated with and does not endorse this adapter.
