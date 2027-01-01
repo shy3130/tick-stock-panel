@@ -136,6 +136,10 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
         assets = {asset for asset, _ in handled}
         handled_days = {asset: {date.fromisoformat(day) for a, day in handled if a == asset}
                         for asset in assets}
+        entry_days = {
+            asset: sorted({date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset})
+            for asset in assets
+        }
         scopes = {}
         for entry in entries:
             if entry["asset_type"] not in assets or not entry.get("needs_enriched", True):
@@ -158,22 +162,39 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             daily_health.mark_enriched_ready(root, asset, start=start, symbols=selected,
                                              days=handled_days[asset])
 
+        for asset in sorted(assets):
+            if entry_days[asset]:
+                continue
+            start = min(handled_days[asset])
+            emit("compute_enriched", 60, f"重算{daily_health.ASSET_LABELS[asset]} {start} 起的受影响指标")
+            recompute_daily_symbols(
+                repo, asset, start=start, symbols=None,
+                on_batch_done=lambda cur, total: emit(
+                    "compute_enriched", 60 + int(30 * cur / total),
+                    f"受影响股票指标 {cur}/{total}", stage_pct=int(100 * cur / total),
+                ),
+            )
+            daily_health.mark_enriched_ready(root, asset, start=start, symbols=None, days=handled_days[asset])
+
         # 在重算后按资产刷新。若更早的分区损坏，先让重算定位它，避免视图绑定失败掩盖原因。
         # 即使只剩本地续修，也要确认查询已能使用修好的文件。
         for asset in assets:
             table = daily_dirname(asset)
             if not repo.refresh_view(table, parquet_glob(root / table)):
                 raise RuntimeError(f"{daily_health.ASSET_LABELS[asset]}日K视图刷新失败，请检查数据目录后继续重算")
-        _refresh_repair_dependents(repo, entries, assets, emit)
-        for asset in assets:
-            day = min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == asset)
+        _refresh_repair_dependents(repo, entries, assets, emit, handled_days)
+        for asset in sorted(assets):
+            day = min(entry_days[asset] or sorted(handled_days[asset]))
             daily_health.complete(root, asset, start=day, symbols=None, days=handled_days[asset])
         return {"repaired_partitions": len(targets)}
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
 
-def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit) -> None:
+def _refresh_repair_dependents(
+    repo, entries: list[dict], assets: set[str], emit,
+    handled_days: dict[str, set[date]] | None = None,
+) -> None:
     from app.services import strategy_cache
     from app.services.screener import ScreenerService
 
@@ -188,7 +209,11 @@ def _refresh_repair_dependents(repo, entries: list[dict], assets: set[str], emit
         repo.invalidate_enriched_asset("etf")
         ScreenerService.clear_history_cache()
     if "stock" in assets:
-        _refresh_market_statistics(repo, min(date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"), emit)
+        days = [date.fromisoformat(e["day"]) for e in entries if e["asset_type"] == "stock"]
+        if not days and handled_days:
+            days = sorted(handled_days.get("stock") or ())
+        if days:
+            _refresh_market_statistics(repo, min(days), emit)
 
 
 def _refresh_market_statistics(repo, start: date, emit) -> None:
