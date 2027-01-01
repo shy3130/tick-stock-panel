@@ -790,3 +790,89 @@ def test_dynamic_retries_when_generation_bumps_mid_read(service_factory, tmp_pat
     assert result.stats.get("execution_price_basis") == "raw_daily"
     assert state["drifts"] == 1
     assert state["checks"] >= 2
+
+
+def test_manifest_path_strips_windows_extended_prefix_without_weakening_symlink_check(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    import app.backtest.evidence as bt_evidence
+
+    class _FakeNtOs:
+        name = "nt"
+
+        def __getattr__(self, item):
+            return getattr(os, item)
+
+    monkeypatch.setattr(bt_evidence, "os", _FakeNtOs())
+    real_resolve = Path.resolve
+    expected_root = real_resolve(tmp_path)
+    expected_path = expected_root / "backtest_runs" / "012345abcd.json"
+    redirected = expected_root / "elsewhere" / "012345abcd.json"
+
+    def _prefixed(p: Path) -> Path:
+        raw = str(p).removeprefix("\\\\?\\")
+        return Path("\\\\?\\" + raw)
+
+    # 1. Windows realpath 残留 \\?\ 前缀时正常通过（含 data_dir 与目标文件两处规范化）。
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: _prefixed(real_resolve(self, strict=strict)))
+    assert bt_evidence._manifest_path(tmp_path, "012345abcd") == expected_path
+
+    # 2. \\?\UNC\ 扩展前缀同样被剥除。
+    monkeypatch.setattr(Path, "resolve", lambda self, strict=False: Path("\\\\?\\UNC\\server\\share\\runs"))
+    assert bt_evidence._resolved(tmp_path) == Path("\\\\server\\share\\runs")
+
+    # 3. 剥前缀后指向其他目录（符号链接/目录联接）仍拒绝。
+    def _redirect_resolve(self: Path, strict: bool = False) -> Path:
+        resolved = real_resolve(self, strict=strict)
+        if resolved == expected_path:
+            return _prefixed(redirected)
+        return _prefixed(resolved)
+
+    monkeypatch.setattr(Path, "resolve", _redirect_resolve)
+    with pytest.raises(ValueError, match="目录无效"):
+        bt_evidence._manifest_path(tmp_path, "012345abcd")
+
+
+def test_save_evidence_retries_transient_windows_lock_permission_error(tmp_path, monkeypatch):
+    import os
+
+    import app.backtest.evidence as bt_evidence
+
+    real_open = os.open
+    attempts = 0
+    sleeps: list[float] = []
+
+    def _flaky_open(path, flags, mode=0o777):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise PermissionError("simulated STATUS_DELETE_PENDING")
+        return real_open(path, flags, mode)
+
+    class _FakeNtOs:
+        name = "nt"
+        open = staticmethod(_flaky_open)
+
+        def __getattr__(self, item):
+            return getattr(os, item)
+
+    monkeypatch.setattr(bt_evidence, "os", _FakeNtOs())
+    monkeypatch.setattr(bt_evidence.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    evidence = {"schema_version": 1, "run_id": "012345abcd", "value": 42}
+    save_evidence(tmp_path, evidence)
+    assert attempts == 3
+    assert sleeps == [0.01, 0.01]
+    assert load_evidence(tmp_path, "012345abcd") == evidence
+    assert not (tmp_path / "backtest_runs" / "012345abcd.lock").exists()
+
+    # 锁文件已实际存在时，PermissionError 必须立即抛出，不进入重试。
+    existing_lock = tmp_path / "backtest_runs" / "fedcba9876.lock"
+    existing_lock.write_text("", encoding="utf-8")
+    attempts = 0
+    sleeps.clear()
+    with pytest.raises(PermissionError, match="STATUS_DELETE_PENDING"):
+        save_evidence(tmp_path, {"schema_version": 1, "run_id": "fedcba9876", "value": 7})
+    assert attempts == 1
+    assert sleeps == []
