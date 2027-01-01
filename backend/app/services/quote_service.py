@@ -41,6 +41,7 @@ from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, FeishuCardCo
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
+from app.realtime_source import realtime_lock
 from app.services.index_const import CORE_INDEX_SYMBOLS
 from app.services.quote_freshness import QuoteFreshness
 from app.strategy import auction, paper
@@ -1005,7 +1006,7 @@ class QuoteService:
                     now_ts=now_ts,
                     replace_index_cache=replace_index_cache,
                     final_boundary_ms=final_boundary_ms,
-                    index_source=index_source,
+                    index_source=index_source, source_stamp=source_stamp,
                     **({"index_empty_confirmed": True} if index_empty_confirmed else {}),
                     **({"partial_assets": partial_assets} if partial_assets else {}),
                     **({"bulk_symbols": received}
@@ -1150,7 +1151,8 @@ class QuoteService:
             logger.info("行情数据源配置已变化，跳过旧轮次发布")
             return None
         return self._process_full_market_records(
-            records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms, index_source=index_source,
+            records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms,
+            index_source=index_source, source_stamp=source_stamp,
             **({"bulk_symbols": bulk_symbols}
                if stock_universe and final_boundary_ms is not None and "stock" in partial_assets else {}),
             **({"partial_assets": partial_assets} if partial_assets else {}),
@@ -1172,8 +1174,16 @@ class QuoteService:
         bulk_symbols: set[str] | None = None,
         requested_assets: dict[str, set[str]] | None = None,
         index_source: tuple[str, object | None] | None = None,
+        source_stamp: tuple | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
         """按资产发布；定版边界校验逐行执行，不能用一只新票确认其他票。"""
+        from app.services import preferences
+
+        def obsolete():
+            return source_stamp is not None and (
+                preferences.data_source_stamp() != source_stamp or self._current_quote_source() != index_source
+            )
+
         all_index_symbols = self._default_quote_indices()
         if self._repo:
             all_index_symbols.update(self._repo.get_index_symbol_set())
@@ -1189,39 +1199,41 @@ class QuoteService:
 
         today = cn_today()
         scope = (today, self._current_quote_source() if index_source is None else index_source)
-        with self._lock:
-            old_scope = self._index_quote_scope
-            index_updated = False
+        # _fetch_lock 串行化各轮。维表、原档读取和解析期间只准备本轮局部状态。
+        old_scope = self._index_quote_scope
+        index_updated = old_scope != scope and bool(self._index_symbol_count)
+        live_stamps = self._index_live_stamps.copy()
+        if old_scope is None or old_scope[0] != today:
+            live_stamps.clear()
+        elif old_scope != scope and scope[1] not in live_stamps:
+            # 同日切源独立计时，同名重载淘汰旧代际。
+            live_stamps = {key: value for key, value in live_stamps.items() if key[0] != scope[1][0]}
+            live_stamps[scope[1]] = {}
+
+        def commit_scope():
             if old_scope != scope:
-                index_updated = bool(self._index_symbol_count)
                 self._index_quotes_cache = None
                 self._index_symbol_count = 0
                 self._index_quote_scope = scope
-                # 冷起/跨日可参照当日原档；同日新源的展示水位不能继承旧源。
-                if old_scope is None or old_scope[0] != today:
-                    self._index_live_stamps.clear()
-                elif scope[1] not in self._index_live_stamps:
-                    # 同名重载淘汰旧代际，切回未重载的来源可继续比较该源的时点。
-                    for key in tuple(self._index_live_stamps):
-                        if key[0] == scope[1][0]:
-                            del self._index_live_stamps[key]
-                    self._index_live_stamps[scope[1]] = {}
+            self._index_live_stamps = live_stamps
+
         records = self._quote_rows(records)
         if not records:
             logger.warning("行情数据为空")
             missing = (requested_assets or {}).get("stock", set())
-            if final_boundary_ms is not None and missing:
-                self._last_final_confirmed = False
-                logger.info("股票定版未确认，已知全空缺口=%d", len(missing))
-            # 整批空本身不能说明指数接口成功，只有显式成功空才清展示缓存。
-            if replace_index_cache and index_empty_confirmed:
-                with self._lock:
+            with preferences.mutation(), realtime_lock, self._lock:
+                if obsolete():
+                    return None
+                commit_scope()
+                if final_boundary_ms is not None and missing:
+                    self._last_final_confirmed = False
+                if replace_index_cache and index_empty_confirmed:
                     index_updated = index_updated or bool(self._index_symbol_count)
                     self._index_quotes_cache = pl.DataFrame()
                     self._index_symbol_count = 0
             if index_updated:
                 self._broadcast_quote_updated()
-            return
+            return None
 
         assets: dict[str, list[dict]] = {"stock": [], "etf": [], "index": []}
         for row in records:
@@ -1242,9 +1254,7 @@ class QuoteService:
         latest_ts = min(checked_at + 60_000, day_start + 86_400_000 - 1)
         earliest_ts = (final_boundary_ms - _FINAL_CONFIRM_SLACK_MS if final_boundary_ms is not None
                        else checked_at - freshness.max_age_ms)
-        if self._quote_stamp_day != today:
-            self._quote_stamp_day = today
-            self._quote_stamps.clear()
+        quote_stamps = self._quote_stamps.copy() if self._quote_stamp_day == today else {}
         requested_assets = requested_assets or {}
         expected = {
             asset: {row["symbol"] for row in rows} | requested_assets.get(asset, set())
@@ -1253,7 +1263,7 @@ class QuoteService:
         selected = {}
         for asset, rows in assets.items():
             normalized = self._select_quote_rows(rows, asset, day_start, latest_ts)
-            if rows and asset not in self._quote_stamps:
+            if rows and asset not in quote_stamps:
                 try:
                     read_stamps = getattr(self._repo, "get_daily_quote_stamps", None)
                     archived = read_stamps(asset, today) if callable(read_stamps) else {}
@@ -1261,15 +1271,15 @@ class QuoteService:
                     logger.warning("%s 当日原始行情时戳读取失败，保留已有分区", asset, exc_info=True)
                     selected[asset] = []
                     continue
-                self._quote_stamps[asset] = {
+                quote_stamps[asset] = {
                     symbol: stamp if type(stamp) is int and day_start <= stamp <= latest_ts else None
                     for symbol, stamp in archived.items()
                 } if isinstance(archived, dict) else {}
-            stamps = self._quote_stamps.get(asset, {})
-            if asset == "index" and asset in self._quote_stamps:
-                if scope[1] not in self._index_live_stamps:
-                    self._index_live_stamps[scope[1]] = dict(stamps)
-                stamps = self._index_live_stamps[scope[1]]
+            stamps = quote_stamps.get(asset, {})
+            if asset == "index" and asset in quote_stamps:
+                if scope[1] not in live_stamps:
+                    live_stamps[scope[1]] = dict(stamps)
+                stamps = live_stamps[scope[1]]
             selected[asset] = [
                 row for row in normalized
                 if self._can_publish_quote(row, stamps)
@@ -1285,7 +1295,7 @@ class QuoteService:
             try:
                 if asset == "index":
                     # 指数展示按源计时，源无关的当日原档仍不得被更旧的戳覆盖。
-                    archive_stamps = self._quote_stamps.get(asset, {})
+                    archive_stamps = quote_stamps.get(asset, {})
                     rows = [row for row in rows if self._can_publish_quote(row, archive_stamps)]
                 if asset == "stock" and final_boundary_ms is not None:
                     # 只有达到定版边界、有效价格且成交量额明确全零的同日记录才排除。
@@ -1328,7 +1338,7 @@ class QuoteService:
                         row for row in accepted
                         if (stamp := row.get("timestamp")) is not None and earliest_ts <= stamp <= latest_ts
                     ]
-                    stamps = self._quote_stamps[asset]
+                    stamps = quote_stamps[asset]
                     for row in timely:
                         previous = stamps.get(row["symbol"])
                         if previous is None or row["timestamp"] > previous:
@@ -1352,7 +1362,6 @@ class QuoteService:
             has_stock_snapshot = ("stock" not in (partial_assets or ())
                                   or bool(bulk_symbols and covered_stock & bulk_symbols))
             confirmed_final = bool(accepted_stock and not missing_stock and has_stock_snapshot)
-            self._last_final_confirmed = confirmed_final
 
         index_quotes = None
         if replace_index_cache:
@@ -1361,8 +1370,41 @@ class QuoteService:
             except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
                 logger.warning("指数展示行情解析失败，保留上轮快照", exc_info=True)
 
+        merges = {}
+        if self._repo is not None:
+            for asset, (daily, _) in snapshots.items():
+                if daily.is_empty():
+                    continue
+                # 无效或未达边界的行被剔除时，保留这些标的最近一次落盘记录。
+                merge = asset == "index" or asset in (partial_assets or ())
+                if not merge:
+                    included = published_by_asset.get(asset)
+                    if included is None:
+                        included = set(daily["symbol"].to_list())
+                    merge = (not expected[asset].issubset(included)
+                             or not included.issuperset(quote_stamps[asset]))
+                merges[asset] = merge
+
         securities_updated = bool(fresh_assets & {"stock", "etf"})
-        with self._lock:
+        # 提交点与设置保存、实例换代互斥。锁内只发布内存状态和待写分区；
+        # 已提交批次的指标计算、磁盘 I/O 和通知在锁外完成。
+        with preferences.mutation(), realtime_lock, self._lock:
+            if obsolete():
+                return None
+            commit_scope()
+            self._quote_stamp_day = today
+            self._quote_stamps = quote_stamps
+            if final_boundary_ms is not None:
+                self._last_final_confirmed = confirmed_final
+            for asset, merge in merges.items():
+                self._stage_live_write(asset, snapshots[asset][0], merge=merge, enriched=False)
+            for asset, (published_rows, _) in snapshots.items():
+                if not published_rows.is_empty():
+                    marks = (published_rows.select("symbol", "quote_ts").iter_rows()
+                             if "quote_ts" in published_rows.columns
+                             else ((symbol, None) for symbol in published_rows["symbol"]))
+                    self._quote_stamps[asset].update(marks)
+
             if "stock" in fresh_assets:
                 self._fetch_time = now_ts
                 self._fetch_ms = fetch_ms
@@ -1399,27 +1441,11 @@ class QuoteService:
             self._prev_stock_volume = None
 
         if self._repo is not None:
-            for asset, (daily, extra) in snapshots.items():
-                if daily.is_empty():
-                    continue
-                # 无效或未达边界的行被剔除时，保留这些标的最近一次落盘记录。
-                merge = asset == "index" or asset in (partial_assets or ())
-                if not merge:
-                    included = published_by_asset.get(asset)
-                    if included is None:
-                        included = set(daily["symbol"].to_list())
-                    merge = (not expected[asset].issubset(included)
-                             or not included.issuperset(self._quote_stamps[asset]))
-                self._stage_live_write(asset, daily, merge=merge, enriched=False)
+            for asset, merge in merges.items():
+                daily, extra = snapshots[asset]
                 self._flush_live_enriched(daily, extra, asset_type=asset, merge=merge, persist=False)
             self._flush_pending_to_disk(force=confirmed_final is True)
 
-        for asset, (published_rows, _) in snapshots.items():
-            if not published_rows.is_empty():
-                marks = (published_rows.select("symbol", "quote_ts").iter_rows()
-                         if "quote_ts" in published_rows.columns
-                         else ((symbol, None) for symbol in published_rows["symbol"]))
-                self._quote_stamps[asset].update(marks)
         published = index_updated or any(not daily.is_empty() for daily, _ in snapshots.values())
         if published or (confirmed_final is False and expected["stock"]):
             self._broadcast_quote_updated()

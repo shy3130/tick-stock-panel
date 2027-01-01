@@ -89,7 +89,7 @@ def _service_with_provider(
     monkeypatch.setattr(
         service, "_process_full_market_records",
         lambda records, *, t0, now_ts, replace_index_cache=True, final_boundary_ms=None,
-        index_empty_confirmed=False, index_source=None: (
+        index_empty_confirmed=False, index_source=None, source_stamp=None: (
             captured.append(records),
             index_cache_replacements.append(replace_index_cache),
         ),

@@ -16,6 +16,7 @@ import os
 from tickflow import AsyncTickFlow, TickFlow
 
 from app import secrets_store
+from app.realtime_source import realtime_lock
 
 logger = logging.getLogger(__name__)
 
@@ -134,8 +135,9 @@ def reset_clients() -> None:
     _sync_client = None
     _single_attempt_client = None
     _async_client = None
-    _paid_realtime_client = None
-    _paid_realtime_identity = object()
+    with realtime_lock:
+        _paid_realtime_client = None
+        _paid_realtime_identity = object()
 
 
 def current_mode() -> str:

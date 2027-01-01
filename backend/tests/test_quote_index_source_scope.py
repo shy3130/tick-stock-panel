@@ -1,3 +1,5 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -244,3 +246,115 @@ def test_zero_price_is_quarantined_at_publication_without_losing_healthy_index(m
     assert dict(shown(market)) == {INDEX: 9.0, INDEX_2: 12.0}
     assert disk(market) == {INDEX: (9.0, STAMP), INDEX_2: (12.0, STAMP + 5000)}
     assert s.status()["index_symbol_count"] == 2
+
+
+@pytest.mark.parametrize("pause", ["request", "processing"])
+@pytest.mark.parametrize("change", ["switch", "reload", "none"])
+def test_final_publication_race(market, monkeypatch, pause, change):
+    service = market.service
+    wrapper = market.providers["a"] = ManagedProvider(market.a)
+    monkeypatch.setattr(service, "_wanted_quotes", lambda: dict(stock=set(), etf=set(), index=set()))
+    entered, resume = threading.Event(), threading.Event()
+    original = market.repo.get_index_symbol_set
+
+    def block():
+        entered.set()
+        assert resume.wait(5)
+        return original() if pause == "processing" else market.a.get_realtime.return_value
+
+    if pause == "request":
+        market.a.get_realtime.side_effect = block
+    else:
+        monkeypatch.setattr(market.repo, "get_index_symbol_set", block)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service._fetch_quotes, final=True, final_boundary_ms=STAMP)
+        try:
+            assert entered.wait(5)
+            market.a.get_realtime.assert_called_once()
+            if change == "switch":
+                market.active[0] = "b"
+                market.prefs_version[0] += 1
+            elif change == "reload":
+                wrapper.replace(market.b)
+        finally:
+            resume.set()
+        updated = future.result(timeout=5)
+
+    path = market.repo.store.data_dir / "kline_daily" / f"date={DAY}" / "part.parquet"
+    outcome = (updated, service._last_final_confirmed, disk(market, "stock") if path.exists() else {},
+               service._evaluate_monitors.call_count, service._fetched_at, service._fetch_time)
+    if change == "none":
+        assert outcome == (True, True, {STOCK: (10.0, STAMP)}, 1, STAMP, 400.0)
+        return
+
+    assert outcome == (False, None, {}, 0, 0, 0)
+    assert not service._pending_live_writes and not service._quote_stamps
+    assert service._index_quote_scope is None and service._quote_revision == 0
+    service._flush_live_enriched.assert_not_called()
+    mod._persist_last_fetch.assert_not_called()
+    assert service._fetch_quotes(final=True, final_boundary_ms=STAMP)
+    assert service._last_final_confirmed is True
+    assert disk(market, "stock") == {OTHER: (10.0, STAMP + 5000)}
+    service._evaluate_monitors.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["preferences", "reload"])
+def test_switch_waits_for_quote_commit(market, monkeypatch, change):
+    service = market.service
+    wrapper = market.providers["a"] = ManagedProvider(market.a)
+    stage = service._stage_live_write
+    committing, attempted, switched = threading.Event(), threading.Event(), threading.Event()
+
+    def switch():
+        assert committing.wait(5)
+        attempted.set()
+        if change == "preferences":
+            preferences.save({"realtime_data_provider": "b"})
+        else:
+            wrapper.replace(market.b)
+        switched.set()
+
+    def stage_during_switch(*args, **kwargs):
+        committing.set()
+        assert attempted.wait(5)
+        assert not switched.wait(0.1)
+        stage(*args, **kwargs)
+
+    monkeypatch.setattr(service, "_stage_live_write", stage_during_switch)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(switch)
+        assert service._fetch_quotes(final=True, final_boundary_ms=STAMP)
+        future.result(timeout=5)
+    assert switched.is_set()
+    assert disk(market, "stock") == {STOCK: (10.0, STAMP)}
+    service._evaluate_monitors.assert_called_once()
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_config_change_during_processing_preserves_published_state(market, monkeypatch, empty):
+    service = market.service
+    assert service._fetch_quotes()
+    previous = service.stream_versions()
+    service._evaluate_monitors.reset_mock()
+    market.tick[0] += 5
+    if empty:
+        market.a.get_realtime.return_value = []
+        market.a.get_realtime_indices.return_value = []
+    else:
+        market.a.get_realtime.return_value = [row(STOCK, 11.0, STAMP + 5000)]
+    monkeypatch.setattr(service, "_wanted_quotes", lambda: dict(stock={STOCK}, etf=set(), index=set()))
+    original = market.repo.get_index_symbol_set
+
+    def change_version():
+        market.prefs_version[0] += 1
+        return original()
+
+    monkeypatch.setattr(market.repo, "get_index_symbol_set", change_version)
+    assert not service._fetch_quotes(final=True, final_boundary_ms=STAMP)
+    assert service._last_final_confirmed is None
+    assert service._fetched_at == STAMP and service._fetch_time == 400
+    assert service.stream_versions() == previous
+    assert shown(market) == [(INDEX, 9.0), (INDEX_2, 9.0)]
+    assert disk(market, "stock") == {STOCK: (10.0, STAMP)}
+    service._evaluate_monitors.assert_not_called()

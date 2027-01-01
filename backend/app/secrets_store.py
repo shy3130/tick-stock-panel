@@ -13,6 +13,7 @@ import logging
 import os
 from pathlib import Path
 
+from app.services import preferences
 from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ def load() -> dict:
     return copy.deepcopy(_cache)
 
 
+@preferences.mutation()
 def save(updates: dict) -> dict:
     """合并写入(不会清掉未提及的字段)。返回新内容。"""
     current = load()
@@ -73,6 +75,7 @@ def save(updates: dict) -> dict:
     return current
 
 
+@preferences.mutation()
 def clear(*keys: str) -> dict:
     """清掉指定字段(留空清全部)。"""
     p = _path()
