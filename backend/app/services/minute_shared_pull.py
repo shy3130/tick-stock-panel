@@ -61,6 +61,7 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
             wanted, start_time=start, end_time=end, batch_size=batch_size, rpm=rpm,
             asset_type=asset_type, raw_basis=raw_basis,
         )
+        frame = kline_sync._valid_live_minutes(frame, wanted, start, end)
         persisted = False
         with repo._write_lock:
             if (source != kline_sync.minute_source_stamp()

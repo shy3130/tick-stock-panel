@@ -247,6 +247,24 @@ def test_test_dataset_minute_injects_production_overrides():
     assert captured["override_body"] == {"asset": "stock", "period": "1m"}
 
 
+def test_minute_mapping_keeps_boolean_values_from_becoming_numbers(monkeypatch):
+    config = _dataset_config("minute", transforms={"volume": "value / 100"})
+    provider = GenericHTTPProvider(CustomSourceConfig(
+        name="test_source", display_name="Test Source", datasets={"minute": config},
+    ))
+    row = dict(symbol="000001.SZ", datetime="2026-11-04 09:30:00",
+               open=0.0, high=0.0, low=0.0, close=0.0, volume=0, amount=0)
+    monkeypatch.setattr(provider, "_request_rows", lambda *args, **kwargs: [
+        row, dict(row, datetime="2026-11-04 09:31:00", volume=True, amount=False),
+    ])
+    try:
+        frame = provider.get_minute(["000001.SZ"], None, None)
+    finally:
+        provider.close()
+    assert frame["volume"].to_list() == [0.0, None]
+    assert frame["amount"].to_list() == [0.0, None]
+
+
 @pytest.mark.parametrize("dataset", ["daily", "minute"])
 def test_duplicate_dynamic_parameter_names_are_rejected(dataset):
     config = _dataset_config(dataset, symbols_param="range", start_param="range")
