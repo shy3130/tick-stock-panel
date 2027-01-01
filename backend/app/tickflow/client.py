@@ -16,6 +16,7 @@ import os
 from tickflow import AsyncTickFlow, TickFlow
 
 from app import secrets_store
+from app.realtime_source import realtime_lock
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,7 @@ _sync_client: TickFlow | None = None
 _single_attempt_client: TickFlow | None = None
 _async_client: AsyncTickFlow | None = None
 _paid_realtime_client: TickFlow | None = None
+_paid_realtime_identity = object()
 
 
 # ===== 服务器归属判定 =====
@@ -113,22 +115,51 @@ def get_paid_realtime_client() -> TickFlow | None:
     Free 档如果有有效 key，也使用这里的 paid endpoint 调按标的实时接口。
     """
     global _paid_realtime_client
+    with realtime_lock:
+        generation = _paid_realtime_identity
     key = secrets_store.get_tickflow_key()
     if not key:
         return None
-    if _paid_realtime_client is None:
-        _paid_realtime_client = TickFlow(api_key=key, base_url=_base_url())
+    with realtime_lock:
+        if generation is not _paid_realtime_identity:
+            return None
+        if _paid_realtime_client is not None:
+            return _paid_realtime_client
+
+    # 构造期间可能切换端点或有其他线程先完成安装。SDK 构造和释放都留在锁外。
+    candidate = TickFlow(api_key=key, base_url=_base_url())
+    with realtime_lock:
+        if generation is not _paid_realtime_identity:
+            selected = None
+        else:
+            if _paid_realtime_client is None:
+                _paid_realtime_client = candidate
+            selected = _paid_realtime_client
+
+    if selected is candidate:
         logger.info("创建实时行情 SDK 客户端 (付费端点=%s, SDK超时=30s×重试3)", current_endpoint())
-    return _paid_realtime_client
+    else:
+        try:
+            candidate.close()
+        except Exception:  # noqa: BLE001 — 清理失败不影响已安装的客户端
+            logger.warning("未采用的实时行情客户端关闭失败")
+    return selected
+
+
+def paid_realtime_identity() -> object:
+    """Read the paid real-time client generation without creating a client."""
+    return _paid_realtime_identity
 
 
 def reset_clients() -> None:
     """Key 变化后调用 — 让下一次 get_client() 拿新实例。"""
-    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client
+    global _sync_client, _single_attempt_client, _async_client, _paid_realtime_client, _paid_realtime_identity
     _sync_client = None
     _single_attempt_client = None
     _async_client = None
-    _paid_realtime_client = None
+    with realtime_lock:
+        _paid_realtime_client = None
+        _paid_realtime_identity = object()
 
 
 def current_mode() -> str:

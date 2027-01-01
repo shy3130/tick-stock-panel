@@ -34,6 +34,7 @@ from app.data_providers.custom.provider import (
     GenericHTTPProvider,
     _token_from_env,
 )
+from app.realtime_source import realtime_lock
 from app.services.engine_jobs import ENGINE_NODE_PROCESS_NAME
 from app.services.fs_utils import atomic_write_text
 
@@ -67,7 +68,8 @@ def load_all(path: Path | None = None, *, include_plugins: bool = True) -> None:
     for name, provider in _PROVIDERS.items():
         if name not in retained:
             provider.close()
-    _PROVIDERS = dict(retained)
+    with realtime_lock:
+        _PROVIDERS = dict(retained)
     _LOAD_ERRORS = []
 
     base = path or data_sources_dir()
@@ -83,7 +85,9 @@ def load_all(path: Path | None = None, *, include_plugins: bool = True) -> None:
                 _LOAD_ERRORS.append({"path": str(file), "name": config.name, "errors": errors})
                 provider.close()
                 continue
-            _PROVIDERS[config.name] = ManagedProvider(provider, builtin=False)
+            handle = ManagedProvider(provider, builtin=False)
+            with realtime_lock:
+                _PROVIDERS[config.name] = handle
         except Exception as e:  # noqa: BLE001
             logger.warning("custom data source load failed %s: %s", file, e)
             _LOAD_ERRORS.append({"path": str(file), "errors": [str(e)]})
@@ -772,7 +776,8 @@ def _register_one_plugin(manifest: dict) -> None:
     available, reason = _call_check(manifest.get("check"))
     _PLUGIN_STATUS[name] = _manifest_status(manifest, available, reason)
     if not available:
-        old = _PROVIDERS.pop(name, None)
+        with realtime_lock:
+            old = _PROVIDERS.pop(name, None)
         if old is not None:
             old.close()
         return  # 不就绪时撤下旧实例，避免旧凭据继续生效
@@ -785,7 +790,9 @@ def _register_one_plugin(manifest: dict) -> None:
         if isinstance(old, ManagedProvider):
             old.replace(provider)
         else:
-            _PROVIDERS[name] = ManagedProvider(provider)
+            handle = ManagedProvider(provider)
+            with realtime_lock:
+                _PROVIDERS[name] = handle
         logger.info("内置插件 %s 已注册 (runtime=%s)", name, runtime)
     except Exception as e:  # noqa: BLE001
         # 声称可用但 import 失败 → 标记不可用, 避免启动崩溃
@@ -857,7 +864,9 @@ def publish_external(doc, provider, reason, *, metadata=True):
     if isinstance(old, ManagedProvider):
         old.replace(value)
     else:
-        _PROVIDERS[name] = ManagedProvider(value)
+        handle = ManagedProvider(value)
+        with realtime_lock:
+            _PROVIDERS[name] = handle
     _PLUGIN_STATUS[name] = {
         **_manifest_status(doc, available, reason, origin="external"),
         "version": doc.get("version", ""), "author": doc.get("author", ""),

@@ -41,7 +41,9 @@ from app.extensions.contracts import BACKEND_EXTENSION_API_VERSION, FeishuCardCo
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.parquet import parquet_glob, scan_daily_parquet
 from app.polars_guard import guarded_collect
+from app.realtime_source import realtime_lock
 from app.services.index_const import CORE_INDEX_SYMBOLS
+from app.services.quote_freshness import QuoteFreshness
 from app.strategy import auction, paper
 from app.strategy.intraday_signals import IntradaySignalEvaluator
 from app.strategy.monitor import format_alert_quote
@@ -60,6 +62,7 @@ SOURCE_LABELS = {
 
 # final 定版确认容差: 快照时间戳允许早于边界 5s 内 (供应商时间戳精度不一)
 _FINAL_CONFIRM_SLACK_MS = 5_000
+_QUOTE_EXTRA_COLUMNS = ("symbol", "prev_close", "change_pct", "change_amount", "amplitude", "turnover_rate")
 
 # final 定版边界与重试窗口终点 (北京时间)。收盘窗口终点 15:30, 恰与盘后管道
 # 启动同时: 管道运行期间轮询本就被暂停, 此后未确认的定版不再写盘, 当日分区
@@ -354,7 +357,7 @@ class QuoteService:
         self._abnormal_last_eval = 0.0
 
         # 拉取元信息 (给 SSE / status 用)
-        self._fetch_time: float = 0.0       # perf_counter (用于计算 quote_age_ms)
+        self._fetch_time: float = 0.0       # 最近有可用股票快照的拉取起点 (perf_counter)
         self._fetch_ms: float = 0.0         # 拉取耗时 (毫秒)
         # _fetched_at 持久化到 preferences: 进程重启后仍能显示"最后获取"时间,
         # 不因关闭开关/重启而归零 (数据页卡片常驻显示, 方便判断上次拉取时刻)。
@@ -367,6 +370,10 @@ class QuoteService:
         self._index_symbol_count: int = 0
         self._etf_symbol_count: int = 0
         self._index_quotes_cache: pl.DataFrame | None = None
+        self._index_quote_scope: tuple[date, tuple[str, object | None]] | None = None
+        self._index_live_stamps: dict[tuple[str, object | None], dict[str, int | None]] = {}
+        self._quote_stamp_day: date | None = None
+        self._quote_stamps: dict[str, dict[str, int | None]] = {}
         self._intraday_signal_evaluator = IntradaySignalEvaluator()
         self._intraday_signal_bucket: dict[str, str] = {}
         # 午休/收盘最终同步状态: 到边界后必须成功拉取一版行情, 再进入休盘态。
@@ -529,6 +536,7 @@ class QuoteService:
     def set_repo(self, repo) -> None:
         """注入 KlineRepository, 用于实时落盘。"""
         self._repo = repo
+        self._quote_stamp_day = None
         self._etf_history_cache = None
         self._index_history_cache = None
         if getattr(repo, "store", None):
@@ -729,8 +737,11 @@ class QuoteService:
 
     def get_index_quotes(self, symbols: list[str] | None = None) -> pl.DataFrame:
         """返回实时指数行情缓存。不会触发 TickFlow 请求。"""
+        scope = (cn_today(), self._current_quote_source())
         with self._lock:
-            df = self._index_quotes_cache.clone() if self._index_quotes_cache is not None else pl.DataFrame()
+            if self._index_quote_scope != scope or self._index_quotes_cache is None:
+                return pl.DataFrame()
+            df = self._index_quotes_cache.clone()
         if df.is_empty():
             return df
         if symbols:
@@ -750,7 +761,7 @@ class QuoteService:
             return result
         data_dir = self._repo.store.data_dir
         wanted = self._quote_demand.symbols(data_dir)
-        indices = self._repo.get_index_symbol_set()
+        indices = self._default_quote_indices() | self._repo.get_index_symbol_set()
         etf = self._repo.get_etf_instruments()
         etfs = set(etf["symbol"].to_list()) if not etf.is_empty() and "symbol" in etf.columns else set()
         # 沿用下单 API 的代码识别规则，覆盖标的表尚未同步的新 ETF。
@@ -759,18 +770,21 @@ class QuoteService:
             if s in etfs or (s not in indices and is_etf_symbol(s))
         }
         for symbol in wanted - result["etf"]:
-            asset = "etf" if symbol in etfs else "index" if symbol in indices else "stock"
+            asset = "index" if symbol in indices else "etf" if symbol in etfs or is_etf_symbol(symbol) else "stock"
             result[asset].add(symbol)
         return result
 
     def status(self) -> dict:
-        """返回行情服务状态。"""
+        """quote_age_ms 是股票处理时钟，last_fetch_ms 是股票或 ETF 的最近处理时钟。"""
         age = (time.perf_counter() - self._fetch_time) * 1000 if self._fetch_time else -1
         mode = self.realtime_mode()
         phase = self._market_phase()
         final_key = self._final_sync_key(phase)
         final_done = bool(final_key and final_key in self._final_sync_done)
         final_failed = self._final_sync_failed.get(final_key) if final_key else None
+        scope = (cn_today(), self._current_quote_source())
+        with self._lock:
+            index_count = self._index_symbol_count if self._index_quote_scope == scope else 0
         return {
             "enabled": self._enabled,
             "running": self._running,
@@ -779,7 +793,7 @@ class QuoteService:
             "realtime_allowed": mode != "none",
             "interval_s": self._interval,
             "symbol_count": self._symbol_count,
-            "index_symbol_count": self._index_symbol_count,
+            "index_symbol_count": index_count,
             "etf_symbol_count": self._etf_symbol_count,
             "quote_age_ms": round(age, 0) if age >= 0 else None,
             # 交易时段 = 连续竞价; polling_window 另行返回,避免午休/收盘缓冲误显示为交易中。
@@ -895,7 +909,8 @@ class QuoteService:
 
             demand = self._wanted_quotes()
             demand_key = tuple((asset, tuple(sorted(symbols))) for asset, symbols in demand.items())
-            key = (final, final_boundary_ms, preferences.data_source_stamp(), demand_key)
+            key = (final, final_boundary_ms, cn_today(), self._current_quote_source(),
+                   preferences.data_source_stamp(), demand_key)
             completed = getattr(self, "_last_quote_completed", 0.)
             if (getattr(self, "_last_quote_key", None) == key
                     and time.perf_counter() - completed < min(2., self._interval)):
@@ -907,7 +922,7 @@ class QuoteService:
             snapshot = self._fetch_full_market_quotes(final_boundary_ms=final_boundary_ms, demand=demand)
             if self._thread is None and not self._running:
                 self._flush_pending_to_disk(force=True)
-            updated = self._fetched_at > before
+            updated = self._fetched_at > before or (final and self._last_final_confirmed is True)
             self._last_quote_key = key
             self._last_quote_outcome = updated
             self._last_quote_completed = time.perf_counter()
@@ -928,7 +943,8 @@ class QuoteService:
         from app.services import preferences
 
         source_stamp = preferences.data_source_stamp()
-        provider_name = preferences.get_realtime_data_provider()
+        index_source = self._current_quote_source()
+        provider_name = index_source[0]
         if provider_name != self._prev_volume_provider:
             # 切换源后累计量可能有延迟或口径差异，首轮只建立基线。
             self._prev_stock_volume = None
@@ -942,50 +958,46 @@ class QuoteService:
                     t0 = time.perf_counter()
                     now_ts = time.perf_counter()
                     provider = custom_sources.get_provider(provider_name)
-                    records = provider.get_realtime()
+                    records = self._quote_rows(provider.get_realtime())
+                    received = {r.get("symbol") for r in records}
                     partial_assets = set()
                     fetch_symbols = getattr(provider, "get_realtime_symbols", None)
-                    if callable(fetch_symbols):
-                        received = {r.get("symbol") for r in records}
-                        for asset in ("stock", "etf"):
-                            missing = sorted(demand[asset] - received)
-                            if missing:
-                                try:
-                                    supplement = fetch_symbols(missing, asset_type=asset)
-                                    if supplement:
-                                        records = records + supplement
-                                        partial_assets.add(asset)
-                                except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
-                                    logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
+                    for asset in ("stock", "etf"):
+                        missing = demand[asset] - received
+                        if not missing:
+                            continue
+                        # 发起补取后仍按码合并；定版另按主包来源与实际有效覆盖判断。
+                        partial_assets.add(asset)
+                        if callable(fetch_symbols):
+                            try:
+                                supplement = fetch_symbols(sorted(missing), asset_type=asset)
+                                records = records + self._requested_quote_rows(supplement, missing)
+                            except Exception as exc:  # noqa: BLE001 -- no cross-source fallback
+                                logger.warning("自定义源订阅行情补拉失败，保留已有数据: %s", exc)
                     # 指数补充: A 股快照通常不含指数。插件可选实现
                     # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
                     # 未实现的源指数缓存为空, 由日K兜底接管。
                     replace_index_cache = True
+                    index_empty_confirmed = False
                     fetch_indices = getattr(provider, "get_realtime_indices", None)
                     if callable(fetch_indices):
                         # 偏离值基准指数 (科创50/创业板综指等) 一并拉取, 供盘中
                         # attach_deviation_columns_today 实时外推; 展示层仍按核心
                         # 四只过滤, 多拉的指数不进侧栏。
-                        from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
-                        wanted = sorted(
-                            set(CORE_INDEX_SYMBOLS)
-                            | BENCHMARK_INDEX_SYMBOLS
-                            | self._collect_monitor_index_symbols()
-                            | demand["index"]
-                        )
+                        wanted = sorted(self._default_quote_indices() | demand["index"])
                         try:
                             fetched_indices = fetch_indices(wanted)
-                            if fetched_indices is None:
-                                replace_index_cache = False
-                            else:
-                                records = records + fetched_indices
+                            index_empty_confirmed = isinstance(fetched_indices, list) and not fetched_indices
+                            matching = self._requested_quote_rows(fetched_indices, set(wanted))
+                            replace_index_cache = index_empty_confirmed or bool(matching)
+                            records = records + matching
                         except Exception as e:  # noqa: BLE001
                             logger.warning("自定义源指数行情拉取失败: %s", e)
                             replace_index_cache = False
                 except Exception as e:  # noqa: BLE001
                     logger.warning("自定义实时行情拉取失败: %s", e)
                     return
-                if preferences.data_source_stamp() != source_stamp:
+                if preferences.data_source_stamp() != source_stamp or self._current_quote_source() != index_source:
                     logger.info("行情数据源配置已变化，跳过旧轮次发布")
                     return None
                 return self._process_full_market_records(
@@ -994,8 +1006,12 @@ class QuoteService:
                     now_ts=now_ts,
                     replace_index_cache=replace_index_cache,
                     final_boundary_ms=final_boundary_ms,
-                    **({"requested_etfs": demand["etf"]} if demand["etf"] else {}),
+                    index_source=index_source, source_stamp=source_stamp,
+                    **({"index_empty_confirmed": True} if index_empty_confirmed else {}),
                     **({"partial_assets": partial_assets} if partial_assets else {}),
+                    **({"bulk_symbols": received}
+                       if final_boundary_ms is not None and "stock" in partial_assets else {}),
+                    **({"requested_assets": demand} if any(demand.values()) else {}),
                 )
             logger.warning("所选实时数据源不可用或未声明 realtime，保留已有行情")
             return None
@@ -1008,16 +1024,10 @@ class QuoteService:
             return
         t0 = time.perf_counter()
         now_ts = time.perf_counter()
-        replace_index_cache = True
+        index_empty_confirmed = True
 
         try:
             from app.services import preferences
-            all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
-            core_index_symbols = set(CORE_INDEX_SYMBOLS)
-            all_index_symbols.update(core_index_symbols)
-            # 指数监控规则标的并入显式拉取 (quotes.get 按码覆盖)
-            monitor_index_symbols = self._collect_monitor_index_symbols()
-            all_index_symbols.update(monitor_index_symbols)
             all_etf_symbols = set()
             if self._repo:
                 etf_inst = self._repo.get_etf_instruments()
@@ -1035,18 +1045,19 @@ class QuoteService:
                 _u0 = time.perf_counter()
                 logger.info("拉取全市场行情 (universes=%s, SDK超时=30s×重试3)", universes)
                 try:
-                    resp.extend(tf.quotes.get_by_universes(universes=universes) or [])
+                    resp.extend(self._quote_rows(tf.quotes.get_by_universes(universes=universes)))
                 except Exception as exc:  # noqa: BLE001 -- preserve targeted demand on universe failure
                     logger.warning("全市场行情获取失败，本轮尝试已订阅标的: %s", exc)
                 logger.info("全市场行情拉取完成: %d 条 (%.2fs)", len(resp), time.perf_counter() - _u0)
             # 自选、详情页和模拟盘共用按码补拉，只请求全市场快照缺少的标的。
-            from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
-            base_indices = core_index_symbols | BENCHMARK_INDEX_SYMBOLS | monitor_index_symbols
-            _core_syms = sorted(base_indices | demand["index"])
-            partial_assets = set()
-            received = {q.get("symbol") for q in resp}
+            base_indices = self._default_quote_indices()
+            wanted_indices = base_indices | demand["index"]
+            _core_syms = sorted(wanted_indices)
+            stock_universe = "CN_Equity_A" in universes
+            partial_assets = set() if stock_universe else {"stock"}
+            bulk_symbols = {q["symbol"] for q in resp}
             for asset in ("stock", "etf"):
-                missing = demand[asset] - received
+                missing = demand[asset] - bulk_symbols
                 _core_syms.extend(sorted(missing))
                 if missing:
                     partial_assets.add(asset)
@@ -1066,45 +1077,58 @@ class QuoteService:
                 batches = chunked(_core_syms, limit.batch)
                 for i, batch in enumerate(batches):
                     sleep_between_batches(i, limit.rpm)
+                    requested = set(batch)
+                    contains_indices = bool(wanted_indices & requested)
                     try:
-                        resp.extend(tf.quotes.get(symbols=batch) or [])
+                        batch_rows = tf.quotes.get(symbols=batch)
+                        # 错码或未知回包不能经筛选后伪装成提供方明确返回的空列表。
+                        if contains_indices and (not isinstance(batch_rows, list) or batch_rows):
+                            index_empty_confirmed = False
+                        resp.extend(self._requested_quote_rows(batch_rows, requested))
                     except Exception as exc:  # noqa: BLE001 -- isolate supplementary failures
                         logger.warning("订阅行情批次拉取失败，保留已有数据: %s", exc)
+                        if contains_indices:
+                            index_empty_confirmed = False
                         failed = True
                 if failed:
                     received = {q.get("symbol") for q in resp}
                     missing_core = sorted(base_indices - received)
-                    replace_index_cache = bool(base_indices & received)
                     for i, batch in enumerate(chunked(missing_core, limit.batch), len(batches)):
                         sleep_between_batches(i, limit.rpm)
                         try:
-                            resp.extend(tf.quotes.get(symbols=batch) or [])
-                            replace_index_cache = True
+                            batch_rows = tf.quotes.get(symbols=batch)
+                            if not isinstance(batch_rows, list) or batch_rows:
+                                index_empty_confirmed = False
+                            resp.extend(self._requested_quote_rows(batch_rows, set(batch)))
                         except Exception as core_exc:  # noqa: BLE001
+                            index_empty_confirmed = False
                             logger.warning("核心指数行情拉取失败，保留上一轮数据: %s", core_exc)
                 logger.info("指数及订阅行情拉取完成: %d 只 (%.2fs)", len(_core_syms), time.perf_counter() - _i0)
         except Exception as e:  # noqa: BLE001
             logger.warning("行情拉取失败 (%.2fs): %s", time.perf_counter() - t0, e)
             return
 
-        if not resp:
-            logger.warning("行情数据为空")
-            return
-
+        replace_index_cache = index_empty_confirmed or any(q["symbol"] in wanted_indices for q in resp)
         # ---- 解析 API 响应 (临时变量, 用完丢弃) ----
         records = []
         for q in resp:
-            ext = q.get("ext") or {}
+            ext = q.get("ext")
+            if not isinstance(ext, dict):
+                ext = {}
             last_price = q.get("last_price")
             prev_close = q.get("prev_close")
             change_amount = ext.get("change_amount")
             change_pct = ext.get("change_pct")
-            if change_amount is None and float(last_price or 0) > 0 and float(prev_close or 0) > 0:
-                change_amount = float(last_price) - float(prev_close)
-            if change_pct is None and change_amount is not None and float(prev_close or 0) > 0:
-                # 与 API ext.change_pct 同为小数制 (0.0366 = 3.66%),
-                # enriched 全项目约定小数 (见 pipeline.py), 此处不可乘 100
-                change_pct = float(change_amount) / float(prev_close)
+            try:
+                price = self._quote_number(last_price)
+                prev = self._quote_number(prev_close)
+                if change_amount is None and price is not None and price > 0 and prev is not None and prev > 0:
+                    change_amount = price - prev
+                if change_pct is None and change_amount is not None and prev is not None and prev > 0:
+                    change_pct = self._quote_number(change_amount) / prev
+            except (TypeError, ValueError, OverflowError):
+                # 保留原始代码让通用校验记录失败，不能因单行脏值中断其他代码。
+                pass
             records.append({
                 "symbol": q.get("symbol"),
                 "name": q.get("name") or ext.get("name"),
@@ -1123,14 +1147,18 @@ class QuoteService:
                 "session": q.get("session"),
             })
 
-        if preferences.data_source_stamp() != source_stamp:
+        if preferences.data_source_stamp() != source_stamp or self._current_quote_source() != index_source:
             logger.info("行情数据源配置已变化，跳过旧轮次发布")
             return None
         return self._process_full_market_records(
             records, t0=t0, now_ts=now_ts, final_boundary_ms=final_boundary_ms,
-            **({"requested_etfs": demand["etf"]} if demand["etf"] else {}),
+            index_source=index_source, source_stamp=source_stamp,
+            **({"bulk_symbols": bulk_symbols}
+               if stock_universe and final_boundary_ms is not None and "stock" in partial_assets else {}),
             **({"partial_assets": partial_assets} if partial_assets else {}),
+            **({"requested_assets": demand} if any(demand.values()) else {}),
             **({"replace_index_cache": False} if not replace_index_cache else {}),
+            **({"index_empty_confirmed": True} if index_empty_confirmed else {}),
         )
 
     def _process_full_market_records(
@@ -1140,23 +1168,26 @@ class QuoteService:
         t0: float,
         now_ts: float,
         replace_index_cache: bool = True,
+        index_empty_confirmed: bool = False,
         final_boundary_ms: int | None = None,
         partial_assets: set[str] | None = None,
-        requested_etfs: set[str] | None = None,
+        bulk_symbols: set[str] | None = None,
+        requested_assets: dict[str, set[str]] | None = None,
+        index_source: tuple[str, object | None] | None = None,
+        source_stamp: tuple | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame | None, pl.DataFrame] | None:
-        """把全市场 records 更新到内存，定时发布日 K 和 enriched。
+        """按资产发布；定版边界校验逐行执行，不能用一只新票确认其他票。"""
+        from app.services import preferences
 
-        final_boundary_ms (final 定版边界) 传入时, 快照最大时间戳未达边界的本轮
-        只更新展示缓存, 不写 daily/enriched、不评估监控 —— 防止收盘后数据源仍
-        返回竞价前旧价时把陈旧收盘价固化到当日分区。
-        """
-        all_index_symbols = set(self._repo.get_index_symbol_set()) if self._repo else set()
-        core_index_symbols = set(CORE_INDEX_SYMBOLS)
-        all_index_symbols.update(core_index_symbols)
-        from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
+        def obsolete():
+            return source_stamp is not None and (
+                preferences.data_source_stamp() != source_stamp or self._current_quote_source() != index_source
+            )
 
-        all_index_symbols.update(BENCHMARK_INDEX_SYMBOLS)
-        all_index_symbols.update(self._collect_monitor_index_symbols())
+        all_index_symbols = self._default_quote_indices()
+        if self._repo:
+            all_index_symbols.update(self._repo.get_index_symbol_set())
+        all_index_symbols.update((requested_assets or {}).get("index", ()))
         all_etf_symbols = set()
         if self._repo:
             etf_inst = self._repo.get_etf_instruments()
@@ -1164,86 +1195,263 @@ class QuoteService:
                 all_etf_symbols = set(etf_inst["symbol"].cast(pl.Utf8).to_list())
 
         # 请求发出后可能撤单，仍按本轮请求的资产类型分流报价，避免混入股票缓存。
-        if requested_etfs:
-            all_etf_symbols.update(requested_etfs)
+        all_etf_symbols.update((requested_assets or {}).get("etf", ()))
 
+        today = cn_today()
+        scope = (today, self._current_quote_source() if index_source is None else index_source)
+        # _fetch_lock 串行化各轮。维表、原档读取和解析期间只准备本轮局部状态。
+        old_scope = self._index_quote_scope
+        index_updated = old_scope != scope and bool(self._index_symbol_count)
+        live_stamps = self._index_live_stamps.copy()
+        if old_scope is None or old_scope[0] != today:
+            live_stamps.clear()
+        elif old_scope != scope and scope[1] not in live_stamps:
+            # 同日切源独立计时，同名重载淘汰旧代际。
+            live_stamps = {key: value for key, value in live_stamps.items() if key[0] != scope[1][0]}
+            live_stamps[scope[1]] = {}
+
+        def commit_scope():
+            if old_scope != scope:
+                self._index_quotes_cache = None
+                self._index_symbol_count = 0
+                self._index_quote_scope = scope
+            self._index_live_stamps = live_stamps
+
+        records = self._quote_rows(records)
         if not records:
             logger.warning("行情数据为空")
-            return
+            missing = (requested_assets or {}).get("stock", set())
+            with preferences.mutation(), realtime_lock, self._lock:
+                if obsolete():
+                    return None
+                commit_scope()
+                if final_boundary_ms is not None and missing:
+                    self._last_final_confirmed = False
+                if replace_index_cache and index_empty_confirmed:
+                    index_updated = index_updated or bool(self._index_symbol_count)
+                    self._index_quotes_cache = pl.DataFrame()
+                    self._index_symbol_count = 0
+            if index_updated:
+                self._broadcast_quote_updated()
+            return None
 
-        # ---- final 定版确认: 快照最大时间戳达到边界 (含容差) 才允许落盘 ----
-        confirmed_final: bool | None = None
-        if final_boundary_ms is not None:
-            ts_vals = [t for t in (r.get("timestamp") for r in records) if t]
-            max_ts = max(ts_vals) if ts_vals else None
-            confirmed_final = bool(
-                max_ts is not None and max_ts >= final_boundary_ms - _FINAL_CONFIRM_SLACK_MS
-            )
-            self._last_final_confirmed = confirmed_final
-
-        index_records = [r for r in records if r.get("symbol") in all_index_symbols]
-        etf_records = [r for r in records if r.get("symbol") in all_etf_symbols]
-        stock_records = [
-            r for r in records
-            if r.get("symbol") not in all_index_symbols and r.get("symbol") not in all_etf_symbols
-        ]
+        assets: dict[str, list[dict]] = {"stock": [], "etf": [], "index": []}
+        for row in records:
+            symbol = row["symbol"]
+            if symbol in all_index_symbols:
+                assets["index"].append(row)
+            elif symbol in all_etf_symbols or is_etf_symbol(symbol):
+                assets["etf"].append(row)
+            elif (len(symbol) == 9 and symbol[6:] in {".SH", ".SZ", ".BJ"}
+                  and symbol[:6].isascii() and symbol[:6].isdigit()):
+                assets["stock"].append(row)
 
         fetch_ms = (time.perf_counter() - t0) * 1000
         fetched_at = time.time() * 1000
+        freshness = QuoteFreshness(now=cn_now(), interval=self._interval)
+        checked_at = freshness.now.timestamp() * 1000
+        day_start = int(datetime.combine(today, dt_time(), tzinfo=CN_TZ).timestamp() * 1000)
+        latest_ts = min(checked_at + 60_000, day_start + 86_400_000 - 1)
+        earliest_ts = (final_boundary_ms - _FINAL_CONFIRM_SLACK_MS if final_boundary_ms is not None
+                       else checked_at - freshness.max_age_ms)
+        quote_stamps = self._quote_stamps.copy() if self._quote_stamp_day == today else {}
+        requested_assets = requested_assets or {}
+        expected = {
+            asset: {row["symbol"] for row in rows} | requested_assets.get(asset, set())
+            for asset, rows in assets.items()
+        }
+        selected = {}
+        for asset, rows in assets.items():
+            normalized = self._select_quote_rows(rows, asset, day_start, latest_ts)
+            if rows and asset not in quote_stamps:
+                try:
+                    read_stamps = getattr(self._repo, "get_daily_quote_stamps", None)
+                    archived = read_stamps(asset, today) if callable(read_stamps) else {}
+                except (OSError, pl.exceptions.PolarsError):
+                    logger.warning("%s 当日原始行情时戳读取失败，保留已有分区", asset, exc_info=True)
+                    selected[asset] = []
+                    continue
+                quote_stamps[asset] = {
+                    symbol: stamp if type(stamp) is int and day_start <= stamp <= latest_ts else None
+                    for symbol, stamp in archived.items()
+                } if isinstance(archived, dict) else {}
+            stamps = quote_stamps.get(asset, {})
+            if asset == "index" and asset in quote_stamps:
+                if scope[1] not in live_stamps:
+                    live_stamps[scope[1]] = dict(stamps)
+                stamps = live_stamps[scope[1]]
+            selected[asset] = [
+                row for row in normalized
+                if self._can_publish_quote(row, stamps)
+            ]
 
-        # ---- 更新元信息 ----
-        with self._lock:
-            self._fetch_time = now_ts
-            self._fetch_ms = fetch_ms
-            self._fetched_at = fetched_at
-            self._symbol_count = len(stock_records)
-            self._etf_symbol_count = len(etf_records)
-            if replace_index_cache:
-                self._index_symbol_count = len(index_records)
-                self._index_quotes_cache = self._build_index_quotes(index_records)
-            else:
-                logger.info("指数本轮获取失败,沿用上轮缓存: %d 只", self._index_symbol_count)
+        no_trade = set()
+        snapshots = {}
+        fresh_assets = set()
+        accepted_stock = []
+        volume_stock = []
+        published_by_asset = {}
+        for asset, rows in selected.items():
+            try:
+                if asset == "index":
+                    # 指数展示按源计时，源无关的当日原档仍不得被更旧的戳覆盖。
+                    archive_stamps = quote_stamps.get(asset, {})
+                    rows = [row for row in rows if self._can_publish_quote(row, archive_stamps)]
+                if asset == "stock" and final_boundary_ms is not None:
+                    # 只有达到定版边界、有效价格且成交量额明确全零的同日记录才排除。
+                    no_trade = {
+                        row["symbol"] for row in rows
+                        if row.get("volume") == row.get("amount") == 0
+                        and row.get("timestamp") is not None
+                        and max(day_start, earliest_ts) <= row["timestamp"] <= latest_ts
+                        and self._has_quote_price(row)
+                    }
+                    rows = [row for row in rows if row["symbol"] not in no_trade]
+                frame = pl.DataFrame(rows, infer_schema_length=None) if rows else pl.DataFrame()
+                daily = self._build_daily(frame, day=today)
+                if "quote_ts" in daily.columns:
+                    ts = pl.col("quote_ts")
+                    daily = daily.filter(ts.is_null() | (ts <= latest_ts))
+                if final_boundary_ms is not None:
+                    daily = (
+                        daily.filter(pl.col("quote_ts").is_between(earliest_ts, latest_ts, closed="both"))
+                        if "quote_ts" in daily.columns else daily.clear()
+                    )
+                    if asset == "stock":
+                        # 缺量或仅知道零量不证明本轮有成交；明确双零已另列。
+                        daily = daily.filter(pl.col("volume") > 0) if "volume" in daily.columns else daily.clear()
+                if daily.height == len(rows):
+                    accepted = rows
+                    extra = self._build_quote_extra(frame)
+                else:
+                    published_symbols = set(daily["symbol"].to_list()) if not daily.is_empty() else set()
+                    published_by_asset[asset] = published_symbols
+                    accepted = [row for row in rows if row["symbol"] in published_symbols]
+                    # 补充字段的类型仍由实际发布的行推断。
+                    extra = self._build_quote_extra(pl.from_dicts(
+                        accepted, schema=dict.fromkeys(_QUOTE_EXTRA_COLUMNS), infer_schema_length=None,
+                    ))
+                snapshots[asset] = (daily, extra)
+                # 只有实际可发布且时戳合格的新行才能推进对应资产的处理时钟。
+                if asset != "index" and accepted:
+                    timely = accepted if final_boundary_ms is not None else [
+                        row for row in accepted
+                        if (stamp := row.get("timestamp")) is not None and earliest_ts <= stamp <= latest_ts
+                    ]
+                    stamps = quote_stamps[asset]
+                    for row in timely:
+                        previous = stamps.get(row["symbol"])
+                        if previous is None or row["timestamp"] > previous:
+                            fresh_assets.add(asset)
+                            break
+                    if asset == "stock":
+                        accepted_stock = accepted
+                        volume_stock = timely
+            except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
+                logger.warning("%s 行情解析失败，保留上轮快照", asset, exc_info=True)
+                fresh_assets.discard(asset)
+                snapshots[asset] = (pl.DataFrame(), pl.DataFrame())
 
-        _persist_last_fetch(fetched_at)
-        logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", len(stock_records), len(etf_records), len(index_records), fetch_ms)
+        daily_df, quote_extra = snapshots["stock"]
+        etf_daily_df, etf_extra = snapshots["etf"]
+        confirmed_final = None
+        if final_boundary_ms is not None:
+            covered_stock = no_trade | {row["symbol"] for row in accepted_stock}
+            missing_stock = expected["stock"] - covered_stock
+            # 仅订阅回包不能定版。主包须有经同一边界校验的股票，补齐后的分母也须完整。
+            has_stock_snapshot = ("stock" not in (partial_assets or ())
+                                  or bool(bulk_symbols and covered_stock & bulk_symbols))
+            confirmed_final = bool(accepted_stock and not missing_stock and has_stock_snapshot)
 
-        if confirmed_final is False:
-            # 边界前的陈旧快照: 展示缓存已更新, 落盘与监控评估留待边界后快照。
-            # 轮询线程会在定版窗口内持续重试, 窗口结束由 _poll_loop 放弃并告警。
-            logger.info(
-                "final 快照未达定版边界 (max quote_ts=%s, 边界=%s), 本轮跳过落盘",
-                max_ts, final_boundary_ms,
-            )
-            self._broadcast_quote_updated()
-            return
+        index_quotes = None
+        if replace_index_cache:
+            try:
+                index_quotes = self._build_index_quotes(selected["index"])
+            except (pl.exceptions.PolarsError, TypeError, ValueError, OverflowError):
+                logger.warning("指数展示行情解析失败，保留上轮快照", exc_info=True)
 
-        # 轮询放量状态更新 (volume_delta 规则的差值来源)
-        self._update_volume_delta(stock_records, fetched_at)
-
-        daily_df = self._build_daily(stock_records)
-        etf_daily_df = self._build_daily(etf_records)
-        etf_extra = self._build_quote_extra(etf_records)
-        quote_extra = self._build_quote_extra(stock_records)
+        merges = {}
         if self._repo is not None:
-            for asset, daily, extra in (
-                ("stock", daily_df, quote_extra),
-                ("etf", etf_daily_df, etf_extra),
-                ("index", self._build_daily(index_records), self._build_quote_extra(index_records)),
-            ):
+            for asset, (daily, _) in snapshots.items():
                 if daily.is_empty():
                     continue
-                # 指数每轮按码拉取，不能覆盖未被查询的指数。
+                # 无效或未达边界的行被剔除时，保留这些标的最近一次落盘记录。
                 merge = asset == "index" or asset in (partial_assets or ())
-                self._stage_live_write(asset, daily, merge=merge, enriched=False)
+                if not merge:
+                    included = published_by_asset.get(asset)
+                    if included is None:
+                        included = set(daily["symbol"].to_list())
+                    merge = (not expected[asset].issubset(included)
+                             or not included.issuperset(quote_stamps[asset]))
+                merges[asset] = merge
+
+        securities_updated = bool(fresh_assets & {"stock", "etf"})
+        # 提交点与设置保存、实例换代互斥。锁内只发布内存状态和待写分区；
+        # 已提交批次的指标计算、磁盘 I/O 和通知在锁外完成。
+        with preferences.mutation(), realtime_lock, self._lock:
+            if obsolete():
+                return None
+            commit_scope()
+            self._quote_stamp_day = today
+            self._quote_stamps = quote_stamps
+            if final_boundary_ms is not None:
+                self._last_final_confirmed = confirmed_final
+            for asset, merge in merges.items():
+                self._stage_live_write(asset, snapshots[asset][0], merge=merge, enriched=False)
+            for asset, (published_rows, _) in snapshots.items():
+                if not published_rows.is_empty():
+                    marks = (published_rows.select("symbol", "quote_ts").iter_rows()
+                             if "quote_ts" in published_rows.columns
+                             else ((symbol, None) for symbol in published_rows["symbol"]))
+                    self._quote_stamps[asset].update(marks)
+
+            if "stock" in fresh_assets:
+                self._fetch_time = now_ts
+                self._fetch_ms = fetch_ms
+            if securities_updated:
+                self._fetched_at = fetched_at
+            self._symbol_count = daily_df.height
+            self._etf_symbol_count = etf_daily_df.height
+            prior_indices = self._index_quotes_cache
+            if index_quotes is not None and (not index_quotes.is_empty()
+                                            or (index_empty_confirmed and not assets["index"])):
+                if "timestamp" in index_quotes.columns:
+                    self._index_live_stamps[scope[1]].update(index_quotes.select("symbol", "timestamp").iter_rows())
+                if not index_quotes.is_empty() and prior_indices is not None and not prior_indices.is_empty():
+                    retained = prior_indices.filter(~pl.col("symbol").is_in(index_quotes["symbol"].to_list()))
+                    index_quotes = pl.concat((index_quotes, retained), how="diagonal_relaxed")
+                index_updated = index_updated or not index_quotes.is_empty() or (
+                    prior_indices is not None and not prior_indices.is_empty()
+                )
+                self._index_quotes_cache = index_quotes
+                self._index_symbol_count = index_quotes.height
+
+        if securities_updated:
+            _persist_last_fetch(fetched_at)
+        logger.info("行情刷新: %d 只股票, %d 只ETF, %d 只指数, 耗时 %.0fms", daily_df.height, etf_daily_df.height, self._index_symbol_count, fetch_ms)
+        if confirmed_final is False:
+            logger.info("股票定版未确认 (边界=%s，未达标=%d，无成交=%d)，只合并逐码达标的数据",
+                        final_boundary_ms, len(missing_stock), len(no_trade))
+
+        # 放量基线只接收本轮股票，指数更新不能给股票累计量续时。
+        if volume_stock:
+            self._update_volume_delta(volume_stock, fetched_at)
+        else:
+            self._volume_delta = {}
+            self._prev_stock_volume = None
+
+        if self._repo is not None:
+            for asset, merge in merges.items():
+                daily, extra = snapshots[asset]
                 self._flush_live_enriched(daily, extra, asset_type=asset, merge=merge, persist=False)
             self._flush_pending_to_disk(force=confirmed_final is True)
 
-        # ---- 通知 SSE ----
-        self._broadcast_quote_updated()
+        published = index_updated or any(not daily.is_empty() for daily, _ in snapshots.values())
+        if published or (confirmed_final is False and expected["stock"]):
+            self._broadcast_quote_updated()
+        if confirmed_final is False:
+            return None
 
-        # ---- 策略监控 + 告警评估 ----
-        # 由调用方 (_fetch_quotes) 持 _evaluate_lock 在取数锁外执行;
-        # 仅使用本轮通过交易日与停牌过滤的 ETF 原始价，不从磁盘或前轮缓存补齐。
         etf_snapshot = etf_daily_df
         if not etf_daily_df.is_empty() and "prev_close" in etf_extra.columns:
             etf_snapshot = etf_daily_df.join(etf_extra.select("symbol", "prev_close"), on="symbol", how="left")
@@ -1291,6 +1499,31 @@ class QuoteService:
     # 工具
     # ================================================================
 
+    @staticmethod
+    def _current_quote_source() -> tuple[str, object | None]:
+        """读取已选实时源和已装载实例的代际，不查询行情或创建客户端。"""
+        from app.services import preferences
+
+        name = preferences.get_realtime_data_provider()
+        if name == "tickflow":
+            from app.tickflow.client import paid_realtime_identity
+
+            return name, paid_realtime_identity()
+
+        from app.data_providers import custom
+        from app.data_providers.custom.managed import ManagedProvider
+
+        try:
+            provider = custom.get_provider(name)
+        except ValueError:
+            return name, None
+        return name, provider.realtime_identity if isinstance(provider, ManagedProvider) else None
+
+    def _default_quote_indices(self) -> set[str]:
+        from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
+
+        return set(CORE_INDEX_SYMBOLS) | BENCHMARK_INDEX_SYMBOLS | self._collect_monitor_index_symbols()
+
     def _collect_monitor_index_symbols(self) -> set[str]:
         """启用中的指数监控规则标的 (asset_type=index & scope=symbols)。"""
         engine = getattr(self._app_state, "monitor_engine", None) if self._app_state else None
@@ -1303,12 +1536,138 @@ class QuoteService:
         return out
 
     @staticmethod
-    def _build_daily(records: list[dict]) -> pl.DataFrame:
+    def _quote_rows(rows: object) -> list[dict]:
+        if not isinstance(rows, (list, tuple)):
+            return []
+        return [row for row in rows if isinstance(row, dict)
+                and isinstance(row.get("symbol"), str) and row["symbol"]]
+
+    @classmethod
+    def _requested_quote_rows(cls, rows: object, symbols: set[str]) -> list[dict]:
+        return [row for row in cls._quote_rows(rows) if row["symbol"] in symbols]
+
+    @staticmethod
+    def _quote_timestamp(raw: object, day_start: int, latest_ts: float) -> int | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+            raise ValueError("行情时戳类型无效")
+        stamp = int(raw)
+        # 当日毫秒窗口也保证可无损转为 Int64；显式无效值不等同于缺戳。
+        if (isinstance(raw, float) and raw != stamp) or not day_start <= stamp <= latest_ts:
+            raise ValueError("行情时戳不在当日有效窗口内")
+        return stamp
+
+    @classmethod
+    def _select_quote_rows(
+        cls, rows: list[dict], asset: str, day_start: int, latest_ts: float,
+    ) -> list[dict]:
+        """先校验再按码定版；最新同戳的坏行或冲突令该码待核。"""
+        # 只有坏行或冲突需要单独记住时间戳；有效行已含时间戳。
+        latest: dict[str, dict | int] = {}
+        invalid = 0
+        for row in rows:
+            symbol = row["symbol"]
+            raw = row.get("timestamp")
+            try:
+                if type(raw) is int:
+                    if not day_start <= raw <= latest_ts:
+                        invalid += 1
+                        continue
+                    stamp = raw
+                else:
+                    stamp = cls._quote_timestamp(raw, day_start, latest_ts)
+            except (TypeError, ValueError, OverflowError):
+                invalid += 1
+                continue
+            try:
+                normalized = cls._normalize_quote_numbers(row)
+                if raw is not None and type(raw) is not int:
+                    normalized = dict(normalized, timestamp=stamp)
+            except (TypeError, ValueError, OverflowError):
+                normalized = None
+                invalid += 1
+            rank = stamp or 0
+            previous = latest.get(symbol)
+            if previous is not None:
+                previous_rank = (previous.get("timestamp") or 0) if isinstance(previous, dict) else previous
+                if rank < previous_rank:
+                    continue
+                if rank == previous_rank:
+                    if isinstance(previous, dict) and normalized != previous:
+                        latest[symbol] = rank
+                    continue
+            latest[symbol] = rank if normalized is None else normalized
+        if invalid:
+            logger.warning("%s 行情解析失败 %d 条，保留对应标的旧值", asset, invalid)
+        return [row for row in latest.values() if isinstance(row, dict)]
+
+    @staticmethod
+    def _can_publish_quote(row: dict, stamps: dict[str, int | None]) -> bool:
+        stamp = row.get("timestamp")
+        previous = stamps.get(row["symbol"])
+        return previous is None or (stamp is not None and stamp >= previous)
+
+    @staticmethod
+    def _quote_number(raw: object) -> float | None:
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ValueError("行情数值不能为布尔值")
+        number = raw if type(raw) in (int, float) else float(raw)
+        if not math.isfinite(number):
+            raise ValueError("行情数值必须有限")
+        return number
+
+    @classmethod
+    def _normalize_quote_numbers(cls, row: dict) -> dict:
+        if row.get("last_price") is None:
+            raise ValueError("缺少最新价")
+        changes = None
+        for field in ("last_price", "open", "high", "low", "volume", "amount", "prev_close"):
+            value = row.get(field)
+            if value is None:
+                continue
+            value_type = type(value)
+            if value_type is float or value_type is int:
+                number = value
+                if not math.isfinite(number):
+                    raise ValueError("行情数值必须有限")
+            else:
+                number = cls._quote_number(value)
+                if changes is None:
+                    changes = {}
+                changes[field] = number
+            if number < 0 or (field == "last_price" and number == 0):
+                raise ValueError("报价或成交量额超出有效范围")
+        for field in ("change_pct", "change_amount", "amplitude", "turnover_rate"):
+            value = row.get(field)
+            if value is not None:
+                try:
+                    value_type = type(value)
+                    if value_type is float or value_type is int:
+                        if math.isfinite(value):
+                            continue
+                        number = None
+                    else:
+                        number = cls._quote_number(value)
+                except (TypeError, ValueError, OverflowError):
+                    number = None  # 可推导的附加指标缺失不拦有效价格。
+                if changes is None:
+                    changes = {}
+                changes[field] = number
+        return dict(row, **changes) if changes else row
+
+    @staticmethod
+    def _has_quote_price(row: dict) -> bool:
+        price = row.get("last_price")
+        return price is not None and math.isfinite(price) and price > 0
+
+    @staticmethod
+    def _build_daily(records: list[dict] | pl.DataFrame, *, day: date | None = None) -> pl.DataFrame:
         """将 API records 转为日K格式 DataFrame (OHLCV + quote_ts, 写 kline_daily 用)。"""
-        if not records:
-            return pl.DataFrame()
         # 部分插件的时间戳等字段可能在前 100 条之后才出现，不能漏掉旧日过滤。
-        df = pl.DataFrame(records, infer_schema_length=None)
+        df = records if isinstance(records, pl.DataFrame) else pl.DataFrame(records, infer_schema_length=None)
         cols_map = {
             "symbol": "symbol",
             "last_price": "close",
@@ -1322,20 +1681,22 @@ class QuoteService:
         select_exprs = []
         for src, dst in cols_map.items():
             if src in df.columns:
-                select_exprs.append(pl.col(src).cast(pl.Int64, strict=False).alias(dst)
+                select_exprs.append(pl.col(src).cast(pl.Int64).alias(dst)
                                      if dst == "quote_ts" else pl.col(src).alias(dst))
-        if not select_exprs:
+        if "last_price" not in df.columns:
             return pl.DataFrame()
+        day = day if day is not None else cn_today()
         result = df.select(select_exprs).with_columns(
-            pl.lit(cn_today()).cast(pl.Date).alias("date"),
-        )
+            pl.lit(day).cast(pl.Date).alias("date"),
+            pl.col("close").cast(pl.Float64, strict=False),
+        ).filter(pl.col("close").is_finite() & (pl.col("close") > 0))
         # 停牌股回归: 实时源对停牌标的返回停牌前最后一份快照 — OHLCV 全为旧日
         # 真实值, 仅 timestamp 停在旧日。这类记录不属于当日, 不过滤会把旧日 K 线
         # 原样复制成当日假蜡烛 (如 301266.SZ 2026-09-04)。按 quote_ts 的北京
         # 日期归属过滤; 时间戳缺失/为空的源无法判断, 维持原行为保留。
         if "quote_ts" in result.columns:
             day_start_ms = int(
-                datetime.combine(cn_today(), dt_time(0, 0), tzinfo=CN_TZ).timestamp() * 1000
+                datetime.combine(day, dt_time(0, 0), tzinfo=CN_TZ).timestamp() * 1000
             )
             result = result.filter(
                 pl.col("quote_ts").is_null()
@@ -1344,33 +1705,30 @@ class QuoteService:
         # 停牌/尚无集合竞价的记录 open/high 均为 0。必须在下方用 close 填充前
         # 过滤, 否则零成交行会被伪装成有效日K, 并在 batch 同步后作为实时残留
         # 反复触发历史完整性修复。
-        from app.indicators.pipeline import filter_halt_days
-        result = filter_halt_days(result)
+        from tivelo_data.legacy.frame import halted_day
+        if {"open", "high"}.issubset(result.columns):
+            result = result.filter(~halted_day(result).fill_null(False))
         # 修复: API 在非交易时段可能返回 open/high/low=0 或 null,
         # 导致蜡烛从 0 开始。用 close 填充这些异常值。
-        for col in ("open", "high", "low"):
-            if col in result.columns:
-                result = result.with_columns(
-                    pl.when((pl.col(col) == 0) | pl.col(col).is_null())
-                    .then(pl.col("close"))
-                    .otherwise(pl.col(col))
-                    .alias(col)
-                )
-        return result
+        return result.with_columns(
+            pl.when((pl.col(col) == 0) | pl.col(col).is_null())
+            .then(pl.col("close"))
+            .otherwise(pl.col(col))
+            .alias(col)
+            for col in ("open", "high", "low")
+            if col in result.columns
+        )
 
     @staticmethod
-    def _build_quote_extra(records: list[dict]) -> pl.DataFrame:
+    def _build_quote_extra(records: list[dict] | pl.DataFrame) -> pl.DataFrame:
         """构建 API 直接提供的补充字段 (不写 daily, 只传给 enriched 计算)。
 
         包含: prev_close, change_pct, change_amount, amplitude, turnover_rate。
         """
-        if not records:
+        df = records if isinstance(records, pl.DataFrame) else pl.DataFrame(records, infer_schema_length=None)
+        if df.is_empty():
             return pl.DataFrame()
-        df = pl.DataFrame(records, infer_schema_length=None)
-        keep = [c for c in [
-            "symbol", "prev_close", "change_pct", "change_amount",
-            "amplitude", "turnover_rate",
-        ] if c in df.columns]
+        keep = [c for c in _QUOTE_EXTRA_COLUMNS if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
         # 整列 null 表示源未提供该字段，部分缺失由增量指标逐行补算。
