@@ -1948,11 +1948,14 @@ def _valid_live_minutes(
         return frame.clear()
     frame = frame.filter(
         _minute_request_scope(symbols, start, end),
-        *(pl.col(col).is_finite() for col in ("open", "high", "low", "close", "volume")),
+        *(pl.col(c).is_finite() & (pl.col(c) > 0) for c in ("open", "high", "low", "close")),
+        pl.col("open").is_between(pl.col("low"), pl.col("high")),
+        pl.col("close").is_between(pl.col("low"), pl.col("high")),
+        pl.col("volume").is_finite() & (pl.col("volume") >= 0),
     )
     if "amount" in frame.columns:
         amount = pl.col("amount")
-        frame = frame.with_columns(pl.when(amount.is_finite()).then(amount).alias("amount"))
+        frame = frame.with_columns(pl.when(amount.is_finite() & (amount >= 0)).then(amount).alias("amount"))
     return frame
 
 

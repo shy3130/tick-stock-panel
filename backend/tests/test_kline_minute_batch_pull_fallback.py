@@ -65,22 +65,12 @@ def _pin_clock(repo, monkeypatch, local_df_by_symbol: dict[str, pl.DataFrame], p
     monkeypatch.setattr(kline_api.kline_sync, "sync_minute_batch", fake_sync)
 
 
-@pytest.mark.parametrize(("asset", "symbol", "table"), [
-    ("stock", "000001.SZ", "kline_minute"),
-    ("etf", "510300.SH", "kline_etf_minute"),
-])
-@pytest.mark.parametrize("missing_field", ["volume", "open", None], ids=["no-volume", "no-open", "alias"])
-def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, asset, symbol, table, missing_field):
+def _custom_backfill(repo, monkeypatch, symbol, table, fields, payload):
     from app.api import kline
     from app.data_providers.custom.config import CustomSourceConfig, DatasetConfig
     from app.data_providers.custom.provider import GenericHTTPProvider
-    from app.services import shared_work
 
     sync = kline.kline_sync
-    cache_clock = 0.0
-    monkeypatch.setattr(shared_work, "time", SimpleNamespace(
-        monotonic=lambda: cache_clock, perf_counter=lambda: cache_clock,
-    ))
     monkeypatch.setattr(kline, "cn_today", lambda: _BJ_DATE)
     monkeypatch.setattr(kline, "cn_now", lambda: _BJ_NOW)
     monkeypatch.setattr(kline.trading_day, "is_trading_day", lambda: True)
@@ -90,18 +80,6 @@ def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, 
     sync._write_minute_partition(old, minute_dir)
     part = minute_dir / f"date={_BJ_DATE}" / "part.parquet"
 
-    def row(minute, close, volume):
-        return dict(symbol=symbol, datetime=f"{_BJ_DATE} 09:{minute}:00",
-                    open=10.0, high=11.0, low=9.0, close=close, volume=volume)
-
-    fields = {field: field for field in _COLS}
-    invalid_volume = 100.0 if missing_field else True
-    payload = [row(31, 10.9, invalid_volume), row(32, 10.0, 0.0)]
-    if missing_field:
-        for record in payload:
-            del record[missing_field]
-    else:
-        fields["vol"] = fields.pop("volume")
     provider = GenericHTTPProvider(CustomSourceConfig(
         name="fixture", display_name="Fixture",
         datasets={"minute": DatasetConfig(url="https://example.invalid", field_map=fields)},
@@ -115,6 +93,37 @@ def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, 
     events = []
     request.app.state.quote_service = SimpleNamespace(notify_data_updated=events.append)
     body = {"symbols": [symbol], "date": str(_BJ_DATE)}
+    return provider, request, body, events, old, part
+
+
+@pytest.mark.parametrize(("asset", "symbol", "table"), [
+    ("stock", "000001.SZ", "kline_minute"),
+    ("etf", "510300.SH", "kline_etf_minute"),
+])
+@pytest.mark.parametrize("missing_field", ["volume", "open", None], ids=["no-volume", "no-open", "alias"])
+def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, asset, symbol, table, missing_field):
+    from app.api import kline
+    from app.services import shared_work
+
+    sync = kline.kline_sync
+    cache_clock = 0.0
+    monkeypatch.setattr(shared_work, "time", SimpleNamespace(
+        monotonic=lambda: cache_clock, perf_counter=lambda: cache_clock,
+    ))
+
+    def row(minute, close, volume):
+        return dict(symbol=symbol, datetime=f"{_BJ_DATE} 09:{minute}:00",
+                    open=10.0, high=11.0, low=9.0, close=close, volume=volume)
+
+    fields = {field: field for field in _COLS}
+    invalid_volume = 100.0 if missing_field else True
+    payload = [row(31, 10.9, invalid_volume), row(32, 10.0, 0.0)]
+    if missing_field:
+        for record in payload:
+            del record[missing_field]
+    else:
+        fields["vol"] = fields.pop("volume")
+    provider, request, body, events, old, part = _custom_backfill(repo, monkeypatch, symbol, table, fields, payload)
     try:
         single = sync.fetch_minute_single(symbol, _BJ_DATE, asset, capset=request.app.state.capabilities)
         result = json.loads(kline.get_minute_batch(request, body).body)
@@ -149,6 +158,41 @@ def test_custom_backfill_rejects_incomplete_or_boolean_ohlcv(repo, monkeypatch, 
         assert events == ["minute"] * (1 if missing_field else 2)
     finally:
         provider.close()
+
+
+@pytest.mark.parametrize(("asset", "symbol", "table"), [
+    ("stock", "000001.SZ", "kline_minute"),
+    ("etf", "510300.SH", "kline_etf_minute"),
+])
+@pytest.mark.parametrize(("field", "value"), [
+    ("volume", -1.0), ("close", -1.0), ("amount", -1.0), ("high", 8.0),
+])
+def test_custom_backfill_validates_prices_and_volume(repo, monkeypatch, asset, symbol, table, field, value):
+    from app.api import kline
+
+    bar = dict(symbol=symbol, datetime=f"{_BJ_DATE} 09:31:00", open=10.0, high=11.0, low=9.0,
+               close=10.9, volume=101.0, amount=1000.0)
+    zero = dict(bar, datetime=f"{_BJ_DATE} 09:32:00", close=10.0, volume=0.0, amount=0.0)
+    payload = [bar | {field: value}, zero]
+    provider, request, body, events, old, part = _custom_backfill(
+        repo, monkeypatch, symbol, table, {key: key for key in _COLS}, payload,
+    )
+    try:
+        single = kline.kline_sync.fetch_minute_single(symbol, _BJ_DATE, asset, capset=request.app.state.capabilities)
+        batch = json.loads(kline.get_minute_batch(request, body).body)["data"][symbol]
+        stored = pl.read_parquet(part).sort("datetime")
+    finally:
+        provider.close()
+
+    def rows(frame):
+        return frame.select(_COLS).with_columns(pl.col("datetime").dt.strftime("%Y-%m-%d %H:%M:%S")).to_dicts()
+
+    live = [dict(bar, amount=None), zero] if field == "amount" else [zero]
+    expected = rows(old.head(1)) + live if field == "amount" else rows(old) + live
+    assert rows(single) == live
+    assert rows(stored) == expected
+    assert batch == [dict(row, datetime=row["datetime"].replace(" ", "T")) for row in expected]
+    assert events == ["minute"]
 
 
 def test_pull_failure_falls_back_to_local_rows(repo, monkeypatch):
@@ -188,6 +232,7 @@ def test_pull_merges_legacy_column_order_and_overwrites_the_live_bar(repo, monke
 
     local = _bars(_SYM, _dt.datetime(2026, 10, 23, 9, 30), 30)
     live = _bars(_SYM, _dt.datetime(2026, 10, 23, 9, 59), 3).with_columns(
+        pl.lit(10.5).alias("high"),
         pl.lit(10.5).alias("close"),
     ).select("symbol", "open", "high", "low", "close", "volume", "amount", "datetime")
     calls = []

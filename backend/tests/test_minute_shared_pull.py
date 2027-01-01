@@ -58,6 +58,9 @@ def test_empty_results_have_short_cooldown_and_do_not_invent_rows(tmp_path, monk
 
 @pytest.mark.parametrize(("field", "value"), [
     ("close", float("nan")),
+    pytest.param("low", 0.0, id="invalid-price-zero-low"),
+    pytest.param("open", 9.0, id="invalid-price-open-below-low"),
+    pytest.param("close", 11.0, id="invalid-price-close-above-high"),
     ("volume", float("inf")),
     ("volume", True),
     ("symbol", "000002.SZ"),
@@ -71,7 +74,7 @@ def test_invalid_provider_row_does_not_reach_shared_pull_or_partition(
     symbol = "000001.SZ"
     # UTC-aware timestamps from a custom provider, with zero volume and no amount.
     good = dict(symbol=symbol, datetime=datetime(2026, 11, 4, 1, 30, tzinfo=UTC),
-                open=0.0, high=0.0, low=0.0, close=0.0, volume=0.0)
+                open=10.0, high=10.0, low=10.0, close=10.0, volume=0.0)
     bad = dict(good, datetime=datetime(2026, 11, 4, 1, 31, tzinfo=UTC))
     bad[field] = value
     if field == "datetime":
