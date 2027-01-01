@@ -14,6 +14,7 @@ from app.market_time import CN_TZ
 from app.repository import DataStore, KlineRepository
 from app.services import preferences
 from app.services import quote_service as mod
+from app.services.preferences import data_source_stamp
 
 NOW = datetime(2026, 1, 5, 11, 30, tzinfo=CN_TZ)
 STAMP = int(NOW.timestamp() * 1000)
@@ -358,3 +359,93 @@ def test_config_change_during_processing_preserves_published_state(market, monke
     assert shown(market) == [(INDEX, 9.0), (INDEX_2, 9.0)]
     assert disk(market, "stock") == {STOCK: (10.0, STAMP)}
     service._evaluate_monitors.assert_not_called()
+
+
+def test_paid_client_construction_across_endpoint_switch_retries_new_source(market, monkeypatch):
+    from app import secrets_store
+    from app.api.settings import SwitchEndpointIn, switch_endpoint
+    from app.tickflow import client
+
+    service = market.service
+    market.active[0] = "tickflow"
+    monkeypatch.setattr(preferences, "data_source_stamp", data_source_stamp)
+    monkeypatch.setattr(preferences, "get_realtime_pull_stock", lambda: True)
+    monkeypatch.setattr(service, "_wanted_quotes", lambda: dict(stock=set(), etf=set(), index=set()))
+    monkeypatch.setattr(client, "current_mode", lambda: "api_key")
+    monkeypatch.setattr(client, "_should_use_free_server", lambda: False)
+    monkeypatch.setattr(secrets_store, "get_tickflow_key", lambda: "synthetic")
+    for name in ("_sync_client", "_single_attempt_client", "_async_client", "_paid_realtime_client"):
+        monkeypatch.setattr(client, name, None)
+    monkeypatch.setattr(client, "_paid_realtime_identity", object())
+    a, b = "https://a.invalid", "https://b.invalid"
+    secrets_store.save({"tickflow_base_url": a})
+    started, resume = threading.Event(), threading.Event()
+    clients = {}
+
+    def sdk(*, api_key, base_url):
+        if base_url == a:
+            started.set()
+            assert resume.wait(5)
+        quotes = SimpleNamespace(get_by_universes=Mock(return_value=[row(STOCK if base_url == a else OTHER)]),
+                                 get=Mock(return_value=[]))
+        clients[base_url] = SimpleNamespace(quotes=quotes, close=Mock())
+        return clients[base_url]
+
+    monkeypatch.setattr(client, "TickFlow", sdk)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(service._fetch_quotes, final=True, final_boundary_ms=STAMP)
+        try:
+            assert started.wait(5)
+            assert switch_endpoint(SwitchEndpointIn(url=b), None) == {"ok": True, "current_endpoint": b}
+        finally:
+            resume.set()
+        assert not future.result(timeout=5)
+
+    clients[a].close.assert_called_once_with()
+    clients[a].quotes.get_by_universes.assert_not_called()
+    assert service._last_final_confirmed is None
+    assert not service._pending_live_writes and not service._quote_stamps
+    assert not service._fetched_at and not service._fetch_time and not service._quote_revision
+    assert not list(market.repo.store.data_dir.rglob("*.parquet"))
+    service._evaluate_monitors.assert_not_called()
+    service._flush_live_enriched.assert_not_called()
+    mod._persist_last_fetch.assert_not_called()
+
+    assert service._fetch_quotes(final=True, final_boundary_ms=STAMP)
+    assert service._last_final_confirmed is True
+    assert disk(market, "stock") == {OTHER: (10.0, STAMP)}
+    clients[b].quotes.get_by_universes.assert_called_once()
+    clients[b].close.assert_not_called()
+    service._evaluate_monitors.assert_called_once()
+
+
+def test_concurrent_paid_client_construction_keeps_first_install(monkeypatch):
+    from app import secrets_store
+    from app.tickflow import client
+
+    monkeypatch.setattr(client, "_paid_realtime_client", None)
+    monkeypatch.setattr(secrets_store, "get_tickflow_key", lambda: "synthetic")
+    monkeypatch.setattr(client, "_base_url", lambda: "https://a.invalid")
+    monkeypatch.setattr(client, "current_endpoint", lambda: "https://a.invalid")
+    started, resume = threading.Event(), threading.Event()
+    slow, winner = Mock(), Mock()
+
+    def sdk(**kwargs):
+        if started.is_set():
+            return winner
+        started.set()
+        assert resume.wait(5)
+        return slow
+
+    monkeypatch.setattr(client, "TickFlow", sdk)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(client.get_paid_realtime_client)
+        try:
+            assert started.wait(5)
+            assert client.get_paid_realtime_client() is winner
+        finally:
+            resume.set()
+        assert future.result(timeout=5) is winner
+    assert client.get_paid_realtime_client() is winner
+    slow.close.assert_called_once_with()
+    winner.close.assert_not_called()
