@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 import polars as pl
+import pyarrow as pa
 import pytest
 from tivelo_backtest.research import matrix as shared_matrix
 from tivelo_backtest.research import matrix_features as shared_features
@@ -1249,3 +1250,65 @@ def test_strategy_engine_run_all_builds_one_shared_matrix():
     assert build.call_count == 1
     assert results["macd_golden"].total == 1
     assert results["macd_copy"].total == 1
+
+
+def test_merged_batches_groups_until_min_rows_and_skips_empty() -> None:
+    """攒够 min_rows 行才吐一批，跳过 0 行空批，单条直接透传不拷贝。"""
+    sizes = [0, 2, 0, 3, 10, 4, 0, 1]
+    records = [pa.record_batch({"v": pa.array([i] * n, type=pa.int64())}) for i, n in enumerate(sizes)]
+
+    class _Scanner:
+        def __init__(self, items):
+            self._items = items
+
+        def to_batches(self):
+            return iter(self._items)
+
+    merged = list(matrix_module._merged_batches(_Scanner(records), 5, None))
+    assert [batch.num_rows for batch in merged] == [5, 10, 5]
+    assert merged[0].column("v").to_pylist() == [1, 1, 3, 3, 3]
+    assert merged[1] is records[4]
+    assert merged[2].column("v").to_pylist() == [5, 5, 5, 5, 7]
+
+    # 全为 0 行空批时不触发 to_batches()[0] 越界，返回空序列。
+    empty_records = [pa.record_batch({"v": pa.array([], type=pa.int64())}) for _ in range(3)]
+    assert list(matrix_module._merged_batches(_Scanner(empty_records), 5, None)) == []
+
+
+def test_scan_helpers_preserve_axis_duplicate_and_non_finite_semantics(tmp_path) -> None:
+    axis = pa.array(["000001.SZ", "600000.SH"], type=pa.string())
+    # 类型不一致（large_string vs string）先 cast 后定位。
+    ids = matrix_module._arrow_axis_ids(
+        pa.array(["600000.SH", "000001.SZ"], type=pa.large_string()),
+        axis,
+    )
+    assert ids.dtype == np.int32
+    assert ids.tolist() == [1, 0]
+
+    with pytest.raises(KeyError):
+        matrix_module._arrow_axis_ids(pa.array(["000001.SZ", "999999.SH"], type=pa.string()), axis)
+    with pytest.raises(KeyError):
+        matrix_module._arrow_axis_ids(pa.array(["000001.SZ", None], type=pa.string()), axis)
+
+    filled = matrix_module._arrow_float_values(
+        pa.array([1.5, None, float("nan"), float("inf"), -float("inf")], type=pa.float64()),
+        null_fill=0.0,
+    )
+    assert filled.dtype == np.float32
+    assert filled.tolist() == [1.5, 0.0, 0.0, 0.0, 0.0]
+
+    # 乱序重复 (date, symbol) 走 np.unique 回退路径并稳定抛出 ValueError。
+    day1 = date(2024, 1, 2)
+    part = tmp_path / f"date={day1.isoformat()}" / "part.parquet"
+    part.parent.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH", "000001.SZ", "600000.SH"],
+        "date": [day1, day1, day1],
+        "open": [10.0, 20.0, 10.0],
+        "high": [11.0, 21.0, 11.0],
+        "low": [9.0, 19.0, 9.0],
+        "close": [10.5, 20.5, 10.5],
+        "volume": [100.0, 200.0, 100.0],
+    }).write_parquet(part)
+    with pytest.raises(ValueError, match="unique date/symbol"):
+        load_market_data_matrix_from_parquet(tmp_path, start=day1, end=day1, field_columns=())
