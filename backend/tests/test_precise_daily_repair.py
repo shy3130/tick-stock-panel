@@ -626,3 +626,30 @@ def test_realtime_matrix_rebuilds_history_after_daily_repair_revision(monkeypatc
     ), ["test"])
     np.testing.assert_allclose(first.close[:, 0], [10.0, 20.0, 30.0])
     np.testing.assert_allclose(second.close[:, 0], [5.0, 7.0, 30.0])
+
+
+def test_repair_without_health_entries_recomputes_and_refreshes_dependents(env, monkeypatch):
+    from app.indicators import pipeline
+    from app.services import daily_health, repair_daily
+
+    assert daily_health.snapshot(env.root)["entries"] == []
+    computed = []
+    refreshed_stats = []
+    monkeypatch.setattr(
+        pipeline, "recompute_daily_symbols",
+        lambda repo, asset, **kw: computed.append((asset, kw["start"], kw["symbols"])),
+    )
+    monkeypatch.setattr(
+        repair_daily, "_refresh_market_statistics",
+        lambda repo, start, emit: refreshed_stats.append(start),
+    )
+
+    issue = data_integrity.IntegrityIssue(BAD_DAY, "kline_daily", "invalid", symbols=(A,))
+    result = repair_daily.repair_integrity_issues(
+        env.repo, env.caps, [issue],
+        backup_dir=env.root / "integrity_backups" / "no-health-entries",
+    )
+
+    assert result["repaired_partitions"] == 1
+    assert computed == [("stock", BAD_DAY, None)]
+    assert refreshed_stats == [BAD_DAY]
